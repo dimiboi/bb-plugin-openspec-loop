@@ -4,27 +4,16 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "jsx": "react-jsx",
-    "lib": [
-      "ES2022",
-      "DOM"
-    ],
+    "allowImportingTsExtensions": true,
     "types": [
       "node"
     ],
-    "paths": {
-      "@/*": [
-        "./*"
-      ]
-    },
     "noEmit": true,
-    "skipLibCheck": false
+    "skipLibCheck": true
   },
   "include": [
-    "server.ts",
-    "app.tsx",
-    "components",
-    "lib",
-    "hooks"
+    "*.ts",
+    "src",
+    "tests"
   ]
 }

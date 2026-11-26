@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import type { PreflightInput } from "../src/host-contract.ts";
+import { snapshot } from "../src/host-evidence.ts";
+import { command, confirmWritable, resolveWorkspace, workspaceEvidence } from "../src/host-workspace.ts";
+
+async function tempFixture(t: TestContext) {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "bb-openspec-preflight-")));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  for (const variable of ["XDG_CONFIG_HOME", "XDG_DATA_HOME"]) {
+    const before = process.env[variable];
+    process.env[variable] = join(temp, "global");
+    t.after(() => {
+      if (before === undefined) delete process.env[variable];
+      else process.env[variable] = before;
+    });
+  }
+  return temp;
+}
+
+async function addPlanningRoot(root: string) {
+  await mkdir(join(root, "openspec", "changes"), { recursive: true });
+  await mkdir(join(root, "openspec", "specs"), { recursive: true });
+  await writeFile(join(root, "openspec", "config.yaml"), "schema: spec-driven\n");
+}
+
+async function createRepo(root: string, planning = false) {
+  await mkdir(root, { recursive: true });
+  await command("git", ["init", "--quiet"], root);
+  if (planning) await addPlanningRoot(root);
+}
+
+const commit = (cwd: string) => command("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+  "commit", "--allow-empty", "-qm", "fixture"], cwd);
+async function gitlink(cwd: string, source: string, path: string) {
+  await rmdir(join(cwd, path)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  await command("git", ["-c", "protocol.file.allow=always", "submodule", "add", source, path], cwd);
+}
+
+async function assertOverlap(input: PreflightInput, link: string, affected: string) {
+  await assert.rejects(resolveWorkspace(input), (error: Error) => {
+    assert.match(error.message, /overlaps Git submodule/);
+    assert.ok(error.message.includes(link), error.message);
+    assert.ok(error.message.includes(affected), error.message);
+    return true;
+  });
+}
+
+test("host preflight resolves the checkout and registered store without writing the workspace", async (t) => {
+  const temp = await tempFixture(t);
+  const run = command;
+  const checkout = join(temp, "checkout");
+  await createRepo(checkout, true);
+  const change = "test-loop";
+  const local = await resolveWorkspace({ cwd: checkout, change }, undefined, run);
+  assert.equal(local.checkout, checkout);
+  assert.equal(local.planningRoot, checkout);
+  assert.equal(await confirmWritable(local, [checkout], false), true);
+  await mkdir(local.changeDir);
+  await assert.rejects(resolveWorkspace({ cwd: checkout, change }, undefined, run), /without a loop claim/);
+  await rm(local.changeDir, { recursive: true });
+  await writeFile(join(checkout, "openspec", "config.yaml"), "schema: custom\n");
+  await assert.rejects(resolveWorkspace({ cwd: checkout, change }, undefined, run), /schema custom/);
+  assert.deepEqual(await readdir(join(checkout, "openspec", "changes")), []);
+  await assert.rejects(resolveWorkspace({ cwd: checkout, change }, undefined, async () => {
+    throw new Error("OpenSpec is unavailable on the environment host");
+  }), /unavailable on the environment host/);
+
+  const store = join(temp, "store-one");
+  const other = join(temp, "store-two");
+  for (const [id, path] of [["one", store], ["two", other]]) {
+    await createRepo(path, true);
+    await run("openspec", ["store", "register", path, "--id", id, "--yes", "--json"], temp);
+  }
+  const implementation = join(temp, "code");
+  await createRepo(implementation, false);
+  await assert.rejects(resolveWorkspace({ cwd: implementation, change }, undefined, run), /Registered stores: one, two/);
+  await assert.rejects(resolveWorkspace({ cwd: implementation, change, store: "one" }, undefined, run), /explicitly select/);
+  const stored = await resolveWorkspace({ cwd: implementation, change, store: "one", checkout: implementation }, undefined, run);
+  assert.equal(stored.planningRoot, store);
+  assert.equal(stored.store, "one");
+  await assert.rejects(confirmWritable(stored, [implementation], false), /writable scope/);
+  assert.equal(await confirmWritable(stored, [implementation, store], false), true);
+
+  const declaration = join(temp, "declared");
+  const nested = join(declaration, "other-checkout");
+  await createRepo(nested, false);
+  await mkdir(join(declaration, "openspec"));
+  await writeFile(join(declaration, "openspec", "config.yaml"), "store: one\n");
+  await assert.rejects(resolveWorkspace({ cwd: nested, change, checkout: nested }, undefined, run), /declares implementation.*differs/);
+  await createRepo(declaration, false);
+  assert.equal((await resolveWorkspace({ cwd: declaration, change }, undefined, run)).planningRoot, store);
+  assert.deepEqual(await readdir(join(store, "openspec", "changes")), []);
+  assert.deepEqual(await readdir(join(implementation)), [".git"]);
+});
+
+test("Git checkout roots preserve filename whitespace and still reject a mismatched root", async (t) => {
+  const temp = await tempFixture(t);
+  const ordinary = join(temp, "Research checkout");
+  await createRepo(ordinary, true);
+  assert.equal((await resolveWorkspace({ cwd: ordinary, change: "fixture" })).checkout, ordinary);
+  await assert.rejects(resolveWorkspace({ cwd: join(ordinary, "openspec"), change: "fixture" }), /root of its checkout/);
+  await assert.rejects(resolveWorkspace({ cwd: ordinary, checkout: temp, change: "fixture" }), /checkout differs/);
+
+  if (process.platform === "win32") return;
+  for (const [label, suffix] of [["space", " "], ["tab and newline", "\t\n"]]) {
+    await t.test(`preflight preserves a trailing ${label}`, async () => {
+      const checkout = ordinary + suffix;
+      await createRepo(checkout, true);
+      const local = await resolveWorkspace({ cwd: checkout, change: "fixture" });
+      assert.equal(local.checkout, checkout);
+      assert.equal(local.planningRoot, checkout);
+    });
+  }
+  const store = ordinary + "\r";
+  await createRepo(store, true);
+  await t.test("planning evidence preserves a carriage return before Git's LF", async () => {
+    assert.equal(await workspaceEvidence.repositoryRoot(join(store, "openspec")), store);
+  });
+});
+
+test("preflight rejects linked OpenSpec configs in a checkout or a registered store", async (t) => {
+  const temp = await tempFixture(t);
+  const checkout = join(temp, "checkout");
+  await createRepo(checkout, true);
+  const target = join(temp, "policy.yaml");
+  const config = join(checkout, "openspec", "config.yaml");
+  await rename(config, target);
+  await symlink(target, config);
+  await assert.rejects(resolveWorkspace({ cwd: checkout, change: "fixture" }, undefined, async (file, ...args) => {
+    assert.equal(file, "git", "The local config should be checked before calling OpenSpec.");
+    return command(file, ...args);
+  }), /OpenSpec config must be a regular file.*config.yaml/);
+  await rm(config);
+  await rename(target, config);
+
+  const store = join(temp, "store");
+  await addPlanningRoot(store);
+  await command("openspec", ["store", "register", store, "--id", "linked", "--yes", "--json"], checkout);
+  const storeConfig = join(store, "openspec", "config.yml");
+  await symlink(config, storeConfig);
+  await assert.rejects(resolveWorkspace({ cwd: checkout, checkout, store: "linked", change: "fixture" }),
+    /OpenSpec config must be a regular file.*config.yml/);
+});
+
+test("preflight and concurrent snapshots handle Git inventories above 8 MiB", { timeout: 120_000 }, async (t) => {
+  const temp = await tempFixture(t);
+  const checkout = join(temp, "checkout");
+  await createRepo(checkout, true);
+  const git = (args: string[], input?: string) => {
+    const result = spawnSync("git", args, { cwd: checkout, input, maxBuffer: 32 * 1024 * 1024 });
+    assert.equal(result.status, 0, result.stderr?.toString() ?? String(result.error));
+    return result.stdout;
+  };
+  const object = git(["hash-object", "-w", "--stdin"], "fixture\n").toString().trim();
+  const paths = Array.from({ length: 38_000 }, (_, index) =>
+    `tracked/${Math.floor(index / 1000)}/${"x".repeat(216)}-${index}.txt`);
+  git(["update-index", "-z", "--index-info"], paths.map((path) => `100644 ${object}\t${path}\0`).join(""));
+  git(["checkout-index", "--all"]);
+  await command("git", ["add", "openspec/config.yaml"], checkout);
+  await commit(checkout);
+  const oldLimit = 8 * 1024 * 1024;
+  assert.ok(git(["ls-files", "--stage", "-z"]).length > oldLimit);
+  assert.ok(git(["ls-tree", "-r", "-z", "HEAD"]).length > oldLimit);
+  const workspace = await resolveWorkspace({ cwd: checkout, change: "fixture" });
+  const first = await snapshot(workspace);
+  assert.equal(first.gitStatus[0].status, "");
+
+  // Leave the committed files on disk after clearing the index so both the
+  // untracked-file inventory and the full status exceed the former cap.
+  git(["read-tree", "--empty"]);
+  assert.ok(git(["ls-files", "--others", "--exclude-standard", "-z"]).length > oldLimit);
+  const [second, repeated] = await Promise.all([snapshot(workspace), snapshot(workspace)]);
+  assert.notEqual(second.index, first.index);
+  assert.notEqual(second.implementation, first.implementation);
+  assert.equal(repeated.full, second.full);
+  const status = second.gitStatus[0].status;
+  assert.ok(Buffer.byteLength(status) > oldLimit);
+  assert.ok(status.includes(`?? ${paths.at(-1)}`));
+});
+
+test("preflight rejects active gitlinks with an overlapping managed path before clearing a writer", async (t) => {
+  const temp = await tempFixture(t);
+  const source = join(temp, "source");
+  await createRepo(source);
+  for (const dir of ["changes", "specs"]) {
+    await mkdir(join(source, dir));
+    await writeFile(join(source, dir, ".gitkeep"), "");
+  }
+  await command("git", ["add", "--all"], source);
+  await commit(source);
+  for (const [path, affected] of [
+    ["openspec", "openspec/specs"],
+    ["openspec/specs", "openspec/specs"],
+    ["openspec/specs/area/capability", "openspec/specs"],
+    ["openspec/changes", "openspec/changes/wanted"],
+    ["openspec/changes/wanted/specs", "openspec/changes/wanted"],
+    ["openspec/changes/archive", "openspec/changes/archive"],
+    ["openspec/changes/archive/2042-06-07-wanted/nested", "openspec/changes/archive/2042-06-07-wanted"],
+  ]) {
+    await t.test(path, async () => {
+      const checkout = join(temp, path.replaceAll("/", "-"));
+      await createRepo(checkout, path !== "openspec");
+      await gitlink(checkout, source, path);
+      // The report reproduced a clean, committed specs checkout. Also cover
+      // index-only gitlinks before the first commit.
+      if (path === "openspec/specs") await commit(checkout);
+      const statusArgs = ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"];
+      const before = await command("git", statusArgs, checkout);
+      await assertOverlap({ cwd: checkout, change: "wanted", allowExisting: true }, join(checkout, path), join(checkout, affected));
+      assert.equal(await command("git", statusArgs, checkout), before);
+    });
+  }
+
+  const checkout = join(temp, "disjoint");
+  await createRepo(checkout, true);
+  for (const path of ["lib", "openspec/specs-notes", "openspec/changes/wanted-other", "openspec/changes/archive/2042-06-07-other"]) {
+    await gitlink(checkout, source, path);
+  }
+  assert.equal((await resolveWorkspace({ cwd: checkout, change: "wanted" })).planningRoot, checkout);
+});
+
+test("preflight distinguishes retained managed gitlinks from ordinary replacements", async (t) => {
+  const temp = await tempFixture(t);
+  const checkout = join(temp, "checkout");
+  const source = join(temp, "source");
+  await createRepo(source);
+  await commit(source);
+  await createRepo(checkout, true);
+  const specs = join(checkout, "openspec", "specs");
+  await gitlink(checkout, source, "openspec/specs");
+  await commit(checkout);
+  await command("git", ["rm", "--cached", "openspec/specs"], checkout);
+  const input = { cwd: checkout, change: "wanted" };
+  await assertOverlap(input, specs, specs);
+  await rename(specs, join(temp, "retained"));
+  await mkdir(specs);
+  assert.equal((await resolveWorkspace(input)).planningRoot, checkout);
+});
+
+test("store preflight checks the repository that actually contains the managed paths", async (t) => {
+  const temp = await tempFixture(t);
+  const checkout = join(temp, "implementation");
+  const source = join(temp, "source");
+  await createRepo(source, true);
+  await writeFile(join(source, "openspec", "changes", ".gitkeep"), "");
+  await writeFile(join(source, "openspec", "specs", ".gitkeep"), "");
+  await command("git", ["add", "--all"], source);
+  await commit(source);
+  await createRepo(checkout, true);
+  await gitlink(checkout, source, "openspec/specs");
+  const register = async (store: string, root: string) => {
+    await command("openspec", ["store", "register", root, "--id", store, "--yes", "--json"], temp);
+    return { cwd: checkout, checkout, change: "wanted", store, allowExisting: true };
+  };
+
+  const gitStore = join(temp, "git-store");
+  await createRepo(gitStore, true);
+  await gitlink(gitStore, source, "openspec/specs/area/capability");
+  await assertOverlap(await register("git-store", gitStore),
+    join(gitStore, "openspec/specs/area/capability"), join(gitStore, "openspec/specs"));
+
+  const plain = join(temp, "plain-store");
+  await addPlanningRoot(plain);
+  // The implementation's separate OpenSpec gitlink is unrelated to this store.
+  assert.equal((await resolveWorkspace(await register("plain-store", plain))).planningRoot, plain);
+
+  const inCheckout = join(checkout, "planning", "store");
+  await addPlanningRoot(inCheckout);
+  const storeLink = "planning/store/openspec/specs/area/capability";
+  await gitlink(checkout, source, storeLink);
+  await assertOverlap(await register("nested-store", inCheckout), join(checkout, storeLink), join(inCheckout, "openspec/specs"));
+
+  const superproject = join(temp, "superproject");
+  await createRepo(superproject);
+  await gitlink(superproject, source, "warehouse");
+  const underGitlink = join(superproject, "warehouse", "records");
+  await addPlanningRoot(underGitlink);
+  await assertOverlap(await register("contained-store", underGitlink), join(superproject, "warehouse"), join(underGitlink, "openspec/specs"));
+});
