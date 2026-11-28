@@ -10,6 +10,8 @@ import { z } from "zod";
 import type { PreflightInput, Workspace } from "./host-contract.ts";
 import { createEvidenceReader } from "./evidence-reader.ts";
 
+import { phaseSkills } from "./phase-skills.ts";
+
 const exec = promisify(execFile);
 export const workspaceEvidence = createEvidenceReader(createRequire(import.meta.url));
 export type Command = (file: "git" | "openspec", args: string[], cwd: string, signal?: AbortSignal, env?: NodeJS.ProcessEnv) => Promise<string>;
@@ -137,19 +139,21 @@ async function declaringRoot(checkout: string, store: string): Promise<string | 
   }
 }
 
-const workflows = [
-  "openspec-propose", "openspec-update-change", "openspec-apply-change", "openspec-verify-change",
-  "openspec-sync-specs", "openspec-archive-change",
-];
+export async function nativeSkillOrigin(checkout: string, provider: string, name: string) {
+  if (provider !== "codex" || !Object.values(phaseSkills).some((skill) => skill === name)) return null;
+  if (await exists(join(checkout, ".agents", "skills", name, "SKILL.md"))) return "project" as const;
+  const userRoots = [join(homedir(), ".agents", "skills"), join(process.env.CODEX_HOME || join(homedir(), ".codex"), "skills")];
+  for (const root of userRoots) {
+    if (await exists(join(root, name, "SKILL.md"))) return "user" as const;
+  }
+  return null;
+}
 
 async function confirmWorkflows(checkout: string, provider: string, available: string[]) {
-  const nativeRoots = provider === "codex"
-    ? [join(checkout, ".agents", "skills"), join(homedir(), ".agents", "skills"), join(process.env.CODEX_HOME || join(homedir(), ".codex"), "skills")]
-    : [];
-  for (const name of workflows) {
-    if (available.includes(name)) continue;
-    if ((await Promise.all(nativeRoots.map((root) => exists(join(root, name, "SKILL.md"))))).some(Boolean)) continue;
-    throw new Error(`The worker provider ${provider} has no available ${name} workflow.`);
+  for (const [phase, name] of Object.entries(phaseSkills)) {
+    if (name && !available.includes(name) && !await nativeSkillOrigin(checkout, provider, name)) {
+      throw new Error(`The ${phase} phase requires the unavailable ${name} skill for provider ${provider}.`);
+    }
   }
 }
 

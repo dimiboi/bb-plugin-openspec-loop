@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { assignmentInput } from "./assignment.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Attempt } from "./runs.ts";
 
@@ -29,7 +31,7 @@ export function originalAssignment(request: Request, attempt: Attempt, pluginId:
   // A grouped request records only the lead row's origin and sender.
   const lead = request.inputGroups?.[0] ?? request.input;
   return !request.retryOfRequestId && request.originPluginId === pluginId && lead &&
-    textIs(lead, attempt.input, request.senderThreadId);
+    assignmentMatches(lead, attempt, request.senderThreadId);
 }
 
 export function belongsToAttempt(requests: Request[], current: string, attempt: Attempt, pluginId: string) {
@@ -53,4 +55,13 @@ export function unprefix(text: string, sender: string | null) {
 
 export function textIs(content: readonly { type: string; text?: string }[], text: string, sender: string | null = null) {
   return content.some((part) => part.type === "text" && part.text !== undefined && unprefix(part.text, sender) === text);
+}
+
+export function assignmentMatches(content: readonly { type: string; text?: string; mentions?: readonly unknown[] }[], attempt: Attempt, sender: string | null) {
+  if (!attempt.skill) return textIs(content, attempt.input, sender);
+  const [part] = content;
+  if (content.length !== 1 || part?.type !== "text" || !part.text || unprefix(part.text, sender) !== attempt.input) return false;
+  const offset = part.text.length - attempt.input.length;
+  const [selected] = assignmentInput(attempt)[0].mentions;
+  return isDeepStrictEqual(part.mentions, [{ ...selected, start: selected.start + offset, end: selected.end + offset }]);
 }

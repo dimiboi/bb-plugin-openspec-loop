@@ -1,7 +1,8 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { skillCatalog } from "./phase-skills.ts";
 import { hostContract } from "./host-contract.ts";
 import type { LoopCli } from "./cli.ts";
-import type { Runs, StartRequest } from "./runs.ts";
+import { phaseFindings, type Runs, type StartRequest } from "./runs.ts";
 
 export function startCommands(bb: BbPluginApi, runs: Runs, wake: (id: string) => void): Pick<LoopCli, "start" | "status"> {
   const host = bb.hosts.experimental_client({ contract: hostContract });
@@ -21,8 +22,8 @@ export function startCommands(bb: BbPluginApi, runs: Runs, wake: (id: string) =>
     if (machine.status !== "connected" || machine.lifecycle.phase !== "active") {
       throw new Error(`The workspace host ${machine.name} is unavailable.`);
     }
-    const { skills } = await bb.sdk.skills.list({ projectId: parent.projectId, environmentId: environment.id });
-    const available = skills.filter((skill) => !skill.provider || skill.provider === parent.providerId).map((skill) => skill.name);
+    const skills = await skillCatalog(bb, parent.projectId, environment.id, parent.providerId);
+    const available = skills.map(({ name }) => name);
     const workspace = await host.call("preflight", {
       cwd: environment.path, change: request.change, store: request.store, checkout: request.checkout,
       provider: parent.providerId, available,
@@ -63,7 +64,7 @@ export function startCommands(bb: BbPluginApi, runs: Runs, wake: (id: string) =>
           startedAt: run.archiveStarted, requestId: attempt?.archiveGrant?.requestId ?? attempt?.clearedRequest,
           acceptedSequence: attempt?.archiveGrant?.sequence ?? attempt?.clearedSequence, checkedDestination: run.syncPlan?.destination,
         } : undefined,
-        decision: run.decision, resolvedDecisions: run.resolvedDecisions, findings: run.nextFindings, planRounds: run.planRounds?.length ?? 0,
+        decision: run.decision, resolvedDecisions: run.resolvedDecisions, findings: phaseFindings(run), repairFindings: run.repairFindings, planRounds: run.planRounds?.length ?? 0,
         implementationRounds: run.implementationRounds?.length ?? 0, archive: run.archivePath, archiveGaps: run.archiveGaps,
         reports: run.reports?.map(({ id, state, text, queuedId, acceptedRequestId, sequence, redeliveryEvidence }) =>
           ({ id, state, text, queuedId, acceptedRequestId, sequence, redeliveryEvidence })),

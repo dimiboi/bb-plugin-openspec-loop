@@ -67,13 +67,14 @@ export interface Run extends RunTarget {
   reopenedTasks?: { lines: number[]; rationale: string };
   planRounds?: Round[];
   implementationRounds?: Round[];
-  nextFindings?: Finding[];
+  planFindings?: Finding[];
+  repairFindings?: Finding[];
   reportRetries?: number;
   followupEvidence?: import("./host-contract.ts").Evidence;
   decision?: Decision;
   previousDecision?: string;
   nativeDecisionNotice?: string;
-  resolvedDecisions?: { id: string; attemptId: string; question: string; answer: string }[];
+  resolvedDecisions?: { id: string; attemptId: string; question: string; answer: string; evidence?: string; consequence?: string; planRevision?: "proceed" | "reject" }[];
   archivePath?: string;
   archiveStarted?: number;
   archiveAttemptId?: string;
@@ -113,6 +114,7 @@ export interface Decision {
   question: string;
   evidence: string;
   consequence: string;
+  planRevision?: boolean;
   warning?: string;
   rejectedAnswer?: string;
   interactionId?: string;
@@ -154,7 +156,7 @@ export interface WorkResult {
   findings: Finding[];
   liveProcesses: string[];
   reopenedTasks?: { lines: number[]; rationale: string };
-  decision?: { question: string; evidence: string; consequence: string };
+  decision?: Pick<Decision, "question" | "evidence" | "consequence" | "planRevision">;
 }
 
 export interface Attempt {
@@ -165,6 +167,7 @@ export interface Attempt {
   role: Role;
   state: "intent" | "claimed" | "acknowledged" | "settled";
   input: string;
+  skill?: import("./phase-skills.ts").SkillSelection;
   before: import("./host-contract.ts").Evidence;
   createdAt: number;
   requestId?: string;
@@ -215,6 +218,10 @@ const needsWork = `json_extract(body, '$.state') IN ('running', 'stopping') OR $
 
 function decode<T>(row: Row): T | null {
   return row ? JSON.parse(row.body) as T : null;
+}
+
+export function phaseFindings(run: Run) {
+  return run.phase === "apply" || run.phase === "verify" ? run.repairFindings : run.planFindings;
 }
 
 export function openRuns(db: Db) {
@@ -380,8 +387,54 @@ export function openRuns(db: Db) {
     bindWorker: db.prepare("INSERT INTO workers (thread_id, run_id, role) VALUES (?, ?, ?)"),
     workers: db.prepare("SELECT role, thread_id AS id FROM workers WHERE run_id = ?"),
   };
-  const get = (id: string) => decode<Run>(byId.get(id) as Row);
-  const ownsClaim = (key: string) => decode<Run>(claimed.get(key) as Row);
+  const legacyVerifySteps = db.prepare(`
+    SELECT json_extract(body, '$.phase') AS phase, json_extract(body, '$.state') AS state,
+      json_extract(body, '$.result.kind') AS kind, json_extract(body, '$.result.findings') AS findings,
+      json_extract(body, '$.before.full') AS digest FROM attempts WHERE run_id = ? ORDER BY rowid
+  `);
+  function decodeRun(row: Row) {
+    const run = decode<Run & { nextFindings?: Finding[] }>(row);
+    if (!run) return null;
+    // Older runs used one list for both checkers. A retained Verify receipt
+    // identifies the repair round even if Review has since replaced its list.
+    const previousRepair = run.implementationRounds?.at(-1);
+    if (run.followupEvidence && previousRepair?.digest === run.followupEvidence.full) {
+      run.repairFindings ??= previousRepair.findings;
+    }
+    if (run.nextFindings?.length) {
+      if (run.phase === "apply" || run.phase === "verify" || run.phase === "review" || (run.phase === "revise" && run.reopenTasks &&
+          !run.planRounds?.some((round) => JSON.stringify(round.findings) === JSON.stringify(run.nextFindings)))) {
+        run.repairFindings ??= run.nextFindings;
+      } else {
+        run.planFindings ??= run.nextFindings;
+      }
+      delete run.nextFindings;
+    }
+    if (run.repairFindings === undefined && (previousRepair || run.startedApply)) {
+      if (run.verified || run.phase === "sync" || run.phase === "archive") {
+        run.repairFindings = [];
+      } else {
+        // Before this change Apply cleared both the handoff and its receipt.
+        // Reconstruct the last consumed verdict. A submitted clean result can
+        // also have been discarded, so require evidence of entry into closeout.
+        const steps = legacyVerifySteps.all(run.id) as { phase: Phase; state: Attempt["state"];
+          kind: WorkResult["kind"] | null; findings: string | null; digest: string }[];
+        let outstanding = previousRepair?.findings ?? [];
+        for (const [index, step] of steps.entries()) {
+          if (step.phase === "sync" || step.phase === "archive") outstanding = [];
+          if (step.phase !== "verify" || step.state !== "settled" || step.kind !== "findings" || !step.findings) continue;
+          const nextPhase = steps[index + 1]?.phase ?? run.phase;
+          if (nextPhase === "apply" || (step.digest === previousRepair?.digest && step.findings === JSON.stringify(previousRepair.findings))) {
+            outstanding = JSON.parse(step.findings) as Finding[];
+          }
+        }
+        run.repairFindings = outstanding;
+      }
+    }
+    return run;
+  }
+  const get = (id: string) => decodeRun(byId.get(id) as Row);
+  const ownsClaim = (key: string) => decodeRun(claimed.get(key) as Row);
   const parentKey = (id: string) => JSON.stringify(["parent", id]);
   const claimKeys = ({ parentId, workspace, hostId }: RunTarget) => [
     parentKey(parentId),
@@ -396,7 +449,7 @@ export function openRuns(db: Db) {
     if (workerFor(parentId)) throw new Error("A loop worker cannot control a parent run.");
   }
   function parentRun(parentId: string, runId?: string) {
-    const run = runId ? get(runId) : decode<Run>(defaultParentRun.get(parentKey(parentId), parentId) as Row);
+    const run = runId ? get(runId) : decodeRun(defaultParentRun.get(parentKey(parentId), parentId) as Row);
     if (runId && (!run || run.parentId !== parentId)) throw new Error("This run does not belong to the invoking parent thread.");
     return run;
   }

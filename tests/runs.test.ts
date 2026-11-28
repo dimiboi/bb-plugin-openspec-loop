@@ -165,7 +165,7 @@ test("concurrent start callers preserve one run and reject an unavailable host",
           lifecycle: { phase: "active" }, hostLifecycle: "active" };
       } },
       hosts: { async get() { return { id: "host", name: "host", status: remoteReady ? "connected" : "offline", lifecycle: { phase: "active" } }; } },
-      skills: { async list() { return { skills: [] }; } },
+      projects: { async commands() { return { commands: [] }; } },
     },
     hosts: { experimental_client: () => ({ async call(_: string, { cwd }: { cwd: string }) {
       if (++readers === 2) release();

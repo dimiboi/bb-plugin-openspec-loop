@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PreflightInput } from "../src/host-contract.ts";
 import { snapshot } from "../src/host-evidence.ts";
-import { command, confirmWritable, resolveWorkspace, workspaceEvidence } from "../src/host-workspace.ts";
+import { command, confirmWritable, nativeSkillOrigin, resolveWorkspace, workspaceEvidence } from "../src/host-workspace.ts";
 
 async function tempFixture(t: TestContext) {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "bb-openspec-preflight-")));
@@ -283,4 +283,13 @@ test("store preflight checks the repository that actually contains the managed p
   const underGitlink = join(superproject, "warehouse", "records");
   await addPlanningRoot(underGitlink);
   await assertOverlap(await register("contained-store", underGitlink), join(superproject, "warehouse"), join(underGitlink, "openspec/specs"));
+});
+
+test("Codex can select a project-native OpenSpec skill absent from the bb catalog", async (t) => {
+  const root = await tempFixture(t);
+  const skillDir = join(root, ".agents", "skills", "openspec-apply-change");
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(skillDir, "SKILL.md"), "---\nname: openspec-apply-change\ndescription: Fixture\n---\n");
+  assert.equal(await nativeSkillOrigin(root, "codex", "openspec-apply-change"), "project");
+  assert.equal(await nativeSkillOrigin(root, "other", "openspec-apply-change"), null);
 });
