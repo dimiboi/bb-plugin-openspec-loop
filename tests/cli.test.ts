@@ -21,7 +21,7 @@ test("headless package help and listing describe the OpenSpec loop", async () =>
 test("recovery commands pass the exact parent, directory, attempt and process report", async () => {
   const calls: unknown[][] = [];
   const run = loopCommand({
-    async start() { assert.fail(); }, status() { assert.fail(); }, stop() { assert.fail(); }, resume() { assert.fail(); },
+    async start(...args) { calls.push(args); return { id: "run" }; }, status() { assert.fail(); }, stop() { assert.fail(); }, resume() { assert.fail(); },
     answer(...args) { calls.push(args); return { state: "paused" }; },
     async adoptProposal(...args) { calls.push(args); return { state: "paused" }; },
     settleProcess(...args) { calls.push(args); return { state: "stopping" }; },
@@ -32,6 +32,15 @@ test("recovery commands pass the exact parent, directory, attempt and process re
     async reconcileReport(...args) { calls.push(args); return { state: "delivered" }; },
   });
   const context = { threadId: "parent" };
+  const words = " Run the existing fixture through archive. Keep both formats. ";
+  for (const mode of [[], ["--from-existing-plan"]]) {
+    assert.equal((await run(["start", "fixture", ...mode, "--brief", words, "--store", "specs", "--checkout", "/code"], context)).exitCode, 0);
+    assert.deepEqual(calls.pop(), ["parent", { change: "fixture", brief: mode.length ? words : words.trim(),
+      ...(mode.length && { fromExistingPlan: true }), store: "specs", checkout: "/code" }]);
+  }
+  for (const { name } of registration.commands.filter(({ name }) => name !== "start")) {
+    assert.equal((await run([name, "--from-existing-plan"], context)).exitCode, 1);
+  }
   const directory = "/work with spaces/openspec/changes/fixture";
   const settle = ["settle-process", "run", "attempt"];
   const answer = ["answer", "run", "attempt", "decision", "--answer", "Owner's words."];

@@ -72,8 +72,9 @@ export function archiveName(change: string, time: Date, zone?: string) {
   const parts = new Intl.DateTimeFormat("en", {
     timeZone: zone, calendar: "gregory", numberingSystem: "latn", year: "numeric", month: "2-digit", day: "2-digit",
   }).formatToParts(time);
-  const part = (name: string) => parts.find(({ type }) => type === name)!.value;
-  const date = [part("year").padStart(4, "0"), part("month"), part("day")].join("-");
+  // This function is serialized into worker commands. Named local functions can capture a bundler helper.
+  const { year, month, day } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  const date = [year.padStart(4, "0"), month, day].join("-");
   return /^\d{4}-\d{2}-\d{2}-/.test(change) ? change : `${date}-${change}`;
 }
 
@@ -149,8 +150,16 @@ export async function nativeSkillOrigin(checkout: string, provider: string, name
   return null;
 }
 
-async function confirmWorkflows(checkout: string, provider: string, available: string[]) {
+export async function directoryIdentity({ changeDir }: Workspace) {
+  if (!await exists(changeDir)) return null;
+  const info = await lstat(changeDir);
+  if (!info.isDirectory()) throw new Error(`The active change path must be a directory at ${changeDir}.`);
+  return JSON.stringify([info.dev, info.ino, info.birthtimeMs]);
+}
+
+async function confirmWorkflows(checkout: string, provider: string, available: string[], fromExistingPlan?: boolean) {
   for (const [phase, name] of Object.entries(phaseSkills)) {
+    if (fromExistingPlan && phase === "propose") continue;
     if (name && !available.includes(name) && !await nativeSkillOrigin(checkout, provider, name)) {
       throw new Error(`The ${phase} phase requires the unavailable ${name} skill for provider ${provider}.`);
     }
@@ -203,8 +212,9 @@ export async function resolveWorkspace(input: PreflightInput, signal?: AbortSign
   if (!selected || selected.source !== "package" || selected.artifacts.join(",") !== "proposal,specs,design,tasks") {
     throw new Error("The loop requires the built-in spec-driven artifact layout.");
   }
-  if (!input.allowExisting && await exists(changeDir)) throw new Error(`Active change ${input.change} already exists at ${changeDir} without a loop claim.`);
-  if (input.provider) await confirmWorkflows(checkout, input.provider, input.available ?? []);
+  if (input.fromExistingPlan && !await directoryIdentity(workspace)) throw new Error(`No active plan at ${changeDir}.`);
+  if (!input.fromExistingPlan && !input.allowExisting && await exists(changeDir)) throw new Error(`Active change ${input.change} already exists at ${changeDir} without a loop claim.`);
+  if (input.provider) await confirmWorkflows(checkout, input.provider, input.available ?? [], input.fromExistingPlan);
   return workspace;
 }
 

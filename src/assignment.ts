@@ -64,6 +64,8 @@ export function assignment(run: Run, before: Evidence, skill?: SkillSelection): 
     attemptMarker(attempt),
     `OpenSpec Loop phase: ${run.phase}. Pinned assignment: ${JSON.stringify(scope)}.`,
     store ? `Keep --store ${JSON.stringify(store)} on every scoped OpenSpec operation. Use the pinned checkout as the working directory.` : "Use the pinned checkout as the OpenSpec working directory.",
+    ...(run.handoff ? ["Obtain successful begin clearance before reading the existing plan. If clearance is denied, stop."] : []),
+    ...(run.request.fromExistingPlan ? ["Read the agreed scope and acceptance criteria in the pinned plan and honor the owner’s instruction in the brief."] : []),
     taskText[run.phase],
     writer ? "Call begin and obtain write clearance before following the skill. Submit the outcome with result." :
       "Call begin, keep this turn read-only, and submit the verdict with result.",

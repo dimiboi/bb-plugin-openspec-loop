@@ -17,6 +17,20 @@ conclusions as one quoted argument. For a separately selected store, pass
 the store declaration, the owner must explicitly select the pinned parent
 checkout with `--checkout <absolute-path>`.
 
+For a complete plan with all implementation tasks unchecked, the owner can say:
+
+> Run the existing add-greeting plan through archive. Keep the greeting in English.
+
+Pass the owner's instruction verbatim, including constraints, on start and retry:
+
+```sh
+bb openspec-loop start add-greeting --from-existing-plan --brief 'Run the existing add-greeting plan through archive. Keep the greeting in English.' --json
+```
+
+One instruction authorizes the handoff. Independent Review reads scope and
+acceptance criteria from the pinned plan. Return the run ID. Repeating the
+same instruction while the run is open returns that same ID.
+
 Report the run ID. When the owner asks for progress, run
 `bb openspec-loop status [<run-id>] --json` in this parent. The coordinator
 handles role assignments and ordinary closeout under the recorded scope.

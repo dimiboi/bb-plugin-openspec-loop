@@ -31,6 +31,7 @@ export const peerSyncWait = "Waiting for the peer's Sync to verify or restore th
 export interface StartRequest {
   change: string;
   brief: string;
+  fromExistingPlan?: boolean;
   store?: string;
   checkout?: string;
 }
@@ -42,6 +43,7 @@ export interface RunTarget {
   hostId: string;
   providerId: string;
   workspace: Workspace;
+  handoff?: import("./host-contract.ts").Handoff;
 }
 
 export type Phase = "propose" | "review" | "revise" | "apply" | "verify" | "sync" | "archive";
@@ -454,7 +456,7 @@ export function openRuns(db: Db) {
     return run;
   }
   function equalRequest(a: StartRequest, b: StartRequest) {
-    return a.change === b.change && a.brief === b.brief && a.store === b.store && a.checkout === b.checkout;
+    return !!a.fromExistingPlan === !!b.fromExistingPlan && a.change === b.change && a.brief === b.brief && a.store === b.store && a.checkout === b.checkout;
   }
   function existing(parentId: string, request: StartRequest) {
     const run = ownsClaim(parentKey(parentId));
@@ -472,8 +474,9 @@ export function openRuns(db: Db) {
     assertParent(target.parentId);
     const previous = existing(target.parentId, request);
     if (previous) return previous;
+    if (!!request.fromExistingPlan !== !!target.handoff) throw new Error("Existing-plan handoff requires validated host evidence.");
     const run: Run = {
-      ...target, id: randomUUID(), request, phase: "propose", state: "running", generation: 0,
+      ...target, id: randomUUID(), request, phase: target.handoff ? "review" : "propose", state: "running", generation: 0,
       createdAt: new Date().toISOString(),
     };
     statements.start.run(run.id, run.parentId, JSON.stringify(run));

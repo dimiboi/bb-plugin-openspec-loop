@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import type { PluginCliContext, PluginCliResult } from "@get-bb/plugin-sdk";
 
 const commands = [
-  { name: "start", summary: "Start the owner's agreed change", usage: "bb openspec-loop start <change> --brief <brief> [--store <id>] [--checkout <path>] [--json]" },
+  { name: "start", summary: "Start the owner's agreed change", usage: "bb openspec-loop start <change> --brief <brief> [--from-existing-plan] [--store <id>] [--checkout <path>] [--json]" },
   { name: "status", summary: "Inspect a run owned by this parent thread", usage: "bb openspec-loop status [<run-id>] [--json]" },
   { name: "stop", summary: "Fence and settle the current run", usage: "bb openspec-loop stop <run-id> [--json]" },
   { name: "resume", summary: "Reconcile and resume the current run", usage: "bb openspec-loop resume <run-id> [--json]" },
@@ -20,7 +20,7 @@ type Command = typeof commands[number]["name"];
 export type ArchiveDisposition = "proceed" | "reject";
 
 export interface LoopCli {
-  start(parentId: string, request: { change: string; brief: string; store?: string; checkout?: string }): Promise<unknown>;
+  start(parentId: string, request: { change: string; brief: string; fromExistingPlan?: boolean; store?: string; checkout?: string }): Promise<unknown>;
   status(parentId: string, runId?: string): unknown;
   stop(parentId: string, runId: string): unknown;
   resume(parentId: string, runId: string): unknown;
@@ -56,6 +56,7 @@ export function loopCommand(loop: LoopCli) {
         allowPositionals: true,
         options: {
           json: { type: "boolean" },
+          "from-existing-plan": { type: "boolean" },
           brief: { type: "string" },
           store: { type: "string" },
           checkout: { type: "string" },
@@ -68,19 +69,20 @@ export function loopCommand(loop: LoopCli) {
       const parent = context.threadId;
       if (!parent) throw new Error("Run this command from the BB parent thread.");
       const [id] = positionals;
-      const hasStartOptions = values.brief !== undefined || values.store !== undefined || values.checkout !== undefined;
+      const existingPlan = values["from-existing-plan"];
+      const hasStartOptions = existingPlan || values.brief !== undefined || values.store !== undefined || values.checkout !== undefined;
       if ((hasStartOptions && command !== "start") || ((values.answer !== undefined || values.disposition !== undefined) && command !== "answer") ||
           (values.source !== undefined && command !== "reconcile-archive") ||
           (values.evidence !== undefined && command !== "settle-process" && command !== "settle-dispatch" && command !== "settle-sync" && command !== "redeliver-report")) throw new Error(usage);
       let result: unknown;
       switch (command as Command) {
         case "start": {
-          const brief = values.brief?.trim();
+          const brief = existingPlan ? values.brief : values.brief?.trim();
           if (positionals.length !== 1 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) ||
-              id.length > 100 || !brief || brief.length > 16_000) {
+              id.length > 100 || !brief?.trim() || brief.length > 16_000) {
             throw new Error(commands[0].usage + "\nProvide the agreed scope and acceptance criteria in the brief.");
           }
-          result = await loop.start(parent, { change: id, brief, store: values.store, checkout: values.checkout });
+          result = await loop.start(parent, { change: id, brief, ...(existingPlan && { fromExistingPlan: true }), store: values.store, checkout: values.checkout });
           break;
         }
         case "status":

@@ -167,10 +167,12 @@ test("concurrent start callers preserve one run and reject an unavailable host",
       hosts: { async get() { return { id: "host", name: "host", status: remoteReady ? "connected" : "offline", lifecycle: { phase: "active" } }; } },
       projects: { async commands() { return { commands: [] }; } },
     },
-    hosts: { experimental_client: () => ({ async call(_: string, { cwd }: { cwd: string }) {
+    hosts: { experimental_client: () => ({ async call(method: string, { cwd }: { cwd: string }) {
       if (++readers === 2) release();
       await ready;
-      return { checkout: cwd, planningRoot: "/store", changeDir: "/store/openspec/changes/fixture", store: "store" };
+      const workspace = { checkout: cwd, planningRoot: "/store", changeDir: "/store/openspec/changes/fixture", store: "store" };
+      if (method === "admitPlan" && cwd.endsWith("/invalid")) throw new Error("Invalid plan.");
+      return method === "admitPlan" ? { workspace, handoff: { identity: "dir", plan: "plan", mainSpecs: "baseline" } } : workspace;
     } }) },
   } as unknown as Parameters<typeof startCommands>[0];
   const cli = startCommands(bb, runs, () => {});
@@ -181,9 +183,25 @@ test("concurrent start callers preserve one run and reject an unavailable host",
   const winner = runs.get(winnerId)!;
   assert.equal(winner.request.brief, request.brief);
   assert.deepEqual(await cli.start(winner.parentId, request), winner);
+  assert.equal(((await cli.start(winner.parentId, { ...request, fromExistingPlan: false })) as Run).id, winner.id);
+  runs.release(winner.id);
+  runs.save({ ...winner, state: "stopped" });
+  const handoff = { ...request, fromExistingPlan: true };
+  await assert.rejects(cli.start("invalid", handoff), /Invalid plan/);
+  assert.equal(runs.existing("invalid", handoff), null);
+  const [first, retry] = await Promise.all([cli.start("parent", handoff), cli.start("parent", handoff)]) as Run[];
+  assert.equal(first.id, retry.id);
+  assert.equal(first.phase, "review");
+  assert.deepEqual(first.handoff, { identity: "dir", plan: "plan", mainSpecs: "baseline" });
+  await assert.rejects(cli.start("parent", request), /already owns/);
+  await assert.rejects(cli.start("other", handoff), /already claims/);
+  runs.save({ ...first, phase: "revise", handoff: undefined });
+  const previousReaders = readers;
+  assert.equal((await cli.start("parent", handoff) as Run).id, first.id);
+  assert.equal(previousReaders, readers);
   remoteReady = false;
   await assert.rejects(cli.start("offline", request), /host is unavailable/);
-  assert.deepEqual(runs.workIds(), [winner.id]);
+  assert.deepEqual(runs.workIds(), [first.id]);
 });
 
 test("a separate change in the same planning root waits for the closeout claim", (t) => {

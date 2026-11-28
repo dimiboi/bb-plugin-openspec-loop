@@ -169,7 +169,7 @@ const progressSchema = z.object({
   status: z.array(z.object({ code: z.string().optional(), severity: z.string().optional() })).optional(),
 });
 
-export async function planStatus(workspace: Workspace, change: string, complete: boolean, signal?: AbortSignal, run: Command = command) {
+export async function planStatus(workspace: Workspace, change: string, complete: boolean | "unstarted", signal?: AbortSignal, run: Command = command) {
   const open = async (args: string[]) => JSON.parse(await run("openspec", scoped([...args, "--json"], workspace.store), workspace.checkout, signal));
   const result = statusSchema.safeParse(await open(["status", "--change", change]));
   if (!result.success) throw new Error("OpenSpec planning artifacts are incomplete or incompatible.");
@@ -183,13 +183,21 @@ export async function planStatus(workspace: Workspace, change: string, complete:
   const resolveArtifact = (path: string) => isAbsolute(path) ? path : join(workspace.checkout, path);
   const tracking = apply.contextFiles.tasks?.map(resolveArtifact);
   if (!tracking || tracking.length !== 1 || tracking[0] !== taskPath ||
-      apply.state === "blocked" || apply.status?.some(({ code, severity }) => severity === "error" || code?.includes("unavailable"))) {
+      apply.status?.some(({ code, severity }) => severity === "error" || code?.includes("unavailable"))) {
     throw new Error("OpenSpec task tracking is unavailable.");
   }
   const taskInfo = await lstat(taskPath);
   if (!taskInfo.isFile()) throw new Error(`OpenSpec tracking input must be a readable file at ${taskPath}.`);
   await readFile(taskPath);
-  if (complete && (apply.state !== "all_done" || apply.progress.total === 0 || apply.progress.remaining !== 0 ||
+  if (complete === "unstarted" && apply.tasks.length !== apply.progress.total) {
+    throw new Error(`OpenSpec found ${apply.tasks.length} of ${apply.progress.total} described tasks in ${taskPath}.`);
+  }
+  if (apply.state === "blocked") throw new Error(`OpenSpec task tracking is unavailable at ${taskPath}.`);
+  if (complete === "unstarted" && (!apply.progress.total || apply.progress.remaining !== apply.progress.total ||
+      apply.tasks.some((task) => task.done || !task.description.trim() || resolveArtifact(task.sourcePath) !== taskPath))) {
+    throw new Error(`Existing-plan handoff requires a positive set of described, unchecked tasks from ${taskPath}.`);
+  }
+  if (complete === true && (apply.state !== "all_done" || apply.progress.total === 0 || apply.progress.remaining !== 0 ||
       apply.tasks.length !== apply.progress.total || apply.tasks.some((task) => !task.done || resolveArtifact(task.sourcePath) !== taskPath))) {
     throw new Error("OpenSpec tracked work is incomplete.");
   }
