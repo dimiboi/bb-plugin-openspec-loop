@@ -108,6 +108,7 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     distinctRequests: false, liveRequest: "replacement", allowSpawn: false, workerConfig: "",
     liveInput: undefined as ReturnType<typeof assignmentInput> | undefined,
 
+    spawnedRoles: [] as string[], simulateWorkers: false,
     acceptAssignments: false, liveAssignment: null as string | null, assignmentSends: 0,
     workerListed: true, workerHistory: undefined as object[] | undefined,
     archiveEvents: [] as (Record<string, unknown> & { seq: number; type: string })[],
@@ -118,7 +119,7 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     onSyncCheck: undefined as ((validate: boolean) => void) | undefined,
     syncRecoveryBaseline: undefined as string | undefined, archiveRecoveryDestination: undefined as string | undefined,
     prepareSync: null as null | ((verified: Pick<Evidence, "plan" | "mainSpecs">) => SyncPlan | null), cleanedStages: [] as SyncStage[],
-    reviewSync: null as null | ((reviewed: Pick<Evidence, "plan" | "mainSpecs">) => boolean),
+    reviewSync: null as null | ((reviewed: Pick<Evidence, "plan" | "mainSpecs">, unstarted?: boolean) => boolean | { line: number; description: string }[]),
     tasks: [{ line: 3, description: "Review one task", done: true }],
     proposal: null as string | null, creationCommand: null as string | null, archive: null as string | null,
     onSnapshot: undefined as ((input: z.infer<typeof hostContract.snapshot.input>) => Promise<Evidence | void>) | undefined,
@@ -206,7 +207,10 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
         return state.archive;
       }
       if (method === "prepareSync" && state.prepareSync) return state.prepareSync((input as { verified: Evidence }).verified);
-      if (method === "checkReviewSync" && state.reviewSync) return state.reviewSync((input as { reviewed: Evidence }).reviewed);
+      if (method === "checkReviewSync" && state.reviewSync) {
+        const { reviewed, unstarted } = hostContract.checkReviewSync.input.parse(input);
+        return state.reviewSync(reviewed, unstarted);
+      }
       if (method === "destination") {
         if (state.realCloseout) {
           const request = hostContract.destination.input.parse(input);
@@ -296,7 +300,16 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
             deletedAt: null, archivedAt: null, runtime: { displayStatus: other?.displayStatus ?? state.displayStatus } };
         },
         async defaultExecutionOptions() { return { model: "test", permissionMode: "auto" }; },
-        async spawn({ input, providerId, environment }: { input: ReturnType<typeof assignmentInput>; providerId: string; environment: object }) {
+        async spawn({ input, providerId, environment, pluginMetadata }: { pluginMetadata: { role: string }; input: ReturnType<typeof assignmentInput>; providerId: string; environment: object }) {
+          if (state.simulateWorkers) {
+            const threadId = pluginMetadata.role;
+            state.spawnedRoles.push(threadId);
+            state.selections.push({ threadId, input, providerId });
+            state.liveAssignment = input[0].text;
+            state.liveInput = input;
+            state.displayStatus = "active";
+            return { id: threadId };
+          }
           if (!state.allowSpawn) throw new Error("Fixture has no new worker available.");
           assert.deepEqual(environment, { type: "reuse", environmentId: "env" });
           state.selections.push({ threadId: "spawned", input, providerId });
@@ -4843,6 +4856,254 @@ test("an already-issued Verify settles under its original identity and only a fu
       await until(() => fx.current().phase === "sync");
       assert.deepEqual(fx.current().repairFindings, []);
       assert.equal(fx.runs.attempts(fx.run.id).filter((work) => work.phase === "verify").length, informed ? 1 : 2);
+    });
+  }
+});
+
+function pendingHandoff(fx: ReturnType<typeof fixture>) {
+  fx.state.proposal = "original directory";
+  const { plan, mainSpecs } = fx.state.evidence;
+  const run = { ...fx.current(), request: { ...fx.run.request, fromExistingPlan: true }, handoff: { identity: fx.state.proposal, plan, mainSpecs } };
+  fx.runs.save(run);
+  return run;
+}
+
+test("first Review compares admission evidence across reload, dispatch, entry and resume", async (t) => {
+  for (const field of ["plan", "mainSpecs", "identity"] as const) {
+    for (const boundary of ["intent", "delivered"]) {
+      await t.test(field + " changed at " + boundary, async (c) => {
+        const fx = fixture(c, "review");
+        const run = pendingHandoff(fx);
+        assert.match(assignment(run, base).input, /before reading the existing plan/);
+        const drift = () => {
+          if (field === "identity") fx.state.proposal = "replacement directory";
+          else fx.state.evidence = { ...base, [field]: "changed", full: "changed" };
+        };
+        if (boundary === "intent") fx.runs.saveAttempt({ ...fx.assigned(), state: "intent", requestId: undefined });
+        await fx.reload(drift);
+        if (boundary === "delivered") {
+          const denied = await fx.tool("begin");
+          assert.ok(denied.isError);
+          assert.match(denied.content[0].text, /accepted handoff/);
+          assert.equal(fx.assigned().clearedRequest, undefined);
+        }
+        await until(() => fx.current().state === "paused");
+        assert.match(fx.current().blocker!, /accepted handoff/);
+        assert.equal(fx.state.assignmentSends, 0);
+        assert.deepEqual(fx.current().handoff, run.handoff);
+        if (boundary === "intent" && field === "mainSpecs") {
+          fx.controls.resume(run.parentId, run.id);
+          await until(() => fx.current().state === "paused");
+          assert.equal(fx.state.assignmentSends, 0);
+          fx.state.evidence = base;
+          fx.state.acceptAssignments = true;
+          fx.controls.resume(run.parentId, run.id);
+          await until(() => fx.state.assignmentSends === 1);
+          const allowed = await fx.tool("begin", { attempt: fx.current().attemptId });
+          assert.equal(allowed.isError, false, allowed.content[0].text);
+          assert.equal(fx.current().handoff, undefined);
+        }
+      });
+    }
+  }
+});
+
+function firstReviewPeer(fx: ReturnType<typeof fixture>) {
+  const peer = fx.runs.start({ ...fx.run, parentId: "peer", workspace: { ...fx.run.workspace,
+    checkout: "/peer", changeDir: "/work/openspec/changes/peer" } }, { change: "peer", brief: "Separate change" });
+  fx.runs.save({ ...peer, phase: "sync", state: "paused" });
+  fx.runs.claimCloseout(peer);
+  return peer;
+}
+
+async function checkFirstReviewAfterPeerSync(fx: ReturnType<typeof fixture>, peer: Run, restored: boolean) {
+  const run = fx.current();
+  if (restored) {
+    fx.state.evidence = base;
+    fx.runs.save({ ...peer, phase: "sync", state: "stopped" });
+    fx.runs.release(peer.id);
+    await until(() => fx.state.assignmentSends === 1);
+    assert.equal(fx.runs.syncWrite(peer.id), null);
+    assert.equal(fx.runs.workers(run.id).reviewer, "worker");
+    assert.deepEqual(fx.current().handoff, run.handoff);
+    const allowed = await fx.tool("begin", { attempt: fx.current().attemptId });
+    assert.equal(allowed.isError, false, allowed.content[0].text);
+    assert.equal(fx.current().handoff, undefined);
+  } else {
+    fx.state.evidence = { ...base, mainSpecs: "changed", full: "changed" };
+    fx.runs.recordMainSpecs({ ...peer, verified: base }, fx.state.evidence);
+    fx.runs.clearSyncWrite(peer.id);
+    fx.runs.releaseCloseout(peer);
+    await until(() => fx.current().state === "paused");
+    assert.match(fx.current().blocker!, /accepted handoff/);
+    assert.deepEqual(fx.current().handoff, run.handoff);
+    assert.equal(fx.state.assignmentSends, 0);
+  }
+}
+
+test("first Review recovers when a peer writes during snapshot capture", async (t) => {
+  for (const boundary of ["initial", "saved intent", "begin"]) {
+    for (const restored of [true, false]) {
+      await t.test(`${boundary}, ${restored ? "restored" : "changed"} baseline`, async (c) => {
+        const fx = fixture(c, "review");
+        const run = pendingHandoff(fx);
+        const peer = firstReviewPeer(fx);
+        if (boundary === "initial") fx.runs.save({ ...run, attemptId: undefined });
+        if (boundary === "saved intent") {
+          fx.runs.saveAttempt({ ...fx.assigned(), state: "intent", requestId: undefined });
+          // A receipt since the saved intent makes dispatch recapture before checking the handoff.
+          fx.runs.recordMainSpecs({ ...peer, verified: { ...base, mainSpecs: "older" } }, base);
+        }
+        fx.state.acceptAssignments = true;
+        fx.state.onSnapshot = async () => {
+          fx.state.onSnapshot = undefined;
+          fx.runs.recordSyncWrite(peer.id, base);
+          throw new Error("Worktree file changed before reading the main spec.");
+        };
+        if (boundary === "begin") {
+          const denied = await fx.tool("begin");
+          assert.equal(denied.isError, true);
+          assert.equal(denied.content[0].text, peerSyncWait);
+          fx.state.completedRequest = true;
+          fx.state.displayStatus = "idle";
+        }
+        fx.start();
+        await until(() => fx.current().blocker === peerSyncWait || fx.current().state === "paused");
+        assert.equal(fx.current().state, "running", fx.current().blocker);
+        assert.deepEqual(fx.current().handoff, run.handoff);
+        assert.equal(fx.assigned().clearedRequest, undefined);
+        assert.equal(fx.state.assignmentSends, 0);
+
+        await checkFirstReviewAfterPeerSync(fx, peer, restored);
+      });
+    }
+  }
+});
+
+test("first Review distinguishes a completed peer receipt from a stable capture failure", async (t) => {
+  const fx = fixture(t, "review");
+  const run = pendingHandoff(fx);
+  const peer = firstReviewPeer(fx);
+  let reads = 0;
+  fx.state.onSnapshot = async () => {
+    if (++reads === 1) {
+      fx.runs.recordSyncWrite(peer.id, base);
+      assert.ok(fx.runs.restoreSync(peer.id, fx.runs.syncWrite(peer.id)!));
+      throw new Error("Main spec changed during capture.");
+    }
+    throw new Error("The checkout is unreadable.");
+  };
+  const denied = await fx.tool("begin");
+  assert.ok(denied.isError);
+  assert.equal(denied.content[0].text, peerSyncWait);
+  assert.ok((await fx.tool("begin")).isError);
+  assert.equal(reads, 2);
+  assert.equal(fx.current().blocker, "The checkout is unreadable.");
+  assert.equal(fx.current().state, "paused");
+  assert.deepEqual(fx.current().handoff, run.handoff);
+  assert.equal(fx.assigned().clearedRequest, undefined);
+});
+
+test("a delivered first reviewer denied begin waits for peer Sync settlement", async (t) => {
+  for (const outcome of ["silent", "blocked", "scope decision"]) {
+    for (const restored of outcome === "scope decision" ? [true] : [true, false]) {
+      await t.test(`${outcome}, ${restored ? "restored" : "changed"} baseline`, async (c) => {
+        const fx = fixture(c, "review");
+        const run = pendingHandoff(fx);
+        const peer = firstReviewPeer(fx);
+        fx.runs.recordSyncWrite(peer.id, base);
+        fx.state.evidence = { ...base, mainSpecs: "partial", full: "partial" };
+        const waiting = await fx.tool("begin");
+        assert.equal(waiting.isError, true);
+        assert.equal(waiting.content[0].text, peerSyncWait);
+        assert.equal(fx.assigned().clearedRequest, undefined);
+
+        const decision = { question: "Which API version is in scope?", evidence: "The brief names two versions.", consequence: "Review scope differs." };
+        if (outcome !== "silent") {
+          const reported = await fx.tool("result", { kind: "blocked", checks: [peerSyncWait], findings: [], liveProcesses: [],
+            decision: outcome === "scope decision" ? decision : undefined });
+          assert.equal(reported.isError, false, reported.content[0].text);
+        }
+        fx.state.completedRequest = true;
+        fx.state.displayStatus = "idle";
+        fx.state.acceptAssignments = true;
+        if (restored && outcome !== "scope decision") fx.state.evidence = base;
+        fx.start();
+        await until(() => fx.assigned().state === "settled" || fx.current().state === "paused");
+        if (outcome === "scope decision") {
+          const paused = fx.current();
+          assert.equal(paused.state, "paused");
+          assert.equal(paused.decision?.question, decision.question);
+          fx.controls.answer(run.parentId, run.id, fx.attempt.id, paused.decision!.id, "Review v2.");
+        }
+        assert.equal(fx.current().state, "running");
+        await until(() => fx.current().blocker === peerSyncWait);
+        assert.deepEqual(fx.current().handoff, run.handoff);
+        assert.equal(fx.state.assignmentSends, 0);
+
+        await checkFirstReviewAfterPeerSync(fx, peer, restored);
+      });
+    }
+  }
+});
+
+test("external plan rounds reuse the reviewer and author and bind first Apply to eligible reviewed tasks", async (t) => {
+  for (const mode of ["clean", "two revisions", "checked during revision", "ordinary author"]) {
+    await t.test(mode, async (c) => {
+      const ordinary = mode === "ordinary author";
+      const fx = fixture(c, "review", false);
+      const run = ordinary ? fx.current() : pendingHandoff(fx);
+      if (ordinary) fx.runs.bindWorker(run.id, "author", "worker");
+      fx.runs.save({ ...run, attemptId: undefined });
+      fx.state.simulateWorkers = true;
+      fx.state.acceptAssignments = true;
+      fx.state.remaining = 1;
+      fx.state.tasks = [{ line: 3, description: "Add greeting", done: false }];
+      fx.state.reviewSync = (reviewed, unstarted) => {
+        assert.equal(reviewed.plan, fx.state.evidence.plan);
+        if (ordinary) return true;
+        assert.equal(unstarted, true);
+        if (mode === "checked during revision") throw new Error("The reviewed tasks must be unchecked.");
+        return [{ line: 3, description: "Add greeting" }];
+      };
+      fx.start();
+      async function turn(phase: Phase, role: "reviewer" | "author", kind: string, round: number) {
+        await until(() => fx.current().phase === phase && fx.runs.getAttempt(fx.current().attemptId)?.state === "acknowledged");
+        const attempt = fx.current().attemptId!;
+        const threadId = fx.runs.workers(run.id)[role]!;
+        const entry = await fx.tool("begin", { attempt, roots: ["/work"] }, threadId);
+        assert.equal(entry.isError, false, entry.content[0].text);
+        if (phase === "revise") fx.state.evidence = { ...base, plan: "revision " + round, artifacts: "revision " + round, full: "revision " + round };
+        const findings = kind === "findings" ? [{ location: "tasks.md", expected: "Clarify task " + round, evidence: "Missing detail" }] : [];
+        const result = await fx.tool("result", { attempt, kind, checks: [], findings, liveProcesses: [] }, threadId);
+        assert.equal(result.isError, false, result.content[0].text);
+        fx.state.displayStatus = "idle";
+        fx.wake(run.id);
+      }
+      if (mode !== "clean") {
+        for (let round = 1; round <= (mode === "two revisions" ? 2 : 1); round++) {
+          await turn("review", "reviewer", "findings", round);
+          await turn("revise", "author", "done", round);
+        }
+      }
+      await turn("review", "reviewer", "clean", 0);
+      assert.equal(fx.current().handoff, undefined);
+      if (mode === "checked during revision") {
+        await until(() => fx.current().state === "paused");
+        assert.match(fx.current().blocker!, /unchecked/);
+        assert.equal(fx.current().phase, "review");
+      } else {
+        await until(() => fx.current().phase === "apply");
+        assert.deepEqual(fx.current().approvedTasks, [{ line: 3, description: "Add greeting" }]);
+        if (mode === "clean") {
+          fx.state.evidence = { ...base, full: "drift after review", plan: "changed" };
+          await until(() => fx.current().phase === "review" || fx.runs.workers(run.id).implementer !== undefined);
+          if (fx.current().phase === "apply") assert.equal((await fx.tool("begin", { attempt: fx.current().attemptId, roots: ["/work"] }, "implementer")).isError, true);
+          assert.ok(!fx.current().startedApply);
+        }
+      }
+      assert.deepEqual(fx.state.spawnedRoles.filter((role) => role === "reviewer"), ["reviewer"]);
+      assert.equal(fx.state.spawnedRoles.filter((role) => role === "author").length, ordinary || mode === "clean" ? 0 : 1);
     });
   }
 });

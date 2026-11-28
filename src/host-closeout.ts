@@ -4,9 +4,9 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { parser } from "@lezer/markdown";
 import { parse } from "yaml";
 import { z } from "zod";
-import type { Evidence, SyncPlan, SyncStage, Workspace } from "./host-contract.ts";
+import { sameWorkspace, type Evidence, type PreflightInput, type SyncPlan, type SyncStage, type Workspace } from "./host-contract.ts";
 import { checkSyncInventory, digest, planStatus, readPlan, readTree, syncGuard } from "./host-evidence.ts";
-import { archiveName, command, exists, inside, scoped, type Command } from "./host-workspace.ts";
+import { archiveName, command, directoryIdentity, resolveWorkspace, exists, inside, scoped, type Command } from "./host-workspace.ts";
 
 type SpecUpdate = SyncPlan["updates"][number];
 
@@ -490,19 +490,21 @@ function capturedText(bytes: Buffer | undefined, path: string) {
   return text;
 }
 
-async function prepareProjection(workspace: Workspace, change: string, verified: Pick<Evidence, "plan" | "mainSpecs">,
-  complete: boolean, signal?: AbortSignal, run: Command = command): Promise<SyncPlan | null> {
-  const calendar = complete ? await checkArchiveCalendar(workspace, change) : { destination: archiveDestination(workspace, change) };
+async function capturePlanningInputs(workspace: Workspace, retainBytes = true) {
   const specs = join(workspace.planningRoot, "openspec", "specs");
   for (const path of [workspace.changeDir, specs]) await trustedSpecPath(workspace.planningRoot, path);
   const capture = { artifacts: new Map<string, Buffer>(), config: new Map<string, Buffer>(), specs: new Map<string, Buffer>() };
   const [{ artifacts, config, planDigest }, tree] = await Promise.all([
-    readPlan(workspace, workspace.changeDir, capture),
-    readTree(specs, "", capture.specs),
+    readPlan(workspace, workspace.changeDir, retainBytes ? capture : undefined),
+    readTree(specs, "", retainBytes ? capture.specs : undefined),
   ]);
   const baselineDigest = digest(JSON.stringify(tree));
-  if (planDigest !== verified.plan || baselineDigest !== verified.mainSpecs) return null;
+  return { capture, artifacts, config, tree, specs, planDigest, baselineDigest };
+}
 
+async function withPlanCopy<T>(change: string, inputs: Awaited<ReturnType<typeof capturePlanningInputs>>,
+  inspect: (workspace: Workspace) => Promise<T>) {
+  const { capture, artifacts, config, tree } = inputs;
   // The CLI and Markdown projection both use the bytes that produced the
   // recorded digests. No CLI subprocess resolves the live change or store.
   const scratch = await realpath(await mkdtemp(join(tmpdir(), "openspec-loop-projection-")));
@@ -513,7 +515,47 @@ async function prepareProjection(workspace: Workspace, change: string, verified:
     await writeCapturedTree(copy, artifacts, capture.artifacts);
     await writeCapturedTree(openspec, config.flat(), capture.config);
     await writeCapturedTree(copiedSpecs, tree, capture.specs);
-    const tracking = await planStatus({ checkout: scratch, planningRoot: scratch, changeDir: copy }, change, complete, signal, run);
+    return await inspect({ checkout: scratch, planningRoot: scratch, changeDir: copy });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+export async function admitPlan(input: PreflightInput, signal?: AbortSignal, run: Command = command) {
+  const selection = { ...input, fromExistingPlan: true };
+  const workspace = await resolveWorkspace(selection, signal, run);
+  const identity = await directoryIdentity(workspace);
+  if (!identity) throw new Error(`No active plan at ${workspace.changeDir}.`);
+  const inputs = await capturePlanningInputs(workspace);
+  await withPlanCopy(input.change, inputs, async (copy) => {
+    try {
+      await planStatus(copy, input.change, "unstarted", signal, run);
+    } catch (error) {
+      if (error instanceof Error) throw new Error(error.message.replaceAll(copy.changeDir, workspace.changeDir), { cause: error });
+      throw error;
+    }
+  });
+  const pinned = await resolveWorkspace({ ...selection, provider: undefined }, signal, run);
+  if (!sameWorkspace(workspace, pinned)) throw new Error("The selected OpenSpec workspace changed during admission.");
+  const current = await capturePlanningInputs(pinned, false);
+  if (await directoryIdentity(pinned) !== identity || current.planDigest !== inputs.planDigest ||
+      current.baselineDigest !== inputs.baselineDigest) throw new Error("The active plan or main specs changed during admission.");
+  return { workspace, handoff: { identity, plan: inputs.planDigest, mainSpecs: inputs.baselineDigest } };
+}
+
+type Projection = SyncPlan & { approvedTasks?: { line: number; description: string }[] };
+
+async function prepareProjection(workspace: Workspace, change: string, verified: Pick<Evidence, "plan" | "mainSpecs">,
+  taskState: boolean | "unstarted", signal?: AbortSignal, run: Command = command): Promise<Projection | null> {
+  const complete = taskState === true;
+  const calendar = complete ? await checkArchiveCalendar(workspace, change) : { destination: archiveDestination(workspace, change) };
+  const inputs = await capturePlanningInputs(workspace);
+  const { capture, tree, specs, planDigest, baselineDigest } = inputs;
+  if (planDigest !== verified.plan || baselineDigest !== verified.mainSpecs) return null;
+  return withPlanCopy(change, inputs, async (copyWorkspace) => {
+    const { changeDir: copy, checkout: scratch } = copyWorkspace;
+    const copiedSpecs = join(scratch, "openspec", "specs");
+    const tracking = await planStatus(copyWorkspace, change, taskState, signal, run);
     const { deltas } = tracking.omitted ? { deltas: [] } : z.object({
       root: z.object({ path: z.literal(scratch) }),
       deltas: z.array(parsedDelta),
@@ -570,6 +612,7 @@ async function prepareProjection(workspace: Workspace, change: string, verified:
 
     const inventory = digest(JSON.stringify(tree.filter(({ path }) => !affected.has(path))));
     const plan = { ...calendar, planDigest, baselineDigest, inventory, updates, omitted: tracking.omitted, specRulesChecked: true as const };
+    if (taskState === "unstarted") return { ...plan, approvedTasks: tracking.tasks.map(({ line, description }) => ({ line, description })) };
     if (!complete) return plan;
 
     const retired = updates.filter(({ baseline, expected }) => baseline !== null && expected === null);
@@ -597,9 +640,7 @@ async function prepareProjection(workspace: Workspace, change: string, verified:
     }
     await run("openspec", ["validate", "--specs", "--strict", "--json"], scratch, signal);
     return plan;
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  });
 }
 
 export function prepareSync(workspace: Workspace, change: string, verified: Pick<Evidence, "plan" | "mainSpecs">,
@@ -608,8 +649,9 @@ export function prepareSync(workspace: Workspace, change: string, verified: Pick
 }
 
 export async function checkReviewSync(workspace: Workspace, change: string, reviewed: Pick<Evidence, "plan" | "mainSpecs">,
-  signal?: AbortSignal, run?: Command) {
-  return (await prepareProjection(workspace, change, reviewed, false, signal, run)) !== null;
+  signal?: AbortSignal, run?: Command, unstarted = false) {
+  const plan = await prepareProjection(workspace, change, reviewed, unstarted ? "unstarted" : false, signal, run);
+  return plan?.approvedTasks ?? (plan !== null);
 }
 
 export async function checkSync(workspace: Workspace, change: string, inventory: string, updates: SpecUpdate[], validate: boolean, signal?: AbortSignal,

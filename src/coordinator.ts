@@ -5,7 +5,7 @@ import type { z } from "zod";
 import { ArchiveCommandConflict, observeArchiveCommand } from "./archive-events.ts";
 import { archiveCommand, archiveSetupCommand } from "./archive-launch.ts";
 import { assignment, assignmentInput, checking, parseWorkerDecision, receivedRepairs, workerInstructions, workerParameters } from "./assignment.ts";
-import { hostContract, maxProcessProbe, type ArchiveGap, type AuthorScope, type Evidence, type SyncPlan } from "./host-contract.ts";
+import { hostContract, sameWorkspace, maxProcessProbe, type ArchiveGap, type AuthorScope, type Evidence, type SyncPlan } from "./host-contract.ts";
 import { assertDelivery, digest, evidenceVersion, implementationScopeDigest } from "./host-evidence.ts";
 import { appendReport, deliverReports, reconcileReport, recordReportQueue, redeliverReport, reportAdmission } from "./reports.ts";
 import type { ArchiveDisposition, LoopCli } from "./cli.ts";
@@ -247,6 +247,11 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       signal?.throwIfAborted();
       const latest = await peers();
       signal?.throwIfAborted();
+      // A peer can replace a main spec mid-read and even settle before the host returns the error.
+      if ("error" in captured && run.handoff &&
+          (runs.unsettledPeerSyncs(run).length || runs.mainSpecsReceipt(run) > scope.mainSpecsReceipt)) {
+        throw new Error(peerSyncWait);
+      }
       if (JSON.stringify(latest) === JSON.stringify(scope)) {
         if ("error" in captured) throw captured.error;
         return captured.evidence;
@@ -261,8 +266,41 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     const cursor = mainSpecsCursor(evidence);
     return !!latest && cursor !== undefined && latest.id > cursor && !sameMainSpecs(latest.after, evidence);
   }
-  async function captureAssignmentEvidence(run: Run, attempt: Attempt, signal: AbortSignal) {
+  async function checkPinnedWorkspace(run: Run, cwd: string, signal?: AbortSignal) {
+    const selection = run.handoff
+      ? { checkout: run.request.checkout, store: run.request.store, fromExistingPlan: true }
+      : { checkout: run.workspace.checkout, store: run.workspace.store, allowExisting: true };
+    const pinned = await host.call("preflight", { cwd, change: run.request.change, ...selection }, hostOptions(run, signal));
+    if (!sameWorkspace(pinned, run.workspace)) throw new Error("The pinned OpenSpec checkout or planning root changed.");
+  }
+
+  async function handoffSnapshot(run: Run, cwd: string, signal?: AbortSignal) {
+    if (await unresolvedPeerWrites(run, signal)) throw new Error(peerSyncWait);
+    await checkPinnedWorkspace(run, cwd, signal);
     const evidence = await snapshot(run, signal);
+    const identity = await proposal(run, signal);
+    if (waitingOnPeerSync(run, evidence)) throw new Error(peerSyncWait);
+    if (!run.handoff || identity !== run.handoff.identity || evidence.plan !== run.handoff.plan ||
+        evidence.mainSpecs !== run.handoff.mainSpecs) {
+      throw new Error("The existing plan, its directory, or its main-spec baseline differs from the accepted handoff.");
+    }
+    return evidence;
+  }
+
+  async function captureAssignmentEvidence(run: Run, attempt: Attempt, signal: AbortSignal) {
+    let evidence: Evidence;
+    if (run.handoff) {
+      try {
+        const environment = await bb.sdk.environments.get({ environmentId: run.environmentId, signal });
+        if (environment.hostId !== run.hostId || !environment.path) throw new Error("The pinned handoff workspace is unavailable.");
+        evidence = await handoffSnapshot(run, environment.path, signal);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (!signal.aborted && reason !== peerSyncWait && !runs.unsettledPeerSyncs(run).length &&
+            current(run.id, attempt.id, attempt.generation)?.handoff) pause(run.id, run.generation, reason);
+        throw error;
+      }
+    } else evidence = await snapshot(run, signal);
     if (waitingOnPeerSync(run, evidence)) throw new Error(peerSyncWait);
     if (attempt.before.full !== evidence.full) throw new Error("The assignment's workspace evidence is stale.");
     if (hasStoreScope(attempt.before.authorScope) &&
@@ -431,14 +469,6 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     if (environment.hostId !== run.hostId || !environment.path || environment.status !== "ready" || environment.hostLifecycle !== "active") {
       throw new Error("The pinned OpenSpec workspace is unavailable.");
     }
-    const resolved = await host.call("preflight", {
-      cwd: environment.path, change: run.request.change, store: run.workspace.store,
-      checkout: run.workspace.checkout, allowExisting: true,
-    }, { hostId: run.hostId });
-    if (resolved.checkout !== run.workspace.checkout || resolved.planningRoot !== run.workspace.planningRoot ||
-        resolved.changeDir !== run.workspace.changeDir || resolved.store !== run.workspace.store) {
-      throw new Error("The pinned OpenSpec checkout or planning root changed.");
-    }
     const id = runs.workers(run.id)[attempt.role];
     const defaults = await threads.defaultExecutionOptions({ threadId: run.parentId });
     if (await unresolvedPeerWrites(run)) {
@@ -453,6 +483,17 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         return;
       }
     }
+    if (run.handoff) {
+      try {
+        await handoffSnapshot(run, environment.path);
+      } catch (error) {
+        if ((error instanceof Error && error.message === peerSyncWait) || runs.unsettledPeerSyncs(run).length) {
+          next(run, attempt, run.phase, { blocker: peerSyncWait });
+          return;
+        }
+        throw error;
+      }
+    } else await checkPinnedWorkspace(run, environment.path);
     const claimed = runs.db.transaction(() => {
       if (!current(run.id, attempt.id, attempt.generation) || runs.getAttempt(attempt.id)?.state !== "intent") return false;
       assertPeerWritesSettled(run);
@@ -897,6 +938,12 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     const success = result && result.kind !== "blocked";
     const checker = checking(run.phase);
     const pendingDecision = result?.decision && !attempt.decisionAnswer && !attempt.archiveRetryApproved ? result : undefined;
+    if (run.handoff && attempt.rejectReason === peerSyncWait && !success) {
+      // The reviewer never cleared begin. A fresh assignment rechecks the handoff after the peer settles.
+      if (pendingDecision) pauseForResult(run, attempt, pendingDecision);
+      else next(run, attempt, "review", { blocker: peerSyncWait });
+      return;
+    }
     if (isCloseout(run.phase)) {
       if (after ? waitingOnPeerSync(run, after) : await unresolvedPeerWrites(run)) {
         waitForSharedBaseline(run, attempt);
@@ -1114,14 +1161,18 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           }
           return;
         }
-        const tracking = await planStatus(run, !review);
+        const unstarted = review && !!run.request.fromExistingPlan && !run.startedApply;
+        const tracking = unstarted ? undefined : await planStatus(run, !review);
+        let approvedTasks = tracking?.tasks.map(({ line, description }) => ({ line, description }));
         let matched = true;
         let blocker: string | undefined;
-        if (review && !tracking.omitted) {
+        if (review && !tracking?.omitted) {
           try {
-            matched = await host.call("checkReviewSync", {
-              ...closeout(run), reviewed: { plan: after.plan, mainSpecs: after.mainSpecs },
+            const checked = await host.call("checkReviewSync", {
+              ...closeout(run), ...(unstarted && { unstarted }), reviewed: { plan: after.plan, mainSpecs: after.mainSpecs },
             }, hostOptions(run));
+            if (Array.isArray(checked)) approvedTasks = checked;
+            else matched = checked && !unstarted;
           } catch (error) {
             blocker = (error instanceof Error ? error.message : String(error)) || "Could not check the reviewed Sync projection.";
           }
@@ -1137,7 +1188,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           return;
         }
         if (review) next(run, attempt, "apply", {
-          reviewed: after, reviewedApplyStarted: false, approvedTasks: tracking.tasks.map(({ line, description }) => ({ line, description })),
+          reviewed: after, reviewedApplyStarted: false, approvedTasks,
           planFindings: undefined, followupEvidence: undefined, reopenTasks: false, reopenedTasks: undefined,
         });
         else next(run, attempt, "sync", { verified: after, verificationChecks: result.checks, repairFindings: [], followupEvidence: undefined });
@@ -1563,14 +1614,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           if (!checking(run.phase)) {
             const environment = await bb.sdk.environments.get({ environmentId: run.environmentId, signal: ctx.signal });
             if (environment.hostId !== run.hostId || !environment.path) throw new Error("The pinned workspace is unavailable.");
-            const pinned = await host.call("preflight", {
-              cwd: environment.path, change: run.request.change, store: run.workspace.store, checkout: run.workspace.checkout,
-              allowExisting: true,
-            }, hostOptions(run, ctx.signal));
-            if (pinned.checkout !== run.workspace.checkout || pinned.planningRoot !== run.workspace.planningRoot ||
-                pinned.changeDir !== run.workspace.changeDir || pinned.store !== run.workspace.store) {
-              throw new Error("The pinned workspace changed.");
-            }
+            await checkPinnedWorkspace(run, environment.path, ctx.signal);
             if (run.phase === "propose" && await proposal(run, ctx.signal) !== (run.proposeReceipt ?? null)) {
               throw new Error(uncertainProposal(run));
             }
@@ -1611,6 +1655,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
               ...latest, clearedRequest: requestId, clearedSequence: live.acceptedSequence, rejectReason: undefined,
               localWrite: latest.localWrite ?? localWrite,
             });
+            if (run.handoff) runs.save({ ...runs.get(run.id)!, handoff: undefined });
             if (calendar) {
               const current = runs.get(run.id)!;
               if (!current.syncPlan || (current.syncPlan.zone && current.syncPlan.zone !== calendar.zone)) throw new Error("The Sync calendar changed during clearance.");
@@ -2233,7 +2278,9 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
               if (!signal.aborted && generation !== undefined) {
                 const latest = runs.get(id);
                 if (latest?.state === "stopping" && latest.generation === generation) runs.save({ ...latest, blocker: message });
-                else pause(id, generation, message);
+                else if (latest?.handoff && latest.generation === generation && message === peerSyncWait) {
+                  waitForSharedBaseline(latest, runs.getAttempt(latest.attemptId) ?? undefined);
+                } else pause(id, generation, message);
               }
             }
             const state = runs.get(id);

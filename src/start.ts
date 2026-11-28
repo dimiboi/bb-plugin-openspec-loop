@@ -24,13 +24,17 @@ export function startCommands(bb: BbPluginApi, runs: Runs, wake: (id: string) =>
     }
     const skills = await skillCatalog(bb, parent.projectId, environment.id, parent.providerId);
     const available = skills.map(({ name }) => name);
-    const workspace = await host.call("preflight", {
+    const selection = {
       cwd: environment.path, change: request.change, store: request.store, checkout: request.checkout,
       provider: parent.providerId, available,
-    }, { hostId: machine.id });
+    };
+    const options = { hostId: machine.id };
+    const admitted = request.fromExistingPlan
+      ? await host.call("admitPlan", selection, options)
+      : { workspace: await host.call("preflight", selection, options) };
     return {
       parentId, projectId: parent.projectId, environmentId: environment.id, hostId: machine.id,
-      providerId: parent.providerId, workspace,
+      providerId: parent.providerId, ...admitted,
     };
   }
 

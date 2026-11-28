@@ -10,6 +10,10 @@ export const workspace = z.object({
 });
 export type Workspace = z.infer<typeof workspace>;
 
+export function sameWorkspace(a: Workspace, b: Workspace) {
+  return a.checkout === b.checkout && a.planningRoot === b.planningRoot && a.changeDir === b.changeDir && a.store === b.store;
+}
+
 export const preflightInput = z.object({
   cwd: z.string(),
   change: changeName,
@@ -17,6 +21,7 @@ export const preflightInput = z.object({
   checkout: z.string().optional(),
   provider: z.string().optional(),
   available: z.array(z.string()).optional(),
+  fromExistingPlan: z.boolean().optional(),
   allowExisting: z.boolean().optional(),
 });
 export type PreflightInput = z.infer<typeof preflightInput>;
@@ -73,12 +78,17 @@ const archiveGap = z.object({
 });
 export type ArchiveGap = z.infer<typeof archiveGap>;
 
+const approvedTask = z.object({ line: z.number(), description: z.string() });
+const handoff = z.object({ identity: z.string(), plan: z.string(), mainSpecs: z.string() });
+export type Handoff = z.infer<typeof handoff>;
+
 export const hostContract = defineRpcContract({
   preflight: { input: preflightInput, output: workspace, experimental_retryable: true },
   nativeSkillOrigin: {
     input: z.object({ checkout: z.string(), provider: z.string(), name: z.string() }),
     output: z.enum(["project", "user"]).nullable(), experimental_retryable: true,
   },
+  admitPlan: { input: preflightInput, output: z.object({ workspace, handoff }), experimental_retryable: true },
   snapshot: {
     input: z.object({ workspace, archivePath: z.string().optional(), authorScope: z.array(z.string()).optional(),
       archiveEvidenceVersion: z.union([z.literal(3), z.literal(5)]).optional() }),
@@ -100,8 +110,8 @@ export const hostContract = defineRpcContract({
     input: workspace, output: z.string().nullable(), experimental_retryable: true,
   },
   checkReviewSync: {
-    input: z.object({ workspace, change: changeName, reviewed: evidence.pick({ plan: true, mainSpecs: true }) }),
-    output: z.boolean(), experimental_retryable: true,
+    input: z.object({ workspace, change: changeName, unstarted: z.boolean().optional(), reviewed: evidence.pick({ plan: true, mainSpecs: true }) }),
+    output: z.union([z.boolean(), z.array(approvedTask)]), experimental_retryable: true,
   },
   prepareSync: {
     input: z.object({ workspace, change: changeName, verified: evidence.pick({ plan: true, mainSpecs: true }) }),

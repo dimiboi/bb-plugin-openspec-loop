@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, mkdtemp, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PreflightInput } from "../src/host-contract.ts";
-import { snapshot } from "../src/host-evidence.ts";
-import { command, confirmWritable, nativeSkillOrigin, resolveWorkspace, workspaceEvidence } from "../src/host-workspace.ts";
+import { admitPlan } from "../src/host-closeout.ts";
+import { planStatus, snapshot } from "../src/host-evidence.ts";
+import { type Command, command, confirmWritable, nativeSkillOrigin, resolveWorkspace, workspaceEvidence } from "../src/host-workspace.ts";
 
 async function tempFixture(t: TestContext) {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "bb-openspec-preflight-")));
@@ -292,4 +293,116 @@ test("Codex can select a project-native OpenSpec skill absent from the bb catalo
   await writeFile(join(skillDir, "SKILL.md"), "---\nname: openspec-apply-change\ndescription: Fixture\n---\n");
   assert.equal(await nativeSkillOrigin(root, "codex", "openspec-apply-change"), "project");
   assert.equal(await nativeSkillOrigin(root, "other", "openspec-apply-change"), null);
+});
+
+test("existing plan admission requires active, complete, unchecked work on the captured inputs", async (t) => {
+  const temp = await tempFixture(t);
+  const cwd = join(temp, "code");
+  await createRepo(cwd, true);
+  const change = "add-greeting";
+  const available = ["openspec-update-change", "openspec-apply-change", "openspec-verify-change", "openspec-sync-specs", "openspec-archive-change"];
+  const input = { cwd, change, provider: "claude-code", available };
+  const changeDir = join(cwd, "openspec", "changes", change);
+  const tasks = join(changeDir, "tasks.md");
+  const meta = join(changeDir, ".openspec.yaml");
+  const source = "- [ ] Create greeting.txt\n";
+  const spec = join(cwd, "openspec", "specs", "greeting");
+  const deltaDir = join(changeDir, "specs", "greeting");
+  await assert.rejects(admitPlan(input), /No active plan/);
+  await assert.rejects(resolveWorkspace(input), /openspec-propose/);
+  await mkdir(changeDir);
+  await writeFile(join(changeDir, "proposal.md"), "## Why\nOffer a greeting.\n\n## What Changes\nAdd a greeting file.\n");
+  await writeFile(join(changeDir, "design.md"), "## Decisions\nUse a plain text file.\n");
+  await writeFile(tasks, source);
+  await assert.rejects(resolveWorkspace(input), /without a loop claim/);
+  await assert.rejects(admitPlan(input), /incomplete or incompatible/);
+  await writeFile(meta, "schema: spec-driven\nskip_specs: true\n");
+  const { workspace, handoff } = await admitPlan(input);
+  const evidence = await snapshot(workspace);
+  assert.equal(handoff.plan, evidence.plan);
+  assert.equal(handoff.mainSpecs, evidence.mainSpecs);
+  await assert.rejects(admitPlan({ ...input, available: available.slice(1) }), /openspec-update-change/);
+  await symlink(tasks, join(changeDir, "extra-note"));
+  const status = () => command("git", ["status", "--porcelain", "--untracked-files=all"], cwd);
+  const before = await status();
+  await assert.rejects(admitPlan(input), /extra-note/);
+  assert.equal(await status(), before);
+  assert.equal(await readFile(tasks, "utf8"), source);
+  await rm(join(changeDir, "extra-note"));
+  for (const [contents, error] of [
+    ["No tasks.\n", /tracking|unchecked/],
+    ["- [ ]\n", /0 of 1 described tasks.*tasks\.md/],
+    [source + "- [ ]\n", /1 of 2 described tasks.*tasks\.md/],
+    [source + "- [x] Other task\n", /unchecked/],
+    [source.replace("[ ]", "[x]"), /unchecked/],
+  ] as const) {
+    await writeFile(tasks, contents);
+    await assert.rejects(planStatus(workspace, change, "unstarted"), error);
+  }
+  await writeFile(tasks, source);
+  for (const variation of ["source", "tracking", "count", "remaining"]) {
+    await assert.rejects(planStatus(workspace, change, "unstarted", undefined, async (...args) => {
+      const raw = await command(...args);
+      if (args[1][0] !== "instructions") return raw;
+      const data = JSON.parse(raw);
+      if (variation === "source") data.tasks[0].sourcePath = join(cwd, "tasks.md");
+      if (variation === "tracking") data.contextFiles.tasks = [];
+      if (variation === "count") data.progress.total++;
+      if (variation === "remaining") data.progress.remaining--;
+      return JSON.stringify(data);
+    }), /unchecked|tracking|described/);
+  }
+  const duringValidation = (action: () => Promise<void>, restore?: () => Promise<void>): Command =>
+    async (file, args, at, ...rest) => {
+      if (file !== "openspec" || args[0] !== "validate") return command(file, args, at, ...rest);
+      assert.notEqual(at, cwd);
+      assert.ok(!args.includes("--store"));
+      await action();
+      try { return await command(file, args, at, ...rest); }
+      finally { await restore?.(); }
+    };
+  const baseline = join(cwd, "openspec", "specs", "note.md");
+  for (const path of [tasks, baseline]) {
+    await assert.rejects(admitPlan(input, undefined, duringValidation(() => writeFile(path, "Edit\n"))), /changed during admission/);
+    if (path === tasks) await writeFile(tasks, source);
+    else await rm(path);
+  }
+  const saved = join(temp, "original");
+  await assert.rejects(admitPlan(input, undefined, duringValidation(async () => {
+    await rename(changeDir, saved);
+    await cp(saved, changeDir, { recursive: true });
+  })), /changed during admission/);
+  await rm(changeDir, { recursive: true });
+  await rename(saved, changeDir);
+  await mkdir(spec);
+  await mkdir(deltaDir, { recursive: true });
+  await writeFile(meta, "schema: spec-driven\n");
+  const requirement = "### Requirement: Greeting\nThe file SHALL greet the reader.\n\n#### Scenario: Read greeting\n- **WHEN** opened\n- **THEN** it says hello\n";
+  const extra = "\n#### Scenario: Read again\n- **WHEN** reopened\n- **THEN** it still says hello\n";
+  await writeFile(join(spec, "spec.md"), "# Greeting Specification\n\n## Purpose\nDescribe the greeting.\n\n## Requirements\n\n" + requirement + extra);
+  const delta = join(deltaDir, "spec.md");
+  const invalid = "## MODIFIED Requirements\n\n" + requirement;
+  await writeFile(delta, invalid);
+  await assert.rejects(admitPlan(input, undefined, duringValidation(() => writeFile(delta, invalid + extra),
+    () => writeFile(delta, invalid))), /scenario/i);
+  const store = join(temp, "store");
+  await createRepo(store);
+  await cp(join(cwd, "openspec"), join(store, "openspec"), { recursive: true });
+  await writeFile(join(store, "openspec", "changes", change, "specs", "greeting", "spec.md"), invalid + extra);
+  const implementation = join(temp, "implementation");
+  await createRepo(implementation);
+  const stored = { ...input, cwd: implementation, checkout: implementation, store: "fixture" };
+  const register = (root: string) => command("openspec", ["store", "register", root, "--id", stored.store, "--yes", "--json"], implementation);
+  const remap = async (root: string) => {
+    await command("openspec", ["store", "unregister", stored.store, "--json"], implementation);
+    await register(root);
+  };
+  await register(cwd);
+  await assert.rejects(admitPlan(stored, undefined, duringValidation(() => remap(store), () => remap(cwd))), /scenario/i);
+  await writeFile(delta, invalid + extra);
+  assert.equal((await admitPlan(stored)).workspace.planningRoot, cwd);
+  await assert.rejects(admitPlan(stored, undefined, duringValidation(() => remap(store))), /workspace changed/);
+  await mkdir(join(cwd, "openspec", "changes", "archive"));
+  await rename(changeDir, join(cwd, "openspec", "changes", "archive", "2026-11-27-" + change));
+  await assert.rejects(admitPlan(input), /No active plan/);
 });

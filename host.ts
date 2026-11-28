@@ -1,11 +1,10 @@
-import { lstat } from "node:fs/promises";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { checkArchiveActive, confirmArchive, prepareArchiveSetup, readArchiveBinding, readArchiveSource, retireArchivePermit } from "./src/archive-host.ts";
 import { checkArchiveV3, readOriginalVerifyTree } from "./src/archive-v3.ts";
 import { hostContract } from "./src/host-contract.ts";
-import { checkArchiveCalendar, checkReviewSync, checkSync, checkSyncBaseline, cleanSyncStages, findArchive, prepareSync } from "./src/host-closeout.ts";
+import { admitPlan, checkArchiveCalendar, checkReviewSync, checkSync, checkSyncBaseline, cleanSyncStages, findArchive, prepareSync } from "./src/host-closeout.ts";
 import { implementationScope, planStatus, planningArtifacts, snapshot } from "./src/host-evidence.ts";
-import { confirmWritable, exists, nativeSkillOrigin, resolveWorkspace } from "./src/host-workspace.ts";
+import { confirmWritable, directoryIdentity, nativeSkillOrigin, resolveWorkspace } from "./src/host-workspace.ts";
 
 export default experimental_defineHostEntry({
   contract: hostContract,
@@ -17,13 +16,9 @@ export default experimental_defineHostEntry({
     planningArtifacts: ({ workspace, archivePath }, { signal }) => planningArtifacts(workspace, archivePath, signal),
     implementationScope: (workspace, { signal }) => implementationScope(workspace, signal),
     planStatus: ({ workspace, change, complete }, { signal }) => planStatus(workspace, change, complete, signal),
-    proposal: async ({ changeDir }) => {
-      if (!await exists(changeDir)) return null;
-      const info = await lstat(changeDir);
-      if (!info.isDirectory()) throw new Error("The active change path must be a directory.");
-      return JSON.stringify([info.dev, info.ino, info.birthtimeMs]);
-    },
-    checkReviewSync: ({ workspace, change, reviewed }, { signal }) => checkReviewSync(workspace, change, reviewed, signal),
+    admitPlan: (input, { signal, lifecycle }) => admitPlan(input, AbortSignal.any([signal, lifecycle.signal])),
+    proposal: directoryIdentity,
+    checkReviewSync: ({ workspace, change, reviewed, unstarted }, { signal }) => checkReviewSync(workspace, change, reviewed, signal, undefined, unstarted),
     prepareSync: ({ workspace, change, verified }, { signal }) => prepareSync(workspace, change, verified, signal),
     checkSync: ({ workspace, change, inventory, updates, validate, observed, pinnedValidation }, { signal }) =>
       checkSync(workspace, change, inventory, updates, validate, signal, observed, pinnedValidation),

@@ -24,6 +24,20 @@ bb openspec-loop start add-greeting --brief 'Add greeting.txt with exactly one l
 bb openspec-loop status --json
 ```
 
+For a complete plan with all implementation tasks unchecked, the owner can say:
+
+> Run the existing add-greeting plan through archive. Keep the greeting in English.
+
+Pass the owner's instruction verbatim, including constraints, on start and retry:
+
+```sh
+bb openspec-loop start add-greeting --from-existing-plan --brief 'Run the existing add-greeting plan through archive. Keep the greeting in English.' --json
+```
+
+One instruction authorizes the handoff. Independent Review reads scope and
+acceptance criteria from the pinned plan. Return the run ID. Repeating the
+same instruction while the run is open returns that same ID.
+
 The parent must have a ready checkout on a connected BB host with Git,
 OpenSpec, and the applicable OpenSpec workflows. Sync writes use Node.js
 from the worker's terminal under its BB permissions. The loop supports the
