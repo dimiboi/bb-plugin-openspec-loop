@@ -66,6 +66,30 @@ Sync preserves existing spec permissions. The planning host records new spec
 permissions from its process umask. If the Sync worker's umask would produce
 different permissions, Sync pauses before publishing the file.
 
+## Worker phases
+
+| Phase | Worker | Assignment |
+| --- | --- | --- |
+| Propose | Author | `/openspec-propose` |
+| Review | Reviewer | Independent, read-only plan assessment |
+| Revise | Author | `/openspec-update-change` |
+| Apply | Implementer | `/openspec-apply-change` |
+| Verify | Verifier | `/openspec-verify-change` |
+| Sync | Implementer | `/openspec-sync-specs` |
+| Archive | Implementer | `/openspec-archive-change` |
+
+Each skill receives the change name, checkout and selected store. Verify can
+return findings even when every task is checked. The implementer fixes those
+findings under the reviewed plan and records repairs and regression checks in
+the worker result. Only task checkbox progress belongs in `tasks.md` during
+Apply. The original verifier rechecks the findings and the full implementation.
+A clean verdict permits Sync. A change to acceptance criteria requires an owner
+decision and independent review of the revised plan. Apply reports the proposed
+change with `decision.planRevision=true`. Answer with `--disposition proceed`
+to send it to the author for revision, or `--disposition reject` to continue
+under the approved plan. Outstanding verification findings survive plan review.
+A completed repair must include regression evidence in the result’s `checks`.
+
 ## Follow and control a run
 
 The loop reuses one plan author, one plan reviewer, one implementer, and

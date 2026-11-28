@@ -5,12 +5,13 @@ import { checkArchiveV3, readOriginalVerifyTree } from "./src/archive-v3.ts";
 import { hostContract } from "./src/host-contract.ts";
 import { checkArchiveCalendar, checkReviewSync, checkSync, checkSyncBaseline, cleanSyncStages, findArchive, prepareSync } from "./src/host-closeout.ts";
 import { implementationScope, planStatus, planningArtifacts, snapshot } from "./src/host-evidence.ts";
-import { confirmWritable, exists, resolveWorkspace } from "./src/host-workspace.ts";
+import { confirmWritable, exists, nativeSkillOrigin, resolveWorkspace } from "./src/host-workspace.ts";
 
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
     preflight: (input, { signal, lifecycle }) => resolveWorkspace(input, AbortSignal.any([signal, lifecycle.signal])),
+    nativeSkillOrigin: ({ checkout, provider, name }) => nativeSkillOrigin(checkout, provider, name),
     snapshot: ({ workspace, archivePath, authorScope, archiveEvidenceVersion }, { signal }) =>
       snapshot(workspace, archivePath, signal, authorScope, archiveEvidenceVersion),
     planningArtifacts: ({ workspace, archivePath }, { signal }) => planningArtifacts(workspace, archivePath, signal),

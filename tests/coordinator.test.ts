@@ -14,7 +14,9 @@ import type { z } from "zod";
 import { archiveIdentity, checkArchiveActive, confirmArchive, prepareArchiveSetup, readArchiveBinding, readArchiveSource, retireArchivePermit } from "../src/archive-host.ts";
 import { archiveCommand, archiveSetupCommand } from "../src/archive-launch.ts";
 import { checkArchiveV3, readOriginalVerifyTree } from "../src/archive-v3.ts";
-import { assignment, workerParameters } from "../src/assignment.ts";
+import { assignmentMatches } from "../src/thread-evidence.ts";
+import { phaseSkills } from "../src/phase-skills.ts";
+import { assignment, assignmentInput, workerParameters } from "../src/assignment.ts";
 import { coordinate } from "../src/coordinator.ts";
 import { hostContract, type Evidence, type SyncPlan, type SyncStage, type Workspace } from "../src/host-contract.ts";
 import { digest, evidenceVersion, implementationScope, planningArtifacts, snapshot } from "../src/host-evidence.ts";
@@ -99,6 +101,13 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
   const state = {
     displayStatus: "active", background: false, evidence: before, retry: false, knownLineage: true, sent: 0,
     completedRequest: false,
+    catalog: Object.values(phaseSkills).filter((name) => name !== null).map((name) =>
+      ({ name: name as string, source: "skill", origin: "user", argumentHint: null as string | null })),
+    selections: [] as { threadId: string; input: ReturnType<typeof assignmentInput>; providerId?: string }[],
+    nativeOrigin: null as "project" | "user" | null,
+    distinctRequests: false, liveRequest: "replacement", allowSpawn: false, workerConfig: "",
+    liveInput: undefined as ReturnType<typeof assignmentInput> | undefined,
+
     acceptAssignments: false, liveAssignment: null as string | null, assignmentSends: 0,
     workerListed: true, workerHistory: undefined as object[] | undefined,
     archiveEvents: [] as (Record<string, unknown> & { seq: number; type: string })[],
@@ -128,10 +137,10 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     interactionReads: [] as { threadId: string; interactionId: string }[],
   };
   const requestRows = (): object[] => state.liveAssignment ? [
-    { type: "turn/input/accepted", seq: 6, data: { clientRequestId: "replacement" } },
+    { type: "turn/input/accepted", seq: 6, data: { clientRequestId: state.liveRequest } },
     { type: "client/turn/requested", seq: 5, data: {
-      requestId: "replacement", originPluginId: "openspec-loop", senderThreadId: null,
-      input: [{ type: "text", text: state.liveAssignment }], execution: { permissionMode: "auto" },
+      requestId: state.liveRequest, originPluginId: "openspec-loop", senderThreadId: null,
+      input: state.liveInput ?? [{ type: "text", text: state.liveAssignment }], execution: { permissionMode: "auto" },
     } },
   ] : [
     ...(state.completedRequest ? [{ type: "turn/completed", seq: 8, data: {} }] : []),
@@ -150,7 +159,11 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
   const bb = {
     pluginId: "openspec-loop",
     log: { warn() {} },
-    agents: { registerTool(tool: { execute: typeof execute }) { execute = tool.execute; }, configure() {} },
+    agents: { registerTool(tool: { execute: typeof execute }) { execute = tool.execute; }, configure(config: Parameters<BbPluginApi["agents"]["configure"]>[0]) {
+      const context = { pluginMetadata: { runId: run.id }, origin: { pluginId: "openspec-loop" } };
+      const value = config(context as unknown as Parameters<typeof config>[0]);
+      if (value && "instructions" in value) state.workerConfig = String(value.instructions);
+    } },
     experimental_hooks: {
       on(_: string, handler: typeof admit) { admit = handler; },
       async recheck(hook: string) {
@@ -173,6 +186,7 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
         const pinned = hostContract.implementationScope.input.parse(input);
         return state.onImplementationScope ? state.onImplementationScope(pinned) : implementationScope(pinned);
       }
+      if (method === "nativeSkillOrigin") return state.nativeOrigin;
       if (method === "preflight") return state.onPreflight?.(input as { change: string }) ?? workspace;
       if (method === "proposal") return state.proposal;
       if (method === "writable") return true;
@@ -270,21 +284,35 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
       throw new Error(method);
     } }) },
     sdk: {
+      projects: { async commands(context: object) {
+        assert.deepEqual(context, { projectId: "project", environmentId: "env", provider: "codex" });
+        return { commands: state.catalog };
+      } },
       environments: { async get() { return { id: "env", hostId: "host", path: "/work", status: "ready", hostLifecycle: "active" }; } },
       threads: {
         async get({ threadId }: { threadId: string }) {
           const other = state.otherWorker?.id === threadId ? state.otherWorker : undefined;
-          return { environmentId: "env", providerId: "codex", parentThreadId: other?.parentId ?? (threadId === "worker" ? "parent" : null),
+          return { environmentId: "env", providerId: "codex", parentThreadId: other?.parentId ?? (threadId === "worker" || state.selections.some((entry) => entry.threadId === threadId) ? "parent" : null),
             deletedAt: null, archivedAt: null, runtime: { displayStatus: other?.displayStatus ?? state.displayStatus } };
         },
         async defaultExecutionOptions() { return { model: "test", permissionMode: "auto" }; },
-        async send({ input }: { input: { text?: string }[] }) {
+        async spawn({ input, providerId, environment }: { input: ReturnType<typeof assignmentInput>; providerId: string; environment: object }) {
+          if (!state.allowSpawn) throw new Error("Fixture has no new worker available.");
+          assert.deepEqual(environment, { type: "reuse", environmentId: "env" });
+          state.selections.push({ threadId: "spawned", input, providerId });
+          return { id: "spawned" };
+        },
+        async send({ input, threadId, senderThreadId }: { input: ReturnType<typeof assignmentInput>; threadId: string; senderThreadId?: string }) {
           state.sent++;
           const text = input[0]?.text;
           if (text?.includes("\nOpenSpec Loop phase:")) {
             state.assignmentSends++;
+            if (input[0].mentions?.length) assert.equal(senderThreadId, undefined, "BB prefixes sender text without adjusting skill offsets");
+            state.selections.push({ threadId, input });
             if (state.acceptAssignments) {
               state.liveAssignment = text;
+              state.liveInput = input;
+              if (state.distinctRequests) state.liveRequest = `request-${state.assignmentSends}`;
               state.displayStatus = "active";
             }
           }
@@ -310,7 +338,7 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
             { type: "client/turn/requested", seq: 1, data: { requestId: "peer-request", originPluginId: "openspec-loop",
               input: [{ type: "text", text: state.otherWorker.attempt.input }], execution: { permissionMode: "auto" } } },
           ];
-          if (threadId !== "worker") return [];
+          if (threadId !== "worker" && !state.selections.some((entry) => entry.threadId === threadId)) return [];
           if (types?.includes("item/started") || (types?.includes("item/completed") && state.archiveEvents.length)) {
             return state.archiveEvents.filter(({ seq, type }) => (afterSeq === undefined || seq > Number(afterSeq)) && types.includes(type));
           }
@@ -2119,7 +2147,7 @@ test("an equivalent round on unchanged input pauses and owner resume resets the 
   await until(() => fx.current().state === "paused");
   assert.match(fx.current().blocker ?? "", /same findings/);
   assert.equal(fx.current().phase, "revise");
-  assert.deepEqual(fx.current().nextFindings, findings);
+  assert.deepEqual(fx.current().planFindings, findings);
   assert.deepEqual(fx.controls.resume(fx.run.parentId, fx.run.id), { id: fx.run.id, state: "running" });
   assert.equal(fx.current().planRounds?.length, 0);
 });
@@ -3810,10 +3838,10 @@ test("saved checker outcomes are consumed only when the Stop receipt and live st
       assert.equal(fx.assigned().state, "settled");
       if (expected === "consume") {
         assert.equal(fx.current().phase, "revise");
-        assert.deepEqual(fx.current().nextFindings, findings);
+        assert.deepEqual(fx.current().planFindings, findings);
       } else {
         assert.equal(fx.current().phase, phase);
-        assert.equal(fx.current().nextFindings, undefined);
+        assert.equal(fx.current().planFindings, undefined);
         if (expected === "pause") {
           assert.match(fx.current().blocker ?? "", /changed during a read-only check/);
           assert.equal(fx.state.assignmentSends, 0);
@@ -4432,6 +4460,389 @@ test("a provider's JSON string scope decision is validated before recording it",
     }
     assert.equal((await fx.tool("result", workerParameters.parse({ ...params, decision: encoded }))).isError, false);
     assert.deepEqual(fx.assigned().result?.decision, fields);
-    assert.match(fx.attempt.input, /question, evidence, and consequence\./);
+    assert.match(fx.state.workerConfig, /question, evidence, and consequence\./);
+  }
+});
+
+test("each phase selects the documented skill or an independent read-only Review", async (t) => {
+  const fx = fixture(t);
+  const guide = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  const expected = {
+    propose: "openspec-propose", review: null, revise: "openspec-update-change", apply: "openspec-apply-change",
+    verify: "openspec-verify-change", sync: "openspec-sync-specs", archive: "openspec-archive-change",
+  } as const;
+  assert.deepEqual(phaseSkills, expected);
+  for (const phase of Object.keys(expected) as Phase[]) {
+    const name = expected[phase];
+    const work = assignment({ ...fx.run, phase }, base, name ? { name, origin: "project", argumentHint: null } : undefined);
+    const [part] = assignmentInput(work);
+    const row = guide.split("\n").find((line) => line.toLowerCase().startsWith(`| ${phase} |`));
+    assert.ok(row);
+    if (name) {
+      const [mention] = part.mentions;
+      assert.equal(mention.start, 0, "The provider receives the change name as the first command argument");
+      assert.equal(part.text.slice(mention.start, mention.end), `/${name}`);
+      assert.equal(part.text.slice(mention.end).split("\n")[0], " fixture");
+      assert.ok(row.includes(`/${name}`));
+    } else {
+      assert.equal(work.role, "reviewer");
+      assert.match(part.text, /Independently review.*Read-only/);
+      assert.equal(part.mentions.length, 0);
+      assert.match(row, /read-only/);
+    }
+    if (phase === "propose") assert.match(part.text, /proposal_created immediately/);
+    if (phase === "sync") assert.match(part.text, /main-spec writes only through these commands/);
+    if (phase === "archive") assert.match(part.text, /archive_claim.*command once/);
+  }
+});
+
+test("spawn and follow-up deliver the pinned skill despite a same-name command", async (t) => {
+  for (const source of ["catalog", "native", "missing"]) {
+    await t.test(source, async (ct) => {
+      const workspace = { checkout: "/work", planningRoot: "/plans", store: "selected", changeDir: "/plans/openspec/changes/fix-two" };
+      const fx = fixture(ct, "apply", source !== "catalog", workspace, base, "fix-two");
+      fx.state.catalog = [{ name: "openspec-apply-change", source: "command", origin: "builtin", argumentHint: "wrong" }];
+      if (source === "catalog") fx.state.catalog.push({ name: "openspec-apply-change", source: "skill", origin: "project", argumentHint: "CHANGE" });
+      if (source === "native") fx.state.nativeOrigin = "user";
+      fx.runs.save({ ...fx.current(), attemptId: undefined });
+      fx.state.allowSpawn = true;
+      fx.start();
+      await until(() => fx.state.selections.length > 0 || fx.current().state === "paused");
+      if (source === "missing") {
+        assert.match(fx.current().blocker ?? "", /apply.*unavailable openspec-apply-change.*codex/);
+        assert.equal(fx.state.selections.length, 0);
+        assert.equal(fx.current().attemptId, undefined);
+        return;
+      }
+      const [sent] = fx.state.selections;
+      assert.equal(sent.threadId, source === "catalog" ? "spawned" : "worker");
+      if (source === "catalog") assert.equal(sent.providerId, "codex");
+      const [part] = sent.input;
+      const [mention] = part.mentions;
+      assert.equal(mention.resource.source, "skill");
+      assert.equal(mention.resource.origin, source === "catalog" ? "project" : "user");
+      assert.equal(mention.resource.argumentHint, source === "catalog" ? "CHANGE" : null);
+      assert.equal(part.text.slice(mention.start).split("\n")[0], "/openspec-apply-change fix-two");
+      assert.match(part.text, /"provider":"codex","checkout":"\/work"/);
+      assert.match(part.text, /Keep --store "selected"/);
+      assert.deepEqual(assignmentInput(fx.runs.getAttempt(fx.current().attemptId)!), sent.input);
+    });
+  }
+});
+
+const repairFindings = [
+  { location: "reader.ts:12", expected: "Retain the thread ID", evidence: "The second page drops the ID." },
+  { location: "reader.ts:29", expected: "Include the last reply", evidence: "The final reply is missing." },
+];
+
+test("checked tasks go through two independent repair rounds before Sync", async (t) => {
+  const fx = fixture(t, "verify");
+  fx.runs.bindWorker(fx.run.id, "implementer", "implementation");
+  fx.runs.save({ ...fx.current(), startedApply: true, reviewedApplyStarted: true });
+  fx.state.acceptAssignments = true;
+  fx.state.distinctRequests = true;
+  const path = "/work/openspec/specs/fixture/spec.md";
+  fx.state.prepareSync = () => ({ destination: "/archive/fixture", planDigest: base.plan, baselineDigest: base.mainSpecs,
+    inventory: "specs", omitted: false, specRulesChecked: true, updates: [{ path, delta: "/delta", baseline: null, expected: "fixed", creationMode: 0o644 }] });
+  fx.state.syncPending = [path];
+  const tasks = structuredClone(fx.state.tasks);
+  const submit = async (worker: string, kind: string, findings = [] as typeof repairFindings, repair?: string) => {
+    const attempt = fx.current().attemptId;
+    const begin = await fx.tool("begin", { attempt, roots: ["/work"] }, worker);
+    assert.equal(begin.isError, false, begin.content[0].text);
+    if (repair) fx.state.evidence = { ...base, full: repair, implementation: repair };
+    const result = await fx.tool("result", { attempt, kind, findings, checks: [repair ?? "checked both pages"], liveProcesses: [] }, worker);
+    assert.equal(result.isError, false, result.content[0].text);
+    fx.state.displayStatus = "idle";
+    fx.wake(fx.run.id);
+  };
+  const delivered = async (count: number, phase: Phase, worker: string, findings: typeof repairFindings) => {
+    await until(() => fx.state.selections.length >= count || fx.current().state === "paused");
+    assert.equal(fx.current().phase, phase, fx.current().blocker);
+    const sent = fx.state.selections[count - 1];
+    assert.ok(sent, fx.current().blocker);
+    assert.equal(sent.threadId, worker);
+    assert.equal(sent.input[0].mentions[0].resource.name, phaseSkills[phase]);
+    assert.deepEqual(fx.current().repairFindings ?? [], findings);
+    if (findings.length) assert.ok(sent.input[0].text.includes(`Findings: ${JSON.stringify(findings)}`));
+    if (phase === "apply") assert.match(sent.input[0].text, /Even with all tasks checked.*Keep the reviewed task text intact/);
+    if (phase !== "sync") assert.equal(fx.state.selections.some(({ input }) => input[0].mentions[0]?.resource.name === phaseSkills.sync), false);
+  };
+  await submit("worker", "findings", repairFindings);
+  fx.start();
+  await delivered(1, "apply", "implementation", repairFindings);
+  await submit("implementation", "done", [], "fixed thread ID; pagination regression passed");
+  await delivered(2, "verify", "worker", repairFindings);
+  const remaining = repairFindings.slice(1);
+  await submit("worker", "findings", remaining);
+  await delivered(3, "apply", "implementation", remaining);
+  await fx.reload();
+  await submit("implementation", "done", [], "fixed last reply; end-of-page regression passed");
+  await delivered(4, "verify", "worker", remaining);
+  await submit("worker", "clean");
+  await delivered(5, "sync", "implementation", []);
+  assert.deepEqual(fx.state.tasks, tasks);
+  assert.deepEqual(fx.current().implementationRounds?.map((round) => round.findings), [repairFindings, remaining]);
+  assert.equal(fx.runs.attempts(fx.run.id).filter((attempt) => attempt.phase === "apply" && attempt.result?.checks.length).length, 2);
+});
+
+test("changed recovery checkout returns outstanding findings to the original verifier", async (t) => {
+  const fx = fixture(t, "apply");
+  fx.runs.bindWorker(fx.run.id, "verifier", "verifier");
+  fx.runs.save({ ...fx.current(), attemptId: undefined, followupEvidence: base, startedApply: true, reviewedApplyStarted: true, repairFindings });
+  fx.state.evidence = { ...base, full: "recovered repair", implementation: "recovered repair" };
+  await fx.reload();
+  await until(() => fx.state.selections.length === 1);
+  assert.equal(fx.state.selections[0].threadId, "verifier");
+  assert.equal(fx.current().phase, "verify");
+  assert.ok(fx.state.selections[0].input[0].text.includes(JSON.stringify(repairFindings)));
+});
+
+test("Verify retains the outstanding repairs when repetition or the eight-round limit pauses Apply", async (t) => {
+  for (const repeat of [true, false]) {
+    const fx = fixture(t, "verify");
+    fx.runs.save({ ...fx.current(), implementationRounds: repeat ? [{ digest: base.full, findings: repairFindings }] :
+      Array.from({ length: 7 }, (_, index) => ({ digest: String(index), findings: repairFindings })) });
+    const work = fx.assigned();
+    fx.runs.saveAttempt({ ...work, input: work.input + "\n\nFindings: " + JSON.stringify(repairFindings) });
+    assert.equal((await fx.tool("begin")).isError, false);
+    assert.equal((await fx.tool("result", { kind: "findings", findings: repairFindings, checks: [], liveProcesses: [] })).isError, false);
+    fx.state.displayStatus = "idle";
+    fx.start();
+    await until(() => fx.current().state === "paused");
+    assert.match(fx.current().blocker ?? "", repeat ? /same findings/ : /eight-round/);
+    assert.equal(fx.current().phase, "apply");
+    assert.deepEqual(fx.current().repairFindings, repairFindings);
+    assert.equal(fx.state.selections.length, 0);
+  }
+});
+
+test("reload preserves queued skill identity and legacy text, and fences stale retries", async (t) => {
+  for (const structured of [true, false]) {
+    await t.test(structured ? "selected skill" : "pre-upgrade text", async (ct) => {
+      const fx = fixture(ct, "apply");
+      const selected = structured ? { name: phaseSkills.apply, origin: "project" as const, argumentHint: "CHANGE" } : undefined;
+      const work = assignment(fx.run, base, selected);
+      work.state = "claimed";
+      fx.runs.saveAttempt(work);
+      fx.runs.save({ ...fx.current(), attemptId: work.id });
+      fx.state.catalog = [];
+      const content = assignmentInput(work);
+      const row = { id: "original-queued", content, originPluginId: "openspec-loop", payload: { kind: "inline" }, senderThreadId: null };
+      fx.state.queue.push(row);
+      fx.state.workerHistory = [];
+      await fx.reload();
+      await until(() => fx.runs.getAttempt(work.id)?.queuedId === row.id);
+      assert.equal(fx.admit([row]).action, "proceed");
+      assert.equal(fx.state.selections.length, 0);
+      if (structured) {
+        assert.equal(fx.admit([{ ...row, content: [{ type: "text", text: work.input }] }]).action, "reject");
+        const bad = structuredClone(content);
+        bad[0].mentions[0].resource.origin = "user";
+        assert.equal(fx.admit([{ ...row, content: bad }]).action, "reject");
+        const prefix = "[bb message from thread:parent]\n\n";
+        assert.equal(assignmentMatches([{ ...content[0], text: prefix + work.input }], work, "parent"), false);
+      }
+      const requested = { type: "client/turn/requested", seq: 1, data: {
+        requestId: "original", originPluginId: "openspec-loop", senderThreadId: null, input: content,
+        execution: { permissionMode: "auto" },
+      } };
+      const retry = (from: string) => [
+        { type: "turn/input/accepted", seq: 4, data: { clientRequestId: "retry" } },
+        { type: "client/turn/requested", seq: 3, data: { requestId: "retry", retryOfRequestId: from, execution: { permissionMode: "auto" } } },
+        requested,
+      ];
+      fx.state.queue = [];
+      fx.state.workerHistory = retry("obsolete-request");
+      assert.equal((await fx.tool("begin", { attempt: work.id, roots: ["/work"] })).isError, true);
+      assert.equal(fx.runs.getAttempt(work.id)?.clearedRequest, undefined);
+      fx.state.workerHistory = retry("original");
+      assert.equal((await fx.tool("begin", { attempt: work.id, roots: ["/work"] })).isError, false);
+      assert.equal(fx.runs.getAttempt(work.id)?.clearedRequest, "retry");
+      assert.equal(fx.state.selections.length, 0);
+    });
+  }
+});
+
+test("shared-store plan findings and a clean re-review preserve the original repair handoff", async (t) => {
+  const fx = fixture(t, "apply", true, { checkout: "/work", planningRoot: "/plans", store: "shared", changeDir: "/plans/openspec/changes/fixture" });
+  fx.runs.bindWorker(fx.run.id, "reviewer", "review-worker");
+  fx.runs.bindWorker(fx.run.id, "author", "author-worker");
+  fx.runs.bindWorker(fx.run.id, "verifier", "verify-worker");
+  // Restore a saved pre-upgrade repair, then observe another change's updated main specs.
+  fx.runs.save({ ...fx.current(), startedApply: true, reviewedApplyStarted: true, attemptId: undefined, followupEvidence: base,
+    ...{ nextFindings: repairFindings } });
+  fx.state.evidence = { ...base, mainSpecs: "peer Sync", full: "peer Sync" };
+  fx.state.acceptAssignments = true;
+  fx.state.distinctRequests = true;
+  await fx.reload();
+  const planFindings = [{ location: "spec.md", expected: "Use the shared name", evidence: "The main spec renamed the field." }];
+  const round = async (index: number, phase: Phase, worker: string, assigned: typeof repairFindings,
+    kind: string, findings: typeof repairFindings = []) => {
+    await until(() => fx.state.selections.length >= index || fx.current().state === "paused");
+    const sent = fx.state.selections[index - 1];
+    assert.ok(sent, fx.current().blocker);
+    assert.equal(fx.current().phase, phase);
+    assert.equal(sent.threadId, worker);
+    const line = sent.input[0].text.split("\n").find((line) => line.startsWith("Findings: "));
+    assert.deepEqual(line ? JSON.parse(line.slice("Findings: ".length)) : [], assigned);
+    assert.deepEqual(fx.current().repairFindings, repairFindings);
+    const attempt = fx.current().attemptId!;
+    const begin = await fx.tool("begin", { attempt, roots: ["/work", "/plans"] }, worker);
+    assert.equal(begin.isError, false, begin.content[0].text);
+    if (phase === "apply") {
+      for (const checks of [[], ["  "]]) {
+        const empty = await fx.tool("result", { attempt, kind, checks, findings, liveProcesses: [] }, worker);
+        assert.match(empty.content[0].text, /regression checks/);
+        assert.equal(fx.runs.getAttempt(attempt)?.result, undefined);
+      }
+      fx.state.evidence = { ...fx.state.evidence, implementation: "repaired", full: "repaired" };
+    }
+    const result = await fx.tool("result", { attempt, kind, checks: ["Both pagination regressions passed."], findings, liveProcesses: [] }, worker);
+    assert.equal(result.isError, false, result.content[0].text);
+    fx.state.displayStatus = "idle";
+    fx.wake(fx.run.id);
+  };
+  await round(1, "review", "review-worker", [], "findings", planFindings);
+  await round(2, "revise", "author-worker", planFindings, "done");
+  await round(3, "review", "review-worker", [], "clean");
+  await round(4, "apply", "worker", repairFindings, "done");
+  await round(5, "verify", "verify-worker", repairFindings, "clean");
+  await until(() => fx.current().phase === "sync");
+  assert.deepEqual(fx.current().repairFindings, []);
+});
+
+test("a proposed acceptance change is decided before editing and only the revised plan returns through Review", async (t) => {
+  for (const disposition of ["proceed", "reject"] as const) {
+    await t.test(disposition, async (ct) => {
+      const fx = fixture(ct, "apply");
+      fx.runs.save({ ...fx.current(), startedApply: true, reviewedApplyStarted: true, approvedTasks: fx.state.tasks,
+        repairFindings, attemptId: undefined });
+      fx.runs.bindWorker(fx.run.id, "author", "author");
+      fx.runs.bindWorker(fx.run.id, "reviewer", "reviewer");
+      fx.state.acceptAssignments = true;
+      fx.state.distinctRequests = true;
+      fx.start();
+      await until(() => fx.state.selections.length === 1);
+      const attempt = fx.current().attemptId!;
+      const question = { question: "May replies arrive out of order?", evidence: "The approved plan requires ordering.",
+        consequence: "Replace clause 2.3 with stable thread IDs and allow duplicate sequence numbers." };
+      const report = (decision: object) => fx.tool("result", { attempt, kind: "blocked", decision: JSON.stringify(decision),
+        checks: [], findings: [], liveProcesses: [] });
+      assert.equal((await report(question)).isError, true);
+      assert.equal((await report({ ...question, planRevision: true })).isError, false);
+      fx.state.displayStatus = "idle";
+      await until(() => !!fx.current().decision);
+      await fx.reload();
+      const pending = fx.current().decision!;
+      assert.equal(pending.planRevision, true);
+      const answer = disposition === "proceed" ? "Approved as proposed." : "Keep the existing ordering.";
+      assert.throws(() => fx.controls.answer("parent", fx.run.id, attempt, pending.id, answer), /disposition/);
+      assert.deepEqual(fx.state.evidence, base);
+      fx.controls.answer("parent", fx.run.id, attempt, pending.id, answer, disposition);
+      await until(() => fx.state.selections.length === 2);
+      const send = fx.state.selections[1];
+      assert.ok(send.input[0].text.includes(answer));
+      assert.ok(send.input[0].text.includes(question.evidence));
+      assert.ok(send.input[0].text.includes(question.consequence));
+      assert.ok(send.input[0].text.includes(`"planRevision":"${disposition}"`));
+      assert.deepEqual(fx.current().repairFindings, repairFindings);
+      if (disposition === "reject") {
+        assert.equal(fx.current().phase, "apply");
+        assert.equal(send.threadId, "worker");
+        assert.deepEqual(fx.current().reviewed, base);
+        return;
+      }
+      assert.equal(send.threadId, "author");
+      assert.equal(send.input[0].mentions[0].resource.name, phaseSkills.revise);
+      assert.equal(fx.current().reviewed, undefined);
+      const revise = fx.current().attemptId!;
+      assert.equal((await fx.tool("begin", { attempt: revise, roots: ["/work"] }, "author")).isError, false);
+      fx.state.tasks = fx.state.tasks.map((task) => ({ ...task, done: false }));
+      fx.state.remaining = fx.state.tasks.length;
+      fx.state.evidence = { ...base, plan: "authorized revision", meaning: "unordered replies", full: "revised plan" };
+      assert.equal((await fx.tool("result", { attempt: revise, kind: "done", checks: ["validated revised plan"], findings: [], liveProcesses: [] }, "author")).isError, false);
+      fx.state.displayStatus = "idle";
+      await until(() => fx.state.selections.length === 3);
+      assert.equal(fx.state.selections[2].threadId, "reviewer");
+      const review = fx.current().attemptId!;
+      assert.equal((await fx.tool("begin", { attempt: review }, "reviewer")).isError, false);
+      assert.equal((await fx.tool("result", { attempt: review, kind: "clean", checks: [], findings: [], liveProcesses: [] }, "reviewer")).isError, false);
+      fx.state.displayStatus = "idle";
+      await until(() => fx.state.selections.length === 4);
+      assert.equal(fx.current().phase, "apply");
+      assert.equal(fx.state.selections[3].threadId, "worker");
+      assert.equal(fx.current().reviewed?.meaning, "unordered replies");
+      assert.ok(fx.state.selections[3].input[0].text.includes(JSON.stringify(repairFindings)));
+    });
+  }
+});
+
+test("a pre-upgrade Verify checkpoint restores outstanding repairs and respects a subsequent clean verdict", async (t) => {
+  for (const checkpoint of ["after Apply", "after clean and closeout", "after discarded clean"] as const) {
+    await t.test(checkpoint, async (ct) => {
+      const fx = fixture(ct, "verify");
+      const run = { ...fx.current(), startedApply: true, reviewedApplyStarted: true, attemptId: undefined,
+        implementationRounds: [{ digest: base.full, findings: repairFindings }] };
+      const recorded = (phase: Phase, kind: "clean" | "done" | "findings") => {
+        const attempt = assignment({ ...run, phase }, base);
+        fx.runs.saveAttempt({ ...attempt, state: "settled", result: { kind, checks: ["checked"],
+          findings: kind === "findings" ? repairFindings : [], liveProcesses: [] } });
+      };
+      recorded("verify", "findings");
+      recorded("apply", "done");
+      if (checkpoint !== "after Apply") recorded("verify", "clean");
+      if (checkpoint === "after clean and closeout") recorded("sync", "done");
+      fx.runs.save(run);
+      fx.state.evidence = { ...base, implementation: "fixed ID", full: "fixed ID" };
+      fx.state.acceptAssignments = true;
+      await fx.reload();
+      await until(() => fx.state.selections.length > 0);
+      const input = fx.state.selections[0].input[0];
+      assert.equal(input.mentions[0].resource.name, phaseSkills.verify);
+      const pending = checkpoint !== "after clean and closeout";
+      assert.equal(input.text.includes(JSON.stringify(repairFindings)), pending);
+      assert.deepEqual(fx.current().repairFindings, pending ? repairFindings : []);
+    });
+  }
+});
+
+test("an already-issued Verify settles under its original identity and only a fully informed verdict clears Sync", async (t) => {
+  for (const informed of [false, true]) {
+    await t.test(informed ? "received findings" : "omitted findings", async (ct) => {
+      const fx = fixture(ct, "verify");
+      const attempt = fx.assigned();
+      const input = informed ? attempt.input + "\n\nFindings: " + JSON.stringify(repairFindings) : attempt.input;
+      fx.runs.saveAttempt({ ...attempt, input });
+      fx.runs.save({ ...fx.current(), startedApply: true, reviewedApplyStarted: true,
+        implementationRounds: [{ digest: base.full, findings: repairFindings }] });
+      fx.state.acceptAssignments = true;
+      fx.state.distinctRequests = true;
+      await fx.reload();
+      assert.equal((await fx.tool("begin")).isError, false);
+      const clean = { kind: "clean", checks: ["independent checks"], findings: [], liveProcesses: [] };
+      assert.equal((await fx.tool("result", clean)).isError, false);
+      fx.state.displayStatus = "idle";
+      fx.wake(fx.run.id);
+      await until(() => fx.assigned().state === "settled");
+      assert.equal(fx.assigned().input, input);
+      if (!informed) {
+        await until(() => fx.state.assignmentSends > 0);
+        assert.equal(fx.current().phase, "verify");
+        assert.equal(fx.current().verified, undefined);
+        const replacement = fx.current().attemptId!;
+        assert.notEqual(replacement, attempt.id);
+        const [send] = fx.state.selections;
+        assert.equal(send.threadId, "worker");
+        assert.ok(send.input[0].text.includes(JSON.stringify(repairFindings)));
+        assert.equal((await fx.tool("begin", { attempt: replacement })).isError, false);
+        assert.equal((await fx.tool("result", { attempt: replacement, ...clean })).isError, false);
+        fx.state.displayStatus = "idle";
+        fx.wake(fx.run.id);
+      }
+      await until(() => fx.current().phase === "sync");
+      assert.deepEqual(fx.current().repairFindings, []);
+      assert.equal(fx.runs.attempts(fx.run.id).filter((work) => work.phase === "verify").length, informed ? 1 : 2);
+    });
   }
 });

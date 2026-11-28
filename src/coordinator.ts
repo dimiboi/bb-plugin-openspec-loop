@@ -4,19 +4,20 @@ import type { BbPluginApi, PluginAgentToolContext, PluginAgentToolResult } from 
 import type { z } from "zod";
 import { ArchiveCommandConflict, observeArchiveCommand } from "./archive-events.ts";
 import { archiveCommand, archiveSetupCommand } from "./archive-launch.ts";
-import { assignment, checking, parseWorkerDecision, workerParameters } from "./assignment.ts";
+import { assignment, assignmentInput, checking, parseWorkerDecision, receivedRepairs, workerInstructions, workerParameters } from "./assignment.ts";
 import { hostContract, maxProcessProbe, type ArchiveGap, type AuthorScope, type Evidence, type SyncPlan } from "./host-contract.ts";
 import { assertDelivery, digest, evidenceVersion, implementationScopeDigest } from "./host-evidence.ts";
 import { appendReport, deliverReports, reconcileReport, recordReportQueue, redeliverReport, reportAdmission } from "./reports.ts";
 import type { ArchiveDisposition, LoopCli } from "./cli.ts";
 import { peerSyncWait, sameMainSpecs, sameMainSpecsIndex, type Attempt, type Decision, type MainSpecsState, type Phase, type Run, type Runs } from "./runs.ts";
 import { syncFileCommand } from "./sync-write.ts";
-import { belongsToAttempt, originalAssignment, textIs, turnEvidence, unprefix } from "./thread-evidence.ts";
+import { assignmentMatches, belongsToAttempt, originalAssignment, turnEvidence, unprefix } from "./thread-evidence.ts";
+import { phaseSkills, skillCatalog, type SkillSelection } from "./phase-skills.ts";
 import { storeImplementationPath } from "./workspace-paths.ts";
 
 type QueueEntry = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["queuedMessages"]["list"]>>[number];
 type NativeInteraction = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["interactions"]["get"]>>;
-const assignmentMarker = /^\[openspec-loop assignment ([0-9a-f-]+) generation (\d+)\]/;
+const assignmentMarker = /^(?:\/openspec-[a-z-]+ [a-z0-9-]+\n\n)?\[openspec-loop assignment ([0-9a-f-]+) generation (\d+)\]/;
 
 const toolName = "openspec_loop_worker";
 const proposalProvenance = "The active proposal's provenance is uncertain.";
@@ -407,6 +408,19 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     return runs.workers(run.id)[attempt.role];
   }
 
+  async function resolveSkill(run: Run): Promise<SkillSelection | undefined> {
+    const name = phaseSkills[run.phase];
+    if (!name) return undefined;
+    const catalog = await skillCatalog(bb, run.projectId, run.environmentId, run.providerId);
+    const listed = catalog.find((skill) => skill.name === name);
+    if (listed) return { name, origin: listed.origin, argumentHint: listed.argumentHint };
+    const origin = await host.call("nativeSkillOrigin", {
+      checkout: run.workspace.checkout, provider: run.providerId, name,
+    }, hostOptions(run));
+    if (origin) return { name, origin, argumentHint: null };
+    throw new Error(`The ${run.phase} phase requires the unavailable ${name} skill for provider ${run.providerId}.`);
+  }
+
   async function dispatch(run: Run, attempt: Attempt) {
     const parent = await threads.get({ threadId: run.parentId });
     if (parent.environmentId !== run.environmentId || parent.providerId !== run.providerId ||
@@ -451,9 +465,11 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       if (id) {
         const result = await threads.send({
           threadId: id,
-          input: [{ type: "text", text: attempt.input, mentions: [] }],
+          input: assignmentInput(attempt),
           mode: "queue-if-active",
-          senderThreadId: run.parentId,
+          // BB prepends a sender banner without shifting command mention ranges.
+          // Plugin provenance and the bound worker identify a structured follow-up.
+          ...(attempt.skill ? {} : { senderThreadId: run.parentId }),
           originPluginId: bb.pluginId,
         });
         const latest = runs.getAttempt(attempt.id)!;
@@ -472,7 +488,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           origin: "plugin",
           originPluginId: bb.pluginId,
           pluginMetadata: { runId: run.id, role: attempt.role, launchAttempt: attempt.id },
-          prompt: attempt.input,
+          input: assignmentInput(attempt),
         });
         runs.db.transaction(() => {
           if (!runs.workers(run.id)[attempt.role]) runs.bindWorker(run.id, attempt.role, thread.id);
@@ -866,7 +882,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     const decision = result.decision && { id: randomUUID(), attemptId: attempt.id, ...result.decision, warning };
     const blocker = warning ?? decision?.question ?? attempt.rejectReason ?? result.checks[0] ?? "The worker reported a blocker.";
     const move = run.phase === "archive" && run.archivePath ? `Archive move confirmed at ${run.archivePath}.` : undefined;
-    const disposition = move ? " --disposition <proceed|reject>" : "";
+    const disposition = move || decision?.planRevision ? " --disposition <proceed|reject>" : "";
     const details = decision
       ? `@thread:${runs.workers(run.id)[attempt.role]} needs a scope decision. ${decision.question}\n\nEvidence: ${decision.evidence}\n\nConsequences: ${decision.consequence}\n\nPass the owner's response to bb openspec-loop answer ${run.id} ${attempt.id} ${decision.id} --answer <text>${disposition}.`
       : blocker;
@@ -1059,7 +1075,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           throw new Error("Reopen all tracked tasks before the revised plan can return to Review.");
         }
         next(run, attempt, "review", {
-          nextFindings: undefined, reopenedTasks: reopened,
+          planFindings: undefined, reopenedTasks: reopened,
           ...(writeBoundary ? { state: "paused", blocker: writeBoundary,
             reports: appendReport(run, `${attempt.id}-writer-evidence-changed`, writeBoundary).reports } : {}),
         });
@@ -1072,16 +1088,21 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           handleDrift(run, attempt);
           return;
         }
+        if (!review && !receivedRepairs(attempt, run.repairFindings)) {
+          next(run, attempt, "verify");
+          return;
+        }
         if (result.kind === "findings") {
           const history = (review ? run.planRounds : run.implementationRounds) ?? [];
           const fingerprint = (value: typeof result.findings) => JSON.stringify(value.map(({ location, expected }) =>
             [location.toLowerCase().trim(), expected.toLowerCase().trim()]).sort());
           const stalled = history.some((round) => round.digest === after.full && fingerprint(round.findings) === fingerprint(result.findings));
           const rounds = [...history, { digest: after.full, findings: result.findings }];
-          const fields = review ? { planRounds: rounds } : { implementationRounds: rounds, followupEvidence: after };
+          const fields = review ? { planRounds: rounds, planFindings: result.findings } :
+            { implementationRounds: rounds, repairFindings: result.findings, followupEvidence: after };
           const limit = stalled || rounds.length >= 8;
           next(run, attempt, review ? "revise" : "apply", {
-            ...fields, nextFindings: result.findings, ...(limit ? { state: "paused" } : {}),
+            ...fields, ...(limit ? { state: "paused" } : {}),
           });
           if (limit) {
             const state = runs.get(run.id);
@@ -1117,9 +1138,9 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         }
         if (review) next(run, attempt, "apply", {
           reviewed: after, reviewedApplyStarted: false, approvedTasks: tracking.tasks.map(({ line, description }) => ({ line, description })),
-          nextFindings: undefined, followupEvidence: undefined, reopenTasks: false, reopenedTasks: undefined,
+          planFindings: undefined, followupEvidence: undefined, reopenTasks: false, reopenedTasks: undefined,
         });
-        else next(run, attempt, "sync", { verified: after, verificationChecks: result.checks, nextFindings: undefined });
+        else next(run, attempt, "sync", { verified: after, verificationChecks: result.checks, repairFindings: [], followupEvidence: undefined });
         return;
       }
       case "sync": {
@@ -1142,8 +1163,13 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           next(run, attempt, "review", { reviewed: undefined, reviewedApplyStarted: false, verified: undefined, followupEvidence: undefined });
           return;
         }
+        if (!receivedRepairs(attempt, run.repairFindings) || (run.repairFindings?.length && !result.checks.some((check) => check.trim()))) {
+          // Reissue a settled legacy repair that lacked either its findings or its checks.
+          next(run, attempt, "apply", { followupEvidence: undefined });
+          return;
+        }
         await planStatus(run, true);
-        next(run, attempt, "verify", { nextFindings: undefined, followupEvidence: undefined });
+        next(run, attempt, "verify", { followupEvidence: undefined });
         return;
     }
   }
@@ -1312,7 +1338,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       if (run.phase === "apply" && run.followupEvidence && run.followupEvidence.full !== before.full && reviewClearsApply(run, before)) {
         const latest = runs.get(id);
         if (latest?.state === "running" && latest.generation === run.generation) {
-          runs.save({ ...latest, phase: "verify", followupEvidence: undefined, nextFindings: undefined });
+          runs.save({ ...latest, phase: "verify", followupEvidence: undefined });
           wake(id);
         }
         return;
@@ -1325,7 +1351,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         reroutePlan(run, before, "review");
         return;
       }
-      attempt = assignment(run, before);
+      attempt = assignment(run, before, await resolveSkill(run));
       const latest = runs.get(id);
       if (latest?.state !== "running" || latest.generation !== run.generation || latest.attemptId) return;
       runs.db.transaction(() => {
@@ -1714,9 +1740,19 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       }
       if (params.kind === "findings" && !params.findings.length) throw new Error("Include the actionable findings.");
       if (run.phase === "verify" && params.kind === "clean" && !params.checks.length) throw new Error("Include verification check evidence.");
+      if (run.phase === "apply" && run.repairFindings?.length && params.kind === "done" && !params.checks.some((check) => check.trim())) {
+        throw new Error("Include the regression checks performed for the outstanding verification findings.");
+      }
+      const decision = parseWorkerDecision(params.decision);
+      if (decision?.planRevision && (run.phase !== "apply" || params.kind !== "blocked")) {
+        throw new Error("Report a proposed plan revision in a blocked Apply decision.");
+      }
+      if (decision && run.phase === "apply" && run.repairFindings?.length && attempt.skill && decision.planRevision === undefined) {
+        throw new Error("Set decision.planRevision to indicate whether the repair requires revising the approved plan.");
+      }
       runs.saveAttempt({ ...latest, result: {
         kind: params.kind, checks: params.checks, findings: params.findings,
-        liveProcesses: params.liveProcesses, decision: parseWorkerDecision(params.decision), reopenedTasks: params.reopenedTasks,
+        liveProcesses: params.liveProcesses, decision, reopenedTasks: params.reopenedTasks,
       } });
       wake(run.id);
       return reply("Result recorded. Return without starting any further work.");
@@ -1736,7 +1772,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
   bb.agents.configure((context) => ({
     tools: context.pluginMetadata.runId && context.origin.pluginId === bb.pluginId ? [toolName] : [],
     instructions: context.pluginMetadata.runId && context.origin.pluginId === bb.pluginId
-      ? "This thread is a scoped OpenSpec Loop worker. Use the current coordinator assignment and obtain clearance before edits on every turn. For a missing, stale or fenced assignment, perform no workspace writes."
+      ? workerInstructions
       : undefined,
     skills: ["openspec-loop"],
   }));
@@ -1748,8 +1784,9 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       id: row.id, retry: row.payload.kind === "retry", plugin: row.originPluginId,
       text: row.content.flatMap((part) => part.type === "text" ? [unprefix(part.text, row.senderThreadId)] : [])
         .find((text) => assignmentMarker.test(text)) ?? "",
-      single: row.content.length === 1,
-    })) : [{ id: undefined, retry: false, plugin: originPluginId, text: unprefix(input.text, senderThreadId), single: true }];
+      single: row.content.length === 1, content: row.content, sender: row.senderThreadId,
+    })) : [{ id: undefined, retry: false, plugin: originPluginId, text: unprefix(input.text, senderThreadId), single: true,
+      content: input.blocks, sender: senderThreadId }];
     const fence = () => queuedMessages.length > 1
       ? { action: "wait", reason: "Separate the OpenSpec Loop assignment or retry from the other queued messages." } as const
       : { action: "reject", message: "This OpenSpec Loop assignment or retry is fenced." } as const;
@@ -1766,7 +1803,8 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       const run = attempt && current(attempt.runId, attempt.id, attempt.generation);
       const valid = entry.single && attempt && run && (attempt.state === "claimed" || attempt.state === "acknowledged") &&
         (!entry.id || !attempt.queuedId || entry.id === attempt.queuedId) && !attempt.dispatchCancelled &&
-        entry.text === attempt.input && (worker ? worker.runId === run.id && worker.role === attempt.role :
+        entry.text === attempt.input && (!attempt.skill || assignmentMatches(entry.content, attempt, entry.sender)) &&
+        (worker ? worker.runId === run.id && worker.role === attempt.role :
           thread.originPluginId === bb.pluginId && thread.parentThreadId === run.parentId &&
           thread.environmentId === run.environmentId && thread.providerId === run.providerId);
       if (!valid || index !== 0) return fence();
@@ -1780,7 +1818,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
   ) {
     return row.id === attempt.queuedId || (row.payload.kind === "retry"
       ? belongsToAttempt(evidence.requests, row.payload.retryOfTurnRequestId, attempt, bb.pluginId)
-      : row.originPluginId === bb.pluginId && textIs(row.content, attempt.input, row.senderThreadId));
+      : row.originPluginId === bb.pluginId && assignmentMatches(row.content, attempt, row.senderThreadId));
   }
 
   const acknowledgeObservedDispatch = runs.db.transaction((attemptId: string, evidence: Awaited<ReturnType<typeof turnEvidence>>, queue: QueueEntry[]) => {
@@ -1802,7 +1840,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     const run = runs.get(worker.runId);
     const attempt = runs.getAttempt(run?.attemptId);
     if (!attempt || attempt.role !== worker.role || attempt.state === "intent" || attempt.state === "settled" ||
-        (attempt.queuedId ? attempt.queuedId !== entry.id : !textIs(entry.content, attempt.input, entry.senderThreadId))) return;
+        (attempt.queuedId && attempt.queuedId !== entry.id) || !assignmentMatches(entry.content, attempt, entry.senderThreadId)) return;
     runs.saveAttempt({ ...attempt, state: "acknowledged", queuedId: entry.id,
       dispatchCancelled: event === "cancelled" || attempt.dispatchCancelled });
     wake(attempt.runId);
@@ -2105,6 +2143,8 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           wake(id);
           return { id, state: run.state, decisionId: pending.id, disposition };
         }
+      } else if (run.phase === "apply" && decision.planRevision) {
+        if (!disposition) throw new Error("For a proposed plan revision, pass --disposition proceed or --disposition reject with the owner's answer.");
       } else if (disposition !== undefined) {
         throw new Error("Use --disposition for a scope decision after a confirmed archive move.");
       }
@@ -2118,8 +2158,12 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           retryArchive ? { ...attempt, archiveRetryApproved: true } : { ...attempt, state: "settled" });
       }
       const retain = movedArchive || retryArchive;
+      const revise = run.phase === "apply" && decision.planRevision && disposition === "proceed";
       runs.save({ ...run, state, generation: run.generation + 1, blocker: decision.warning,
-        resolvedDecisions: [...(run.resolvedDecisions ?? []), { id: decision.id, attemptId, question: decision.question, answer }],
+        ...(revise ? { phase: "revise", reopenTasks: true, reviewed: undefined, reviewedApplyStarted: false,
+          verified: undefined, followupEvidence: undefined } : {}),
+        resolvedDecisions: [...(run.resolvedDecisions ?? []), { id: decision.id, attemptId, question: decision.question, answer,
+          ...(decision.planRevision ? { planRevision: disposition, evidence: decision.evidence, consequence: decision.consequence } : {}) }],
         decision: undefined, attemptId: retain ? attemptId : undefined, recovering: retain });
       wake(id);
       return { id, state, decisionId };

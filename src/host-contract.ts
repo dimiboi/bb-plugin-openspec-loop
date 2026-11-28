@@ -75,6 +75,10 @@ export type ArchiveGap = z.infer<typeof archiveGap>;
 
 export const hostContract = defineRpcContract({
   preflight: { input: preflightInput, output: workspace, experimental_retryable: true },
+  nativeSkillOrigin: {
+    input: z.object({ checkout: z.string(), provider: z.string(), name: z.string() }),
+    output: z.enum(["project", "user"]).nullable(), experimental_retryable: true,
+  },
   snapshot: {
     input: z.object({ workspace, archivePath: z.string().optional(), authorScope: z.array(z.string()).optional(),
       archiveEvidenceVersion: z.union([z.literal(3), z.literal(5)]).optional() }),
