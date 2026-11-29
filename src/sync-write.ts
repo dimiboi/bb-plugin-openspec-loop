@@ -16,7 +16,7 @@ export function syncFileProgram(workspace: Workspace, change: string, path: stri
     workspace,
     verified: {
       version: verified.version, implementation: verified.implementation, plan: verified.plan,
-      index: verified.index, mainSpecsIndex: verified.mainSpecsIndex,
+      index: verified.index, changeIndex: verified.changeIndex, mainSpecsIndex: verified.mainSpecsIndex,
     },
     guard,
     change,

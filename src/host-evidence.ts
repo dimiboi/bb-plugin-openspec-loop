@@ -8,34 +8,6 @@ import { storeImplementationPath } from "./workspace-paths.ts";
 export const evidenceVersion = reader.version;
 export const { assertDelivery, digest, readPlan, readTree, checkSyncInventory, syncGuard } = reader;
 
-function storePartition(root: string, path: string) {
-  const parts = relative(root, path).split(sep);
-  const depth = parts[0] !== "openspec" ? 1 : parts[1] !== "changes" ? 2 : parts[2] === "archive" ? 4 : 3;
-  return join(root, ...parts.slice(0, depth));
-}
-
-async function readStoreIndex(workspace: Workspace, signal?: AbortSignal, paths = [workspace.planningRoot]) {
-  const { planningRoot: root, checkout } = workspace;
-  const repository = await reader.repositoryRoot(root, signal);
-  const groups = new Map<string, string[]>();
-  if (!repository) return new Map<string, string>();
-  if (!inside(repository, root)) throw new Error("The planning store is outside its Git repository.");
-  const relativePaths = paths.map((path) => relative(repository, path).split(sep).join("/"));
-  const pathspec = relativePaths.includes("") ? [] : ["--", ...relativePaths.map((path) => `:(top,literal)${path}`)];
-  const { records } = await reader.gitInventory(["ls-files", "--stage", "-z", ...pathspec], repository, signal);
-  for (const record of records) {
-    const tab = record.indexOf("\t");
-    const path = join(repository, record.slice(tab + 1));
-    if (checkout !== root && inside(root, checkout) && inside(checkout, path)) continue;
-    const partition = storePartition(root, path);
-    const local = record.slice(0, tab + 1) + relative(partition, path);
-    const group = groups.get(partition);
-    if (group) group.push(local);
-    else groups.set(partition, [local]);
-  }
-  return new Map([...groups].map(([path, records]) => [path, digest(JSON.stringify(records))]));
-}
-
 async function readAuthorScope(workspace: Workspace, otherPaths: readonly string[], signal?: AbortSignal, implementationOnly = false): Promise<AuthorScope> {
   const { planningRoot: root, checkout, changeDir } = workspace;
   const changes = join(root, "openspec", "changes");
@@ -49,19 +21,19 @@ async function readAuthorScope(workspace: Workspace, otherPaths: readonly string
   if (implementationOnly) skip.add(join(root, "openspec"));
   const [scoped, index] = await Promise.all([
     readTree(root, localPlanning ? relative(root, changes) : "", undefined, (child) => basename(child) === ".git" || skip.has(join(root, child))),
-    readStoreIndex(workspace, signal, localPlanning ? [changes] : undefined),
+    reader.readStoreIndex(workspace, signal, localPlanning ? [changes] : undefined),
   ]);
   const groups = new Map<string, typeof scoped>();
   for (const entry of scoped) {
     const path = join(root, entry.path);
-    const partition = storePartition(root, path);
+    const partition = reader.storePartition(root, path);
     const local = { ...entry, path: relative(partition, path) };
     const group = groups.get(partition);
     if (group) group.push(local);
     else groups.set(partition, [local]);
   }
-  index.delete(specs);
-  return { paths: [...groups].map(([path, entries]) => [path, digest(JSON.stringify(entries))]), indexPaths: [...index], excluded };
+  index?.delete(specs);
+  return { paths: [...groups].map(([path, entries]) => [path, digest(JSON.stringify(entries))]), indexPaths: [...(index ?? [])], excluded };
 }
 
 export function implementationScopeDigest(root: string, scope: AuthorScope) {
@@ -82,14 +54,14 @@ export async function planningArtifacts(workspace: Workspace, archivePath?: stri
     }
     paths.push(archivePath);
   }
-  const index = await readStoreIndex(workspace, signal, paths);
+  const index = await reader.readStoreIndex(workspace, signal, paths);
   return Promise.all(paths.map(async (path) => [
     path, digest(JSON.stringify(await readTree(path, "", undefined, (child) => basename(child) === ".git"))),
-    index.get(path) ?? digest("[]"),
+    index?.get(path) ?? digest("[]"),
   ]));
 }
 
-export async function snapshot(workspace: Workspace, archivePath?: string, signal?: AbortSignal, otherAuthorPaths?: string[], archiveEvidenceVersion?: 3 | 5) {
+export async function snapshot(workspace: Workspace, archivePath?: string, signal?: AbortSignal, otherAuthorPaths?: string[], archiveEvidenceVersion?: 3 | 5 | 6) {
   const [{ plan: { artifacts: plan, config }, evidence: delivery }, specs, authorScope] = await Promise.all([
     reader.readDelivery(workspace, archivePath, signal, archiveEvidenceVersion),
     readTree(join(workspace.planningRoot, "openspec", "specs")),
@@ -117,6 +89,8 @@ export async function snapshot(workspace: Workspace, archivePath?: string, signa
     mainSpecs: digest(JSON.stringify(specs)),
     mainSpecsIndex: delivery.mainSpecsIndex,
     index: delivery.index,
+    changeIndex: delivery.changeIndex,
+    archiveIndex: delivery.archiveIndex,
   };
   return { ...evidence, full: digest(JSON.stringify(evidence)), legacyMainSpecsIndex: delivery.legacyMainSpecsIndex,
     gitStatus: delivery.gitStatus, authorScope };

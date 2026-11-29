@@ -4,7 +4,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { release, tmpdir } from "node:os";
-import { basename, delimiter, dirname, join, posix, win32 } from "node:path";
+import { basename, delimiter, dirname, join, posix, relative, sep, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
@@ -35,7 +35,7 @@ const archiveSetupCommand = (...args: Parameters<typeof archiveSetupProgram>) =>
 
 const base: Evidence = {
   version: evidenceVersion, full: "base", implementation: "checkout", plan: "plan", artifacts: "artifacts", meaning: "meaning", mainSpecs: "specs",
-  mainSpecsIndex: "spec-index", gitStatus: [], authorScope: { paths: [], indexPaths: [], excluded: [] },
+  mainSpecsIndex: "spec-index", changeIndex: null, gitStatus: [], authorScope: { paths: [], indexPaths: [], excluded: [] },
 };
 
 const mockWaitMs = 5_000;
@@ -124,7 +124,7 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     remaining: 0, queue: [] as QueueRow[], onStop: null as null | QueueRow, livePids: new Set<number>(),
     rechecks: 0, onRecheck: undefined as (() => void) | undefined,
     syncPending: [] as string[], syncDrift: false, destinationOccupied: false,
-    onSyncCheck: undefined as ((validate: boolean) => void) | undefined,
+    onSyncCheck: undefined as ((validate: boolean) => void | Promise<void>) | undefined,
     syncRecoveryBaseline: undefined as string | undefined, archiveRecoveryDestination: undefined as string | undefined,
     prepareSync: null as null | ((verified: Pick<Evidence, "plan" | "mainSpecs">) => SyncPlan | null), cleanedStages: [] as SyncStage[],
     reviewSync: null as null | ((reviewed: Pick<Evidence, "plan" | "mainSpecs">, unstarted?: boolean) => boolean | { line: number; description: string }[]),
@@ -298,6 +298,7 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
         return true;
       }
       if (method === "checkSync" || method === "checkSyncBaseline") {
+        if (method === "checkSync") await state.onSyncCheck?.((input as { validate: boolean }).validate);
         if (state.realCloseout && method === "checkSync") {
           const request = hostContract.checkSync.input.parse(input);
           return checkSync(request.workspace, request.change, request.inventory, request.updates, request.validate, undefined, request.observed, request.pinnedValidation);
@@ -307,7 +308,6 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
           return checkSyncBaseline(request.workspace, request.inventory, request.updates, request.baselineDigest);
         }
         if (method === "checkSyncBaseline") state.syncRecoveryBaseline = (input as { baselineDigest: string }).baselineDigest;
-        if (method === "checkSync") state.onSyncCheck?.((input as { validate: boolean }).validate);
         if (state.syncDrift) throw new Error("Main spec differs from its recorded baseline and expected Sync result.");
         if ((input as { validate: boolean }).validate && state.syncPending.length) throw new Error("Sync has pending main-spec updates.");
         return state.syncPending;
@@ -818,6 +818,57 @@ test("a delayed proposal receipt cannot overwrite one recorded by a concurrent t
   assert.equal(fx.current().proposeReceipt, "current identity");
 });
 
+const verdictFinding = { location: "tasks.md", expected: "Cover the acceptance criterion", evidence: "The check is missing" };
+
+test("clean checker submissions can be corrected in the live turn", async (t) => {
+  for (const phase of ["review", "verify"] as const) {
+    const fx = fixture(t, phase);
+    assert.equal((await fx.tool("begin")).isError, false);
+    const invalid = [{ findings: [verdictFinding], checks: ["passed"] }];
+    if (phase === "verify") invalid.push({ findings: [], checks: [] }, { findings: [], checks: [" \t"] });
+    for (const verdict of invalid) {
+      assert.equal((await fx.tool("result", { kind: "clean", liveProcesses: [], ...verdict })).isError, true);
+      assert.equal(fx.assigned().result, undefined);
+    }
+    const checks = phase === "review" ? [] : [" ", "regression passed"];
+    assert.equal((await fx.tool("result", { kind: "clean", findings: [], liveProcesses: [], checks })).isError, false);
+  }
+});
+
+test("saved invalid clean verdicts return to the same checker after reload", async (t) => {
+  for (const [phase, findings, checks, correction] of [
+    ["review", [verdictFinding], [], "clean"],
+    ["verify", [verdictFinding], ["passed"], "findings"],
+    ["verify", [], [], "clean"],
+    ["verify", [], undefined, "clean"],
+    ["verify", [], ["  "], "clean"],
+  ] as const) {
+    const fx = fixture(t, phase);
+    assert.equal((await fx.tool("begin")).isError, false);
+    fx.state.acceptAssignments = true;
+    await fx.reload(() => {
+      fx.runs.saveAttempt({ ...fx.assigned(), result: { kind: "clean", findings: [...findings], checks: checks ? [...checks] : [], liveProcesses: [] } });
+      if (checks === undefined) fx.runs.db.prepare("UPDATE attempts SET body = json_remove(body, '$.result.checks') WHERE id = ?").run(fx.attempt.id);
+      fx.state.displayStatus = "idle";
+    });
+    await until(() => fx.state.assignmentSends === 1);
+    const attempt = fx.runs.getAttempt(fx.current().attemptId)!;
+    assert.equal(attempt.phase, phase);
+    assert.equal(fx.current().verified, undefined);
+    assert.match(attempt.input, /zero findings|nonblank verification check/);
+    assert.equal(fx.assigned().state, "settled");
+    assert.equal(fx.runs.workers(fx.run.id)[attempt.role], "worker");
+    assert.equal((await fx.tool("begin", { attempt: attempt.id })).isError, false);
+    const result = await fx.tool("result", { attempt: attempt.id, kind: correction,
+      findings: correction === "findings" ? [verdictFinding] : [], checks: phase === "verify" ? ["checked"] : [] });
+    assert.equal(result.isError, false, result.content[0].text);
+    fx.state.displayStatus = "idle";
+    fx.wake(fx.run.id);
+    await until(() => fx.current().phase === (phase === "review" || correction === "findings" ? "apply" : "sync"));
+    if (correction === "findings") assert.deepEqual(fx.current().repairFindings, [verdictFinding]);
+  }
+});
+
 test("a changed checker input discards the verdict and reports the mutation", async (t) => {
   const fx = fixture(t, "review");
   assert.equal((await fx.tool("begin")).isError, false);
@@ -912,6 +963,31 @@ async function sharedStoreAuthor(t: TestContext, nested = false, legacy = false,
   return { fx, workspace, sibling, peerDir, changes, startPeer };
 }
 
+test("change index evidence scopes staged tasks to the verified change in a separate store", async (t) => {
+  const { workspace, peerDir, startPeer } = await sharedStoreAuthor(t);
+  assert.equal((await snapshot(workspace)).changeIndex, null);
+  await command("git", ["init", "-q"], workspace.planningRoot);
+  const empty = await snapshot(workspace);
+  assert.equal(empty.changeIndex, digest("[]"));
+  const task = join(workspace.changeDir, "tasks.md");
+  await command("git", ["add", "--", task], workspace.planningRoot);
+  const baseline = await snapshot(workspace, undefined, undefined, []);
+  assert.notEqual(baseline.changeIndex, empty.changeIndex);
+  assert.equal(new Map(baseline.authorScope?.indexPaths).get(workspace.changeDir), baseline.changeIndex);
+  startPeer();
+  await command("git", ["add", "--", join(peerDir, "tasks.md")], workspace.planningRoot);
+  assert.equal((await snapshot(workspace)).full, baseline.full);
+  const working = await readFile(task);
+  await writeFile(task, "staged copy");
+  await command("git", ["add", "--", task], workspace.planningRoot);
+  await writeFile(task, working);
+  const changed = await snapshot(workspace);
+  assert.equal(changed.plan, baseline.plan);
+  assert.equal(changed.implementation, baseline.implementation);
+  assert.notEqual(changed.changeIndex, baseline.changeIndex);
+  assert.notEqual(changed.full, baseline.full);
+});
+
 async function sharedStoreCloseout(t: TestContext, gitStore = false) {
   const fixture = await sharedStoreAuthor(t, false, false, { gitStore });
   const { fx, workspace, peerDir, startPeer } = fixture;
@@ -955,7 +1031,118 @@ async function sharedStoreCloseout(t: TestContext, gitStore = false) {
   return { ...fixture, peer, verified, plan, sync, archive };
 }
 
-async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable staged", processor: "system" | "bare" | "other" = "system") {
+test("staged-only tasks require fresh Verify before the first Sync write", async (t) => {
+  for (const prepared of [false, true]) {
+    await t.test(prepared ? "prepared plan" : "Sync admission", async (c) => {
+      const { peer, verified, plan } = await sharedStoreCloseout(c, true);
+      const workspace = peer.workspace;
+      const fx = fixture(c, "sync", true, workspace, verified, "peer");
+      fx.runs.save({ ...fx.current(), verified, syncPlan: prepared ? plan : undefined, attemptId: undefined });
+      fx.state.onSnapshot = ({ workspace, authorScope }) => snapshot(workspace, undefined, undefined, authorScope);
+      await command("git", ["add", "--", join(workspace.changeDir, "tasks.md")], workspace.planningRoot);
+      fx.start();
+      await fx.waitForHost(() => fx.current().phase === "verify" || fx.current().state === "paused");
+      assert.equal(fx.current().phase, "verify", fx.current().blocker);
+      assert.equal(fx.current().verified, undefined);
+      assert.equal(fx.current().syncPlan, undefined);
+      assert.equal(fx.runs.syncWrite(fx.run.id), null);
+      for (const update of plan.updates) await assert.rejects(lstat(update.path), { code: "ENOENT" });
+    });
+  }
+});
+
+test("staged drift during the Sync dispatch interval returns to Verify without a write", async (t) => {
+  for (const pending of [true, false]) {
+    await t.test(pending ? "pending writer" : "already synchronized", async (c) => {
+      const shared = await sharedStoreCloseout(c, true);
+      const workspace = shared.peer.workspace;
+      if (!pending) shared.plan.updates.forEach((_, index) => shared.sync(index));
+      const verified = await snapshot(workspace);
+      const plan = await prepareSync(workspace, "peer", verified);
+      assert.ok(plan);
+      assert.equal(plan.updates.some(update => update.baseline !== update.expected), pending);
+      const fx = fixture(c, "sync", true, workspace, verified, "peer");
+      fx.runs.save({ ...fx.current(), verified, syncPlan: plan, attemptId: undefined });
+      fx.state.realCloseout = true;
+      fx.state.onSnapshot = ({ workspace, authorScope }) => snapshot(workspace, undefined, undefined, authorScope);
+      let injected = false;
+      fx.state.onSyncCheck = async validate => {
+        assert.equal(validate, false);
+        await command("git", ["add", "--", join(workspace.changeDir, "tasks.md")], workspace.planningRoot);
+        injected = true;
+      };
+      fx.start();
+      await fx.waitForHost(() => fx.current().phase !== "sync" || fx.current().state === "paused" || fx.state.assignmentSends > 0);
+      assert.ok(injected);
+      assert.equal(fx.current().phase, "verify", fx.current().blocker);
+      assert.equal(fx.current().verified, undefined);
+      assert.equal(fx.current().syncPlan, undefined);
+      assert.equal(fx.runs.syncWrite(fx.run.id), null);
+      assert.equal(fx.state.selections.some(({ input }) => input[0].text.includes("OpenSpec Loop phase: sync.")), false);
+      for (const { path, baseline } of plan.updates) {
+        if (baseline === null) await assert.rejects(lstat(path), { code: "ENOENT" });
+        else assert.equal(await readFile(path, "utf8"), baseline);
+      }
+    });
+  }
+});
+
+test("denied Sync begin or first file grant re-verifies only an unwritten plan without an owner decision", async (t) => {
+  for (const action of ["begin", "sync_file"]) {
+    for (const writes of ["none", "partial", "uncertain", "owner decision"]) {
+      await t.test(`${action}, ${writes}`, async (c) => {
+        const { peer, verified, plan, sync } = await sharedStoreCloseout(c, true);
+        const workspace = peer.workspace;
+        if (writes === "partial") sync(0);
+        const stage = () => command("git", ["add", "--", join(workspace.changeDir, "tasks.md")], workspace.planningRoot);
+        if (action === "begin") await stage();
+        const atDispatch = await snapshot(workspace);
+        const fx = fixture(c, "sync", true, workspace, atDispatch, "peer");
+        fx.state.realCloseout = true;
+        fx.state.onSnapshot = ({ workspace, authorScope }) => snapshot(workspace, undefined, undefined, authorScope);
+        fx.runs.save({ ...fx.current(), verified, syncPlan: plan, pendingSync: plan.updates.map(({ path }) => path) });
+        if (writes === "partial" || writes === "uncertain") fx.runs.recordSyncWrite(fx.run.id, {
+          mainSpecs: verified.mainSpecs, mainSpecsIndex: writes === "uncertain" ? undefined : verified.mainSpecsIndex,
+        });
+        const write = fx.runs.syncWrite(fx.run.id);
+        const begin = () => fx.tool("begin", { roots: [workspace.checkout, workspace.planningRoot] });
+        if (action === "sync_file") {
+          const allowed = await begin();
+          assert.equal(allowed.isError, false, allowed.content[0].text);
+          await stage();
+        }
+        const storedPlan = fx.current().syncPlan;
+        const denied = action === "begin" ? await begin() : await fx.tool("sync_file", { path: plan.updates[1].path });
+        assert.equal(denied.isError, true);
+        assert.match(denied.content[0].text, /planning-store index/);
+        assert.equal(!!fx.assigned().clearedRequest, action === "sync_file");
+        assert.equal(fx.assigned().syncStages, undefined);
+        const decision = writes === "owner decision" ? { question: "Restore the original staged entries?",
+          evidence: denied.content[0].text, consequence: "The Sync worker needs the owner's choice." } : undefined;
+        const result = await fx.tool("result", { kind: "blocked", checks: [denied.content[0].text], findings: [], liveProcesses: [], decision });
+        assert.equal(result.isError, false, result.content[0].text);
+        fx.state.displayStatus = "idle";
+        fx.start();
+        await fx.waitForHost(() => fx.current().phase === "verify" || fx.current().state === "paused");
+        if (writes === "none") {
+          assert.equal(fx.current().phase, "verify", fx.current().blocker);
+          assert.equal(fx.current().verified, undefined);
+          assert.equal(fx.current().syncPlan, undefined);
+        } else {
+          assert.equal(fx.current().state, "paused");
+          assert.equal(fx.current().phase, "sync");
+          assert.equal(fx.current().verified?.full, verified.full);
+          assert.deepEqual(fx.current().syncPlan, storedPlan);
+          if (decision) assert.equal(fx.current().decision?.question, decision.question);
+        }
+        assert.deepEqual(fx.runs.syncWrite(fx.run.id), write);
+        await assert.rejects(lstat(plan.updates[1].path), { code: "ENOENT" });
+      });
+    }
+  }
+});
+
+async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable staged", processor: "system" | "bare" | "other" = "system", staleLaunch = false) {
   const repository = fileURLToPath(new URL("..", import.meta.url));
   const pluginDir = await mkdtemp(join(tmpdir(), "bb-loop-plugin-"));
   t.after(() => rm(pluginDir, { recursive: true, force: true }));
@@ -997,17 +1184,37 @@ async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable s
     (await readFile(join(changeDir, "specs", "first", "spec.md"), "utf8")).split("\n\n").slice(1).join("\n\n");
   await writeFile(unrelated, original);
   const tracked = join(planningRoot, "openspec", "specs", "second", "spec.md");
-  if (transport === "portable staged") {
-    await mkdir(dirname(tracked), { recursive: true });
-    await writeFile(tracked, original.replace("# unrelated", "# second"), { mode: 0o600 });
-    await command("git", ["add", "--", tracked], checkout);
-    await command("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "commit", "-qm", "Track existing main spec"], checkout);
+  await mkdir(dirname(tracked), { recursive: true });
+  await writeFile(tracked, original.replace("# unrelated", "# second"), { mode: 0o600 });
+  await command("git", ["add", "--", tracked], planningRoot);
+  await command("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "-qm", "Track existing main spec"], planningRoot);
+  const changeRepository = staleLaunch ? dirname(changeDir) : planningRoot;
+  const tasks = join(changeDir, "tasks.md");
+  const stageTasks = async (drift: boolean, repository = planningRoot) => {
+    const bytes = await readFile(tasks);
+    if (drift) await writeFile(tasks, "Changed only in the index");
+    try { await command("git", ["add", "--", tasks], repository); }
+    finally { if (drift) await writeFile(tasks, bytes); }
+  };
+  if (transport === "POSIX") await stageTasks(false);
+  if (staleLaunch) {
+    await command("git", ["init", "-q"], changeRepository);
+    await stageTasks(false, changeRepository);
+    for (const repo of [planningRoot, changeRepository]) {
+      assert.match(await command("git", ["ls-files", "--stage", "--", tasks], repo), /100644 .+peer\/tasks\.md/);
+    }
   }
   const verified = await snapshot(workspace);
   const plan = await prepareSync(workspace, "peer", verified);
   assert.ok(plan);
   const fx = fixture(t, "sync", true, workspace, verified, "peer");
+  if (transport === "POSIX") {
+    const sibling = join(dirname(changeDir), "fixture");
+    fx.runs.start({ ...fx.run, parentId: "sibling-parent", workspace: { ...workspace, checkout, changeDir: sibling } },
+      { change: "fixture", brief: "Independent sibling" });
+    await command("git", ["add", "--", join(sibling, "tasks.md")], changeRepository);
+  }
   // The host RPC supplies the system path independently of the provider event.
   fx.state.systemCmd = processor === "bare" ? null : String.raw`D:\Operating System\System32\cmd.exe`;
   fx.installPlugin(plugin);
@@ -1095,6 +1302,20 @@ async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable s
       if (update.baseline === null) await assert.rejects(lstat(update.path), { code: "ENOENT" });
       else assert.equal(await readFile(update.path, "utf8"), update.baseline);
     });
+    if (transport === "POSIX" && update.path === tracked) {
+      for (const repo of new Set([changeRepository, planningRoot])) {
+        await stageTasks(true, repo);
+        const refusedGrant = await fx.tool("sync_file", { path: tracked });
+        assert.equal(refusedGrant.isError, true);
+        assert.match(refusedGrant.content[0].text, /planning-store index/);
+        const refused = shell(command);
+        assert.equal(refused.status, 1);
+        assert.match(refused.stderr, /planning-store index/);
+        assert.equal(await readFile(tracked, "utf8"), update.baseline);
+        assert.equal(await readFile(plan.updates[0].path, "utf8"), plan.updates[0].expected);
+        await stageTasks(false, repo);
+      }
+    }
     const result = shell(command);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     exits.push(result.status);
@@ -1117,6 +1338,14 @@ async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable s
   await fx.waitForHost(() => fx.state.assignmentSends > 0 || fx.current().state === "paused");
   assert.equal(fx.current().phase, "archive", fx.current().blocker);
   await tool("begin", { roots });
+  if (transport === "POSIX") {
+    await stageTasks(true);
+    const refused = await fx.tool("archive_ready", { attempt: fx.current().attemptId });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /planning-store index/);
+    assert.equal(fx.current().archiveStarted, undefined);
+    await stageTasks(false);
+  }
   const ready = await tool("archive_ready");
   const setupCommand = ready.slice(ready.indexOf("\n\n") + 2);
   const scratch = fx.runs.getAttempt(fx.current().attemptId)!.archiveGrant!.setup.scratch;
@@ -1140,6 +1369,15 @@ async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable s
       await assert.rejects(lstat(join(scratch, "started.json")), { code: "ENOENT" });
       assert.equal(await readFile(invocations, "utf8"), "");
     });
+  }
+  if (staleLaunch) {
+    await stageTasks(true);
+    const refused = shell(launch);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stdout + refused.stderr, /planning-store index/);
+    assert.equal(await readFile(invocations, "utf8"), "");
+    assert.ok((await lstat(changeDir)).isDirectory());
+    return;
   }
   const launchTime = new Date();
   const result = shell(launch);
@@ -1190,6 +1428,8 @@ async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable s
     assert.equal(fx.current().reports?.filter(({ id }) => id.endsWith("-completion")).length, 1);
   }
   assert.equal(fx.current().state, "completed", fx.current().blocker);
+  assert.ok(JSON.parse(fx.runs.archiveClaimOwners(fx.run)).every((id: string | null) => id === null));
+  assert.equal(fx.current().reports?.filter(({ id }) => id.endsWith("-completion")).length, 1);
   const destination = fx.current().archivePath!;
   assert.ok([launchTime, exitTime].some(time => archiveDestination(workspace, "peer", time, grant.zone) === destination));
   assert.equal(recovered.archiveGrant?.claim?.observation?.path, destination);
@@ -1209,6 +1449,9 @@ for (const transport of ["POSIX", "portable staged"] as const) {
     skip: transport === "POSIX" && process.platform === "win32",
   }, t => packagedCloseout(t, transport));
 }
+
+test("packaged Archive launcher refuses staged change drift after grant", { skip: process.platform === "win32" },
+  t => packagedCloseout(t, "POSIX", "system", true));
 
 test("packaged plugin recovers the portable staged bare cmd.exe fallback", t => packagedCloseout(t, "portable staged", "bare"));
 test("packaged plugin refuses portable staged recovery for a different cmd.exe", t => packagedCloseout(t, "portable staged", "other"));
@@ -3071,9 +3314,9 @@ fs.renameSync = (from, to) => {
   }
   return rename(from, to);
 };\n`);
-  const { version, implementation, plan, index, mainSpecsIndex } = active;
+  const { version, implementation, plan, index, changeIndex, mainSpecsIndex } = active;
   const command = archiveCommand(workspace, "peer", "UTC", setup, { binding,
-    verified: { version, implementation, plan, index, mainSpecsIndex }, mainSpecs: active.mainSpecs,
+    verified: { version, implementation, plan, index, changeIndex, mainSpecsIndex }, mainSpecs: active.mainSpecs,
     plan: { updates: [], inventory: active.mainSpecs } });
   const refused = run(command, hook);
   assert.notEqual(refused.status, 0);
@@ -3244,21 +3487,24 @@ test("delivery reconciles the exact Archive result with the host-confirmed move"
   for (const mode of ["saved inline", "saved staged", "refusal"]) {
     const refusal = mode === "refusal";
     await t.test(refusal ? "pre-spawn refusal conflicts with a move" : mode + " pre-upgrade invocation confirms the move after reload", async (caseTest) => {
-      const fx = fixture(caseTest, "archive");
-      if (!refusal) {
+      const previous = refusal ? undefined : await originalSource(caseTest, mode === "saved staged" ? "ec7f8ef" : "52274ab");
+      const workspace = previous ? (await sharedStoreAuthor(caseTest, false, false, { local: true })).workspace : undefined;
+      const oldHost = await previous?.old<typeof import("../src/host-evidence.ts")>("host-evidence");
+      const receipt = workspace && oldHost ? await oldHost.snapshot(workspace, undefined, undefined, []) : base;
+      const fx = fixture(caseTest, "archive", true, workspace, receipt);
+      if (previous) {
         if (mode === "saved staged") {
           const run = fx.current();
           fx.runs.save({ ...run, workspace: { ...run.workspace, workerShell: "powershell" } });
         }
-        const { original } = await originalSource(caseTest, mode === "saved staged" ? "ec7f8ef" : "52274ab");
-        const legacy = await import(pathToFileURL(join(original, "server.ts")).href);
+        const legacy = await import(pathToFileURL(join(previous.original, "server.ts")).href);
         fx.installPlugin(legacy.default);
       }
       const run = fx.current();
-      const destination = "/work/openspec/changes/archive/2026-11-25-fixture";
-      fx.runs.save({ ...run, verified: base, synced: base, syncPlan: { destination, inventory: base.mainSpecs,
-        baselineDigest: base.mainSpecs, planDigest: base.plan, updates: [], omitted: true, specRulesChecked: true } });
-      assert.equal((await fx.tool("begin", { roots: ["/work"] })).isError, false);
+      const destination = join(dirname(run.workspace.changeDir), "archive", "2026-11-25-fixture");
+      fx.runs.save({ ...run, verified: receipt, synced: receipt, syncPlan: { destination, inventory: receipt.mainSpecs,
+        baselineDigest: receipt.mainSpecs, planDigest: receipt.plan, updates: [], omitted: true, specRulesChecked: true } });
+      assert.equal((await fx.tool("begin", { roots: [run.workspace.checkout] })).isError, false);
       assert.equal((await fx.tool("archive_ready")).isError, false);
       assert.equal((await fx.tool("archive_claim")).isError, false);
       const { setup, claim } = fx.assigned().archiveGrant!;
@@ -3267,6 +3513,12 @@ test("delivery reconciles the exact Archive result with the host-confirmed move"
         ? { archiveLauncher: setup.grantId, status: "pre_spawn_refused", message: "The launch permit is invalid." }
         : { archive: { change: run.request.change, archivedAs: basename(destination), path: destination, specsUpdated: false },
           root: { source: "nearest", path: run.workspace.planningRoot } };
+      if (workspace) {
+        await mkdir(dirname(destination), { recursive: true });
+        await rename(workspace.changeDir, destination);
+        fx.state.onSnapshot = ({ archivePath, archiveEvidenceVersion }) =>
+          snapshot(workspace, archivePath, undefined, undefined, archiveEvidenceVersion);
+      }
       fx.state.archive = destination;
       fx.state.archiveEvents = archiveCommandEvents(claim!.command, run.workspace.checkout, claim!.at, JSON.stringify(output), refusal ? 1 : 0);
       fx.state.displayStatus = "idle";
@@ -3713,6 +3965,15 @@ test("persisted v3 Archive fixtures use the original 8946ac2 reader, writer, and
         await fx.waitForHost(() => fx.current().state === "paused");
         assert.match(fx.current().blocker ?? "", /Delivery evidence changed|permissions differ/);
         await chmod(rewrite, 0o640);
+        // Inject after the final historical validation, when the directory inventory is still empty.
+        fx.state.onArchiveV3 = (validate) => validate ? undefined : mkdir(workspace.changeDir);
+        fx.controls.resume(run.parentId, run.id);
+        await fx.waitForHost(() => fx.current().state === "paused");
+        assert.match(fx.current().blocker ?? "", /active change path reappeared/);
+        assert.equal(fx.current().archivePath, plan.destination);
+        assert.ok(JSON.parse(fx.runs.archiveClaimOwners(run)).every((id: string) => id === run.id));
+        assert.ok(!fx.current().reports?.some(({ id }) => id.endsWith("-completion")));
+        await rm(workspace.changeDir, { recursive: true });
         fx.state.onArchiveV3 = undefined;
         fx.controls.resume(run.parentId, run.id);
         await fx.waitForHost(() => fx.current().state === "completed");
@@ -3864,6 +4125,96 @@ test("v3 Git ownership gaps identify the actual specs worktree and historical ch
   }
 });
 
+test("post-move delivery checks both staged paths and reconfirms the recorded archive", async (t) => {
+  const { old } = await originalSource(t, "44b9877");
+  const v6 = await old<typeof import("../src/host-evidence.ts")>("host-evidence");
+  for (const [version, nested] of [[6, false], [6, true], [evidenceVersion, false], [evidenceVersion, true]] as const) {
+    await t.test(`evidence version ${version}${nested ? ", nested change and archive repositories" : ""}`, async (c) => {
+      const { peer, plan } = await sharedStoreCloseout(c, true);
+      const workspace = peer.workspace;
+      const { changeDir, planningRoot } = workspace;
+      const activeTask = join(changeDir, "tasks.md");
+      const archiveTask = join(plan.destination, "tasks.md");
+      const activeRepo = nested ? dirname(changeDir) : planningRoot;
+      const archiveRepo = nested ? dirname(plan.destination) : planningRoot;
+      const git = (args: string[], repo = activeRepo) => command("git", args, repo);
+      await git(["add", "--", activeTask], planningRoot);
+      if (nested) {
+        await mkdir(archiveRepo, { recursive: true });
+        for (const repo of [activeRepo, archiveRepo]) await command("git", ["init", "-q"], repo);
+        await git(["add", "--", activeTask]);
+      }
+      const blob = (await git(["hash-object", activeTask])).trim();
+      const capture = version === 6 ? v6.snapshot : snapshot;
+      const verified = await capture(workspace, undefined, undefined, []);
+      for (const update of plan.updates) {
+        await mkdir(dirname(update.path), { recursive: true });
+        await writeFile(update.path, update.expected!, { mode: update.creationMode });
+      }
+      const synced = await capture(workspace);
+      const fx = fixture(c, "archive", true, workspace, synced, "peer");
+      const archiveStarted = Date.now();
+      await mkdir(dirname(plan.destination), { recursive: true });
+      await rename(changeDir, plan.destination);
+      fx.runs.claimCloseout(fx.run);
+      const claims = fx.runs.archiveClaimOwners(fx.run);
+      fx.runs.save({ ...fx.current(), verified, synced, syncPlan: plan, archiveStarted, archiveAttemptId: fx.attempt.id });
+      fx.state.displayStatus = "idle";
+      fx.state.realCloseout = true;
+      let lateEdit: (() => Promise<void>) | undefined;
+      let snapshotCount = 0;
+      fx.state.onSnapshot = async ({ archivePath, archiveEvidenceVersion }) => {
+        const result = await snapshot(workspace, archivePath, undefined, undefined, archiveEvidenceVersion);
+        if (archivePath && archiveEvidenceVersion === undefined && ++snapshotCount === 2) await lateEdit?.();
+        return result;
+      };
+      const reconcile = async (reason?: RegExp) => {
+        snapshotCount = 0;
+        if (fx.current().state === "paused") fx.controls.resume(fx.run.parentId, fx.run.id);
+        else fx.start();
+        await fx.waitForHost(() => ["paused", "completed"].includes(fx.current().state));
+        const current = fx.current();
+        assert.equal(current.archivePath, plan.destination);
+        assert.equal(current.archiveStarted, archiveStarted);
+        assert.equal(fx.state.assignmentSends, 0);
+        if (reason) {
+          assert.equal(current.state, "paused");
+          assert.match(current.blocker ?? "", reason);
+          assert.ok(current.reports?.some(report => report.text.includes(plan.destination) && reason.test(report.text)));
+          assert.equal(fx.runs.archiveClaimOwners(fx.run), claims);
+        } else assert.equal(current.state, "completed", current.blocker);
+        assert.equal(current.reports?.filter(({ id }) => id.endsWith("-completion")).length ?? 0, reason ? 0 : 1);
+      };
+      const activeIndexes = version === 6 ? [planningRoot] : [planningRoot, activeRepo];
+      const archiveIndexes = version === 6 ? [planningRoot] : [planningRoot, activeRepo, archiveRepo];
+      for (const repo of new Set(activeIndexes)) {
+        await git(["update-index", "--force-remove", "--", activeTask], repo);
+        await reconcile(/planning-store index/);
+        const path = repo === planningRoot ? "openspec/changes/peer/tasks.md" : "peer/tasks.md";
+        await git(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`], repo);
+      }
+      for (const repo of new Set(archiveIndexes)) {
+        const path = relative(repo, archiveTask).split(sep).join("/");
+        const archivedBlob = (await git(["hash-object", "-w", archiveTask], repo)).trim();
+        await git(["update-index", "--add", "--cacheinfo", `100644,${archivedBlob},${path}`], repo);
+        await reconcile(/planning-store index/);
+        await git(["update-index", "--force-remove", "--", archiveTask], repo);
+      }
+      lateEdit = () => mkdir(changeDir);
+      await reconcile(/active change path reappeared/);
+      await rm(changeDir, { recursive: true });
+      const bytes = await readFile(archiveTask);
+      lateEdit = () => writeFile(archiveTask, "changed after validation");
+      await reconcile(/unique matching archive/);
+      await writeFile(archiveTask, bytes);
+      lateEdit = undefined;
+      // Historical author scope captured only the registered store's own index.
+      if (version === 6 && nested) await git(["update-index", "--force-remove", "--", activeTask], activeRepo);
+      await reconcile();
+    });
+  }
+});
+
 test("version 5 Archive recovery requires a matching move, verification and Sync receipt after reload", async (t) => {
   for (const layout of ["local Git", "registered Git", "plain store"] as const) {
     await t.test(layout, async (caseTest) => {
@@ -3937,6 +4288,21 @@ test("version 5 Archive recovery requires a matching move, verification and Sync
         if (layout === "registered Git") await command("git", ["rm", "--cached", "--", spec], workspace.planningRoot);
         if (layout === "plain store") fx.runs.save({ ...fx.current(), synced });
       });
+      if (layout === "registered Git") {
+        let scans = 0;
+        fx.state.onSnapshot = async ({ archivePath, archiveEvidenceVersion }) => {
+          const result = await snapshot(workspace, archivePath, undefined, undefined, archiveEvidenceVersion);
+          if (archiveEvidenceVersion === 5 && ++scans === 2) await mkdir(workspace.changeDir);
+          return result;
+        };
+        fx.controls.resume(run.parentId, run.id);
+        await awaitCloseout();
+        assert.match(fx.current().blocker ?? "", /active change path reappeared/);
+        assert.equal(fx.current().archivePath, plan.destination);
+        assert.ok(JSON.parse(fx.runs.archiveClaimOwners(run)).every((id: string) => id === run.id));
+        assert.ok(!fx.current().reports?.some(({ id }) => id.endsWith("-completion")));
+        await rm(workspace.changeDir, { recursive: true });
+      }
       fx.controls.resume(run.parentId, run.id);
       await awaitCloseout();
       assert.equal(fx.current().state, "completed", fx.current().blocker);
@@ -4524,7 +4890,7 @@ test("Sync file handoff checks for drift again and returns only the guarded comm
   const safe = await fx.tool("sync_file", { path });
   assert.equal(safe.isError, false);
   assert.match(safe.content[0].text, /^node <<'OPEN_SPEC_LOOP_SYNC'/);
-  assert.ok(safe.content[0].text.includes(`"verified":{"version":${evidenceVersion},"implementation":"checkout","plan":"plan","mainSpecsIndex":"spec-index"}`));
+  assert.ok(safe.content[0].text.includes(`"verified":{"version":${evidenceVersion},"implementation":"checkout","plan":"plan","changeIndex":null,"mainSpecsIndex":"spec-index"}`));
   assert.ok(safe.content[0].text.includes('"guard":{"inventory":"specs","files":['));
   assert.ok(safe.content[0].text.includes('"destination":"/work/openspec/changes/archive/2026-11-25-fixture"'));
   assert.ok(safe.content[0].text.includes(other));

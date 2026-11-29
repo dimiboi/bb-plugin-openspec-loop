@@ -57,6 +57,7 @@ export interface Run extends RunTarget {
   generation: number;
   recovering?: boolean;
   blocker?: string;
+  checkerCorrection?: string;
   attemptId?: string;
   reviewed?: import("./host-contract.ts").Evidence;
   verified?: import("./host-contract.ts").Evidence;

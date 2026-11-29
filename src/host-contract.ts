@@ -50,7 +50,7 @@ const evidence = z.object({
   version: z.number().int().positive().optional(),
   implementation: z.string(), plan: z.string(), artifacts: z.string(), meaning: z.string(),
   mainSpecs: z.string(), mainSpecsIndex: z.string().nullable().optional(), legacyMainSpecsIndex: z.string().optional(),
-  index: z.string().optional(), full: z.string(),
+  index: z.string().optional(), changeIndex: z.string().nullable().optional(), archiveIndex: z.string().optional(), full: z.string(),
   gitStatus: z.array(z.object({ root: z.string(), status: z.string() })),
   authorScope: authorScope.optional(),
   mainSpecsReceipt: z.number().int().nonnegative().optional(),
@@ -95,7 +95,7 @@ export const hostContract = defineRpcContract({
   admitPlan: { input: preflightInput, output: z.object({ workspace, handoff }), experimental_retryable: true },
   snapshot: {
     input: z.object({ workspace, archivePath: z.string().optional(), authorScope: z.array(z.string()).optional(),
-      archiveEvidenceVersion: z.union([z.literal(3), z.literal(5)]).optional() }),
+      archiveEvidenceVersion: z.union([z.literal(3), z.literal(5), z.literal(6)]).optional() }),
     output: evidence, experimental_retryable: true,
   },
   planningArtifacts: {
