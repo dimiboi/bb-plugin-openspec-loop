@@ -532,7 +532,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           providerId: run.providerId,
           ...(defaults?.model ? { model: defaults.model } : {}),
           ...(defaults?.permissionMode ? { permissionMode: defaults.permissionMode } : {}),
-          title: `OpenSpec ${attempt.role} · ${run.request.change}`,
+          title: `${attempt.role.charAt(0).toUpperCase()}${attempt.role.slice(1)} · ${run.request.change}`,
           parentNotifications: "off",
           origin: "plugin",
           originPluginId: bb.pluginId,
