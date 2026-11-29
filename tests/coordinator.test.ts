@@ -3,16 +3,21 @@ import { randomUUID } from "node:crypto";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { release, tmpdir } from "node:os";
+import { basename, delimiter, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision, PluginAgentToolContext, PluginAgentToolResult } from "@get-bb/plugin-sdk";
+import { experimental_createHostEntryHarness, type ExperimentalHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import Database from "better-sqlite3";
 import type { z } from "zod";
-import { archiveIdentity, checkArchiveActive, confirmArchive, prepareArchiveSetup, readArchiveBinding, readArchiveSource, retireArchivePermit } from "../src/archive-host.ts";
-import { archiveCommand, archiveSetupCommand } from "../src/archive-launch.ts";
+import { runStagedCommand } from "./fixtures/staged-command.ts";
+import { archiveIdentity } from "../src/worker-helpers.ts";
+import { checkArchiveActive, confirmArchive, prepareArchiveSetup, readArchiveBinding, readArchiveSource, retireArchivePermit } from "../src/archive-host.ts";
+import { archiveProgram, archiveSetupProgram } from "../src/archive-launch.ts";
+import { posixWorkerCommand } from "../src/worker-transport.ts";
+import { stageWorkerPayload, cleanWorkerPayload } from "../src/host-payload.ts";
 import { checkArchiveV3, readOriginalVerifyTree } from "../src/archive-v3.ts";
 import { assignmentMatches } from "../src/thread-evidence.ts";
 import { phaseSkills } from "../src/phase-skills.ts";
@@ -24,6 +29,9 @@ import { archiveDestination, checkArchiveCalendar, checkSync, checkSyncBaseline,
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
 import { openRuns, peerSyncWait, type Attempt, type Phase, type Run } from "../src/runs.ts";
 import { syncFileProgram } from "../src/sync-write.ts";
+
+const archiveCommand = (...args: Parameters<typeof archiveProgram>) => posixWorkerCommand(archiveProgram(...args));
+const archiveSetupCommand = (...args: Parameters<typeof archiveSetupProgram>) => posixWorkerCommand(archiveSetupProgram(...args));
 
 const base: Evidence = {
   version: evidenceVersion, full: "base", implementation: "checkout", plan: "plan", artifacts: "artifacts", meaning: "meaning", mainSpecs: "specs",
@@ -125,7 +133,10 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     onSnapshot: undefined as ((input: z.infer<typeof hostContract.snapshot.input>) => Promise<Evidence | void>) | undefined,
     onPreflight: undefined as ((input: { change: string }) => Workspace) | undefined,
     onImplementationScope: undefined as ((workspace: Workspace) => Promise<string>) | undefined,
-    realCloseout: false,
+    realCloseout: false, systemCmd: null as string | null, systemCmdLookups: 0,
+    payloadFiles: [] as string[],
+    payloadHost: undefined as ExperimentalHostEntryHarness<typeof hostContract, {}> | undefined,
+    onPayloadStaged: undefined as ((file: string) => Promise<void>) | undefined,
     onTurnEvidence: undefined as (() => Promise<void>) | undefined,
     onQueueList: undefined as (() => Promise<void>) | undefined,
     onProcessProbe: undefined as (() => Promise<void>) | undefined,
@@ -175,7 +186,12 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     },
     events: { on(name: string, handler: (event: { entry: QueueRow & { threadId: string } }) => void) { eventHandlers.set(name, handler); } },
     background: { service(_: string, options: { start: typeof startService }) { startService = options.start; } },
-    hosts: { experimental_client: () => ({ async call(method: string, input: unknown) {
+    hosts: { experimental_client: () => ({ async call(method: string, input: unknown, options?: { hostId?: string }) {
+      if (method === "systemCommandProcessor") {
+        assert.equal(options?.hostId, run.hostId);
+        state.systemCmdLookups++;
+        return state.systemCmd;
+      }
       if (method === "snapshot") {
         return (await state.onSnapshot?.(hostContract.snapshot.input.parse(input))) ?? state.evidence;
       }
@@ -218,6 +234,21 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
         }
         if (state.destinationOccupied) throw new Error("OpenSpec archive destination already exists.");
         return { destination: "/work/openspec/changes/archive/2026-11-25-fixture", zone: "UTC" };
+      }
+      if (method === "stageWorkerPayload") {
+        const { workspace, id, program } = hostContract.stageWorkerPayload.input.parse(input);
+        const file = state.payloadHost
+          ? await state.payloadHost.experimental_call("stageWorkerPayload", { workspace, id, program })
+          : stageWorkerPayload(tmpdir(), workspace, id, program);
+        state.payloadFiles.push(file);
+        await state.onPayloadStaged?.(file);
+        return file;
+      }
+      if (method === "cleanWorkerPayloads") {
+        const { workspace, ids } = hostContract.cleanWorkerPayloads.input.parse(input);
+        if (state.payloadHost) return state.payloadHost.experimental_call("cleanWorkerPayloads", { workspace, ids });
+        for (const id of ids) cleanWorkerPayload(tmpdir(), workspace, id);
+        return true;
       }
       if (method === "archiveSetup") {
         const { workspace, grantId } = hostContract.archiveSetup.input.parse(input);
@@ -387,16 +418,23 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     try { await service; }
     finally { db.close(); }
   });
+  function installPlugin(plugin: (api: BbPluginApi) => void) {
+    const previous = execute;
+    plugin({ ...bb, storage: { ...bb.storage, database: () => db }, cli: { ...bb.cli, register() {} } });
+    assert.notEqual(execute, previous, "Plugin must register its own worker tool");
+  }
   return {
     run, attempt, state, runs,
+    installPlugin,
     get controls() { return coordinator.controls; },
     wake(id: string) { coordinator.wake(id); },
-    async reload(whileIdle?: () => void | Promise<void>) {
+    async reload(whileIdle?: () => void | Promise<void>, plugin?: (api: BbPluginApi) => void) {
       controller.abort();
       await service;
       await whileIdle?.();
       controller = new AbortController();
-      coordinator = coordinate(bb, openRuns(db));
+      if (plugin) installPlugin(plugin);
+      else coordinator = coordinate(bb, openRuns(db));
       service = startService(controller.signal);
     },
     start() { service = startService(controller.signal); },
@@ -917,6 +955,264 @@ async function sharedStoreCloseout(t: TestContext, gitStore = false) {
   return { ...fixture, peer, verified, plan, sync, archive };
 }
 
+async function packagedCloseout(t: TestContext, transport: "POSIX" | "portable staged", processor: "system" | "bare" | "other" = "system") {
+  const repository = fileURLToPath(new URL("..", import.meta.url));
+  const pluginDir = await mkdtemp(join(tmpdir(), "bb-loop-plugin-"));
+  t.after(() => rm(pluginDir, { recursive: true, force: true }));
+  for (const path of ["src", "server.ts", "host.ts", "package.json"]) {
+    await cp(join(repository, path), join(pluginDir, path), { recursive: true });
+  }
+  await symlink(join(repository, "node_modules"), join(pluginDir, "node_modules"), "junction");
+  const build = spawnSync("bb", ["plugin", "build"], { cwd: pluginDir, encoding: "utf8", shell: process.platform === "win32" });
+  assert.equal(build.status, 0, build.stdout + build.stderr);
+  const plugin = (await import(pathToFileURL(join(pluginDir, "dist/server.js")).href)).default;
+  const builtHost: typeof import("../host.ts").default = (await import(pathToFileURL(join(pluginDir, "dist/host.js")).href)).default;
+  await rm(pluginDir, { recursive: true });
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "bb-loop-closeout-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const checkout = join(root, "worker's $ checkout");
+  const workspace: Workspace = transport === "POSIX" ? (await sharedStoreCloseout(t, true)).peer.workspace : {
+    checkout, planningRoot: checkout, changeDir: join(checkout, "openspec", "changes", "peer"), workerTransport: "staged",
+  };
+  const { changeDir, planningRoot } = workspace;
+  if (transport !== "POSIX") {
+    await mkdir(changeDir, { recursive: true });
+    await command("git", ["init", "-q"], checkout);
+    await writeFile(join(planningRoot, "openspec", "config.yaml"), "schema: spec-driven\n");
+    await writeFile(join(changeDir, ".openspec.yaml"), "schema: spec-driven\n");
+    await writeFile(join(changeDir, "proposal.md"), "## Why\nExercise a packaged worker.\n\n## What Changes\nAdd two specifications.\n");
+    await writeFile(join(changeDir, "design.md"), "## Decisions\nUse separate workers.\n");
+    await writeFile(join(changeDir, "tasks.md"), "- [x] Verify the worker.\n");
+  }
+  for (const name of ["first", "second"]) {
+    const delta = join(changeDir, "specs", name);
+    await mkdir(delta, { recursive: true });
+    const text = name === "first" ? "text" : "literal $quoted ' 😀 ".repeat(2400);
+    await writeFile(join(delta, "spec.md"), `## ADDED Requirements\n\n### Requirement: ${name}\nThe system SHALL retain the supplied text.\n\n#### Scenario: Round trip\n- **WHEN** the worker syncs\n- **THEN** it preserves ${text}\n`);
+  }
+  const unrelated = join(planningRoot, "openspec", "specs", "unrelated", "spec.md");
+  await mkdir(dirname(unrelated), { recursive: true });
+  const original = "# unrelated Specification\n\n## Purpose\n\nPreserve this unrelated capability while other main specifications are synchronized.\n\n## Requirements\n\n" +
+    (await readFile(join(changeDir, "specs", "first", "spec.md"), "utf8")).split("\n\n").slice(1).join("\n\n");
+  await writeFile(unrelated, original);
+  const tracked = join(planningRoot, "openspec", "specs", "second", "spec.md");
+  if (transport === "portable staged") {
+    await mkdir(dirname(tracked), { recursive: true });
+    await writeFile(tracked, original.replace("# unrelated", "# second"), { mode: 0o600 });
+    await command("git", ["add", "--", tracked], checkout);
+    await command("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "commit", "-qm", "Track existing main spec"], checkout);
+  }
+  const verified = await snapshot(workspace);
+  const plan = await prepareSync(workspace, "peer", verified);
+  assert.ok(plan);
+  const fx = fixture(t, "sync", true, workspace, verified, "peer");
+  // The host RPC supplies the system path independently of the provider event.
+  fx.state.systemCmd = processor === "bare" ? null : String.raw`D:\Operating System\System32\cmd.exe`;
+  fx.installPlugin(plugin);
+  const dataDir = join(root, "host's $ data");
+  await mkdir(dataDir);
+  const hostHarness = async () => {
+    const tempDir = await mkdtemp(join(root, "host-process-"));
+    return experimental_createHostEntryHarness(builtHost, { experimental_paths: { dataDir, tempDir } });
+  };
+  fx.state.payloadHost = await hostHarness();
+  if (process.platform !== "win32") {
+    assert.equal(await fx.state.payloadHost.experimental_call("systemCommandProcessor", null), null);
+  }
+  t.after(() => fx.state.payloadHost!.experimental_dispose());
+  fx.state.realCloseout = true;
+  fx.state.onSnapshot = ({ workspace, archivePath }) => snapshot(workspace, archivePath);
+  fx.runs.save({ ...fx.current(), verified, syncPlan: plan, pendingSync: plan.updates.map(({ path }) => path) });
+  const tool = async (action: string, params: Record<string, unknown> = {}) => {
+    const reply = await fx.tool(action, { attempt: fx.current().attemptId, ...params });
+    assert.equal(reply.isError, false, reply.content[0].text);
+    return reply.content[0].text;
+  };
+  const roots = [...new Set([workspace.checkout, planningRoot])];
+  await tool("begin", { roots });
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  const invocations = join(bin, "archive-invocations");
+  await writeFile(invocations, "");
+  const windows = process.platform === "win32";
+  await writeFile(join(bin, windows ? "openspec.cmd" : "openspec"), windows
+    ? '@echo off\r\nif "%~1"=="archive" echo archive>>"%ARCHIVE_LOG%"\r\nset "PATH=%ORIGINAL_PATH%"\r\nopenspec %*\r\n'
+    : '#!/bin/sh\nif [ "$1" = archive ]; then echo archive >> "$ARCHIVE_LOG"; fi\nPATH="$ORIGINAL_PATH" exec openspec "$@"\n', { mode: 0o700 });
+  const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === "PATH")!;
+  const options = { cwd: workspace.checkout, encoding: "utf8" as const, env: { ...process.env, NODE_PATH: "", NODE_OPTIONS: "",
+    FIXTURE_CODEX_CMD: processor === "other" ? String.raw`D:\workspace\cmd.exe` : fx.state.systemCmd ?? "cmd.exe",
+    ORIGINAL_PATH: process.env[pathKey], [pathKey]: bin + delimiter + process.env[pathKey], ARCHIVE_LOG: invocations } };
+  const trace = join(root, "shell-invocation.json");
+  const shell = (command: string) => transport === "POSIX" ? spawnSync("/bin/sh", ["-c", command], options)
+    : runStagedCommand(command, options, trace);
+  const invocation = async (): Promise<{ command: string; codexCommand: string; windowsUnits: number }> => JSON.parse(await readFile(trace, "utf8"));
+  const assertUnmodified = async (command: string, checkEffects: () => Promise<void>) => {
+    if (transport === "POSIX") return;
+    const file = fx.state.payloadFiles.at(-1)!;
+    if (!windows) {
+      assert.equal((await lstat(dirname(file))).mode & 0o777, 0o700);
+      assert.equal((await lstat(file)).mode & 0o777, 0o600);
+      if (process.getuid?.() !== 0) {
+        await chmod(file, 0);
+        try {
+          const denied = shell(command);
+          assert.equal(denied.status, 1, denied.stderr);
+          assert.match(denied.stdout + denied.stderr, /EACCES/);
+          await checkEffects();
+        } finally {
+          await chmod(file, 0o600);
+        }
+      }
+    }
+    const bytes = await readFile(file);
+    await rename(file, file + ".saved");
+    try {
+      const missing = shell(command);
+      assert.equal(missing.status, 1);
+      assert.match(missing.stdout + missing.stderr, /ENOENT/);
+      await checkEffects();
+      await writeFile(file, "process.exit(42)", { mode: 0o600 });
+      const changed = shell(command);
+      assert.equal(changed.status, 1, changed.stderr);
+      assert.match(changed.stdout + changed.stderr, /payload digest mismatch/);
+      await checkEffects();
+    } finally {
+      await rm(file, { force: true });
+      await rename(file + ".saved", file);
+    }
+    assert.deepEqual(await readFile(file), bytes);
+  };
+  const lengths: number[] = [];
+  const wrappedLengths: number[] = [];
+  const exits: (number | null)[] = [];
+  assert.ok(plan.updates.some(update => update.expected!.length > 32767));
+  for (const update of plan.updates) {
+    const command = await tool("sync_file", { path: update.path });
+    lengths.push(command.length);
+    await assertUnmodified(command, async () => {
+      if (update.baseline === null) await assert.rejects(lstat(update.path), { code: "ENOENT" });
+      else assert.equal(await readFile(update.path, "utf8"), update.baseline);
+    });
+    const result = shell(command);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    exits.push(result.status);
+    if (transport === "portable staged") wrappedLengths.push((await invocation()).windowsUnits);
+    assert.equal(await readFile(update.path, "utf8"), update.expected);
+    assert.equal((await lstat(update.path)).mode & 0o7777, update.baselineMode ?? update.creationMode);
+    assert.equal(await readFile(unrelated, "utf8"), original);
+  }
+  if (transport === "portable staged") {
+    assert.deepEqual(lengths, [lengths[0], lengths[0]]);
+    assert.deepEqual(wrappedLengths, [wrappedLengths[0], wrappedLengths[0]]);
+    assert.equal((await snapshot(workspace)).implementation, verified.implementation);
+    assert.match(await command("git", ["diff", "--name-only"], checkout), /openspec\/specs\/second\/spec.md/);
+  }
+  const done = { kind: "done", checks: [], findings: [], liveProcesses: [] };
+  fx.state.acceptAssignments = true;
+  await tool("result", done);
+  fx.state.displayStatus = "idle";
+  fx.start();
+  await fx.waitForHost(() => fx.state.assignmentSends > 0 || fx.current().state === "paused");
+  assert.equal(fx.current().phase, "archive", fx.current().blocker);
+  await tool("begin", { roots });
+  const ready = await tool("archive_ready");
+  const setupCommand = ready.slice(ready.indexOf("\n\n") + 2);
+  const scratch = fx.runs.getAttempt(fx.current().attemptId)!.archiveGrant!.setup.scratch;
+  if (processor === "other") t.after(() => rm(scratch, { recursive: true, force: true }));
+  await assertUnmodified(setupCommand, () => assert.rejects(lstat(scratch), { code: "ENOENT" }));
+  const setup = shell(setupCommand);
+  assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+  if (transport === "portable staged") wrappedLengths.push((await invocation()).windowsUnits);
+  const launch = await tool("archive_claim");
+  const work = fx.runs.getAttempt(fx.current().attemptId)!;
+  const grant = work.archiveGrant!;
+  if (transport !== "POSIX") {
+    await fx.reload(async () => {
+      await fx.state.payloadHost!.experimental_dispose();
+      fx.state.payloadHost = await hostHarness();
+    }, plugin);
+    assert.equal(fx.runs.getAttempt(work.id)?.archiveGrant?.claim?.command, launch);
+    assert.equal((await fx.tool("archive_claim", { attempt: work.id })).isError, true);
+    await assertUnmodified(launch, async () => {
+      assert.ok((await lstat(join(scratch, "permit.json"))).isFile());
+      await assert.rejects(lstat(join(scratch, "started.json")), { code: "ENOENT" });
+      assert.equal(await readFile(invocations, "utf8"), "");
+    });
+  }
+  const launchTime = new Date();
+  const result = shell(launch);
+  const exitTime = new Date();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const executed = transport === "portable staged" ? await invocation() : undefined;
+  if (executed) {
+    assert.notEqual(executed.command, launch);
+    wrappedLengths.push(executed.windowsUnits);
+  }
+  const replay = shell(launch);
+  assert.equal(replay.status, 1, replay.stdout + replay.stderr);
+  assert.match(replay.stdout, /pre_spawn_refused.*already been used/);
+  assert.equal((await readFile(invocations, "utf8")).trim(), "archive");
+  const events = archiveCommandEvents(executed?.codexCommand ?? launch, workspace.checkout, Date.now(), result.stdout,
+    0, grant.claim!.at, grant);
+  const dispatched = fx.state.assignmentSends;
+  if (executed) {
+    // The worker finished its command, then disconnected before either tool report.
+    await fx.reload(() => {
+      fx.state.archiveEvents = events;
+      fx.state.displayStatus = "idle";
+    }, plugin);
+  } else {
+    fx.state.archiveEvents = events;
+    await tool("archive_settled");
+    await tool("result", done);
+    fx.state.displayStatus = "idle";
+  }
+  await fx.waitForHost(() => ["completed", "paused"].includes(fx.current().state) || fx.current().blocker?.includes("settle-process") === true);
+  const recovered = fx.runs.getAttempt(work.id)!;
+  if (executed) {
+    const claim = recovered.archiveGrant!.claim!;
+    assert.equal(claim.foregroundEndedAt, undefined);
+    assert.equal(fx.state.assignmentSends, dispatched);
+    assert.equal(fx.state.systemCmdLookups > 0, processor !== "bare");
+    assert.equal((await readFile(invocations, "utf8")).trim(), "archive");
+    if (processor === "other") {
+      assert.match(fx.current().blocker ?? "", /settle-process/);
+      assert.equal(claim.observation, undefined);
+      assert.notEqual(recovered.processesSettled, true);
+      assert.equal(fx.current().reports?.filter(({ id }) => id.endsWith("-completion")).length ?? 0, 0);
+      return;
+    }
+    assert.equal(claim.observation?.path, JSON.parse(result.stdout).archive.path, fx.current().blocker);
+    assert.equal(claim.observation?.childSettled, true);
+    assert.equal(recovered.processesSettled, true);
+    assert.equal(fx.current().reports?.filter(({ id }) => id.endsWith("-completion")).length, 1);
+  }
+  assert.equal(fx.current().state, "completed", fx.current().blocker);
+  const destination = fx.current().archivePath!;
+  assert.ok([launchTime, exitTime].some(time => archiveDestination(workspace, "peer", time, grant.zone) === destination));
+  assert.equal(recovered.archiveGrant?.claim?.observation?.path, destination);
+  await assert.rejects(lstat(workspace.changeDir), { code: "ENOENT" });
+  assert.deepEqual(await readdir(dirname(destination)), [basename(destination)]);
+  for (const file of fx.state.payloadFiles) await assert.rejects(lstat(dirname(file)), { code: "ENOENT" });
+  const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repository, encoding: "utf8" }).stdout.trim();
+  t.diagnostic(JSON.stringify({ revision, os: process.platform + " " + release(), transport, node: process.version,
+    syncLengths: lengths, setupLength: setupCommand.length, launchLength: launch.length, windowsCommandLineUnits: wrappedLengths,
+    largestSyncUnits: Math.max(...plan.updates.map(update => update.expected!.length)),
+    syncExits: exits, setupExit: setup.status, launchExit: result.status, replayExit: replay.status, archiveInvocations: 1, destination,
+    ...(executed && { providerCmd: options.env.FIXTURE_CODEX_CMD, hostLookups: fx.state.systemCmdLookups, observedPath: recovered.archiveGrant?.claim?.observation?.path, processesSettled: recovered.processesSettled,
+      additionalDispatches: fx.state.assignmentSends - dispatched }) }));
+}
+for (const transport of ["POSIX", "portable staged"] as const) {
+  test(`packaged plugin issues executable worker closeout grants (${transport})`, {
+    skip: transport === "POSIX" && process.platform === "win32",
+  }, t => packagedCloseout(t, transport));
+}
+
+test("packaged plugin recovers the portable staged bare cmd.exe fallback", t => packagedCloseout(t, "portable staged", "bare"));
+test("packaged plugin refuses portable staged recovery for a different cmd.exe", t => packagedCloseout(t, "portable staged", "other"));
+
 async function archiveClock(path: string, now: number, cliTime = now, extension = "") {
   await writeFile(path, `const now = require("node:path").basename(process.argv[1] || "") === "openspec" ? ${cliTime} : ${now};
 global.Date = class extends Date {
@@ -926,13 +1222,14 @@ global.Date = class extends Date {
   return `--require=${JSON.stringify(path)}`;
 }
 
-function archiveCommandEvents(command: string, cwd: string, at: number, output: string, exitCode = 0, acceptedAt = at) {
+function archiveCommandEvents(command: string, cwd: string, at: number, output: string, exitCode = 0, acceptedAt = at,
+  { sequence, requestId } = { sequence: 2, requestId: "request" }) {
   const item = { id: "recorded-archive", type: "commandExecution", command, cwd, approvalStatus: null };
   return [
-    { type: "turn/input/accepted", seq: 2, createdAt: acceptedAt, data: { clientRequestId: "request" } },
-    { type: "item/started", seq: 3, createdAt: at, data: { item: { ...item, status: "pending" } } },
-    { type: "item/completed", seq: 4, createdAt: at, data: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", exitCode, aggregatedOutput: output } } },
-    { type: "turn/completed", seq: 5, createdAt: at, data: {} },
+    { type: "turn/input/accepted", seq: sequence, createdAt: acceptedAt, data: { clientRequestId: requestId } },
+    { type: "item/started", seq: sequence + 1, createdAt: at, data: { item: { ...item, status: "pending" } } },
+    { type: "item/completed", seq: sequence + 2, createdAt: at, data: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", exitCode, aggregatedOutput: output } } },
+    { type: "turn/completed", seq: sequence + 3, createdAt: at, data: {} },
   ];
 }
 
@@ -2944,9 +3241,19 @@ fsForCopy.rename = async (source, destination) => {
 });
 
 test("delivery reconciles the exact Archive result with the host-confirmed move", async (t) => {
-  for (const refusal of [false, true]) {
-    await t.test(refusal ? "pre-spawn refusal conflicts with a move" : "successful invocation confirms the move", async (caseTest) => {
+  for (const mode of ["saved inline", "saved staged", "refusal"]) {
+    const refusal = mode === "refusal";
+    await t.test(refusal ? "pre-spawn refusal conflicts with a move" : mode + " pre-upgrade invocation confirms the move after reload", async (caseTest) => {
       const fx = fixture(caseTest, "archive");
+      if (!refusal) {
+        if (mode === "saved staged") {
+          const run = fx.current();
+          fx.runs.save({ ...run, workspace: { ...run.workspace, workerShell: "powershell" } });
+        }
+        const { original } = await originalSource(caseTest, mode === "saved staged" ? "ec7f8ef" : "52274ab");
+        const legacy = await import(pathToFileURL(join(original, "server.ts")).href);
+        fx.installPlugin(legacy.default);
+      }
       const run = fx.current();
       const destination = "/work/openspec/changes/archive/2026-11-25-fixture";
       fx.runs.save({ ...run, verified: base, synced: base, syncPlan: { destination, inventory: base.mainSpecs,
@@ -2955,6 +3262,7 @@ test("delivery reconciles the exact Archive result with the host-confirmed move"
       assert.equal((await fx.tool("archive_ready")).isError, false);
       assert.equal((await fx.tool("archive_claim")).isError, false);
       const { setup, claim } = fx.assigned().archiveGrant!;
+      if (mode === "saved staged") assert.ok(claim!.command.startsWith("@'"));
       const output = refusal
         ? { archiveLauncher: setup.grantId, status: "pre_spawn_refused", message: "The launch permit is invalid." }
         : { archive: { change: run.request.change, archivedAs: basename(destination), path: destination, specsUpdated: false },
@@ -2962,7 +3270,7 @@ test("delivery reconciles the exact Archive result with the host-confirmed move"
       fx.state.archive = destination;
       fx.state.archiveEvents = archiveCommandEvents(claim!.command, run.workspace.checkout, claim!.at, JSON.stringify(output), refusal ? 1 : 0);
       fx.state.displayStatus = "idle";
-      fx.start();
+      await fx.reload();
       await fx.waitForHost(() => fx.current().state === (refusal ? "paused" : "completed"));
       assert.equal(fx.assigned().archiveGrant?.claim?.observation?.childSettled, true);
       assert.equal(fx.current().archivePath, refusal ? undefined : destination);
@@ -2972,15 +3280,56 @@ test("delivery reconciles the exact Archive result with the host-confirmed move"
   }
 });
 
+test("an interrupted Windows preparation stays owned until Stop and cleanup after reload", async (t) => {
+  const workspace = { checkout: "C:\\worker", planningRoot: "C:\\worker", changeDir: "C:\\worker\\openspec\\changes\\fixture" };
+  const fx = fixture(t, "archive", true, workspace);
+  fx.runs.save({ ...fx.current(), verified: base, synced: base, syncPlan: {
+    destination: "/archive", inventory: base.mainSpecs, baselineDigest: base.mainSpecs, planDigest: base.plan,
+    updates: [], omitted: true, specRulesChecked: true,
+  } });
+  assert.equal((await fx.tool("begin", { roots: [workspace.checkout] })).isError, false);
+  const staged = barrier();
+  fx.state.onPayloadStaged = async () => {
+    assert.equal(fx.assigned().workerPayloads?.length, 1);
+    await staged.wait();
+    throw new Error("Lost preparation acknowledgement");
+  };
+  const preparing = fx.tool("archive_ready");
+  await staged.reached();
+  const file = fx.state.payloadFiles[0];
+  fx.controls.stop(fx.run.parentId, fx.run.id);
+  fx.start();
+  try {
+    await fx.waitForHost(() => fx.state.displayStatus === "idle");
+    assert.equal(fx.current().state, "stopping");
+    assert.ok((await lstat(file)).isFile());
+  } finally {
+    staged.release();
+  }
+  assert.match((await preparing).content[0].text, /Lost preparation acknowledgement/);
+  assert.equal(fx.assigned().archiveGrant, undefined);
+  await fx.reload();
+  await fx.waitForHost(() => fx.current().state === "stopped");
+  assert.equal(fx.assigned().workerPayloads, undefined);
+  await assert.rejects(lstat(dirname(file)), { code: "ENOENT" });
+});
+
 test("Stop preserves both claims through pending approval, cleanup failure, and late child settlement", async (t) => {
-  const fx = fixture(t, "archive");
+  const workspace: Workspace = { checkout: "/work", planningRoot: "/work", changeDir: "/work/openspec/changes/fixture", workerShell: "powershell" };
+  const fx = fixture(t, "archive", true, workspace);
   const run = fx.current();
   const destination = "/work/openspec/changes/archive/2026-11-25-fixture";
   fx.runs.save({ ...run, verified: base, synced: base, syncPlan: { destination, inventory: base.mainSpecs,
     baselineDigest: base.mainSpecs, planDigest: base.plan, updates: [], omitted: true, specRulesChecked: true } });
   assert.equal((await fx.tool("begin", { roots: ["/work"] })).isError, false);
   assert.equal((await fx.tool("archive_ready")).isError, false);
-  assert.equal((await fx.tool("archive_claim")).isError, false);
+  const launch = await fx.tool("archive_claim");
+  assert.equal(launch.isError, false);
+  const staged = fx.state.payloadFiles.at(-1)!;
+  const bytes = await readFile(staged);
+  const otherId = randomUUID();
+  const otherFile = stageWorkerPayload(tmpdir(), workspace, otherId, "process.exitCode = 42;");
+  t.after(() => cleanWorkerPayload(tmpdir(), workspace, otherId));
   const peer = fx.runs.start({ ...run, parentId: "peer-parent", workspace: { ...run.workspace, checkout: "/other",
     changeDir: "/work/openspec/changes/peer" } }, { change: "peer", brief: "Competing closeout" });
   fx.runs.save({ ...peer, state: "paused" });
@@ -2996,6 +3345,8 @@ test("Stop preserves both claims through pending approval, cleanup failure, and 
   await fx.reload();
   assert.equal(fx.current().state, "stopping");
   const claim = fx.assigned().archiveGrant!.claim!;
+  assert.equal(claim.command, launch.content[0].text);
+  assert.deepEqual(await readFile(staged), bytes);
   fx.state.livePids.add(45321);
   fx.state.archiveEvents = archiveCommandEvents(claim.command, run.workspace.checkout, claim.at, "", 137);
   fx.state.interaction = { ...fx.state.interaction, status: "interrupted" };
@@ -3030,6 +3381,11 @@ test("Stop preserves both claims through pending approval, cleanup failure, and 
   await reload;
   await fx.waitForHost(() => fx.current().state === "stopped");
   assert.equal(fx.assigned().archiveGrant?.claim?.invalidated, "started");
+  for (const file of fx.state.payloadFiles) await assert.rejects(lstat(dirname(file)), { code: "ENOENT" });
+  const replay = runStagedCommand(claim.command);
+  assert.equal(replay.status, 1);
+  assert.match(replay.stdout, /pre_spawn_refused.*ENOENT/);
+  assert.equal(await readFile(otherFile, "utf8"), "process.exitCode = 42;");
   fx.runs.claimCloseout(peer);
   assert.ok(fx.runs.start({ ...run, parentId: "peer-checkout" }, { change: "new", brief: "Released checkout" }));
 });
@@ -3247,17 +3603,22 @@ if (process.argv[2] === "archive") {
   }
 });
 
-async function originalV3(t: TestContext) {
-  const original = await realpath(await mkdtemp(join(tmpdir(), "bb-loop-8946ac2-")));
+async function originalSource(t: TestContext, revision: string) {
+  const original = await realpath(await mkdtemp(join(tmpdir(), `bb-loop-${revision}-`)));
   t.after(() => rm(original, { recursive: true, force: true }));
   const repository = fileURLToPath(new URL("..", import.meta.url));
-  const files = spawnSync("git", ["archive", "8946ac2", "src"], { cwd: repository });
+  const files = spawnSync("git", ["archive", revision, "src", "server.ts"], { cwd: repository });
   assert.equal(files.status, 0, files.stderr.toString());
   const unpacked = spawnSync("tar", ["-xf", "-"], { cwd: original, input: files.stdout });
   assert.equal(unpacked.status, 0, unpacked.stderr.toString());
   await writeFile(join(original, "package.json"), '{"type":"module"}\n');
   await symlink(join(repository, "node_modules"), join(original, "node_modules"), "junction");
   const old = async <T>(module: string): Promise<T> => import(pathToFileURL(join(original, "src", `${module}.ts`)).href);
+  return { original, old };
+}
+
+async function originalV3(t: TestContext) {
+  const { original, old } = await originalSource(t, "8946ac2");
   const [{ snapshot, readTree }, { prepareSync }, { syncFileProgram }, { openRuns }, { assignment }] = await Promise.all([
     old<typeof import("../src/host-evidence.ts")>("host-evidence"), old<typeof import("../src/host-closeout.ts")>("host-closeout"),
     old<typeof import("../src/sync-write.ts")>("sync-write"), old<typeof import("../src/runs.ts")>("runs"),

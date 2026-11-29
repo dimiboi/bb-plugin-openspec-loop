@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import type { ArchiveBinding, ArchiveSetup, ArchiveSource, Workspace } from "./host-contract.ts";
-import { archiveName, exists, inside, workspaceEvidence } from "./host-workspace.ts";
+import { archiveIdentity, archiveName } from "./worker-helpers.ts";
+import { exists, inside, workspaceEvidence } from "./host-workspace.ts";
 
 export async function prepareArchiveSetup(workspace: Workspace, grantId: string): Promise<ArchiveSetup> {
   const scratch = join(await realpath(tmpdir()), `bb-openspec-archive-${grantId}`);
@@ -12,10 +13,6 @@ export async function prepareArchiveSetup(workspace: Workspace, grantId: string)
     throw new Error("Archive scratch must be outside the implementation and planning trees.");
   }
   return { scratch, grantId };
-}
-
-export function archiveIdentity(stat: BigIntStats) {
-  return [stat.dev, stat.ino, stat.birthtimeNs].map(String).join(":");
 }
 
 async function scratchDirectory(workspace: Workspace, setup: ArchiveSetup) {

@@ -22,13 +22,45 @@ export type ArchiveObservation = {
 
 export class ArchiveCommandConflict extends Error {}
 
-function matchesCommand(actual: string, expected: string) {
+// Rust shlex can render one argv word as adjacent quote groups. Reject
+// any unmatched text, including whitespace between separate arguments.
+function displayedWord(word: string) {
+  const groups = word.match(/"(?:\\["\\]|[^"\\$`!^])*"|'[^']*'|[a-z0-9+./:@\]_-]+/gi);
+  if (!groups || groups.join("") !== word) return undefined;
+  return groups.map(group => {
+    if (group.startsWith('"')) return group.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    if (group.startsWith("'")) return group.slice(1, -1);
+    return group;
+  }).join("");
+}
+
+async function matchesCommand(actual: string, expected: string, resolveSystemCmd: () => Promise<string | null>) {
   if (actual === expected) return true;
+  const cmd = /^(.+?) ((?:\/d )?(?:\/s )?\/c) ([\s\S]+)$/i.exec(actual);
+  if (cmd) {
+    const [, executable, switches, body] = cmd;
+    const provider = switches.toLowerCase() === "/c" && displayedWord(body) === expected;
+    // A split argv (cmd.exe /c node -e ...) can display exactly like raw
+    // launcher text. The bare Codex fallback must carry the whole grant in one word.
+    const bareCmd = /^cmd\.exe$/i.test(executable) && switches.toLowerCase() === "/c";
+    if (bareCmd && (provider || expected.startsWith('node -e "'))) return provider;
+    const legacy = body === expected || body === `"${expected}"`;
+    if (legacy && /^(cmd(?:\.exe)?|"cmd\.exe")$/i.test(executable)) return true;
+    if ((provider || legacy) && /^"?[a-z]:\\/i.test(executable)) {
+      const systemCmd = await resolveSystemCmd();
+      if (!systemCmd) return false;
+      const path = systemCmd.toLowerCase();
+      if (provider && displayedWord(executable)?.toLowerCase() === path) return true;
+      const raw = executable.toLowerCase();
+      return legacy && (raw === `"${path}"` || (!/\s/.test(path) && raw === path));
+    }
+  }
   const shell = /^(?:[^\s]+\/)?(?:sh|bash|dash|zsh|ksh) -l?c ([\s\S]+)$/.exec(actual);
   if (!shell) return false;
-  const quoted = `'${expected.replaceAll("'", "'\\''")}'`;
   const doubleQuoted = `"${expected.replace(/["\\$`]/g, "\\$&")}"`;
-  return shell[1] === expected || shell[1] === quoted || shell[1] === doubleQuoted;
+  const quoted = `'${expected.replaceAll("'", "'\\''")}'`;
+  return shell[1] === expected || shell[1] === quoted || shell[1] === doubleQuoted ||
+    shell[1] === `'${expected.replaceAll("'", `'"'"'`)}'`;
 }
 
 const archiveResponse = z.object({
@@ -85,14 +117,18 @@ async function clearedTurn(threads: Threads, threadId: string, requestId: string
 
 export async function observeArchiveCommand(threads: Threads, run: ArchiveRun, grant: {
   threadId: string; requestId: string; sequence: number; command: string; issuedAt: number; grantId?: string;
-}): Promise<ArchiveObservation | undefined> {
+}, resolveSystemCmd?: () => Promise<string | null>): Promise<ArchiveObservation | undefined> {
   const events = await clearedTurn(threads, grant.threadId, grant.requestId, grant.sequence, grant.issuedAt);
-  const commands = events.flatMap((row) => {
-    if ((row.type !== "item/started" && row.type !== "item/completed") || !Number.isFinite(row.createdAt) || row.createdAt < grant.issuedAt) return [];
+  let systemCmd: Promise<string | null> | undefined;
+  const pinnedCmd = () => systemCmd ??= resolveSystemCmd?.().catch(() => null) ?? Promise.resolve(null);
+  const commands = [];
+  for (const row of events) {
+    if ((row.type !== "item/started" && row.type !== "item/completed") || !Number.isFinite(row.createdAt) || row.createdAt < grant.issuedAt) continue;
     const { item } = row.data;
-    return item.type === "commandExecution" && item.cwd === run.workspace.checkout && matchesCommand(item.command, grant.command) ?
-      [{ row, item }] : [];
-  });
+    if (item.type === "commandExecution" && item.cwd === run.workspace.checkout && await matchesCommand(item.command, grant.command, pinnedCmd)) {
+      commands.push({ row, item });
+    }
+  }
   if (!commands.length) return;
   if (new Set(commands.map(({ item }) => item.id)).size !== 1) throw new ArchiveCommandConflict("The cleared turn has conflicting Archive command items.");
   const completed = commands.filter(({ row }) => row.type === "item/completed");
@@ -101,13 +137,16 @@ export async function observeArchiveCommand(threads: Threads, run: ArchiveRun, g
   const [{ row, item }] = completed;
   const started = commands.filter(({ row: start }) => start.type === "item/started" && start.seq < row.seq);
   const running = started.filter(({ item }) => !item.approvalStatus);
-  const approvals = events.flatMap((event) => {
-    if (event.type !== "system/interaction/lifecycle" || !Number.isFinite(event.createdAt) || event.createdAt < grant.issuedAt) return [];
+  const approvals = [];
+  for (const event of events) {
+    if (event.type !== "system/interaction/lifecycle" || !Number.isFinite(event.createdAt) || event.createdAt < grant.issuedAt) continue;
     const { interaction } = event.data;
     const { payload } = interaction;
-    return payload.kind === "approval" && payload.subject.kind === "command" && payload.subject.itemId === item.id &&
-      payload.subject.cwd === run.workspace.checkout && matchesCommand(payload.subject.command, grant.command) ? [{ event, interaction }] : [];
-  });
+    if (payload.kind === "approval" && payload.subject.kind === "command" && payload.subject.itemId === item.id &&
+        payload.subject.cwd === run.workspace.checkout && await matchesCommand(payload.subject.command, grant.command, pinnedCmd)) {
+      approvals.push({ event, interaction });
+    }
+  }
   if (new Set(approvals.map(({ interaction }) => interaction.id)).size > 1) throw new ArchiveCommandConflict("The Archive command has conflicting native approvals.");
   const approval = approvals.at(-1)?.interaction;
   if (item.approvalStatus === "denied" && item.exitCode == null && !item.aggregatedOutput &&

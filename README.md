@@ -45,6 +45,18 @@ built-in `spec-driven` schema. If selecting a registered store, use `--store`.
 When the store does not declare an implementation root, include
 `--checkout <absolute-path>` with the owner's explicit selection of the
 parent's checkout. The worker must have effective write access to both roots.
+On Windows the pinned host needs native Python 3.13 or newer on PATH as
+`python` and a plugin data directory on a filesystem with persistent ACLs.
+It creates a private directory for each grant with `os.mkdir(path, 0o700)`
+before writing any payload. Python restricts this directory to the current
+user and administrators. The host retains the file through pending approval
+and settlement. [Python directory permissions](https://docs.python.org/3.13/library/os.html#os.mkdir)
+
+The worker needs inherited read access to that file, in addition to its
+existing checkout and planning-root permissions. Its Node launcher reads
+the file once, checks its SHA-256 digest and executes the verified buffer.
+A worker whose account or sandbox cannot read it reports a pre-execution
+failure. Closeout does not change an ACL or request elevation for that worker.
 
 Use ordinary directories for the selected planning root's main specs, the
 active change, and its archive destination. Preflight rejects Git submodules
@@ -284,5 +296,20 @@ bb plugin types --check
 bb plugin build
 ```
 
-The tests use a local Git installation and OpenSpec CLI for disposable
-fixtures. The plugin entry points are `server.ts` and `host.ts`.
+After editing the shared worker helpers, run `npm run generate:worker` and
+commit the regenerated module. The test suite checks its freshness and uses
+the BB CLI, Git and OpenSpec CLI for disposable build and worker fixtures.
+The plugin entry points are `server.ts` and `host.ts`.
+
+Run `npm run test:staged-closeout` on macOS with Python 3 available as
+`python3`. A Python standard-library harness runs each command returned by
+the packaged plugin in a fresh shell. On reload the fixture uses a Codex-format
+Windows command event and the real Archive output to recover a lost worker
+report. It covers both bare `cmd.exe` and an absolute executable path. For
+the latter, the coordinator asks the pinned workspace host for the system
+command processor identified by Windows. The fixture checks access with the test worker's
+inherited permissions, updates a tracked spec, and verifies that a denied
+read, missing file or altered payload fails before side effects. Its diagnostic
+includes the largest spec, command lengths in UTF-16 units, exit codes and
+the number of Archive invocations. The Windows directory ACL, worker identity
+and command processor are outside the macOS execution coverage.

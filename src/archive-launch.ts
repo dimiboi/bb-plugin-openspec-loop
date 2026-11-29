@@ -1,9 +1,7 @@
-import { archiveIdentity } from "./archive-host.ts";
-import { createEvidenceReader, type DeliveryEvidence } from "./evidence-reader.ts";
+import type { DeliveryEvidence } from "./evidence-reader.ts";
+import { workerLibrary } from "./worker-library.generated.ts";
 import type { ArchiveBinding, ArchiveSetup, SyncPlan, Workspace } from "./host-contract.ts";
 import { syncGuard } from "./host-evidence.ts";
-import { archiveName } from "./host-workspace.ts";
-import { workerNodeCommand } from "./sync-write.ts";
 
 type Launch = { binding: ArchiveBinding; verified: DeliveryEvidence; mainSpecs: string; plan: Pick<SyncPlan, "inventory" | "updates">; sourceIdentity?: string | null };
 
@@ -12,7 +10,8 @@ function program(workspace: Workspace, change: string, zone: string, setup: Arch
     binding: launch.binding, mainSpecs: launch.mainSpecs, verified: launch.verified, sourceIdentity: launch.sourceIdentity,
     guard: syncGuard(launch.plan.inventory, launch.plan.updates),
   } });
-  return workerNodeCommand(workspace, `const input = ${payload};\nconst archiveName = ${archiveName.toString()};\n` + String.raw`
+  return `const input = ${payload};\n` + workerLibrary + String.raw`
+const { archiveName } = workerHelpers;
 const { spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -42,8 +41,10 @@ function openSpec(args, environment, capture = false) {
   if ([change, workspace.store].some((value) => value !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value))) {
     throw new Error("Invalid Archive change or store identifier.");
   }
-  const result = spawnSync("openspec", [...args, ...scoped], { cwd: workspace.checkout, env: environment,
-    shell: process.platform === "win32", encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit" });
+  const windows = process.platform === "win32";
+  const invocation = windows ? ["/d", "/c", "openspec", ...args, ...scoped] : [...args, ...scoped];
+  const result = spawnSync(windows ? "cmd.exe" : "openspec", invocation, { cwd: workspace.checkout, env: environment,
+    encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit" });
   if (result.error) throw result.error;
   return result;
 }
@@ -82,10 +83,10 @@ run().catch((error) => {
   else console.error(message);
   process.exitCode = 1;
 });
-`);
+`;
 }
 
-export function archiveSetupCommand(workspace: Workspace, change: string, zone: string, setup: ArchiveSetup) {
+export function archiveSetupProgram(workspace: Workspace, change: string, zone: string, setup: ArchiveSetup) {
   return program(workspace, change, zone, setup, String.raw`
   if (!canonicalDirectory(dirname(setup.scratch))) throw new Error("The Archive scratch parent changed.");
   checkRoot(env);
@@ -101,8 +102,10 @@ export function archiveSetupCommand(workspace: Workspace, change: string, zone: 
 `);
 }
 
-export function archiveCommand(workspace: Workspace, change: string, zone: string, setup?: ArchiveSetup, launch?: Launch) {
-  const claim = launch ? `const identity = ${archiveIdentity.toString()};\nconst reader = (${createEvidenceReader.toString()})(require);\n` + String.raw`
+export function archiveProgram(workspace: Workspace, change: string, zone: string, setup?: ArchiveSetup, launch?: Launch) {
+  const claim = launch ? String.raw`
+  const { archiveIdentity: identity, createEvidenceReader } = workerHelpers;
+  const reader = createEvidenceReader(require);
   const { binding, verified, mainSpecs, guard } = input.launch;
   const permit = join(setup.scratch, "permit.json");
   const marker = join(setup.scratch, "started.json");

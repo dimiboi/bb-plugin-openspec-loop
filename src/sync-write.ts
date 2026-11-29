@@ -1,8 +1,8 @@
 import { syncStageName } from "./host-closeout.ts";
 import type { SyncPlan, Workspace } from "./host-contract.ts";
 import { syncGuard } from "./host-evidence.ts";
-import { archiveName } from "./host-workspace.ts";
-import { createEvidenceReader, type DeliveryEvidence } from "./evidence-reader.ts";
+import type { DeliveryEvidence } from "./evidence-reader.ts";
+import { workerLibrary } from "./worker-library.generated.ts";
 
 type FilePlan = Pick<SyncPlan, "inventory" | "updates" | "zone"> & Partial<Pick<SyncPlan, "destination">>;
 
@@ -29,8 +29,9 @@ export function syncFileProgram(workspace: Workspace, change: string, path: stri
     expected: plan.updates[index].expected,
     expectedHash: guard.files[index].expectedHash,
   };
-  return "const update = " + JSON.stringify(data) + ";\nconst archiveName = " + archiveName.toString() +
-    ";\nconst reader = (" + createEvidenceReader.toString() + ")(require);\n" + String.raw`
+  return `const update = ${JSON.stringify(data)};\n` + workerLibrary + String.raw`
+const { archiveName, createEvidenceReader } = workerHelpers;
+const reader = createEvidenceReader(require);
 const fs = require("node:fs");
 const { createHash } = require("node:crypto");
 const { dirname, isAbsolute, join, relative, resolve, sep } = require("node:path");
@@ -150,15 +151,4 @@ apply().then(console.log, (error) => {
   process.exitCode = 1;
 });
 `;
-}
-
-export function syncFileCommand(workspace: Workspace, change: string, path: string, verified: DeliveryEvidence,
-  plan: FilePlan, stageToken?: string) {
-  return workerNodeCommand(workspace, syncFileProgram(workspace, change, path, verified, plan, stageToken));
-}
-
-export function workerNodeCommand(workspace: Workspace, program: string) {
-  return /^(?:[A-Za-z]:[\\/]|\\\\)/.test(workspace.planningRoot)
-    ? "@'\n" + program + "'@ | node"
-    : "node <<'OPEN_SPEC_LOOP_SYNC'\n" + program + "OPEN_SPEC_LOOP_SYNC";
 }

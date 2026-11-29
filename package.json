@@ -25,9 +25,12 @@
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "better-sqlite3": "^12.0.0",
+    "esbuild": "0.28.2",
     "typescript": "^5.7.0"
   },
   "scripts": {
+    "generate:worker": "node scripts/generate-worker.mjs",
+    "test:staged-closeout": "node --test --test-name-pattern=\"portable staged\" tests/coordinator.test.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts"
   }
