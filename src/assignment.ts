@@ -67,6 +67,7 @@ export function assignment(run: Run, before: Evidence, skill?: SkillSelection): 
     ...(run.handoff ? ["Obtain successful begin clearance before reading the existing plan. If clearance is denied, stop."] : []),
     ...(run.request.fromExistingPlan ? ["Read the agreed scope and acceptance criteria in the pinned plan and honor the owner’s instruction in the brief."] : []),
     taskText[run.phase],
+    ...(!writer && run.checkerCorrection ? [run.checkerCorrection] : []),
     writer ? "Call begin and obtain write clearance before following the skill. Submit the outcome with result." :
       "Call begin, keep this turn read-only, and submit the verdict with result.",
     ...(run.proposeReceipt && run.phase === "propose" ? ["The coordinator confirmed the existing partial proposal's provenance. Use the existing artifacts."] : []),

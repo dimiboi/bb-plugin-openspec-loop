@@ -51,7 +51,7 @@ The loop SHALL use BB's inherited effective permission policy and give each assi
 - **THEN** the loop discards the verdict, surfaces the unexpected changes, and pauses if the checker may have made them
 
 ### Requirement: Independent plan review
-The loop SHALL give the plan author and read-only reviewer distinct child threads in the parent's workspace and reuse each across revision rounds.
+The loop SHALL give the plan author and read-only reviewer distinct child threads in the parent's workspace and reuse each across revision rounds. Review SHALL accept a clean verdict only with zero findings, including when consuming a saved result.
 
 #### Scenario: Plan requires revision
 - **WHEN** the reviewer reports actionable findings against the current artifacts
@@ -70,8 +70,14 @@ The loop SHALL give the plan author and read-only reviewer distinct child thread
 - **WHEN** the checkout, reviewed plan, or relevant main-spec baseline changes during Review or before the initial Apply receives writer clearance, including after BB admits the queued turn
 - **THEN** the reviewer checks the current inputs before Apply can edit the workspace
 
+#### Scenario: Review reports clean with a finding
+
+- **WHEN** the reviewer submits a clean verdict with a finding, or the coordinator encounters that combination in an unconsumed saved Review result after restart
+- **THEN** Apply remains ineligible and the reviewer can correct the result for the current inputs
+- **AND** a clean Review with zero findings can clear the plan without a verification check list
+
 ### Requirement: Independent implementation verification
-The loop SHALL assign Apply and Verify to distinct child threads in the parent's workspace. Each verification SHALL assess the agreed scope, the plan, implementation, and check evidence for the work being delivered.
+The loop SHALL assign Apply and Verify to distinct child threads in the parent's workspace. Each verification SHALL assess the agreed scope, the plan, implementation, and check evidence for the work being delivered. A clean Verify SHALL have zero findings and at least one check containing a non-whitespace character, both at submission and when a saved verdict is consumed.
 
 #### Scenario: Tests pass with an unresolved defect
 - **WHEN** tasks are checked and tests pass but the verifier finds an unmet requirement
@@ -85,6 +91,17 @@ The loop SHALL assign Apply and Verify to distinct child threads in the parent's
 - **WHEN** a requirement, design decision, or task meaning changes after Apply starts, even if the affected tasks are already checked
 - **THEN** the loop returns material scope changes to the owner and reopens plan review
 - **AND** the implementer revisits the affected completed tasks under the revised and independently cleared plan before the verifier checks the result
+
+#### Scenario: Verify submits an invalid clean verdict
+
+- **WHEN** the verifier reports clean with a finding, an empty checks list, or only whitespace in the checks
+- **THEN** the loop explains the invalid result and the verifier can correct it before Sync becomes eligible
+
+#### Scenario: An invalid saved Verify verdict survives restart
+
+- **WHEN** the coordinator recovers a pending clean Verify result with findings or without a nonblank check
+- **THEN** the loop withholds Sync and returns the verdict to the verifier for correction
+- **AND** a corrected findings result enters the existing repair round, while a corrected clean result with a nonblank check can advance once the freshness checks pass
 
 ### Requirement: Decisions in the change thread
 The loop SHALL resolve routine handoffs within the approved scope and bring decisions requiring new authority or a change in acceptance criteria to the parent. The outstanding decision SHALL survive interruption.
@@ -146,7 +163,7 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 - **THEN** the loop retains the workspace claim and waits for the work to settle before advancing or releasing ownership
 
 ### Requirement: Verified sync and archive
-The loop SHALL complete only after it confirms the named archive and rechecks that the implementation and main specs still match the verification and Sync evidence. The original instruction authorizes ordinary sync and archive within scope.
+The loop SHALL complete only after it confirms the named archive and rechecks that the implementation and main specs still match the verification and Sync evidence. The original instruction authorizes ordinary sync and archive within scope. Verify SHALL bind the named change’s staged entries in a separate Git planning store through delivery. Immediately before recording completion and releasing claims, the loop SHALL reconfirm the move for every supported evidence version.
 
 #### Scenario: Sync then archive
 - **WHEN** the verified change has complete tasks and applicable deltas
@@ -187,6 +204,39 @@ The loop SHALL complete only after it confirms the named archive and rechecks th
 #### Scenario: Delivery ends at archive
 - **WHEN** the owner authorized the ordinary run through archive
 - **THEN** the loop leaves Git commits, pushes, merges, and BB child-thread archival to separate instructions
+
+#### Scenario: Only the staged tasks change before Sync
+
+- **GIVEN** Verify cleared a change in a separate Git planning store
+- **WHEN** the staged copy of its `tasks.md` changes before Sync while its working copy stays byte-identical
+- **THEN** the coordinator requires fresh Verify before Sync can proceed
+
+#### Scenario: A staged-only edit occurs after a worker receives clearance
+
+- **WHEN** staged entries for the verified change drift after Sync write or Archive launch clearance and before the worker executes the granted command
+- **THEN** the stale Sync command leaves the main spec untouched and the stale Archive launcher starts zero OpenSpec archive processes
+
+#### Scenario: Staged plan evidence changes after the move
+
+- **WHEN** the move is confirmed and staged entries for this change differ from Verify in the separate store at delivery
+- **THEN** the parent receives the archive path and index discrepancy, the claims remain held, and completion stays pending
+
+#### Scenario: An independently claimed sibling stages its own plan
+
+- **WHEN** a peer stages a change under its own claimed directory in the same store while this change's verified inputs remain stable
+- **THEN** this change's Verify receipt remains valid through Sync, Archive and final delivery under the existing shared-store coordination rules
+
+#### Scenario: Move evidence changes during final validation
+
+- **WHEN** the active path reappears, even as an empty directory, or the recorded archive no longer matches the verified artifacts after initial move confirmation and during final validation
+- **THEN** the final check detects the discrepancy under every supported evidence version
+- **AND** the loop retains the recorded archive path and claims, reports the discrepancy to the parent, and withholds completion and further archive moves
+
+#### Scenario: Delivery resumes from an older receipt
+
+- **WHEN** an interrupted closeout uses an older evidence format
+- **THEN** the existing rules for fresh Verify, safe Sync recovery, historical proof and post-move reconciliation apply to its original receipts
+- **AND** delivery can complete once when those rules pass and the final check confirms the active path is absent and the same archive matches the verified artifacts
 
 ### Requirement: Archive destination across worker calendars
 

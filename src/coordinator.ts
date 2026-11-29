@@ -30,6 +30,12 @@ const authorScopeUnavailable = "The planning-store baseline is unavailable. Insp
 const authorScopeDrift = "Planning-store files or Git index entries changed outside the assigned change and other runs' claimed paths.";
 const emptyArtifacts = digest("[]");
 
+function invalidCleanVerdict(phase: Phase, result: Pick<z.infer<typeof workerParameters>, "kind" | "checks" | "findings">) {
+  if (!checking(phase) || result.kind !== "clean") return;
+  if (result.findings?.length) return "A clean verdict requires zero findings. Submit outstanding findings as a findings verdict.";
+  if (phase === "verify" && !result.checks?.some((check) => check.trim())) return "Include at least one nonblank verification check.";
+}
+
 function reportedPid(description: string) {
   const pid = Number(/^pid:(\d+)(?:\s|$)/.exec(description)?.[1]);
   return Number.isSafeInteger(pid) && pid >= 2 && pid <= 2_147_483_647 ? pid : undefined;
@@ -400,8 +406,8 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     }
     return "unexplained";
   }
-  const otherInputs = ({ version, implementation, plan, artifacts, meaning, index }: Evidence) =>
-    digest(JSON.stringify([version, implementation, plan, artifacts, meaning, index]));
+  const otherInputs = ({ version, implementation, plan, artifacts, meaning, index, changeIndex }: Evidence) =>
+    digest(JSON.stringify([version, implementation, plan, artifacts, meaning, index, ...(changeIndex === undefined ? [] : [changeIndex])]));
   const proposal = (run: Run, signal?: AbortSignal) => host.call("proposal", run.workspace, { hostId: run.hostId, signal });
   const planStatus = (run: Run, complete: boolean, signal?: AbortSignal) => host.call("planStatus", {
     workspace: run.workspace, change: run.request.change, complete,
@@ -559,7 +565,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         runs.recordMainSpecs(state, values.synced);
         runs.clearSyncWrite(run.id);
       }
-      runs.save({ ...state, reportRetries: 0, blocker: undefined, ...values, phase, attemptId: undefined,
+      runs.save({ ...state, reportRetries: 0, blocker: undefined, checkerCorrection: undefined, ...values, phase, attemptId: undefined,
         recovering: false });
     }).immediate();
     wake(run.id);
@@ -616,10 +622,21 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     if (!sync.specRulesChecked) throw new Error("The saved Sync plan has no proof that the captured OpenSpec specs rules were checked.");
     return checkRecordedSync(run, sync, validate, signal, pinnedValidation);
   }
+  function unwrittenSyncIndexChanged(run: Run, evidence: Evidence) {
+    return run.phase === "sync" && run.verified?.version === evidenceVersion && evidence.version === evidenceVersion &&
+      evidence.changeIndex !== run.verified.changeIndex && !run.synced && sameMainSpecs(run.verified, evidence) && !runs.syncWrite(run.id);
+  }
+  function reverifyUnwrittenSync(run: Run, evidence: Evidence) {
+    if (run.attemptId || !unwrittenSyncIndexChanged(run, evidence)) return false;
+    reroutePlan(run, evidence, "verify");
+    return true;
+  }
   async function syncReceipt(run: Run, before: Evidence) {
+    if (reverifyUnwrittenSync(run, before)) return;
     assertDeliveryInputs(run, before);
     await syncCheck(run, true);
     const after = await snapshot(run);
+    if (reverifyUnwrittenSync(run, after)) return;
     assertDeliveryInputs(run, after);
     if (!sameMainSpecs(before, after)) throw new Error("Main-spec evidence changed while recording Sync.");
     return after;
@@ -718,7 +735,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     }
     const destination = run.syncPlan?.destination;
     const version = run.verified?.version;
-    const saved = (version === 5 || version === evidenceVersion) && (!run.archivePath || run.archivePath === destination) ? destination :
+    const saved = (version === 5 || version === 6 || version === evidenceVersion) && (!run.archivePath || run.archivePath === destination) ? destination :
       version === 3 && run.archivePath === destination ? run.archivePath : undefined;
     return host.call("confirmArchive", { ...invocation, path: saved }, options).catch((error) => {
       if (persist && attempt && !run.archivePath && /active change is absent and a unique matching archive/.test(String(error))) {
@@ -734,8 +751,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     }
     const question = attempt.result?.decision?.question;
     const pendingDecision = question && !attempt.decisionAnswer ? attempt.result : undefined;
-    const findMove = () => findRecordedArchive(run, runs.getAttempt(attempt.id));
-    const archivePath = await findMove();
+    const archivePath = await findRecordedArchive(run, runs.getAttempt(attempt.id));
     if (run.archivePath && run.archivePath !== archivePath) {
       pause(run.id, run.generation, `The recorded archive at ${run.archivePath} could not be confirmed. Resolve the archive evidence before resuming.`);
       return true;
@@ -754,11 +770,11 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       return true;
     }
     if (!claimAvailableCloseout(run, attempt)) return true;
-    const archivedSnapshot = (archiveEvidenceVersion?: 3 | 5) => host.call("snapshot", {
+    const archivedSnapshot = (archiveEvidenceVersion?: 3 | 5 | 6) => host.call("snapshot", {
       workspace: run.workspace, archivePath, archiveEvidenceVersion,
     }, hostOptions(run));
     const version = run.verified.version;
-    const legacyVersion = version === 3 || version === 5 ? version : undefined;
+    const legacyVersion = version === 3 || version === 5 || version === 6 ? version : undefined;
     const migrate = legacyVersion !== undefined;
     const v3 = version === 3;
     const legacyCheck = async (validate: boolean) => {
@@ -794,17 +810,33 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           bb.log.warn(String(error));
           return [];
         });
-      const confirmed = await archivedSnapshot();
-      if (confirmed.full !== evidence.full) throw new Error("Delivery evidence changed while checking the archive.");
+      if (legacy && run.verified.authorScope?.indexPaths) {
+        // Historical author scope recorded the planning root's index, including in nested worktree layouts.
+        const original = new Map(run.verified.authorScope.indexPaths);
+        for (const path of [run.workspace.changeDir, archivePath]) {
+          const staged = storeReceipt.find(([recorded]) => recorded === path)?.[2];
+          if ((original.get(path) ?? emptyArtifacts) !== staged) {
+            throw new Error("The planning-store index differs from the saved verification evidence.");
+          }
+        }
+      }
       if (legacy && (storeReceipt.find(([path]) => path === archivePath)?.[1] !== legacy.artifacts ||
           storeReceipt.find(([path]) => path === run.workspace.changeDir)?.[1] !== emptyArtifacts ||
-          await findMove() !== archivePath || (await archivedSnapshot(legacyVersion)).full !== legacy.full)) {
-        throw new Error(`The archived workspace changed while revalidating the saved evidence from version ${version}.`);
+          (await archivedSnapshot(legacyVersion)).full !== legacy.full)) {
+        throw new Error(`Delivery evidence changed while revalidating the archived workspace from version ${version}.`);
       }
+      const confirmed = await archivedSnapshot();
+      if (confirmed.changeIndex !== evidence.changeIndex || confirmed.archiveIndex !== evidence.archiveIndex) {
+        throw new Error("The planning-store index changed during final delivery validation.");
+      }
+      if (confirmed.full !== evidence.full) throw new Error("Delivery evidence changed while checking the archive.");
       if (v3) {
         await legacyCheck(false);
         if ((await archivedSnapshot()).full !== confirmed.full) throw new Error("Current evidence changed during the final v3 delivery check.");
       } else if (!sameMainSpecs(run.synced, evidence)) throw new Error("Main-spec contents or Git index evidence changed after the archive move.");
+      if (await findRecordedArchive(archived, runs.getAttempt(attempt.id)) !== archivePath) {
+        throw new Error("The active change path reappeared or the recorded archive no longer matches verification.");
+      }
       evidence = confirmed;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1100,6 +1132,15 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       next(run, attempt, run.phase, { archiveStarted, archiveAttemptId: archiveStarted === undefined ? undefined : run.archiveAttemptId });
       return;
     }
+    const deniedBegin = attempt.rejectReason && !attempt.clearedRequest && attempt.clearedSequence === undefined;
+    if (run.phase === "sync" && ((!result && deniedBegin) || (result?.kind === "blocked" && !result.decision))) {
+      after ??= await snapshot(run);
+      if (unwrittenSyncIndexChanged(run, after)) {
+        // Either begin or the first file grant can encounter drift. Recheck the baseline on admission.
+        next(run, attempt, "sync");
+        return;
+      }
+    }
     if (attempt.rejectReason && (!result || (result.kind === "blocked" && !result.decision && /stale|lineage/.test(attempt.rejectReason)))) {
       if (!/stale|lineage/.test(attempt.rejectReason) && !run.recovering) {
         pause(run.id, run.generation, attempt.rejectReason);
@@ -1155,6 +1196,11 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         }
         if (!review && !receivedRepairs(attempt, run.repairFindings)) {
           next(run, attempt, "verify");
+          return;
+        }
+        const correction = invalidCleanVerdict(run.phase, result);
+        if (correction) {
+          next(run, attempt, run.phase, { checkerCorrection: correction });
           return;
         }
         if (result.kind === "findings") {
@@ -1218,7 +1264,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           return;
         }
         const synced = await syncReceipt(run, after);
-        next(run, attempt, "archive", { synced });
+        if (synced) next(run, attempt, "archive", { synced });
         return;
       }
       case "archive":
@@ -1337,7 +1383,9 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         if (run.phase === "sync") {
           const before = await snapshot(run);
           const peerReplacedBaseline = run.verified && replacementPeerBaseline(run, run.verified, before);
-          if ((!run.syncPlan && before.full !== run.verified?.full) || (peerReplacedBaseline && !runs.syncWrite(run.id))) {
+          if (reverifyUnwrittenSync(run, before)) return;
+          if ((!run.syncPlan && before.full !== run.verified?.full) ||
+              (peerReplacedBaseline && !runs.syncWrite(run.id))) {
             reroutePlan(run, before, "verify");
             return;
           }
@@ -1371,6 +1419,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           const pendingSync = await syncCheck(run, false);
           if (!pendingSync.length) {
             const synced = await syncReceipt(run, await snapshot(run));
+            if (!synced) return;
             runs.db.transaction(() => {
               const current = runs.get(id);
               if (!current || current.phase !== "sync" || current.state !== "running" || current.generation !== generation) return;
@@ -1404,6 +1453,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         waitForSharedBaseline(run);
         return;
       }
+      if (reverifyUnwrittenSync(run, before)) return;
       if (run.phase === "apply" && run.followupEvidence && run.followupEvidence.full !== before.full && reviewClearsApply(run, before)) {
         const latest = runs.get(id);
         if (latest?.state === "running" && latest.generation === run.generation) {
@@ -1789,7 +1839,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         const source = await host.call("archiveSource", closeout(run), hostOptions(run, ctx.signal));
         const foreground = await workerCommand(archiveProgram(run.workspace, run.request.change, grant.zone, grant.setup, {
           binding, verified: { version: verified.version, implementation: verified.implementation, plan: verified.plan,
-            index: verified.index, mainSpecsIndex: verified.mainSpecsIndex }, mainSpecs: evidence.mainSpecs, plan: run.syncPlan!, sourceIdentity: source.identity,
+            index: verified.index, changeIndex: verified.changeIndex, mainSpecsIndex: verified.mainSpecsIndex }, mainSpecs: evidence.mainSpecs, plan: run.syncPlan!, sourceIdentity: source.identity,
         }), grant.setup.grantId);
         const live = await turnEvidence(threads, ctx.threadId);
         ctx.signal.throwIfAborted();
@@ -1827,7 +1877,8 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         throw new Error("This outcome is invalid for the assigned phase.");
       }
       if (params.kind === "findings" && !params.findings.length) throw new Error("Include the actionable findings.");
-      if (run.phase === "verify" && params.kind === "clean" && !params.checks.length) throw new Error("Include verification check evidence.");
+      const correction = invalidCleanVerdict(run.phase, params);
+      if (correction) throw new Error(correction);
       if (run.phase === "apply" && run.repairFindings?.length && params.kind === "done" && !params.checks.some((check) => check.trim())) {
         throw new Error("Include the regression checks performed for the outstanding verification findings.");
       }

@@ -1,7 +1,8 @@
+import { workspaceContains } from "./workspace-paths.ts";
 import type { Stats } from "node:fs";
 import type { Evidence, Workspace } from "./host-contract.ts";
 
-export type DeliveryEvidence = Pick<Evidence, "version" | "implementation" | "plan" | "index" | "mainSpecsIndex">;
+export type DeliveryEvidence = Pick<Evidence, "version" | "implementation" | "plan" | "index" | "mainSpecsIndex" | "changeIndex" | "archiveIndex">;
 type Entry = { path: string; mode: number; content: string };
 type WorktreeEntry = { path: string; mode: number | null; content?: string; obstructedBy?: string };
 type SyncContents = { path: string; baseline: string | null; expected: string | null; baselineMode?: number; creationMode?: number };
@@ -27,8 +28,8 @@ export function createEvidenceReader(load: NodeJS.Require) {
   const fileWaiters: (() => void)[] = [];
   let openFiles = 0;
   const reader = {
-    // Version 6 uses the same main-spec index digest from every checkout layout.
-    version: 6,
+    // Version 7 also binds the planning-store index at the original change path.
+    version: 7,
     gitEnv() {
       return { ...process.env, GIT_OPTIONAL_LOCKS: "0", NO_COLOR: "1" };
     },
@@ -227,6 +228,56 @@ export function createEvidenceReader(load: NodeJS.Require) {
     isExcluded(path: string, excluded: readonly string[]) {
       return excluded.some((prefix) => path === prefix || path.startsWith(prefix + sep));
     },
+    storePartition(root: string, path: string) {
+      const parts = relative(root, path).split(sep);
+      const depth = parts[0] !== "openspec" ? 1 : parts[1] !== "changes" ? 2 : parts[2] === "archive" ? 4 : 3;
+      return join(root, ...parts.slice(0, depth));
+    },
+
+    async readStoreIndex(workspace: Workspace, signal?: AbortSignal, paths = [workspace.planningRoot]) {
+      const { planningRoot: root, checkout } = workspace;
+      const repository = await reader.repositoryRoot(root, signal);
+      if (!repository) return null;
+      const excluded = checkout !== root && workspaceContains(root, checkout) ? checkout : undefined;
+      return reader.indexPartitions(root, repository, paths, signal, excluded);
+    },
+    async indexPartitions(root: string, repository: string, paths: string[], signal?: AbortSignal, excluded?: string) {
+      const groups = new Map<string, string[]>();
+      if (paths.some(path => !workspaceContains(repository, path) || !workspaceContains(root, path))) {
+        throw new Error("The requested index paths are outside the planning store or its Git repository.");
+      }
+      const relativePaths = paths.map((path) => relative(repository, path).split(sep).join("/"));
+      const pathspec = relativePaths.includes("") ? [] : ["--", ...relativePaths.map((path) => `:(top,literal)${path}`)];
+      const { records } = await reader.gitInventory(["ls-files", "--stage", "-z", ...pathspec], repository, signal);
+      for (const record of records) {
+        const tab = record.indexOf("\t");
+        const path = join(repository, record.slice(tab + 1));
+        if (excluded && workspaceContains(excluded, path)) continue;
+        const partition = reader.storePartition(root, path);
+        const local = record.slice(0, tab + 1) + relative(partition, path);
+        const group = groups.get(partition);
+        if (group) group.push(local);
+        else groups.set(partition, [local]);
+      }
+      return new Map([...groups].map(([path, records]) => [path, reader.digest(JSON.stringify(records))]));
+    },
+    async changeIndex(root: string, path: string, signal?: AbortSignal) {
+      let repository = await reader.repositoryRoot(path, signal);
+      if (!repository) return null;
+      // Enclosing repositories can still track files beneath an independent nested worktree.
+      const entries: [string, string][] = [];
+      while (repository) {
+        const partitions = await reader.indexPartitions(root, repository, [path], signal);
+        const staged = partitions.get(path);
+        if (staged) entries.push([relative(root, repository), staged]);
+        if (workspaceContains(repository, root)) break;
+        const parent = dirname(repository);
+        repository = await reader.repositoryRoot(parent, signal);
+        if (repository && !workspaceContains(repository, parent)) throw new Error("Unexpected enclosing Git worktree.");
+      }
+      if (entries.length === 1 && entries[0][0] === "") return entries[0][1];
+      return reader.digest(JSON.stringify(entries));
+    },
     async mainSpecsIndex(root: string, checkout: string, checkoutIndex: readonly string[], signal?: AbortSignal, archiveEvidenceVersion?: 5) {
       const repository = await reader.repositoryRoot(root, signal);
       if (!repository) return { mainSpecsIndex: null };
@@ -381,7 +432,7 @@ export function createEvidenceReader(load: NodeJS.Require) {
       }
       return heads;
     },
-    async readDelivery(workspace: Workspace, archivePath?: string, signal?: AbortSignal, archiveEvidenceVersion?: 3 | 5) {
+    async readDelivery(workspace: Workspace, archivePath?: string, signal?: AbortSignal, archiveEvidenceVersion?: 3 | 5 | 6) {
       const { checkout, planningRoot, changeDir } = workspace;
       if (archiveEvidenceVersion && (!archivePath || dirname(archivePath) !== join(planningRoot, "openspec", "changes", "archive"))) {
         throw new Error("Previous-version evidence requires a path in the pinned archive layout.");
@@ -394,7 +445,7 @@ export function createEvidenceReader(load: NodeJS.Require) {
       const nestedStore = !!store && !isAbsolute(store) && store !== ".." && !store.startsWith(".." + sep);
       // Version 5 included sibling planning paths in the local checkout digest.
       const v3 = archiveEvidenceVersion === 3;
-      const localChanges = archiveEvidenceVersion === undefined && store === "" ? join("openspec", "changes") : undefined;
+      const localChanges = !v3 && archiveEvidenceVersion !== 5 && store === "" ? join("openspec", "changes") : undefined;
       const excluded = v3 ? managed : nestedStore ? [store] : localChanges ? [...managed, localChanges] : managed;
       const paths = gitExclusions(excluded, sep);
       const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--no-renames", "--ignore-submodules=none"];
@@ -409,12 +460,15 @@ export function createEvidenceReader(load: NodeJS.Require) {
       ]);
       const headTree = await reader.gitTree(checkout, head, signal);
       const links = reader.gitlinks(index.records, headTree);
-      const [modules, tracked, untracked, specsIndex] = await Promise.all([
+      const [modules, tracked, untracked, specsIndex, activeIndex, destinationIndex] = await Promise.all([
         reader.inspectGitlinks(checkout, links, "", excluded, signal, managed, v3),
         reader.readTracked(checkout, index.records, headTree, links, excluded, signal, v3),
         reader.readUntracked(checkout, files.records, links, excluded, signal, v3),
         v3 ? { mainSpecsIndex: undefined, legacyMainSpecsIndex: undefined } :
-          reader.mainSpecsIndex(join(planningRoot, "openspec", "specs"), checkout, index.records, signal, archiveEvidenceVersion),
+          reader.mainSpecsIndex(join(planningRoot, "openspec", "specs"), checkout, index.records, signal, archiveEvidenceVersion === 5 ? 5 : undefined),
+        // The active path and the destination may belong to different nested worktrees.
+        archiveEvidenceVersion ? undefined : reader.changeIndex(planningRoot, changeDir, signal),
+        !archiveEvidenceVersion && archivePath ? reader.changeIndex(planningRoot, archivePath, signal) : undefined,
       ]);
       let implementationIndex = index.digest;
       if (!v3 && (nestedStore || localChanges)) {
@@ -435,6 +489,8 @@ export function createEvidenceReader(load: NodeJS.Require) {
           implementation: reader.digest(JSON.stringify([head, staged, unstaged, tracked, untracked, modules])),
           plan: plan.planDigest,
           index: implementationIndex,
+          changeIndex: activeIndex,
+          archiveIndex: destinationIndex && destinationIndex !== reader.digest("[]") ? destinationIndex : undefined,
           ...specsIndex,
           gitStatus,
         },
@@ -447,6 +503,9 @@ export function createEvidenceReader(load: NodeJS.Require) {
       if (!verified || current.implementation !== verified.implementation || current.plan !== verified.plan ||
           (verified.index !== undefined && current.index !== verified.index)) {
         throw new Error("Verification evidence changed in the implementation checkout or change artifacts.");
+      }
+      if (verified.changeIndex === undefined || current.changeIndex !== verified.changeIndex || current.archiveIndex !== verified.archiveIndex) {
+        throw new Error("Verification evidence changed in the planning-store index for the change or its archive.");
       }
       if (verified.mainSpecsIndex !== undefined && current.mainSpecsIndex !== verified.mainSpecsIndex) {
         throw new Error("Verification evidence changed in the main-spec index.");
