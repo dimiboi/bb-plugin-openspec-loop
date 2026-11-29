@@ -3,6 +3,9 @@ import { z } from "zod";
 
 export const changeName = z.string().max(100).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 export const workspace = z.object({
+  workerTransport: z.literal("staged").optional(),
+  // Persisted by earlier Windows hosts.
+  workerShell: z.literal("powershell").optional(),
   checkout: z.string(),
   planningRoot: z.string(),
   changeDir: z.string(),
@@ -83,6 +86,7 @@ const handoff = z.object({ identity: z.string(), plan: z.string(), mainSpecs: z.
 export type Handoff = z.infer<typeof handoff>;
 
 export const hostContract = defineRpcContract({
+  systemCommandProcessor: { input: z.null(), output: z.string().nullable(), experimental_retryable: true },
   preflight: { input: preflightInput, output: workspace, experimental_retryable: true },
   nativeSkillOrigin: {
     input: z.object({ checkout: z.string(), provider: z.string(), name: z.string() }),
@@ -133,6 +137,12 @@ export const hostContract = defineRpcContract({
   destination: {
     input: z.object({ workspace, change: changeName, zone: z.string().optional() }),
     output: z.object({ destination: z.string(), zone: z.string() }), experimental_retryable: true,
+  },
+  stageWorkerPayload: {
+    input: z.object({ workspace, id: z.uuid(), program: z.string() }), output: z.string(),
+  },
+  cleanWorkerPayloads: {
+    input: z.object({ workspace, ids: z.array(z.uuid()) }), output: z.literal(true),
   },
   archiveSetup: {
     input: z.object({ workspace, grantId: z.uuid() }), output: archiveSetup, experimental_retryable: true,

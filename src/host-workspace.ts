@@ -8,17 +8,39 @@ import { promisify } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
 import type { PreflightInput, Workspace } from "./host-contract.ts";
-import { createEvidenceReader } from "./evidence-reader.ts";
+import { archiveName, createEvidenceReader } from "./worker-helpers.ts";
 
 import { phaseSkills } from "./phase-skills.ts";
 
 const exec = promisify(execFile);
+// Resolve this on the workspace host. COMSPEC and PATH can name a different executable.
+let systemCmd: string | undefined;
+export async function systemCommandProcessor(signal?: AbortSignal) {
+  if (process.platform !== "win32") return null;
+  if (systemCmd) return systemCmd;
+  const script = `import ctypes, os, sys
+directory = ctypes.create_unicode_buffer(32768)
+length = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
+if not 0 < length < len(directory):
+    raise OSError('Cannot resolve the Windows system directory.')
+path = os.path.join(directory.value, 'cmd.exe')
+if not os.path.isfile(path):
+    raise FileNotFoundError(path)
+sys.stdout.buffer.write(path.encode('utf-8'))`;
+  const { stdout } = await exec("python", ["-I", "-S", "-c", script], { encoding: "utf8", windowsHide: true, timeout: 5000, signal });
+  systemCmd = stdout;
+  return systemCmd;
+}
+
 export const workspaceEvidence = createEvidenceReader(createRequire(import.meta.url));
 export type Command = (file: "git" | "openspec", args: string[], cwd: string, signal?: AbortSignal, env?: NodeJS.ProcessEnv) => Promise<string>;
 
 export const command: Command = async (file, args, cwd, signal, env = process.env) => {
   try {
-    const { stdout } = await exec(file, args, {
+    // On Windows npm exposes openspec.cmd. Only identifiers and fixed flags go
+    // through cmd.exe. Other arguments retain the native executable path.
+    const cmd = process.platform === "win32" && file === "openspec" && args.every(arg => /^[a-z0-9_-]+$/i.test(arg));
+    const { stdout } = await exec(cmd ? "cmd.exe" : file, cmd ? ["/d", "/c", "openspec", ...args] : args, {
       cwd,
       signal,
       timeout: 25_000,
@@ -66,16 +88,6 @@ export function inside(root: string, path: string): boolean {
 
 export function scoped(args: string[], store?: string): string[] {
   return store ? [...args, "--store", store] : args;
-}
-
-export function archiveName(change: string, time: Date, zone?: string) {
-  const parts = new Intl.DateTimeFormat("en", {
-    timeZone: zone, calendar: "gregory", numberingSystem: "latn", year: "numeric", month: "2-digit", day: "2-digit",
-  }).formatToParts(time);
-  // This function is serialized into worker commands. Named local functions can capture a bundler helper.
-  const { year, month, day } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
-  const date = [year.padStart(4, "0"), month, day].join("-");
-  return /^\d{4}-\d{2}-\d{2}-/.test(change) ? change : `${date}-${change}`;
 }
 
 function archiveOverlap(link: string, archive: string, change: string) {
@@ -194,7 +206,8 @@ export async function resolveWorkspace(input: PreflightInput, signal?: AbortSign
 
   const specRoot = join(planningRoot, "openspec");
   const changeDir = join(specRoot, "changes", input.change);
-  const workspace = { checkout, planningRoot, changeDir, store };
+  const workspace: Workspace = { checkout, planningRoot, changeDir, store };
+  if (process.platform === "win32") workspace.workerTransport = "staged";
   await assertManagedPathsOutsideGitlinks(workspace, input.change, signal);
   for (const folder of [specRoot, join(specRoot, "changes"), join(specRoot, "specs")]) {
     if (!(await stat(folder)).isDirectory() || await realpath(folder) !== folder) {

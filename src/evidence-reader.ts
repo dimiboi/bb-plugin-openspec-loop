@@ -10,8 +10,12 @@ type SyncGuard = {
   files: { path: string; baselineHash: string | null; expectedHash: string | null; mode?: number }[];
 };
 
-// The host instantiates this reader and the Sync command embeds the same
-// factory. Keep it self-contained so the worker needs only Node and Git.
+// Git literal pathspecs always use slash, including on a Windows worktree.
+export function gitExclusions(excluded: readonly string[], separator: string) {
+  return ["--", ".", ...excluded.map(path => `:(top,literal,exclude)${path.split(separator).join("/")}`)];
+}
+
+// The host and the embedded worker library use this reader with Node and Git.
 export function createEvidenceReader(load: NodeJS.Require) {
   const { createHash } = load("node:crypto") as typeof import("node:crypto");
   const { constants } = load("node:fs") as typeof import("node:fs");
@@ -392,7 +396,7 @@ export function createEvidenceReader(load: NodeJS.Require) {
       const v3 = archiveEvidenceVersion === 3;
       const localChanges = archiveEvidenceVersion === undefined && store === "" ? join("openspec", "changes") : undefined;
       const excluded = v3 ? managed : nestedStore ? [store] : localChanges ? [...managed, localChanges] : managed;
-      const paths = ["--", ".", ...excluded.map((path) => `:(top,literal,exclude)${path}`)];
+      const paths = gitExclusions(excluded, sep);
       const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--no-renames", "--ignore-submodules=none"];
       const [head, staged, unstaged, files, plan, gitStatus, index] = await Promise.all([
         reader.gitHead(checkout, signal),

@@ -9,8 +9,10 @@ import host from "../host.ts";
 import { archiveDestination, checkArchiveCalendar, checkDestination, checkReviewSync, checkSync, cleanSyncStages, findArchive, prepareSync, projectSpec, syncStageName } from "../src/host-closeout.ts";
 import { digest, normalizeCheckboxes, planStatus, snapshot } from "../src/host-evidence.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
-import { syncFileCommand, syncFileProgram } from "../src/sync-write.ts";
-import { archiveCommand } from "../src/archive-launch.ts";
+import { gitExclusions } from "../src/evidence-reader.ts";
+import { syncFileProgram } from "../src/sync-write.ts";
+import { archiveProgram, archiveSetupProgram } from "../src/archive-launch.ts";
+import { posixWorkerCommand } from "../src/worker-transport.ts";
 import { confirmArchive } from "../src/archive-host.ts";
 import type { SyncPlan, Workspace } from "../src/host-contract.ts";
 import { storeImplementationPath, workspaceContains } from "../src/workspace-paths.ts";
@@ -39,6 +41,24 @@ test("store paths use workspace-host containment for drive, UNC and POSIX roots"
   assert.ok(!workspaceContains(posix, "C:\\work\\store\\src"));
   assert.ok(storeImplementationPath(posix, "/work/store/openspec\\src"));
   assert.ok(!storeImplementationPath(posix, "/work/store/openspec/specs"));
+});
+
+test("Git literal exclusions accept Windows separators and preserve POSIX backslashes", async (t) => {
+  const checkout = await mkdtemp(join(tmpdir(), "bb-loop-exclude-"));
+  t.after(() => rm(checkout, { recursive: true, force: true }));
+  await initEvidence(checkout);
+  const specs = join(checkout, "openspec", "specs");
+  await mkdir(specs, { recursive: true });
+  const spec = join(specs, "tracked.md");
+  await writeFile(spec, "baseline");
+  await writeFile(join(checkout, "implementation"), "baseline");
+  await command("git", ["add", "."], checkout);
+  await writeFile(spec, "authorized update");
+  const args = ["diff", "--name-only", ...gitExclusions(["openspec\\specs"], "\\")];
+  assert.equal(await command("git", args, checkout), "");
+  await writeFile(join(checkout, "implementation"), "other edit");
+  assert.equal(await command("git", args, checkout), "implementation\n");
+  assert.equal(gitExclusions(["literal\\name"], "/").at(-1), ":(top,literal,exclude)literal\\name");
 });
 
 function requirement(name: string, statement: string, scenario = name) {
@@ -1565,19 +1585,23 @@ fsForClock.fchmodSync = (...args) => { now = ${duringStaging?.getTime() ?? insta
   assert.equal(await readFile(spec, "utf8"), expected);
 });
 
-test("Archive and Sync quote the worker program for POSIX and PowerShell", () => {
+test("POSIX closeout grants preserve literal program inputs", () => {
   for (const root of ["/work/has ' and $", "C:\\work\\has ' and $", "\\\\host\\share\\has ' and $"]) {
     const workspace = { planningRoot: root, checkout: root, changeDir: root };
     const zone = "Pacific/Honolulu";
-    const update = { ...singleSpecPlan(root, null, "fixture"), zone };
-    const windows = !root.startsWith("/");
-    for (const command of [archiveCommand(workspace, "fixture", zone),
-      syncFileCommand(workspace, "fixture", root, { version: 6, implementation: "i", plan: "p", mainSpecsIndex: null }, update)]) {
-      assert.ok(command.startsWith(windows ? "@'\n" : "node <<'OPEN_SPEC_LOOP_SYNC'\n"));
-      assert.ok(command.endsWith(windows ? "'@ | node" : "OPEN_SPEC_LOOP_SYNC"));
-      const setup = command.split("\n")[1];
-      assert.ok(setup.includes(JSON.stringify(root)));
-      assert.ok(setup.includes(JSON.stringify(zone)));
+    const literal = "line one\nOPEN_SPEC_LOOP_SYNC\n'@\n$(echo literal) `quoted`";
+    const update = { ...singleSpecPlan(root, null, literal), zone };
+    const setup = { scratch: root, grantId: "grant" };
+    const verified = { version: 6, implementation: "i", plan: "p", mainSpecsIndex: null };
+    const launch = { binding: { directory: "dir", permit: "file", value: literal }, verified, mainSpecs: "main", plan: update };
+    for (const program of [archiveSetupProgram(workspace, "fixture", zone, { ...setup, grantId: literal }),
+      archiveProgram(workspace, "fixture", zone, setup, launch),
+      syncFileProgram(workspace, "fixture", root, verified, update)]) {
+      const command = posixWorkerCommand(program);
+      assert.ok(command.startsWith("node <<'OPEN_SPEC_LOOP_SYNC'\n"));
+      assert.ok(command.endsWith("OPEN_SPEC_LOOP_SYNC"));
+      const data = command.split("\n")[1];
+      for (const value of [root, zone, literal]) assert.ok(data.includes(JSON.stringify(value)));
     }
   }
 });

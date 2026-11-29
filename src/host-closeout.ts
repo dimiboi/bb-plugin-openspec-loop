@@ -6,7 +6,8 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { sameWorkspace, type Evidence, type PreflightInput, type SyncPlan, type SyncStage, type Workspace } from "./host-contract.ts";
 import { checkSyncInventory, digest, planStatus, readPlan, readTree, syncGuard } from "./host-evidence.ts";
-import { archiveName, command, directoryIdentity, resolveWorkspace, exists, inside, scoped, type Command } from "./host-workspace.ts";
+import { archiveName } from "./worker-helpers.ts";
+import { command, directoryIdentity, resolveWorkspace, exists, inside, scoped, type Command } from "./host-workspace.ts";
 
 type SpecUpdate = SyncPlan["updates"][number];
 

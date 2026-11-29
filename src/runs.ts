@@ -207,6 +207,8 @@ export interface Attempt {
   processesSettled?: boolean;
   processEvidence?: Record<number, string>;
   stopEvidence?: Pick<Evidence, "full" | "version" | "authorScope"> & { otherInputs?: string; peerMainSpecs?: true };
+  workerPayloads?: string[];
+  retiringPayloads?: true;
   syncStages?: import("./host-contract.ts").SyncStage[];
   rejectReason?: string;
 }

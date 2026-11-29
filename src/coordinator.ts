@@ -3,16 +3,17 @@ import { setTimeout } from "node:timers/promises";
 import type { BbPluginApi, PluginAgentToolContext, PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import type { z } from "zod";
 import { ArchiveCommandConflict, observeArchiveCommand } from "./archive-events.ts";
-import { archiveCommand, archiveSetupCommand } from "./archive-launch.ts";
+import { archiveProgram, archiveSetupProgram } from "./archive-launch.ts";
 import { assignment, assignmentInput, checking, parseWorkerDecision, receivedRepairs, workerInstructions, workerParameters } from "./assignment.ts";
 import { hostContract, sameWorkspace, maxProcessProbe, type ArchiveGap, type AuthorScope, type Evidence, type SyncPlan } from "./host-contract.ts";
 import { assertDelivery, digest, evidenceVersion, implementationScopeDigest } from "./host-evidence.ts";
 import { appendReport, deliverReports, reconcileReport, recordReportQueue, redeliverReport, reportAdmission } from "./reports.ts";
 import type { ArchiveDisposition, LoopCli } from "./cli.ts";
 import { peerSyncWait, sameMainSpecs, sameMainSpecsIndex, type Attempt, type Decision, type MainSpecsState, type Phase, type Run, type Runs } from "./runs.ts";
-import { syncFileCommand } from "./sync-write.ts";
+import { syncFileProgram } from "./sync-write.ts";
 import { assignmentMatches, belongsToAttempt, originalAssignment, turnEvidence, unprefix } from "./thread-evidence.ts";
 import { phaseSkills, skillCatalog, type SkillSelection } from "./phase-skills.ts";
+import { posixWorkerCommand, stagedWorkerCommand, usesStagedPayload } from "./worker-transport.ts";
 import { storeImplementationPath } from "./workspace-paths.ts";
 
 type QueueEntry = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["queuedMessages"]["list"]>>[number];
@@ -173,6 +174,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const pending = new Set<string>();
   const busy = new Map<string, Promise<void>>();
+  const preparingPayloads = new Set<string>();
   const processReportsInFlight = new Map<string, number>();
   const wake = (id: string) => { pending.add(id); };
   const current = (id: string, attemptId: string, generation: number) => {
@@ -577,6 +579,9 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
   const archiveCalendar = (run: Run, signal?: AbortSignal, zone = run.syncPlan?.zone) =>
     host.call("destination", { ...closeout(run), zone }, hostOptions(run, signal));
   const hostOptions = (run: Run, signal?: AbortSignal) => ({ hostId: run.hostId, signal });
+  const observeArchive = (run: Run, grant: Parameters<typeof observeArchiveCommand>[2]) =>
+    observeArchiveCommand(threads, run, grant, usesStagedPayload(run.workspace)
+      ? () => host.call("systemCommandProcessor", null, hostOptions(run)) : undefined);
   async function captureLocalImplementation(run: Run, signal?: AbortSignal) {
     return host.call("implementationScope", run.workspace, hostOptions(run, signal)).catch((error) => {
       signal?.throwIfAborted();
@@ -619,6 +624,19 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     if (!sameMainSpecs(before, after)) throw new Error("Main-spec evidence changed while recording Sync.");
     return after;
   }
+  async function cleanWorkerPayloads(run: Run, attempt: Attempt | null) {
+    const work = runs.getAttempt(attempt?.id);
+    const ids = work?.workerPayloads;
+    if (!work || !ids?.length) return true;
+    if (preparingPayloads.has(work.id)) return false;
+    runs.saveAttempt({ ...work, retiringPayloads: true });
+    await host.call("cleanWorkerPayloads", { workspace: run.workspace, ids }, hostOptions(run));
+    const latest = runs.getAttempt(work.id)!;
+    const remaining = latest.workerPayloads?.filter(id => !ids.includes(id));
+    runs.saveAttempt({ ...latest, workerPayloads: remaining?.length ? remaining : undefined });
+    return !remaining?.length;
+  }
+
   async function cleanSyncStages(run: Run, attempt: Attempt | null) {
     const stages = runs.getAttempt(attempt?.id)?.syncStages;
     if (!attempt || !stages?.length) return;
@@ -681,7 +699,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     const threadId = legacyGrant?.threadId;
     const stored = run.archiveCommandReceipt;
     const retained = stored?.attemptId === attempt?.id && stored?.threadId === threadId && stored?.issuedAt === run.archiveStarted ? stored?.observation : undefined;
-    const observation = legacyGrant ? await observeArchiveCommand(threads, run, legacyGrant)
+    const observation = legacyGrant ? await observeArchive(run, legacyGrant)
         .catch((error) => { if (error instanceof ArchiveCommandConflict) throw error; return undefined; }) : undefined;
     if (observation?.conflictingResult || (retained && observation && (observation.itemId !== retained.itemId ||
         observation.sequence !== retained.sequence || (observation.path !== undefined && observation.path !== retained.path) ||
@@ -850,7 +868,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     const ready = attempt.archiveGrant;
     if (ready?.claim && !ready.claim.observation?.childSettled && !ready.claim.launchConflict) {
       let conflict = false;
-      const observation = await observeArchiveCommand(threads, run, { ...ready, command: ready.claim.command,
+      const observation = await observeArchive(run, { ...ready, command: ready.claim.command,
         issuedAt: ready.claim.at, grantId: ready.setup.grantId }).catch((error) => {
         conflict = error instanceof ArchiveCommandConflict;
         return undefined;
@@ -1448,6 +1466,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       }
       return;
     }
+    if (liveInteraction && recorded.workerPayloads?.length) return;
     if (run.decision?.interactionId && run.decision.threadId === threadId) {
       const interaction = await threads.interactions.get({ threadId, interactionId: run.decision.interactionId });
       const state = current(run.id, attempt.id, attempt.generation);
@@ -1479,7 +1498,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       return;
     }
     const settled = runs.getAttempt(recorded.id)!;
-    if (processReportsInFlight.has(settled.id)) return;
+    if (preparingPayloads.has(settled.id) || processReportsInFlight.has(settled.id)) return;
     if (queued.length) {
       if (!await settleReportedProcesses(run, settled)) {
         waitForReportedProcesses(run, settled);
@@ -1508,6 +1527,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       waitForReportedProcesses(run, settled);
       return;
     }
+    if (!await cleanWorkerPayloads(run, settled)) return;
     await cleanSyncStages(run, settled);
     await recoverProposal(run, settled, threadId);
     const localWrite = await closeLocalWrite(run, settled);
@@ -1525,6 +1545,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
   async function execute(params: z.infer<typeof workerParameters>, ctx: PluginAgentToolContext): Promise<PluginAgentToolResult> {
     const reply = (text: string, isError = false): PluginAgentToolResult => ({ content: [{ type: "text", text }], isError });
     let reporting: Attempt | undefined;
+    let preparing: Attempt | undefined;
     try {
       const run = runs.get(params.run);
       const attempt = runs.getAttempt(params.attempt);
@@ -1678,6 +1699,23 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       }
       const reportingBlocker = params.action === "result" && params.kind === "blocked";
       if (active.clearedRequest !== requestId && !reportingBlocker) throw new Error("This turn does not have assignment clearance.");
+      const workerCommand = async (program: string, archiveGrant?: string) => {
+        if (!usesStagedPayload(run.workspace)) return posixWorkerCommand(program);
+        const work = activeAttempt(attempt);
+        if (!work || work.result || work.retiringPayloads || work.clearedRequest !== requestId || preparingPayloads.has(work.id)) {
+          throw new Error("This worker grant is stale or another grant is being prepared.");
+        }
+        preparing = work;
+        preparingPayloads.add(work.id);
+        const id = randomUUID();
+        // Journal ownership before the host can write, including on a lost RPC reply.
+        runs.saveAttempt({ ...work, workerPayloads: [...(work.workerPayloads ?? []), id] });
+        const path = await host.call("stageWorkerPayload", { workspace: run.workspace, id, program }, hostOptions(run));
+        ctx.signal.throwIfAborted();
+        if (!activeAttempt(work)?.workerPayloads?.includes(id)) throw new Error("The staged worker grant is stale.");
+        return stagedWorkerCommand(path, program, archiveGrant);
+      };
+
       if (params.action === "sync_file") {
         if (run.phase !== "sync" || !params.path || !run.pendingSync?.includes(params.path)) throw new Error("This main spec is outside the current Sync assignment.");
         const sync = run.syncPlan;
@@ -1689,6 +1727,13 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         const verified = assertDeliveryInputs(run, evidence);
         const calendar = await archiveCalendar(run, ctx.signal);
         const pending = await syncCheck(run, false, ctx.signal);
+        if (waitingOnPeerSync(run, evidence)) throw new Error(peerSyncWait);
+        let token = activeAttempt(attempt)?.syncStages?.find(({ path }) => path === update.path)?.token;
+        const newToken = update.expected !== null && !token ? randomUUID() : undefined;
+        token ??= newToken;
+        const command = pending.includes(update.path) ? await workerCommand(
+          syncFileProgram(run.workspace, run.request.change, update.path, verified, { ...sync, ...calendar }, token),
+        ) : undefined;
         const live = await turnEvidence(threads, ctx.threadId);
         const latest = activeAttempt(attempt);
         ctx.signal.throwIfAborted();
@@ -1696,11 +1741,8 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
           throw new Error("This Sync assignment is no longer current.");
         }
         if (waitingOnPeerSync(run, evidence)) throw new Error(peerSyncWait);
-        if (!pending.includes(update.path)) return reply(`Already synchronized: ${update.path}`);
-        let token = latest.syncStages?.find(({ path }) => path === update.path)?.token;
-        const newToken = update.expected !== null && !token ? randomUUID() : undefined;
-        token ??= newToken;
-        const command = syncFileCommand(run.workspace, run.request.change, update.path, verified, { ...sync, ...calendar }, token);
+        if (!command) return reply(`Already synchronized: ${update.path}`);
+        if (newToken && latest.syncStages?.some(stage => stage.path === update.path)) throw new Error("Concurrent Sync grant. Retry sync_file.");
         runs.db.transaction(() => {
           runs.claimCloseout(run);
           const write = runs.syncWrite(run.id);
@@ -1714,6 +1756,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         if (run.phase !== "archive" || run.archiveStarted) throw new Error("Archive is out of phase or already authorized for this attempt.");
         const calendar = await archiveGate(run, ctx.signal);
         const setup = await host.call("archiveSetup", { workspace: run.workspace, grantId: randomUUID() }, hostOptions(run, ctx.signal));
+        const command = await workerCommand(archiveSetupProgram(run.workspace, run.request.change, calendar.zone, setup));
         const live = await turnEvidence(threads, ctx.threadId);
         ctx.signal.throwIfAborted();
         const latest = current(run.id, attempt.id, attempt.generation);
@@ -1727,7 +1770,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
             sequence: live.acceptedSequence!, artifacts: latest.verified!.artifacts } });
           runs.save({ ...latest, archiveStarted: Date.now(), archiveAttemptId: attempt.id, syncPlan: { ...latest.syncPlan!, ...calendar } });
         }).immediate();
-        return reply(`Archive clearance granted. Checked destination: ${calendar.destination}\n\n${archiveSetupCommand(run.workspace, run.request.change, calendar.zone, setup)}`);
+        return reply(`Archive clearance granted. Checked destination: ${calendar.destination}\n\n${command}`);
       }
       if (params.action === "archive_claim") {
         const grant = active.archiveGrant;
@@ -1744,12 +1787,12 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         await archiveCalendar(run, ctx.signal, grant.zone);
         const binding = await host.call("archiveBinding", { workspace: run.workspace, setup: grant.setup }, hostOptions(run, ctx.signal));
         const source = await host.call("archiveSource", closeout(run), hostOptions(run, ctx.signal));
-        const live = await turnEvidence(threads, ctx.threadId);
-        ctx.signal.throwIfAborted();
-        const foreground = archiveCommand(run.workspace, run.request.change, grant.zone, grant.setup, {
+        const foreground = await workerCommand(archiveProgram(run.workspace, run.request.change, grant.zone, grant.setup, {
           binding, verified: { version: verified.version, implementation: verified.implementation, plan: verified.plan,
             index: verified.index, mainSpecsIndex: verified.mainSpecsIndex }, mainSpecs: evidence.mainSpecs, plan: run.syncPlan!, sourceIdentity: source.identity,
-        });
+        }), grant.setup.grantId);
+        const live = await turnEvidence(threads, ctx.threadId);
+        ctx.signal.throwIfAborted();
         runs.db.transaction(() => {
           const latest = current(run.id, attempt.id, attempt.generation);
           const work = activeAttempt(attempt);
@@ -1804,6 +1847,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
     } catch (error) {
       return reply(error instanceof Error ? error.message : String(error), true);
     } finally {
+      if (preparing) preparingPayloads.delete(preparing.id);
       if (reporting) {
         const remaining = processReportsInFlight.get(reporting.id)! - 1;
         if (remaining) processReportsInFlight.set(reporting.id, remaining);
@@ -1943,11 +1987,12 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       }
     }
     attempt = runs.getAttempt(run.attemptId);
-    if (attempt && processReportsInFlight.has(attempt.id)) return;
+    if (attempt && (preparingPayloads.has(attempt.id) || processReportsInFlight.has(attempt.id))) return;
     if (attempt && !await settleReportedProcesses(run, attempt)) {
       waitForReportedProcesses(run, attempt);
       return;
     }
+    if (!await cleanWorkerPayloads(run, attempt)) return;
     await cleanSyncStages(run, attempt);
     const localWrite = await closeLocalWrite(run, attempt);
     const syncWrite = runs.syncWrite(run.id);
@@ -2046,7 +2091,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
       if (!ownerEvidence.trim() || ownerEvidence.length > 8000) throw new Error("Describe how the owner verified the original main-spec index.");
       if (run.state !== "stopped" || runs.peerCloseout(run)) throw new Error("Stop the run and settle all closeout work before recording Sync recovery evidence.");
       const work = runs.attempts(id).filter((attempt) => attempt.state !== "settled");
-      if (work.some((attempt) => attempt.state === "claimed" || attempt.syncStages?.length ||
+      if (work.some((attempt) => attempt.state === "claimed" || attempt.syncStages?.length || attempt.workerPayloads?.length ||
           processReportsInFlight.has(attempt.id) || (processReports(attempt).length && !attempt.processesSettled))) {
         throw new Error("The prior Sync work has not settled.");
       }
@@ -2102,7 +2147,7 @@ export function coordinate(bb: BbPluginApi, runs: Runs) {
         if (!grant || threadId !== grant.threadId || !Number.isSafeInteger(sequence)) throw new Error("Supply a BB event from the cleared Archive worker turn.");
         const [exact] = await threads.events.list({ threadId, afterSeq: String(sequence - 1), order: "asc", limit: "1", types: ["item/completed"] });
         if (exact?.seq !== sequence || exact.type !== "item/completed") throw new Error("The referenced BB Archive command event is unavailable.");
-        const observation = await observeArchiveCommand(threads, run, grant);
+        const observation = await observeArchive(run, grant);
         if (!observation?.path || observation.conflictingResult || observation.sequence !== sequence ||
             (run.archivePath && run.archivePath !== observation.path) || (receipt && receipt.observation.path !== observation.path)) {
           throw new Error("The referenced BB event does not prove this exact Archive move.");
