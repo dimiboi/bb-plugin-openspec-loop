@@ -116,7 +116,7 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
     distinctRequests: false, liveRequest: "replacement", allowSpawn: false, workerConfig: "",
     liveInput: undefined as ReturnType<typeof assignmentInput> | undefined,
 
-    spawnedRoles: [] as string[], simulateWorkers: false,
+    spawnedWorkers: [] as { role: string; title: string }[], simulateWorkers: false,
     acceptAssignments: false, liveAssignment: null as string | null, assignmentSends: 0,
     workerListed: true, workerHistory: undefined as object[] | undefined,
     archiveEvents: [] as (Record<string, unknown> & { seq: number; type: string })[],
@@ -331,10 +331,10 @@ function fixture(t: TestContext, phase: Phase = "apply", bound = true,
             deletedAt: null, archivedAt: null, runtime: { displayStatus: other?.displayStatus ?? state.displayStatus } };
         },
         async defaultExecutionOptions() { return { model: "test", permissionMode: "auto" }; },
-        async spawn({ input, providerId, environment, pluginMetadata }: { pluginMetadata: { role: string }; input: ReturnType<typeof assignmentInput>; providerId: string; environment: object }) {
+        async spawn({ input, providerId, environment, pluginMetadata, title }: { pluginMetadata: { role: string }; input: ReturnType<typeof assignmentInput>; providerId: string; environment: object; title: string }) {
           if (state.simulateWorkers) {
             const threadId = pluginMetadata.role;
-            state.spawnedRoles.push(threadId);
+            state.spawnedWorkers.push({ role: pluginMetadata.role, title });
             state.selections.push({ threadId, input, providerId });
             state.liveAssignment = input[0].text;
             state.liveInput = input;
@@ -5236,6 +5236,25 @@ test("each phase selects the documented skill or an independent read-only Review
   }
 });
 
+test("new worker spawn titles include the role and change name", async (t) => {
+  const workspace = { checkout: "/work", planningRoot: "/work", changeDir: "/work/openspec/changes/add-search" };
+  for (const [phase, role, title] of [
+    ["propose", "author", "Author · add-search"],
+    ["review", "reviewer", "Reviewer · add-search"],
+    ["apply", "implementer", "Implementer · add-search"],
+    ["verify", "verifier", "Verifier · add-search"],
+  ] as const) {
+    await t.test(role, async (ct) => {
+      const fx = fixture(ct, phase, false, workspace, base, "add-search");
+      fx.runs.save({ ...fx.current(), attemptId: undefined });
+      fx.state.simulateWorkers = true;
+      fx.start();
+      await until(() => fx.state.spawnedWorkers.length > 0);
+      assert.deepEqual(fx.state.spawnedWorkers, [{ role, title }]);
+    });
+  }
+});
+
 test("spawn and follow-up deliver the pinned skill despite a same-name command", async (t) => {
   for (const source of ["catalog", "native", "missing"]) {
     await t.test(source, async (ct) => {
@@ -5829,8 +5848,8 @@ test("external plan rounds reuse the reviewer and author and bind first Apply to
           assert.ok(!fx.current().startedApply);
         }
       }
-      assert.deepEqual(fx.state.spawnedRoles.filter((role) => role === "reviewer"), ["reviewer"]);
-      assert.equal(fx.state.spawnedRoles.filter((role) => role === "author").length, ordinary || mode === "clean" ? 0 : 1);
+      assert.equal(fx.state.spawnedWorkers.filter(({ role }) => role === "reviewer").length, 1);
+      assert.equal(fx.state.spawnedWorkers.filter(({ role }) => role === "author").length, ordinary || mode === "clean" ? 0 : 1);
     });
   }
 });
