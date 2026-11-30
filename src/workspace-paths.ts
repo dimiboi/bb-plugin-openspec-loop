@@ -10,8 +10,3 @@ export function workspaceContains(root: string, path: string) {
   const child = paths.relative(root, path);
   return !paths.isAbsolute(child) && child !== ".." && !child.startsWith(`..${paths.sep}`);
 }
-
-export function storeImplementationPath(root: string, path: string) {
-  const paths = root.startsWith("/") ? posix : win32;
-  return workspaceContains(root, path) && !workspaceContains(paths.join(root, "openspec"), path);
-}

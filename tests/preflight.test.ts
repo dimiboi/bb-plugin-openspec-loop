@@ -1,3 +1,4 @@
+import { workspaceEvidence } from "../src/evidence-reader.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, readFile, mkdtemp, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
@@ -5,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PreflightInput } from "../src/host-contract.ts";
-import { admitPlan } from "../src/host-closeout.ts";
+import { admitPlan } from "../src/native-closeout.ts";
 import { planStatus, snapshot } from "../src/host-evidence.ts";
-import { type Command, command, confirmWritable, nativeSkillOrigin, resolveWorkspace, workspaceEvidence } from "../src/host-workspace.ts";
+import { type Command, command, confirmWritable, nativeSkillOrigin, resolveWorkspace } from "../src/host-workspace.ts";
 
 async function tempFixture(t: TestContext) {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "bb-openspec-preflight-")));

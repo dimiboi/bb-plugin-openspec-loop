@@ -1,38 +1,19 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, lstat, realpath, stat } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { access, lstat, realpath, stat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
 import type { PreflightInput, Workspace } from "./host-contract.ts";
-import { archiveName, createEvidenceReader } from "./worker-helpers.ts";
+import { workspaceEvidence } from "./evidence-reader.ts";
+import { archiveName } from "./worker-helpers.ts";
 
 import { phaseSkills } from "./phase-skills.ts";
 
 const exec = promisify(execFile);
-// Resolve this on the workspace host. COMSPEC and PATH can name a different executable.
-let systemCmd: string | undefined;
-export async function systemCommandProcessor(signal?: AbortSignal) {
-  if (process.platform !== "win32") return null;
-  if (systemCmd) return systemCmd;
-  const script = `import ctypes, os, sys
-directory = ctypes.create_unicode_buffer(32768)
-length = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
-if not 0 < length < len(directory):
-    raise OSError('Cannot resolve the Windows system directory.')
-path = os.path.join(directory.value, 'cmd.exe')
-if not os.path.isfile(path):
-    raise FileNotFoundError(path)
-sys.stdout.buffer.write(path.encode('utf-8'))`;
-  const { stdout } = await exec("python", ["-I", "-S", "-c", script], { encoding: "utf8", windowsHide: true, timeout: 5000, signal });
-  systemCmd = stdout;
-  return systemCmd;
-}
 
-export const workspaceEvidence = createEvidenceReader(createRequire(import.meta.url));
 export type Command = (file: "git" | "openspec", args: string[], cwd: string, signal?: AbortSignal, env?: NodeJS.ProcessEnv) => Promise<string>;
 
 export const command: Command = async (file, args, cwd, signal, env = process.env) => {
@@ -153,11 +134,19 @@ async function declaringRoot(checkout: string, store: string): Promise<string | 
 }
 
 export async function nativeSkillOrigin(checkout: string, provider: string, name: string) {
-  if (provider !== "codex" || !Object.values(phaseSkills).some((skill) => skill === name)) return null;
-  if (await exists(join(checkout, ".agents", "skills", name, "SKILL.md"))) return "project" as const;
-  const userRoots = [join(homedir(), ".agents", "skills"), join(process.env.CODEX_HOME || join(homedir(), ".codex"), "skills")];
-  for (const root of userRoots) {
-    if (await exists(join(root, name, "SKILL.md"))) return "user" as const;
+  const source = await nativeSkill(checkout, provider, name);
+  return source ? (inside(checkout, source.path) ? "project" as const : "user" as const) : null;
+}
+
+export async function nativeSkill(checkout: string, provider: string, name: string) {
+  if (provider !== "codex" || !Object.values(phaseSkills).some(skill => skill === name)) return null;
+  const roots = [join(checkout, ".agents", "skills"), join(homedir(), ".agents", "skills"), join(process.env.CODEX_HOME || join(homedir(), ".codex"), "skills")];
+  for (const root of roots) {
+    const path = join(root, name, "SKILL.md");
+    if (await exists(path)) {
+      const bytes = await readFile(path);
+      return { name, path: await realpath(path), digest: workspaceEvidence.digest(bytes) };
+    }
   }
   return null;
 }
@@ -171,7 +160,7 @@ export async function directoryIdentity({ changeDir }: Workspace) {
 
 async function confirmWorkflows(checkout: string, provider: string, available: string[], fromExistingPlan?: boolean) {
   for (const [phase, name] of Object.entries(phaseSkills)) {
-    if (fromExistingPlan && phase === "propose") continue;
+    if (fromExistingPlan && phase === "Propose") continue;
     if (name && !available.includes(name) && !await nativeSkillOrigin(checkout, provider, name)) {
       throw new Error(`The ${phase} phase requires the unavailable ${name} skill for provider ${provider}.`);
     }
@@ -207,7 +196,6 @@ export async function resolveWorkspace(input: PreflightInput, signal?: AbortSign
   const specRoot = join(planningRoot, "openspec");
   const changeDir = join(specRoot, "changes", input.change);
   const workspace: Workspace = { checkout, planningRoot, changeDir, store };
-  if (process.platform === "win32") workspace.workerTransport = "staged";
   await assertManagedPathsOutsideGitlinks(workspace, input.change, signal);
   for (const folder of [specRoot, join(specRoot, "changes"), join(specRoot, "specs")]) {
     if (!(await stat(folder)).isDirectory() || await realpath(folder) !== folder) {

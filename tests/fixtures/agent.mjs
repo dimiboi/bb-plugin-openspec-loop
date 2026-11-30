@@ -1,0 +1,219 @@
+// Deterministic ACP fixture. It runs only in the disposable BB project created
+// by stock-integration.py and uses the same bb commands as the packaged skill.
+import { readInstalledSkill } from "./read-installed-skill.mjs";
+import { createInterface } from "node:readline";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { execFile, execFileSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+const root = process.env.LOOP_FIXTURE_ROOT;
+const trace = (entry) => appendFileSync(join(root, "events.jsonl"), JSON.stringify(entry) + "\n");
+const send = (v) => process.stdout.write(JSON.stringify(v) + "\n");
+const text = (v) => ({ type: "text", text: v });
+const run = (args) =>
+  execFileSync(process.env.BB_CLI || "bb", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const bb = (...args) => JSON.parse(run([...args, "--json"]));
+const id = randomUUID();
+let checkout;
+function log(message, extra = {}) {
+  trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
+}
+async function turn(prompt) {
+  const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
+  const match = /^Assignment (\{[^\n]+\})$/m.exec(message);
+  if (!match) {
+    if (message.includes("LOOP_FIXTURE_START")) {
+      const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
+      const skill = bb("skill", "show", own.id).content;
+      if (!skill.includes("bb openspec-loop start"))
+        throw Error("Parent skill is missing the registered entry point.");
+      log("parent-opened", { source: own.filePath });
+      writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
+      const prepare = () =>
+        new Promise((resolve, reject) =>
+          execFile(
+            process.env.BB_CLI || "bb",
+            [
+              "openspec-loop",
+              "start",
+              "show-greeting",
+              "--from-existing-plan",
+              "--brief",
+              "Follow the prepared greeting plan.",
+              "--json",
+            ],
+            (e, stdout) => (e ? reject(e) : resolve(JSON.parse(stdout))),
+          ),
+        );
+      const submissions = await Promise.all([prepare(), prepare()]);
+      if (
+        submissions.filter((v) => v.submit).length !== 1 ||
+        submissions[0].handoff !== submissions[1].handoff
+      )
+        throw Error("Concurrent submissions lost exclusivity.");
+      const out = submissions.find((v) => v.submit);
+      writeFileSync(join(root, "submission.json"), JSON.stringify(out));
+      return "prepared";
+    }
+    if (
+      !existsSync(join(root, "owner")) ||
+      readFileSync(join(root, "owner"), "utf8") !== process.env.BB_THREAD_ID
+    )
+      return "ready";
+    if (message.includes("LOOP_FIXTURE_READ") || message.includes("[BB workflow")) {
+      const r = bb(
+        "openspec-loop",
+        "status",
+        JSON.parse(readFileSync(join(root, "submission.json"))).handoff,
+      );
+      log("parent-report", { outcome: r.outcome, notification: /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message)?.[1] });
+      return JSON.stringify(r.outcome ?? "pending");
+    }
+    if (existsSync(join(root, "submission.json"))) {
+      const r = bb(
+        "openspec-loop",
+        "status",
+        JSON.parse(readFileSync(join(root, "submission.json"))).handoff,
+      );
+      log("parent-report", { outcome: r.outcome });
+    }
+    return "ready";
+  }
+  const args = JSON.parse(match[1]);
+  const stage = message
+    .split("\n")
+    .find((line) =>
+      ["Propose", "Apply", "Review", "Revise", "Verify", "Archive"].some(
+        (stage) => line === stage + " " + args.change,
+      ),
+    )
+    .split(" ")[0];
+  const runId = /run (wfr_[^\]]+)\]/.exec(message)?.[1];
+  const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
+  const phase = (action, more = {}) =>
+    bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
+  let clearance;
+  for (let i = 0; i < 45; i++) {
+    try {
+      clearance = phase("begin", { roots: [checkout] });
+      break;
+    } catch (e) {
+      if (i === 0) log("waiting", { stage, runId });
+      if (
+        existsSync(join(root, "direct-resume")) &&
+        readFileSync(join(root, "direct-resume"), "utf8") === args.attempt &&
+        /No clearance/.test(String(e.stderr))
+      ) {
+        log("separate-denied", { stage, runId });
+        return JSON.stringify({
+          kind: "blocked",
+          evidence: "Separate stock resume denied Loop clearance",
+          checks: [],
+          findings: [],
+        });
+      }
+      if (i === 44) throw e;
+      await delay(250);
+    }
+  }
+  log("cleared", { stage, runId });
+  if (stage === "Review" && existsSync(join(root, "pause-first"))) {
+    while (existsSync(join(root, "pause-first"))) await delay(250);
+  }
+  let evidence = stage + " complete";
+  if (clearance.skill) {
+    const expected = clearance.skill;
+    const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, phase);
+    if (read.blocked) return JSON.stringify(read.blocked);
+    const content = read.bytes;
+    log("opened", { stage, path: expected.path });
+    const instruction = /^Record the evidence word (\S+)\.$/m.exec(content.toString());
+    if (!instruction || message.includes(instruction[1]))
+      throw Error("Expected an instruction only in the installed skill.");
+    evidence = instruction[1];
+  }
+  if (stage === "Apply") {
+    const file = join(args.workspace.changeDir, "tasks.md");
+    writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
+    writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
+  }
+  if (stage === "Archive") {
+    const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
+    if (!args.intent) {
+      execFileSync(
+        process.execPath,
+        [join(dirname(own.filePath), "archive.mjs"), args.handoff, args.attempt],
+        { encoding: "utf8" },
+      );
+      log("live-archive", { stage });
+      if (existsSync(join(root, "drop-response"))) {
+        // Simulate loss between the completed move and recording Loop's result.
+        return JSON.stringify({
+          kind: "done",
+          checks: [],
+          findings: [],
+          evidence: "Native invocation settled; confirmation response lost",
+        });
+      }
+    }
+    const outcome = phase("observe");
+    log("observation", { outcome });
+    if (outcome.kind !== "success") throw Error(JSON.stringify(outcome));
+    return JSON.stringify({ kind: "done", evidence: outcome.archive, checks: outcome.checks, findings: [] });
+  }
+  const result = {
+    kind: ["Review", "Verify"].includes(stage) ? "clean" : "done",
+    checks: stage === "Verify" ? ["Read greeting.txt and checked the completed tracker"] : [],
+    findings: [],
+    evidence,
+  };
+  return JSON.stringify(phase("result", { result }));
+}
+async function request(line) {
+  const m = JSON.parse(line);
+  if (m.id === undefined) return;
+  let result = {};
+  if (m.method === "initialize")
+    result = {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true },
+      authMethods: [],
+      agentInfo: { name: "loop-fixture", version: "1" },
+    };
+  else if (["session/new", "session/load", "session/resume"].includes(m.method)) {
+    checkout = m.params.cwd;
+    result = {
+      sessionId: m.params.sessionId || id,
+      models: { currentModelId: "fixture", availableModels: [{ modelId: "fixture", name: "Fixture" }] },
+    };
+  } else if (m.method === "session/prompt") {
+    let reply;
+    try {
+      reply = await turn(m.params.prompt);
+    } catch (e) {
+      log("error", { message: String(e).slice(0, 2400), stderr: e.stderr?.toString().slice(0, 500) });
+      reply = JSON.stringify({
+        kind: "blocked",
+        findings: [],
+        checks: [],
+        evidence: String(e).slice(0, 900),
+      });
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: m.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: text(reply) },
+      },
+    });
+    result = { stopReason: "end_turn" };
+  }
+  send({ jsonrpc: "2.0", id: m.id, result });
+}
+if (process.argv.includes("--version")) console.log("loop-fixture 1.0.0");
+else
+  createInterface({ input: process.stdin }).on("line", (line) =>
+    request(line).catch((e) => log("error", { message: String(e) })),
+  );
