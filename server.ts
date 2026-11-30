@@ -1,11 +1,24 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { coordinate } from "./src/coordinator.ts";
 import { loopCommand, registration } from "./src/cli.ts";
-import { openRuns } from "./src/runs.ts";
-import { startCommands } from "./src/start.ts";
+import { loop, phaseInput } from "./src/loop.ts";
 
 export default function plugin(bb: BbPluginApi) {
-  const runs = openRuns(bb.storage.database());
-  const { wake, controls } = coordinate(bb, runs);
-  bb.cli.register({ ...registration, run: loopCommand({ ...startCommands(bb, runs, wake), ...controls }) });
+  const api = loop(bb);
+  bb.cli.register({ ...registration, run: loopCommand(api) });
+  bb.agents.registerTool({
+    name: "openspec_loop_phase",
+    description: "Check the live Loop assignment, record evidence, or reconcile native archive.",
+    parameters: phaseInput,
+    async execute(input, ctx) {
+      try {
+        return { content: [{ type: "text", text: JSON.stringify(await api.phase(ctx.threadId, input)) }] };
+      } catch (error) {
+        return { isError: true, content: [{ type: "text", text: String(error) }] };
+      }
+    },
+  });
+  bb.agents.configure((ctx) => ({
+    tools: ctx.origin.pluginId === "workflows" ? ["openspec_loop_phase"] : [],
+    skills: ["openspec-loop"],
+  }));
 }

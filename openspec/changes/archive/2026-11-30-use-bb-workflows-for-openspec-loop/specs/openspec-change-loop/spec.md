@@ -1,0 +1,342 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Stock workflow execution
+
+Loop SHALL submit a named change to stock BB Workflows in the origin environment. Each call SHALL receive its phase, change, brief, pinned paths, applicable decisions and prior findings. Workers SHALL operate with normal plugin context and inherited permissions.
+
+#### Scenario: Workflows is available
+
+- **WHEN** the parent hands off an eligible change
+- **THEN** the parent receives an inspectable workflow run ID and progress, and the first assignment is Propose or Review according to the intake mode
+
+#### Scenario: Workflows is unavailable
+
+- **WHEN** the stock workflow entry point cannot validate or start the supplied source
+- **THEN** the parent receives the failure before any phase edits the workspace
+
+#### Scenario: Concurrent preparation and a lost launch acknowledgement
+
+- **WHEN** two parent invocations prepare the same handoff and the stock launch acknowledgement to the winning invocation is lost
+- **THEN** only that invocation submits to Workflows, and the duplicate inspects the pending handoff
+- **AND** the first worker waits for the unique matching stock run to be bound and for its own BB thread to match that run's live call before editing
+- **AND** missing or conflicting proof leaves the handoff pending with zero further submissions
+
+### Requirement: Native verified archive
+
+Loop SHALL authorize native OpenSpec to merge deltas and archive the named change in one live command only after all tracked tasks are complete and independent Verify has cleared current inputs. Before invocation it SHALL record the verification checks, verified inputs, expected archive path and expected main-spec result.
+
+#### Scenario: Successful native closeout
+
+- **WHEN** the current task tracker is complete, the clean verdict and baseline still match, and the destination is free
+- **THEN** native Archive runs once with validation and spec updates enabled at the pinned root, including for a valid change with an explicit spec omission
+- **AND** after confirming the resulting archive and specs, the parent receives the archive path, checks, main-spec outcome and outstanding Git edits
+
+#### Scenario: A task remains unchecked
+
+- **WHEN** the tracker contains an incomplete task even if Verify reports clean
+- **THEN** Loop identifies the task, withholds the live Archive command and returns the work for completion and independent verification
+
+#### Scenario: Verification evidence is stale or incomplete
+
+- **WHEN** required evidence is unavailable, verified inputs have changed, or the expected destination already exists before first invocation
+- **THEN** Loop reports the discrepancy and withholds Archive
+
+#### Scenario: Shared registration changes before native Archive
+
+- **WHEN** a store ID is remapped to a different root with a same-named change after the final root check and before native Archive resolves its target
+- **THEN** the native process can merge and move only the change under the verified physical root and the other tree remains byte-identical
+- **AND** a missing required store identity at setup blocks invocation without recreating that identity
+
+### Requirement: Interrupted native archive
+
+After an uncertain closeout Loop SHALL inspect recorded evidence and disk before any further write. It SHALL recognize a proven completed archive and leave ambiguous, partial or conflicting files in place for owner inspection.
+
+#### Scenario: Successful command response is lost
+
+- **WHEN** the active path is absent, the expected archive matches the verified change, the expected main-spec result and verified implementation match disk, and the prior invocation has settled
+- **THEN** Loop reports success from that evidence with zero additional Archive invocations, even when workflow replay schedules a fresh call
+
+#### Scenario: A partial or conflicting result remains
+
+- **WHEN** only some main-spec changes are present, both active and archive paths exist, a path or digest disagrees, or earlier execution cannot be established
+- **THEN** Loop reports the change, concrete active, archive and affected spec paths, the last known action and discrepancies for owner inspection
+- **AND** recovery performs zero writes to those paths and zero further Archive invocations
+
+#### Scenario: A second handoff uses the partially written store
+
+- **WHEN** an interrupted closeout leaves partial or uncertain effects and another handoff targets the same physical main-spec root after stop, process settlement or reload
+- **THEN** the unresolved intent prevents that handoff from accepting the partial baseline or writing main specs or an archive there
+- **AND** the hold survives until success is proven or the owning parent explicitly resolves that intent after inspection, settlement and confirmation of the observed state
+
+#### Scenario: Archive has provably not started
+
+- **WHEN** workflow evidence proves no live invocation was issued, inputs still match Verify, the destination is free and the same handoff is authorized
+- **THEN** the live Archive call can proceed after rechecking the task and verification gates
+
+#### Scenario: Delivery ends at archive
+
+- **WHEN** native closeout is confirmed
+- **THEN** Loop reports the result to the parent and leaves repository publication and plugin installation to the owner
+
+## MODIFIED Requirements
+
+### Requirement: Explicit handoff from exploration
+The loop SHALL start only on the owner's instruction to run a named change through archive, with its agreed scope and acceptance criteria available to the workers.
+
+#### Scenario: Exploration includes a probe
+- **WHEN** a focused probe returns evidence during exploration and the owner continues discussing scope
+- **THEN** the parent can use that evidence without the loop creating a change or dispatching a plan author
+
+#### Scenario: Owner starts a run
+- **WHEN** the owner starts a new named change from a parent thread with a usable OpenSpec environment
+- **THEN** the parent skill invokes the trusted BB CLI and returns a run identifier without requesting a second confirmation
+- **AND** the parent can inspect progress while the plan author begins in that environment
+
+#### Scenario: Duplicate or conflicting start
+- **WHEN** the same start is repeated while its run is open
+- **THEN** the plugin returns the pending handoff while submission is unresolved or the same bound workflow ID once available, and only one first writer receives authority
+- **AND** a conflicting request for the same parent, checkout, or named change in the same planning root identifies the conflict and preserves existing work
+
+### Requirement: Independent plan review
+The loop SHALL give the plan author and read-only reviewer distinct workflow calls in the pinned workspace. Review SHALL accept a clean verdict only with zero findings, including when consuming a saved result.
+
+#### Scenario: Plan requires revision
+- **WHEN** the reviewer reports actionable findings against the current artifacts
+- **THEN** a revision call receives each finding with its location, evidence and expected correction, and a fresh independent Review reads the revised artifacts
+- **AND** Apply begins only after the schema prerequisites are satisfied, the change validates, and the reviewer explicitly clears that version
+
+#### Scenario: Propose is interrupted after creating the change
+- **WHEN** a stopped or interrupted Propose attempt has created the change directory and the loop can verify that the directory belongs to that attempt
+- **THEN** the next authorized proposal call completes the remaining planning artifacts from the existing work before Review
+
+#### Scenario: Ownership of an existing proposal is uncertain
+- **WHEN** the loop cannot verify that an existing change directory belongs to the interrupted proposal attempt
+- **THEN** the loop pauses and asks the owner to resolve the discrepancy before editing the directory
+
+#### Scenario: The target checkout changes during Review or before Apply starts
+- **WHEN** the checkout, reviewed plan, or relevant main-spec baseline changes during Review or before the initial Apply begins, including after BB admits the queued turn
+- **THEN** the reviewer checks the current inputs before Apply can edit the workspace
+
+#### Scenario: Review reports clean with a finding
+
+- **WHEN** the reviewer submits a clean verdict with a finding, or the coordinator encounters that combination in an unconsumed saved Review result after restart
+- **THEN** Apply remains ineligible and the reviewer can correct the result for the current inputs
+- **AND** a clean Review with zero findings can clear the plan without a verification check list
+
+#### Scenario: A modified requirement omits a retained scenario
+
+- **WHEN** a MODIFIED block omits a scenario from the matching canonical requirement that the plan intends to retain, even when strict change validation passes
+- **THEN** Review identifies the delta path, requirement and missing scenario, and returns the plan for revision before Apply
+- **AND** the next Review compares the complete revised block against the canonical requirement and assesses the full plan again
+
+### Requirement: Independent implementation verification
+The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned workspace. Each verification SHALL assess the agreed scope, the plan, implementation, and check evidence for the work being delivered. A clean Verify SHALL have zero findings and at least one check containing a non-whitespace character, both at submission and when a saved verdict is consumed.
+
+#### Scenario: Tests pass with an unresolved defect
+- **WHEN** tasks are checked and tests pass but the verifier finds an unmet requirement
+- **THEN** a repair call receives the finding and an independent verifier checks the resulting work before Archive can begin
+
+#### Scenario: Inputs change after a verdict
+- **WHEN** reviewed plan content or verified implementation content changes before its verdict is consumed, including staged, unstaged, or relevant untracked files
+- **THEN** the affected independent check runs again on the current inputs before the loop advances
+
+#### Scenario: The plan changes after implementation starts
+- **WHEN** a requirement, design decision, or task meaning changes after Apply starts, even if the affected tasks are already checked
+- **THEN** the loop returns material scope changes to the owner and reopens plan review
+- **AND** the implementer revisits the affected completed tasks under the revised and independently cleared plan before the verifier checks the result
+
+#### Scenario: Verify submits an invalid clean verdict
+
+- **WHEN** the verifier reports clean with a finding, an empty checks list, or only whitespace in the checks
+- **THEN** the loop explains the invalid result and the verifier can correct it before Archive becomes eligible
+
+#### Scenario: An invalid saved Verify verdict survives restart
+
+- **WHEN** the coordinator recovers a pending clean Verify result with findings or without a nonblank check
+- **THEN** the loop withholds Archive and returns the verdict to the verifier for correction
+- **AND** a corrected findings result enters the existing repair round, while a corrected clean result with a nonblank check can advance once the freshness checks pass
+
+### Requirement: Verification findings across repair rounds
+
+The loop SHALL carry each round’s actionable findings to the implementation repair call and then to a fresh verifier for an independent check of the repaired checkout. An in-scope repair SHALL record its evidence in the worker result. Apply may update existing task checkboxes to record completion.
+
+#### Scenario: All tracked tasks are complete when Verify finds defects
+
+- **WHEN** Verify reports in-scope defects with every tracked task checked
+- **THEN** Apply receives the findings as outstanding repair work, fixes them under the reviewed plan and reports the changes and checks in its result
+- **AND** the reviewed planning text is preserved and the independent verifier receives the findings to recheck
+
+#### Scenario: A repair resolves only some findings
+
+- **WHEN** the verifier checks a repair and finds a remaining or new defect
+- **THEN** the coordinator returns the current findings to the implementer under the existing round and progress limits
+- **AND** Archive becomes eligible only after the verifier independently reports a clean result for the current inputs and the existing closeout checks pass
+
+#### Scenario: A repair needs a new acceptance criterion
+
+- **WHEN** addressing a finding would change an approved acceptance criterion
+- **THEN** the implementer reports the required decision before editing the plan and the coordinator obtains the owner's decision and independent review of any revised plan
+
+### Requirement: Explicit intake of an existing plan
+
+The parent SHALL be able to hand a named active plan to Loop for review through archive with one explicit instruction. Intake SHALL require complete planning artifacts and strict validation of the captured plan using its captured configuration and canonical main specs. Every file in the change tree SHALL be capturable as a regular file. The selected tracking file SHALL contain at least one counted checkbox, each corresponding to a described, unchecked task from that file.
+
+#### Scenario: Owner hands over a ready plan
+- **GIVEN** a supported plan prepared using OpenSpec in the parent's checkout or selected planning store
+- **WHEN** the owner instructs the parent to run that existing plan through archive
+- **THEN** the parent returns a run ID and independent Review is the first worker assignment
+- **AND** the assignment identifies the selected artifacts and carries the owner's original instruction, including constraints, as the brief
+
+#### Scenario: Provider has all workflows except Propose
+- **WHEN** the provider offers Update Change, Apply, Verify, and the native archive command but lacks Propose
+- **THEN** an eligible existing plan can enter Review, and ordinary start reports the missing Propose workflow
+
+#### Scenario: Plan cannot enter Review
+- **WHEN** the selected change is missing, archived or fails an intake requirement, or its resolved location, directory identity, plan digest or main-spec baseline differs at the end of validation
+- **THEN** start explains the reason, leaves the workspace untouched, dispatches no worker, and retains no new run claim
+- **AND** a capture failure names the offending path, and a mismatch in a readable tracking file reports the file, its counted checkboxes and its number of described tasks
+
+#### Scenario: Ordinary start encounters a plan
+- **WHEN** ordinary start encounters an existing change directory without a matching open run
+- **THEN** it rejects the request without implicitly taking ownership of that plan
+
+### Requirement: Ownership and review of a handed-off plan
+
+Loop SHALL bind first Review clearance to the plan and canonical main-spec baseline used for strict validation, including across conflicting workspace claims and resume. Loop SHALL apply the existing exclusivity and review freshness rules before allowing Apply. Each revision SHALL have a focused author assignment distinct from its reviewer.
+
+#### Scenario: Duplicate or conflicting intake
+- **WHEN** the same parent repeats the same instruction and options for its open run, concurrently or after Revise has changed the artifacts
+- **THEN** it sees the pending handoff or the same bound run ID and at most one authorized first Review assignment
+- **AND** a conflicting request or a competing parent claiming the checkout or change cannot displace the owning run
+
+#### Scenario: Handoff mismatch before first Review dispatch
+- **WHEN** Loop detects a mismatch with the accepted handoff before sending the first Review assignment
+- **THEN** Loop pauses with the reason and withholds the assignment
+
+#### Scenario: Handoff mismatch after dispatch
+- **WHEN** the first reviewer receives the assignment and requests clearance before reading the plan, and the live inputs no longer match the handoff
+- **THEN** Loop denies clearance and pauses with the reason, and the reviewer leaves the plan unread
+
+#### Scenario: Review requests edits to an externally authored plan
+- **WHEN** the independent reviewer reports actionable findings
+- **THEN** a revision call updates the existing artifacts and an independent review call assesses the revision
+- **AND** subsequent rounds carry the findings and evidence forward, and first Apply requires a clean review with tracking still eligible
+
+#### Scenario: A prior review becomes stale
+- **WHEN** the plan or other reviewed inputs change after a clean Review and before the first Apply receives write clearance
+- **THEN** the changed inputs require fresh independent Review before implementation edits can begin
+
+#### Scenario: Restart after accepting the handoff
+- **WHEN** BB restarts after the handoff is recorded but before the first Review settles
+- **THEN** Loop reconciles the existing run and its Review assignment using the recorded handoff, preserving the accepted inputs and using stock workflow history to identify completed calls
+
+### Requirement: OpenSpec skill selection by worker phase
+
+After clearance, each live skill-backed worker SHALL resolve and open the selected installed OpenSpec skill itself before phase work and follow its instructions for the exact change name, pinned workspace and selected store when applicable. Review SHALL be an independent, read-only plan assessment in a separate workflow call. Archive SHALL use the native CLI directly.
+
+#### Scenario: A child receives a skill-backed assignment
+
+- **WHEN** a workflow starts a live Propose, Revise, Apply, repair or Verify call
+- **THEN** the child receives the selected skill identity and named change, opens the matching installed source after clearance, and carries out its instructions within the assignment
+- **AND** each new round carries the findings, decisions and authorized work relevant to its phase
+
+| Phase | Skill |
+| --- | --- |
+| Propose | `/openspec-propose` |
+| Revise | `/openspec-update-change` |
+| Apply and repair | `/openspec-apply-change` |
+| Verify | `/openspec-verify-change` |
+
+#### Scenario: Plan review or re-review is due
+
+- **WHEN** an author submits a proposed or revised plan
+- **THEN** the independent reviewer receives the brief and a read-only plan review assignment and returns findings or clearance for that version
+
+#### Scenario: A skill is unavailable
+
+- **WHEN** the cleared worker cannot resolve or open the required installed source, or its identity differs from the assignment
+- **THEN** the worker reports a blocked result identifying the phase, skill and reason before making any edits
+
+#### Scenario: A retry or reload occurs during closeout
+
+- **WHEN** an Archive assignment is retried or recovered
+- **THEN** the worker inspects verified evidence and disk before any further write
+- **AND** the parent receives the classified closeout outcome, including when the earlier response was lost
+
+### Requirement: Worker thread titles at creation
+
+When creating a worker, the loop SHALL set its title to the capitalized role, one space, a middle dot (U+00B7), one space, and the run’s exact change name. This display format SHALL apply only at creation and SHALL preserve lowercase role identifiers.
+
+#### Scenario: New workers for a named change
+
+- **WHEN** the loop spawns a worker for the change `add-search`
+- **THEN** its title exactly matches the entry for its role in the following table
+
+| Role identifier | Spawn title |
+| --- | --- |
+| `author` | `Author · add-search` |
+| `reviewer` | `Reviewer · add-search` |
+| `implementer` | `Implementer · add-search` |
+| `verifier` | `Verifier · add-search` |
+
+#### Scenario: Reuse a worker created under the previous format
+
+- **WHEN** a resumed workflow reuses a cached reviewer call titled `OpenSpec reviewer · add-search`
+- **THEN** history retains the original title and the next live reviewer call uses the current format.
+
+### Requirement: Run control and recovery
+The owner SHALL be able to inspect, stop, and explicitly resume their run through the trusted BB CLI in the parent thread. The parent skill SHALL invoke mutating controls on the owner's instruction. Loop SHALL use stock BB Workflows for execution, status, stop, history, retries, completion notification and terminal-run resume. Recovery SHALL preserve decisions and verify current inputs before relying on cached results.
+
+#### Scenario: Inspect a running or paused change
+- **WHEN** the owner requests status
+- **THEN** the result identifies the change, phase, attempt, responsible child, latest outcome, and any blocker or pending decision
+
+#### Scenario: Stop while work is active
+- **WHEN** the owner stops a run
+- **THEN** the parent requests stock workflow cancellation and reports the recorded outcome
+- **AND** the workspace remains claimed until all loop-owned work is confirmed quiescent, and an unresolved archive intent continues to protect the shared main-spec root during inspection
+
+#### Scenario: A worker or another parent attempts to control the run
+- **WHEN** a worker or another parent attempts an owner-only Loop control operation
+- **THEN** Loop rejects the operation and preserves the handoff and its write authority
+
+#### Scenario: Direct stock cancellation and resume
+
+- **WHEN** another project thread cancels the bound workflow with stock controls and independently resumes it in the same environment
+- **THEN** Loop treats cancellation as an external interruption, preserves unresolved intent and exposes the observed workflow status
+- **AND** the separately resumed run has no Loop write authority, even with copied arguments and cached results. Only a newly bound owner-authorized submission can continue Loop writes
+
+#### Scenario: Reload or duplicate completion
+- **WHEN** the plugin reloads with an active child, or a delayed or duplicate result arrives
+- **THEN** the parent consults workflow status and evidence, and each notification of confirmed closeout refers to the same durable handoff outcome, including after loss of a delivery acknowledgement
+- **AND** repeated notifications may repeat the report and issue zero additional Archive commands
+- **AND** uncertain execution is surfaced before retrying a write or starting a second worker for it
+
+#### Scenario: A writer turn is delivered again or out of order
+- **WHEN** a queued, resent, or retried writer turn begins
+- **THEN** it checks the scope and current inputs of the workflow assignment before editing
+- **AND** uncertain earlier work requires inspection before a fresh write
+
+#### Scenario: A writer reports while background work is active
+- **WHEN** a writer reports completion and its turn settles while a known write-capable subprocess remains live or uncertain
+- **THEN** the loop retains the workspace claim and waits for the work to settle before advancing or releasing ownership
+
+## REMOVED Requirements
+
+### Requirement: Verified sync and archive
+**Reason**: The separate Sync checkpoint and its before/after receipts belonged to the old two-step closeout.
+**Migration**: Use Native verified archive and Interrupted native archive for new runs.
+
+### Requirement: Archive destination across worker calendars
+**Reason**: The old calendar, setup, claim and grant protocol was specific to the staged launcher.
+**Migration**: Bind native Archive to the verified physical root and recorded destination, and inspect any mismatch.
+
+### Requirement: Post-move delivery from version 3 evidence
+**Reason**: Legacy receipt reconstruction depended on the retired coordinator.
+**Migration**: Preserve legacy evidence and files for owner inspection before starting a conflicting run.
+
+### Requirement: Closeout commands run in the worker environment
+**Reason**: Staged per-file Sync programs and launch permits are superseded.
+**Migration**: Run the validated native archive command in the pinned worker environment under its inherited permissions.

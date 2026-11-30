@@ -1,9 +1,7 @@
-Start from the BB thread where you agreed on scope and acceptance criteria.
-OpenSpec Loop takes the named change from proposal through independent plan
-review, implementation verification, and a checked archive. The original
-author and implementer handle revisions, and their independent counterparts
-check the updated work.
+# OpenSpec Loop
 
-Use the parent thread to inspect progress, handle scope decisions, or stop
-the run. The final report records the archive, verification evidence,
-main-spec outcome, and outstanding Git changes.
+Hand an agreed change to the parent thread and follow its stock BB Workflows progress through independent review, repair, verification and native OpenSpec archive. Loop supports fresh proposals and existing plans in a checkout or registered store.
+
+Use `bb openspec-loop start <change> --brief <text> --json`, then follow the packaged parent skill to submit the inline workflow. Use `bb openspec-loop status <handoff> --json` to inspect checks, decisions and archive evidence. After an interrupted archive, Loop recognizes a verified move or reports the exact paths for owner inspection.
+
+Requires stock BB Workflows, Git, OpenSpec 2.1.1 and the installed phase skills.
