@@ -31,7 +31,7 @@ const directions = {
   Revise: "Resolve the located findings in the planning artifacts. Preserve every unaffected requirement and scenario.",
   Apply: "Implement the reviewed plan, update existing checkboxes, and repair outstanding findings even if all tasks are checked. Return material revisions for an owner decision before editing.",
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks.",
-  Archive: "Use Loop closeout. An existing intent requires read-only reconciliation. Report the persisted outcome."
+  Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
 const { rechecks: savedRechecks, prior: previousResult, ...assignment } = args;
 const rechecks = { ...savedRechecks };
@@ -49,7 +49,9 @@ async function call(stage, prior) {
     "Call openspec_loop_phase begin with handoff, attempt, phase and the effective writable roots or unrestricted policy provided to this worker. Obtain clearance before accessing the change. Wait read-only for binding if pending.",
     skills[stage] ? "After begin clearance resolve " + skills[stage] + " in your installed catalog, open the exact selected source using your normal file or provider resource reader, and follow its instructions for the named change. Report its source identity and digest with action opened before any edits. Missing, unreadable or mismatched source: record a blocked result naming the phase, selected skill and reason before editing." : "",
     "Use the pinned checkout and store. Run commands in the foreground. Report any uncertain process. If a required skill is missing, report blocked before edits.",
-    "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. For Archive use begin, then use the packaged foreground archive helper only if no intent exists. Call observe and return done with the confirmed archive and checks, or blocked with the inspection report. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
+    stage === "Archive"
+      ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. Once the process settles, call observe. For observe, call openspec_loop_phase observe directly. If an early observe returns a corrective nextAction, follow it in this same call. Report an unsettled process as blocked. Submit the observed disposition directly via bb_workflow_result: done with the confirmed archive path and recorded checks, or blocked with the inspection report."
+      : "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
   ].join("\n");
   return await agent(prompt, { phase: stage, title: roles[stage] + " · " + args.change, schema });
 }

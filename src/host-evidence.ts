@@ -7,6 +7,11 @@ import { command, inside, scoped, type Command } from "./host-workspace.ts";
 import { workspaceEvidence as reader } from "./evidence-reader.ts";
 export const { assertDelivery, digest, readPlan, readTree } = reader;
 
+// Verify historically hashed readTree's field order. RPC can reorder object keys.
+export function mainSpecDigest(entries: Awaited<ReturnType<typeof readTree>>) {
+  return digest(JSON.stringify(entries.map(({ path, mode, content }) => ({ path, mode, content }))));
+}
+
 export async function snapshot(workspace: Workspace, archivePath?: string, signal?: AbortSignal) {
   const [{ plan: { artifacts: plan, config }, evidence: delivery }, specs] = await Promise.all([
     reader.readDelivery(workspace, archivePath, signal),
@@ -37,7 +42,7 @@ export async function snapshot(workspace: Workspace, archivePath?: string, signa
     plan: delivery.plan,
     artifacts: digest(JSON.stringify(plan)),
     meaning: digest(JSON.stringify([planMeaning, config])),
-    mainSpecs: digest(JSON.stringify(specs)),
+    mainSpecs: mainSpecDigest(specs),
     mainSpecsIndex: delivery.mainSpecsIndex,
     index: delivery.index,
     changeIndex: delivery.changeIndex,

@@ -1,11 +1,14 @@
 """Exercise the packaged plugin in a disposable stock BB server, host and project."""
+import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -49,7 +52,12 @@ def service(script, args, env, log):
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
 
-def run(root):
+def inventory(directory):
+    return sorted((dict(path=str(path.relative_to(directory)), mode=path.stat().st_mode,
+                        content=hashlib.sha256(path.read_bytes()).hexdigest())
+                   for path in directory.rglob("*") if path.is_file()), key=lambda entry: entry["path"])
+
+def run(root, case):
     server, daemon = port(), port()
     url = f"http://127.0.0.1:{server}"
     env = {k:v for k,v in os.environ.items() if not k.startswith("BB_")}
@@ -89,7 +97,15 @@ def run(root):
         bb("plugin","config","provider-acp","set","customAgents",json.dumps([agent]))
         bb("plugin","install",str(REPO),"--yes")
         root_spec=checkout/"openspec"
-        (root_spec/"specs").mkdir(parents=True)
+        specs=root_spec/"specs"
+        for capability in ["arrival", "departure"]:
+            directory=specs/capability
+            directory.mkdir(parents=True)
+            (directory/"spec.md").write_text(
+                f"# {capability} Specification\n\n## Purpose\nDescribe the existing {capability} behavior.\n\n"
+                f"## Requirements\n\n### Requirement: {capability}\nThe application SHALL record {capability}.\n\n"
+                f"#### Scenario: Registered {capability}\n- **WHEN** registered\n- **THEN** a record exists\n")
+        baseline=inventory(specs)
         change=root_spec/"changes"/"show-greeting"
         (change/"specs"/"greeting").mkdir(parents=True)
         (root_spec/"config.yaml").write_text("schema: spec-driven\n")
@@ -112,32 +128,6 @@ def run(root):
         submission=until(prepared)
         assert submission["submit"] and not (checkout/".bb/workflows").exists()
         assert bb("workflows","validate","--script",submission["script"],context=ctx)["valid"]
-        sibling=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
-                   "--provider","acp-loop-fixture","--model","fixture","--prompt","LOOP_FIXTURE_SIBLING",context=base)
-        sibling_ctx={**base,"BB_THREAD_ID":sibling.get("thread",sibling)["id"]}
-        (root/"pause-first").touch()
-        launch=bb("workflows","run","--script",submission["script"],"--args",json.dumps(submission["args"]),context=ctx)
-        workflow=launch["runId"]
-        # Drop the winning submission's acknowledgement. The child waits without
-        # touching the workspace until the owner recovers the unique stock run.
-        until(lambda:any(e["action"]=="waiting" for e in events(root)))
-        assert not any(e["action"]=="cleared" for e in events(root))
-        assert not (checkout/"greeting.txt").exists()
-        bound=bb("openspec-loop","status",submission["handoff"],context=ctx)
-        assert bound["workflowId"]==workflow
-        until(lambda:any(e["action"]=="cleared" for e in events(root)))
-        try: bb("openspec-loop","stop",submission["handoff"],context=sibling_ctx)
-        except RuntimeError as exc: assert "owning parent" in str(exc)
-        else: raise AssertionError("Sibling controlled a Loop handoff")
-        bb("workflows","stop",workflow,context=sibling_ctx)
-        (root/"pause-first").unlink()
-        assert bb("openspec-loop","status",submission["handoff"],context=ctx)["state"]=="cancelled"
-        (root/"direct-resume").write_text(submission["args"]["attempt"])
-        separate=bb("workflows","run","--script",submission["script"],"--args",json.dumps(submission["args"]),
-                    "--resume",workflow,context=sibling_ctx)["runId"]
-        until(lambda:any(e["action"]=="separate-denied" for e in events(root)))
-        assert not any(e["action"]=="cleared" and e.get("runId")==separate for e in events(root))
-        (root/"direct-resume").unlink()
         def prepare_resume():
             try:
                 prepared=bb("openspec-loop","resume",submission["handoff"],context=ctx)
@@ -150,31 +140,122 @@ def run(root):
                       "--resume",prepared["resumeRunId"],context=ctx)["runId"]
             assert bb("openspec-loop","status",submission["handoff"],"--workflow",run_id,context=ctx)["workflowId"]==run_id
             return run_id
-        workflow=launch_resume(until(prepare_resume))
-        (root/"drop-response").touch()
+        def calls_for(run_id):
+            output=subprocess.check_output([CLI,"workflows","history",run_id,"--limit","100"],
+                                           env={**env,**ctx},cwd=checkout,text=True)
+            return [row for line in output.splitlines() if (row:=json.loads(line))["type"]=="call"]
+        if case == "fresh":
+            (root/"early-observe").touch()
+        elif case == "content":
+            (root/"pause-observe").touch()
+        else:
+            (root/"drop-response").touch()
+        if case == "recovery":
+            sibling=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
+                       "--provider","acp-loop-fixture","--model","fixture","--prompt","LOOP_FIXTURE_SIBLING",context=base)
+            sibling_ctx={**base,"BB_THREAD_ID":sibling.get("thread",sibling)["id"]}
+            (root/"pause-first").touch()
+            launch=bb("workflows","run","--script",submission["script"],"--args",json.dumps(submission["args"]),context=ctx)
+            workflow=launch["runId"]
+            # Drop the winning submission's acknowledgement. The child waits without
+            # touching the workspace until the owner recovers the unique stock run.
+            until(lambda:any(e["action"]=="waiting" for e in events(root)))
+            assert not any(e["action"]=="cleared" for e in events(root))
+            assert not (checkout/"greeting.txt").exists()
+            bound=bb("openspec-loop","status",submission["handoff"],context=ctx)
+            assert bound["workflowId"]==workflow
+            until(lambda:any(e["action"]=="cleared" for e in events(root)))
+            try: bb("openspec-loop","stop",submission["handoff"],context=sibling_ctx)
+            except RuntimeError as exc: assert "owning parent" in str(exc)
+            else: raise AssertionError("Sibling controlled a Loop handoff")
+            bb("workflows","stop",workflow,context=sibling_ctx)
+            (root/"pause-first").unlink()
+            assert bb("openspec-loop","status",submission["handoff"],context=ctx)["state"]=="cancelled"
+            (root/"direct-resume").write_text(submission["args"]["attempt"])
+            separate=bb("workflows","run","--script",submission["script"],"--args",json.dumps(submission["args"]),
+                        "--resume",workflow,context=sibling_ctx)["runId"]
+            until(lambda:any(e["action"]=="separate-denied" for e in events(root)))
+            assert not any(e["action"]=="cleared" and e.get("runId")==separate for e in events(root))
+            (root/"direct-resume").unlink()
+            workflow=launch_resume(until(prepare_resume))
+        else:
+            workflow=bb("workflows","run","--script",submission["script"],"--args",json.dumps(submission["args"]),context=ctx)["runId"]
+            bb("openspec-loop","status",submission["handoff"],"--workflow",workflow,context=ctx)
+
+        def stored():
+            database=root/"instance/plugins/openspec-loop/data.db"
+            with contextlib.closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True)) as db:
+                record=json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (submission["handoff"],)).fetchone()[0])
+                hold=db.execute("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?",
+                                (record["hostId"], str(checkout))).fetchone()
+            return record, hold
+
         until(lambda:any(e["action"]=="live-archive" for e in events(root)),120)
-        (root/"drop-response").unlink()
-        recovery=until(prepare_resume)
-        assert recovery["args"]["entry"]=="reconcile"
-        recovery_id=launch_resume(recovery)
+        record, hold=stored()
+        intent=record["intent"]
+        assert intent["baseline"]==baseline and inventory(specs)==intent["expected"]
+        assert not change.exists() and Path(intent["destination"]).is_dir()
+        def live_count():
+            return sum(e["action"]=="native-invocation" for e in events(root))
+        assert live_count()==1
+        if case != "fresh":
+            assert hold==(submission["handoff"],intent["id"])
+        if case in ("mode","recovery"):
+            (root/"drop-response").unlink()
+        if case in ("content","mode"):
+            file=specs/"arrival/spec.md"
+            expected=next(e for e in baseline if e["path"]=="arrival/spec.md")[case]
+            if case=="content":
+                file.write_text("Owner edit after the move\n")
+                actual=hashlib.sha256(file.read_bytes()).hexdigest()
+            else:
+                file.chmod(file.stat().st_mode ^ 0o100)
+                expected=format(expected,"o")
+                actual=format(file.stat().st_mode,"o")
+            changed=inventory(root_spec)
+            if case=="content":
+                (root/"pause-observe").unlink()
+                until(lambda:any(e.get("notification")==workflow for e in events(root)))
+                verdict=calls_for(workflow)[-1]["result"]
+                assert verdict["kind"]=="blocked" and json.loads(verdict["evidence"])==stored()[0]["inspection"]
+            def inspect():
+                state=bb("openspec-loop","resume",submission["handoff"],context=ctx)
+                assert not state["submit"]
+                if state.get("inspection",{}).get("observation"): return state
+            for _ in range(2):
+                state=until(inspect)
+                reason=f"{file} expected {case} {expected}, observed {actual}"
+                assert state["disposition"]=="inspection" and state["inspectionReason"]==reason, state
+                assert state["inspection"]["differences"]==[reason] and not state.get("outcome")
+                assert stored()[1]==hold and inventory(root_spec)==changed and live_count()==1
+            print(json.dumps(dict(case=case, disposition=state["disposition"], reason=reason, live=1, held=True)))
+            return
+        if case=="recovery":
+            recovery=until(prepare_resume)
+            assert recovery["args"]["entry"]=="reconcile"
+            recovery_id=launch_resume(recovery)
         def outcome():
             errors=[e for e in events(root) if e["action"]=="error"]
             if errors: raise RuntimeError(str(errors[-1]))
             status=bb("openspec-loop","status",submission["handoff"],context=ctx)
-            if status.get("outcome"): return status["outcome"]
+            if status.get("outcome"):
+                assert status["disposition"]=="confirmed-archive" and "stockStatus" in status
+                return status["outcome"]
             if status["state"] in ["failed","succeeded","cancelled"]: raise RuntimeError(str(status))
         result=until(outcome,120)
-        assert sum(e["action"]=="live-archive" for e in events(root))==1
+        record, hold=stored()
+        assert hold is None and record["outcome"]==result and record["closed"]
+        assert result["archive"]==intent["destination"] and result["checks"]==intent["checks"] and result["checks"]
+        assert inventory(specs)==intent["expected"] and result["differences"]==[]
         def reported():
-            return any(e["action"]=="parent-report" and e.get("outcome")==result for e in events(root))
+            return any(e["action"]=="parent-report" and e.get("outcome")==result and
+                       e.get("disposition")=="confirmed-archive" and e.get("stockStatus")=="succeeded"
+                       for e in events(root))
         until(reported)
         # Repeat the origin notification after its first delivery acknowledgement is lost.
         bb("thread","tell",parent,"LOOP_FIXTURE_READ",context=ctx)
         until(lambda:sum(e.get("outcome")==result and e["action"]=="parent-report" for e in events(root))>=2)
-        history=root/"history.jsonl"
-        with history.open("w") as out:
-            subprocess.run([CLI,"workflows","history",workflow,"--limit","100"],env={**env,**ctx},cwd=checkout,stdout=out,check=True)
-        calls=[v for line in history.read_text().splitlines() if (v:=json.loads(line))["type"]=="call"]
+        calls=calls_for(workflow)
         assert [c["phase"] for c in calls]==["Review","Apply","Verify","Archive"]
         assert len({c["childThreadId"] for c in calls})==4
         for phase in ["Apply","Verify"]:
@@ -184,6 +265,27 @@ def run(root):
             assert call["result"]["evidence"].endswith("fixture-"+phase.lower()+"-change")
         assert result["kind"]=="success" and (checkout/"greeting.txt").read_text()=="Hello\n"
         assert bb("openspec-loop","status",submission["handoff"],context=ctx)["outcome"]==result
+        assert live_count()==1
+        archive_call=calls[-1] if case=="fresh" else calls_for(recovery_id)[-1]
+        assert archive_call["phase"]=="Archive" and archive_call["source"]=="live"
+        assert archive_call["result"]==dict(kind="done", evidence=result["archive"], checks=result["checks"], findings=[])
+        trace=events(root)
+        worker=[e for e in trace if e.get("thread")==archive_call["childThreadId"] and e["action"]!="waiting"]
+        actions=[e["action"] for e in worker]
+        if case=="fresh":
+            assert actions==["cleared","early-observe","helper-launch","live-archive","observation"], actions
+            action=worker[0]["nextAction"]
+            assert action["kind"]=="run-helper" and worker[1]["nextAction"]==action
+            assert action["handoff"]==submission["handoff"] and action["attempt"]==submission["args"]["attempt"]
+            assert "requires a recorded archive intent" in worker[1]["reason"]
+            assert trace.index(worker[1]) < next(i for i,e in enumerate(trace) if e["action"]=="native-invocation")
+        else:
+            assert actions==["cleared","observation"], actions
+            assert worker[0]["nextAction"]["kind"]=="observe"
+            assert sum(e["action"]=="helper-launch" for e in trace)==1
+        assert worker[-1]["outcome"]==result
+        print(json.dumps(dict(case=case, disposition="confirmed-archive", archive=result["archive"], checks=result["checks"], live=1, held=False)))
+        if case=="fresh": return
         assert any(e["action"]=="cleared" and e["stage"]=="Archive" and e["runId"]==recovery_id for e in events(root))
         # Check the installed entry points against public examples and try a new
         # proposal whose selected skill disappears before the first live call.
@@ -213,11 +315,16 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    with tempfile.TemporaryDirectory(prefix="loop-stock-") as temp:
-        root=Path(temp).resolve()
-        try: run(root)
-        except Exception:
-            print("Fixture events",events(root)[-8:])
-            for file in [root/"daemon.log",root/"server.log",*list((root/"instance/logs").glob("*stdio.log"))]:
-                if file.exists(): print(file.name,file.read_text(errors="replace")[-1100:])
-            raise
+    cases=["fresh","recovery","content","mode"]
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--case", choices=cases)
+    selected=parser.parse_args().case
+    for case in [selected] if selected else cases:
+        with tempfile.TemporaryDirectory(prefix="loop-stock-") as temp:
+            root=Path(temp).resolve()
+            try: run(root, case)
+            except Exception:
+                print("Fixture events",events(root)[-8:])
+                for file in [root/"daemon.log",root/"server.log",*list((root/"instance/logs").glob("*stdio.log"))]:
+                    if file.exists(): print(file.name,file.read_text(errors="replace")[-1100:])
+                raise

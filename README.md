@@ -51,13 +51,15 @@ Loop restricts these controls to the owning parent. Stock project permissions al
 
 Loop checks the tracker itself because native `--yes` accepts incomplete tasks. Verify records the implementation and staged evidence, change artifacts and configuration, canonical spec inventory, and the expected spec inventory obtained from an isolated native archive. Before a live invocation Loop checks freshness and the destination, then persists the intent and claims the physical main-spec root. A peer closeout that finishes during the final check invalidates that check. The native OpenSpec CLI obtains authorization in its own process, so settlement can be checked if its launcher exits. Confirmation compares the active path, archived artifacts and canonical specs again before releasing the root. A registered store uses a private registry entry pointing at the verified physical store, with its existing identity checked.
 
+On completion, read `bb openspec-loop status <handoff> --json`. Lead the report with `disposition` and any `inspectionReason`. Show `stockStatus` separately, including `unavailable` if the bound run’s history cannot be read. A `pending` disposition gives the phase or latest verdict while closeout is outstanding.
+
 | Observation | Parent report |
 | --- | --- |
-| Normal completion | One live `openspec archive <change> --yes --json` finished. The active path is absent, the archived artifacts match Verify and the main specs match the expected inventory. Status includes the archive path, verification checks and Git working-tree status. |
+| Normal completion | One live `openspec archive <change> --yes --json` finished. The active path is absent, the archived artifacts match Verify and the main specs match the expected inventory. Report `confirmed-archive` with `outcome.archive`, `outcome.checks` and `outcome.gitStatus`. |
 | Response lost after the move | After settlement, recovery compares the same evidence with disk. A matching result produces the confirmed outcome with zero additional live archive commands. Repeated notifications read the same handoff outcome. |
-| Partial, ambiguous or conflicting state | The inspection report identifies the change, active and archive paths, affected spec paths, observed differences and the last known action. The files stay in place and the shared spec root stays claimed. |
+| Partial, ambiguous or conflicting state | Report `inspection` with its `inspectionReason` and full `inspection.differences`. These identify the change, active and archive paths, affected spec paths, observed differences and the last known action. The files stay in place and the shared spec root stays claimed. |
 
-After inspecting an unresolved intent and settling the earlier execution, the owner can explicitly accept the observed state using `bb openspec-loop resolve <handoff> <intent> --observation <digest>`. Loop rechecks that observation before releasing the hold. Future work needs a new handoff and independent checks. A restored baseline or an owner-accepted partial state closes that attempt without crediting a successful archive.
+After inspecting an unresolved intent and settling the earlier execution, the owner can explicitly accept the observed state using `bb openspec-loop resolve <handoff> <intent> --observation <digest>`. Loop rechecks that observation before releasing the hold. Future work needs a new handoff and independent checks. Status reports `owner-resolved`, preserves the inspection and omits the confirmed `outcome`.
 
 ## Legacy runs
 

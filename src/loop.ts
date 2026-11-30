@@ -46,6 +46,15 @@ export const phaseInput = z.object({
 });
 type Input = z.infer<typeof phaseInput>;
 type Verdict = z.infer<typeof verdict>;
+function archiveNextAction(r: Handoff) {
+  if (r.intent) return { kind: "observe" as const, instruction: "Call openspec_loop_phase observe." };
+  return {
+    kind: "run-helper" as const,
+    instruction: "Run the installed openspec-loop skill's archive.mjs in the foreground with handoff and attempt as its two arguments.",
+    handoff: r.id,
+    attempt: r.args.attempt,
+  };
+}
 export function checkVerdict(phase: Input["phase"], result: Verdict) {
   if (result.kind === "blocked") return;
   if (phase === "Review" || phase === "Verify") {
@@ -249,26 +258,39 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     return created.submit ? submission(created.record) : status(owner, created.record.id);
   }
   async function status(owner: string, id?: string, hint?: string) {
-    let r = id ? records.owner(owner, id) : records.rows().find((item) => item.owner === owner);
+    const r = id ? records.owner(owner, id) : records.rows().find((item) => item.owner === owner);
     if (!r) return null;
-    if (!r.closed) r = await bind(r, hint);
-    const h = r.workflowId && !r.closed ? await stockFor(r).history(r.workflowId) : undefined;
-    r = records.get(r.id);
+    return report(r.closed ? r : await bind(r, hint));
+  }
+  async function report(r: Handoff, unsettled?: Handoff["inspection"]) {
+    const h = r.workflowId ? await stockFor(r).history(r.workflowId).catch(() => undefined) : undefined;
+    // Include closeout recorded during the history read only for the same bound attempt.
+    const latest = records.get(r.id);
+    if (latest.args.attempt === r.args.attempt && latest.workflowId === r.workflowId) r = latest;
     const call = h?.calls.at(-1);
+    const stockStatus = h?.run.status ?? (r.workflowId ? "unavailable" : "submission-pending");
+    const inspection = r.closed ? r.inspection : (unsettled ?? r.inspection);
+    const disposition = r.outcome ? "confirmed-archive"
+      : r.closed ? "owner-resolved"
+      : inspection ? "inspection"
+      : "pending";
     return {
+      disposition,
+      inspectionReason: r.outcome ? undefined : inspection?.differences[0],
+      stockStatus,
       handoff: r.id,
       workflowId: r.workflowId,
       change: r.request.change,
       attempt: r.args.attempt,
       submit: false,
-      state: r.closed ? (r.outcome ? "archived" : "resolved") : (h?.run.status ?? "submission-pending"),
+      state: r.closed ? (r.outcome ? "archived" : "resolved") : stockStatus,
       phase: call?.phase,
       child: call?.childThreadId,
       stockResult: h?.run.result ?? call?.result,
       latest: r.latest,
       decision: r.decision,
       outcome: r.outcome,
-      inspection: r.inspection,
+      inspection,
       active: r.workspace.changeDir,
       archive: r.intent?.destination,
       lastAction: r.intent?.lastAction,
@@ -384,7 +406,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     } catch (error) {
       if (!r.intent) throw error;
       const inspection = await host.call("observe", { intent: r.intent, settled: false }, options(r));
-      return { ...(await status(owner, id)), inspection, settlement: String(error), submit: false as const };
+      return { ...(await report(r, inspection)), settlement: String(error), submit: false as const };
     }
     if (r.decision && !r.decision.answer) throw new Error("Answer the pending decision " + r.decision.id);
     const identity = r.intent ? null : await host.call("identity", r.workspace, options(r));
@@ -558,6 +580,8 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       await live(r, thread, input);
       if (source) await checkPlanningRoot(r);
       if (r.clearance?.call === call.id && r.clearance.child === thread) {
+        if (stage === "Archive" && !isDeepStrictEqual(records.get(r.id), r))
+          throw new Error("Archive state changed during clearance. Repeat begin.");
         if (before.full !== r.clearance.before.full && !r.intent)
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
@@ -579,12 +603,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         skill: source,
         findings: checks,
         workspace: r.workspace,
-        archive:
-          stage === "Archive"
-            ? r.intent
-              ? "Use action observe to reconcile."
-              : "Run the installed openspec-loop skill's archive.mjs in the foreground with handoff and attempt as its two arguments, then use action observe."
-            : undefined,
+        ...(stage === "Archive" && { nextAction: archiveNextAction(r) }),
       };
     }
     const c = r.clearance;
@@ -620,6 +639,13 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       }
       if (r.intent) throw new Error("Recorded intent requires read-only observation.");
       if (!r.assessed || !r.verified) throw new Error("Missing verification evidence.");
+      if (action === "observe") {
+        if ((await host.call("snapshot", r.workspace, opts)).full !== r.verified.full)
+          throw new Error("Fresh clean Verify is required.");
+        if (!isDeepStrictEqual(records.get(r.id), r))
+          throw new Error("Archive state changed during observation. Repeat begin.");
+        return { nextAction: archiveNextAction(r), reason: "Observation requires a recorded archive intent." };
+      }
       if (action === "archive-info")
         return {
           workspace: r.workspace,

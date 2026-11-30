@@ -322,6 +322,12 @@ test("existing plan admission requires active, complete, unchecked work on the c
   const evidence = await snapshot(workspace);
   assert.equal(handoff.plan, evidence.plan);
   assert.equal(handoff.mainSpecs, evidence.mainSpecs);
+  const carried = join(cwd, "openspec", "specs", "carried.txt");
+  await writeFile(carried, "Existing canonical input\n");
+  const populated = await admitPlan(input);
+  assert.equal(populated.handoff.mainSpecs, (await snapshot(workspace)).mainSpecs);
+  assert.notEqual(populated.handoff.mainSpecs, handoff.mainSpecs);
+  await rm(carried);
   await assert.rejects(admitPlan({ ...input, available: available.slice(1) }), /openspec-update-change/);
   await symlink(tasks, join(changeDir, "extra-note"));
   const status = () => command("git", ["status", "--porcelain", "--untracked-files=all"], cwd);

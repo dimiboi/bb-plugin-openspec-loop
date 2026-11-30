@@ -61,22 +61,16 @@ async function turn(prompt) {
       readFileSync(join(root, "owner"), "utf8") !== process.env.BB_THREAD_ID
     )
       return "ready";
-    if (message.includes("LOOP_FIXTURE_READ") || message.includes("[BB workflow")) {
-      const r = bb(
-        "openspec-loop",
-        "status",
-        JSON.parse(readFileSync(join(root, "submission.json"))).handoff,
-      );
-      log("parent-report", { outcome: r.outcome, notification: /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message)?.[1] });
-      return JSON.stringify(r.outcome ?? "pending");
-    }
     if (existsSync(join(root, "submission.json"))) {
-      const r = bb(
+      const status = bb(
         "openspec-loop",
         "status",
         JSON.parse(readFileSync(join(root, "submission.json"))).handoff,
       );
-      log("parent-report", { outcome: r.outcome });
+      const { disposition, inspectionReason, stockStatus, outcome } = status;
+      const report = { disposition, inspectionReason, stockStatus, outcome };
+      log("parent-report", { ...report, notification: /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message)?.[1] });
+      return JSON.stringify(report);
     }
     return "ready";
   }
@@ -117,7 +111,7 @@ async function turn(prompt) {
       await delay(250);
     }
   }
-  log("cleared", { stage, runId });
+  log("cleared", { stage, runId, nextAction: clearance.nextAction });
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
     while (existsSync(join(root, "pause-first"))) await delay(250);
   }
@@ -139,15 +133,25 @@ async function turn(prompt) {
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
   }
   if (stage === "Archive") {
-    const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
-    if (!args.intent) {
+    let action = clearance.nextAction;
+    if (existsSync(join(root, "early-observe"))) {
+      const correction = phase("observe");
+      log("early-observe", correction);
+      action = correction.nextAction;
+    }
+    if (action.kind === "run-helper") {
+      const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
+      log("helper-launch", { handoff: action.handoff, attempt: action.attempt });
       execFileSync(
         process.execPath,
-        [join(dirname(own.filePath), "archive.mjs"), args.handoff, args.attempt],
-        { encoding: "utf8" },
+        [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
+        { encoding: "utf8", env: { ...process.env,
+          NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
+        } },
       );
+      const drop = existsSync(join(root, "drop-response"));
       log("live-archive", { stage });
-      if (existsSync(join(root, "drop-response"))) {
+      if (drop) {
         // Simulate loss between the completed move and recording Loop's result.
         return JSON.stringify({
           kind: "done",
@@ -156,10 +160,13 @@ async function turn(prompt) {
           evidence: "Native invocation settled; confirmation response lost",
         });
       }
-    }
+      while (existsSync(join(root, "pause-observe"))) await delay(100);
+    } else if (action.kind !== "observe") throw Error("Unknown Archive action: " + action.kind);
     const outcome = phase("observe");
     log("observation", { outcome });
-    if (outcome.kind !== "success") throw Error(JSON.stringify(outcome));
+    if (outcome.kind === "inspection")
+      return JSON.stringify({ kind: "blocked", evidence: JSON.stringify(outcome), checks: outcome.checks, findings: [] });
+    if (outcome.kind !== "success") throw Error("Unknown Archive observation: " + outcome.kind);
     return JSON.stringify({ kind: "done", evidence: outcome.archive, checks: outcome.checks, findings: [] });
   }
   const result = {
