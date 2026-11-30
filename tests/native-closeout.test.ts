@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, dirname } from "node:path";
@@ -11,7 +11,7 @@ import { loop } from "../src/loop.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { stockCli } from "../src/stock.ts";
 import { openHandoffs } from "../src/handoffs.ts";
-import { readTree, snapshot } from "../src/host-evidence.ts";
+import { mainSpecDigest, readTree, snapshot } from "../src/host-evidence.ts";
 import { command } from "../src/host-workspace.ts";
 // @ts-expect-error The installed worker helper is standalone Node JavaScript.
 import { nativeArchive } from "../skills/openspec-loop/archive.mjs";
@@ -20,7 +20,7 @@ const requirement = (name: string) =>
   "### Requirement: " +
   name +
   "\nThe application SHALL show the greeting on request.\n\n#### Scenario: Read greeting\n- **WHEN** requested\n- **THEN** a greeting appears\n";
-async function fixture(t: TestContext, store = false) {
+async function fixture(t: TestContext, store = false, populated = true) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "loop-fixture-")));
   t.after(() => rm(root, { force: true, recursive: true }));
   const checkout = join(root, "checkout"),
@@ -48,7 +48,7 @@ async function fixture(t: TestContext, store = false) {
       "## ADDED Requirements\n\n" + requirement(name),
     );
   }
-  await writeFile(join(specs, "unchanged.txt"), "keep\n");
+  if (populated) await writeFile(join(specs, "unchanged.txt"), "keep\n");
   const env = { ...process.env, XDG_DATA_HOME: join(root, "registry") };
   if (store)
     await command(
@@ -120,9 +120,22 @@ async function fixture(t: TestContext, store = false) {
   };
 }
 
+test("main-spec digest preserves historical Verify bytes after RPC reorders fields", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "verify-inventory-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "unchanged.txt");
+  await writeFile(path, "keep\n");
+  await chmod(path, 0o644);
+  const captured = await readTree(root);
+  const persisted = captured.map(({ path, content, mode }) => ({ path, content, mode }));
+  const historical = "7588d67b6d9a70c7392367c7e309d302de795937d6e7e64ee26a2fffb6bb83b8";
+  assert.equal(mainSpecDigest(captured), historical);
+  assert.equal(mainSpecDigest(persisted), historical);
+});
+
 for (const lost of [false, true])
   test(lost ? "lost native response and duplicate notification" : "normal native closeout", async (t) => {
-    const f = await fixture(t);
+    const f = await fixture(t, false, lost);
     await checkGate(f.intent);
     if (lost)
       assert.throws(
@@ -313,13 +326,14 @@ test("contradictory paths and missing verified evidence remain in place until ex
   assert.ok(r.observation);
   assert.equal(r.archive, f.intent.destination);
   const missing = await reconcile({ ...f.intent, checks: [] }, true);
-  assert.ok(missing.differences.some((s) => s.includes("evidence is missing")));
+  assert.ok(missing.differences.some((s) => s.includes("Missing nonblank Verify checks")));
   assert.deepEqual(await readTree(f.workspace.planningRoot), initial);
   f.records.finish(f.records.get(f.id), r);
   assert.throws(() => f.records.resolve(f.records.get(f.id), f.intent.id, "stale-observation"), /must match/);
   f.records.update(f.records.get(f.id), (record) => {
     record.workflowId = "terminal-workflow";
   });
+  let stockAvailable = true;
   const api = loop(
     {
       storage: { database: () => f.db },
@@ -335,16 +349,31 @@ test("contradictory paths and missing verified evidence remain in place until ex
       },
     } as unknown as BbPluginApi,
     (() => ({
-      history: async () => ({ run: { status: "succeeded" }, calls: [] }),
+      history: async () => {
+        if (!stockAvailable) throw new Error("History unavailable");
+        return { run: { status: "succeeded" }, calls: [] };
+      },
     })) as unknown as typeof stockCli,
   );
+  const unresolved = await api.status("parent", f.id);
+  assert.equal(unresolved?.disposition, "inspection");
+  assert.equal(unresolved?.inspectionReason, r.differences[0]);
+  assert.equal(unresolved?.stockStatus, "succeeded");
   const changed = join(f.specs, "unchanged.txt");
   await writeFile(changed, "Owner inspection in progress\n");
   await assert.rejects(api.resolve("parent", f.id, f.intent.id, r.observation), /disk changed/);
   assert.ok(!f.records.get(f.id).closed);
   assert.equal(await readFile(changed, "utf8"), "Owner inspection in progress\n");
   await writeFile(changed, "keep\n");
-  await api.resolve("parent", f.id, f.intent.id, r.observation);
+  const resolved = await api.resolve("parent", f.id, f.intent.id, r.observation);
+  assert.equal(resolved?.disposition, "owner-resolved");
+  assert.equal(resolved?.stockStatus, "succeeded");
+  assert.equal(resolved?.outcome, undefined);
+  stockAvailable = false;
+  const unavailable = await api.status("parent", f.id);
+  assert.equal(unavailable?.stockStatus, "unavailable");
+  assert.equal(unavailable?.disposition, "owner-resolved");
+  assert.deepEqual(unavailable?.inspection, r);
   assert.equal(f.records.get(f.id).closed, true);
   assert.equal(f.records.get(f.id).outcome, undefined);
   assert.equal(f.count(), 0);
@@ -441,6 +470,40 @@ test("reconciliation reports missing mandatory receipt fields after a real archi
     f.records.finish(f.records.get(f.id), observed);
     assert.ok(!f.records.get(f.id).closed);
   }
+});
+
+test("reconcile distinguishes absent proof, recorded baseline mismatch and disk differences", async (t) => {
+  const f = await fixture(t);
+  f.launch();
+  for (const [missing, reason] of [
+    [{ verified: undefined }, "Incomplete verified snapshot"],
+    [{ checks: [" "] }, "Missing nonblank Verify checks"],
+    [{ baseline: undefined }, "Missing baseline inventory"],
+    [{ expected: undefined }, "Missing expected inventory"],
+  ] satisfies [Partial<typeof f.intent>, string][]) {
+    const observed = await reconcile({ ...f.intent, ...missing }, true);
+    assert.equal(observed.kind, "inspection");
+    assert.ok(observed.differences.some((difference) => difference.includes(reason)));
+    assert.ok(observed.differences.every((difference) => !difference.includes("Baseline mismatch")));
+  }
+  const baseline = f.intent.baseline.map((entry) => ({ ...entry, content: "altered" }));
+  const mismatch = await reconcile({ ...f.intent, baseline }, true);
+  assert.deepEqual(mismatch.differences, [
+    `Baseline mismatch for ${f.specs}: expected Verify digest ${f.evidence.mainSpecs}, observed recorded-baseline digest ${mainSpecDigest(baseline)}`,
+  ]);
+  const wanted = f.intent.expected.find((entry) => entry.path === "unchanged.txt")!;
+  const file = join(f.specs, wanted.path);
+  await writeFile(file, "different bytes");
+  const content = (await readTree(f.specs)).find((entry) => entry.path === wanted.path)!.content;
+  assert.deepEqual((await reconcile(f.intent, true)).differences, [
+    `${file} expected content ${wanted.content}, observed ${content}`,
+  ]);
+  await writeFile(file, "keep\n");
+  const mode = wanted.mode ^ 0o100;
+  await chmod(file, mode & 0o7777);
+  assert.deepEqual((await reconcile(f.intent, true)).differences, [
+    `${file} expected mode ${wanted.mode.toString(8)}, observed ${mode.toString(8)}`,
+  ]);
 });
 
 test("nested MODIFIED capability identifies the exact delta, requirement and missing scenario", async (t) => {
@@ -564,6 +627,9 @@ test("an interrupted launcher leaves the native CLI pid fenced before its first 
     assert.ok(
       state &&
         "inspection" in state &&
+        state.disposition === "inspection" &&
+        state.inspectionReason === state.inspection?.differences[0] &&
+        state.stockStatus === "cancelled" &&
         state.inspection?.kind === "inspection" &&
         !state.inspection.observation,
     );

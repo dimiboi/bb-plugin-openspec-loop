@@ -11,7 +11,7 @@ import {
   type PreflightInput,
   type Workspace,
 } from "./host-contract.ts";
-import { assertDelivery, digest, planStatus, readPlan, readTree, snapshot } from "./host-evidence.ts";
+import { assertDelivery, digest, mainSpecDigest, planStatus, readPlan, readTree, snapshot } from "./host-evidence.ts";
 import { archiveName } from "./worker-helpers.ts";
 import {
   command,
@@ -79,7 +79,7 @@ async function capturePlanningInputs(workspace: Workspace, retainBytes = true) {
     if (data && parse(data.toString("utf8"))?.store)
       throw new Error("The planning root config redirects to a store: " + name);
   }
-  const baselineDigest = digest(JSON.stringify(tree));
+  const baselineDigest = mainSpecDigest(tree);
   return { capture, artifacts, config, tree, specs, planDigest, baselineDigest };
 }
 
@@ -235,7 +235,7 @@ export async function prepareIntent(
   if (
     current.full !== verified.full ||
     assessment.plan !== verified.plan ||
-    digest(JSON.stringify(assessment.baseline)) !== verified.mainSpecs
+    mainSpecDigest(assessment.baseline) !== verified.mainSpecs
   ) {
     throw new Error("The verified inputs changed before native closeout.");
   }
@@ -350,26 +350,28 @@ export async function reconcile(
           throw new Error("Archived artifacts differ: " + destination);
       });
   }
-  if (
-    !Array.isArray(intent.expected) ||
-    !Array.isArray(intent.baseline) ||
-    digest(JSON.stringify(intent.baseline)) !== verified?.mainSpecs ||
-    !verified ||
-    !checks?.some((s) => s.trim())
-  )
-    differences.push("Verified closeout evidence is missing for " + change);
+  if (!checks.some((check) => check.trim())) differences.push("Missing nonblank Verify checks for " + change);
+  if (!Array.isArray(intent.baseline)) differences.push("Missing baseline inventory for " + change);
+  else {
+    const receipt = evidence.pick({ mainSpecs: true }).safeParse(intent.verified);
+    if (receipt.success) {
+      const observed = mainSpecDigest(intent.baseline);
+      if (observed !== receipt.data.mainSpecs)
+        differences.push(`Baseline mismatch for ${specRoot}: expected Verify digest ${receipt.data.mainSpecs}, observed recorded-baseline digest ${observed}`);
+    }
+  }
+  if (!Array.isArray(intent.expected)) differences.push("Missing expected inventory for " + change);
   else if (entries) {
     const expected = new Map(intent.expected.map((entry) => [entry.path, entry]));
     for (const entry of entries) {
       const wanted = expected.get(entry.path);
-      if (wanted?.content !== entry.content || wanted.mode !== entry.mode) {
-        differences.push(
-          join(specRoot, entry.path) +
-            " expected " +
-            (wanted?.content ?? "absent") +
-            ", observed " +
-            entry.content,
-        );
+      const path = join(specRoot, entry.path);
+      if (!wanted) differences.push(`${path} expected absent, observed ${entry.content}`);
+      else {
+        if (wanted.content !== entry.content)
+          differences.push(`${path} expected content ${wanted.content}, observed ${entry.content}`);
+        if (wanted.mode !== entry.mode)
+          differences.push(`${path} expected mode ${wanted.mode.toString(8)}, observed ${entry.mode.toString(8)}`);
       }
       expected.delete(entry.path);
     }
@@ -392,7 +394,7 @@ export async function reconcile(
       (archived && current?.artifacts !== digest(JSON.stringify(archivedTree)))
     )
       conflicts.push(destination);
-    if (!isDeepStrictEqual(finalSpecs, entries) || current?.mainSpecs !== digest(JSON.stringify(entries)))
+    if (!entries || !isDeepStrictEqual(finalSpecs, entries) || current?.mainSpecs !== mainSpecDigest(entries))
       conflicts.push(specRoot);
     if (finalLock !== lock) conflicts.push(lockPath);
     if (conflicts.length)

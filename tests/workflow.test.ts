@@ -145,6 +145,64 @@ function harness(t: TestContext) {
   return { api, store, db, reads, publish, snapshots, stock, hooks };
 }
 
+test("confirmed archive and checks remain visible when stock history becomes unavailable", async (t) => {
+  const { api, store, publish, stock } = harness(t);
+  const { record } = store.create(target, request);
+  const history = publish(record.id, "Archive");
+  history.run.status = "succeeded";
+  const outcome = {
+    kind: "success" as const, change: request.change, intentId: "intent", checks: ["verified"],
+    active: workspace.changeDir, archive: "/archive/feature", specRoot: "/specs",
+    differences: [], lastAction: "authorized", gitStatus: [], observation: "disk",
+  };
+  store.update(record, (row) => {
+    row.closed = true;
+    row.workflowId = history.run.id;
+    row.outcome = outcome;
+  });
+  for (const stockStatus of ["succeeded", "unavailable"]) {
+    const status = await api.status("parent", record.id);
+    assert.equal(status?.disposition, "confirmed-archive");
+    assert.equal(status?.inspectionReason, undefined);
+    assert.equal(status?.stockStatus, stockStatus);
+    assert.deepEqual(status?.outcome, outcome);
+    stock.history = async () => { throw Error("History unavailable"); };
+  }
+});
+
+test("status keeps stock history with its attempt when resume binds a replacement during the read", async (t) => {
+  const { api, store, publish, stock } = harness(t);
+  const { record } = store.create(target, request);
+  const previous = publish(record.id, "Propose");
+  previous.run.status = "succeeded";
+  previous.calls[0].status = "succeeded";
+  previous.calls[0].result = done;
+  await api.status(record.owner, record.id);
+
+  const history = stock.history;
+  stock.history = async (id) => {
+    stock.history = history;
+    assert.equal(id, previous.run.id);
+    const resumed = await api.resume(record.owner, record.id);
+    assert.ok(resumed && "args" in resumed && resumed.submit);
+    const replacement = publish(record.id, "Review");
+    replacement.calls[0].childThreadId = "replacement-child";
+    const bound = await api.status(record.owner, record.id);
+    assert.equal(bound?.workflowId, replacement.run.id);
+    assert.equal(bound?.attempt, resumed.args.attempt);
+    assert.equal(bound?.stockStatus, "running");
+    return history(id);
+  };
+
+  const delayed = await api.status(record.owner, record.id);
+  assert.equal(delayed?.workflowId, previous.run.id);
+  assert.equal(delayed?.attempt, record.args.attempt);
+  assert.equal(delayed?.stockStatus, "succeeded");
+  assert.equal(delayed?.phase, "Propose");
+  assert.equal(delayed?.child, "child");
+  assert.deepEqual(delayed?.stockResult, done);
+});
+
 test("duplicate prepare reserves once and lost launch acknowledgement binds only the matching live worker", async (t) => {
   const { api, store, publish, reads } = harness(t);
   const attempts = await Promise.all([api.start("parent", request), api.start("parent", request)]);
@@ -270,6 +328,21 @@ async function trace(entry: string, results: FixtureVerdict[]) {
   );
   return { outcome, calls };
 }
+test("only Archive follows nextAction and submits its observation directly to stock", async () => {
+  const { calls } = await trace("propose", [done, finding, done, clean, done, clean, done]);
+  for (const { stage, prompt } of calls) {
+    if (stage === "Archive") {
+      assert.match(prompt, /single nextAction/);
+      assert.match(prompt, /run-helper.*nextAction.handoff and nextAction.attempt/);
+      assert.match(prompt, /For observe, call openspec_loop_phase observe directly/);
+      assert.match(prompt, /directly via bb_workflow_result.*confirmed archive path and recorded checks.*inspection report/);
+      assert.doesNotMatch(prompt, /openspec_loop_phase result/);
+    } else {
+      assert.match(prompt, /Call openspec_loop_phase result.*bb_workflow_result/);
+    }
+  }
+});
+
 test("independent rechecks follow partial repairs with all boxes checked, including corrected cached verdicts", async () => {
   assert.throws(() => checkVerdict("Verify", { ...clean, checks: [" "] }));
   assert.throws(() => checkVerdict("Review", { ...clean, findings: [issue] }));
@@ -439,6 +512,55 @@ test("documented Loop commands and workflow selectors match the shipped registra
     "tests/stock-integration.py",
   ])
     await access(path);
+});
+
+test("Archive clearance selects the persisted action and early observation preserves the live call", async (t) => {
+  const { api, store, db, reads, publish, snapshots, hooks } = harness(t);
+  const { record } = store.create(target, request);
+  const history = publish(record.id, "Archive");
+  store.update(record, (r) => {
+    r.workflowId = history.run.id;
+    r.verified = domainEvidence;
+    r.assessed = { id: "approved", workspace, invocation: ["archive", request.change] } as typeof r.assessed;
+  });
+  const scope = { handoff: record.id, attempt: record.args.attempt, phase: "Archive" as const };
+  const observe = { ...scope, action: "observe" as const };
+  const begin = { ...scope, action: "begin" as const, roots: [workspace.checkout] };
+  await assert.rejects(api.phase("child", observe), /Begin this live call/);
+  const cleared = await api.phase("child", begin);
+  assert.ok(cleared && "nextAction" in cleared && cleared.nextAction?.kind === "run-helper");
+  assert.equal("archive" in cleared, false);
+  assert.deepEqual(cleared.nextAction, {
+    kind: "run-helper", handoff: scope.handoff, attempt: scope.attempt, instruction: cleared.nextAction.instruction,
+  });
+  assert.match(cleared.nextAction.instruction, /installed openspec-loop.*archive\.mjs.*foreground.*handoff and attempt/);
+  const before = db.serialize();
+  const writes = () => db.prepare("SELECT total_changes()").pluck().get();
+  const count = writes();
+  const start = reads.length;
+  const correction = await api.phase("child", observe);
+  assert.ok(correction && "reason" in correction && correction.reason);
+  assert.match(correction.reason, /requires a recorded archive intent/);
+  assert.deepEqual(correction.nextAction, cleared.nextAction);
+  assert.deepEqual(reads.slice(start), ["snapshot"]);
+  assert.equal(writes(), count);
+  assert.deepEqual(db.serialize(), before);
+  await assert.rejects(api.phase("other-child", observe), /No clearance/);
+  await assert.rejects(api.phase("child", { ...observe, attempt: "expired" }), /current, bound/);
+  snapshots.value = { ...domainEvidence, full: "changed" };
+  await assert.rejects(api.phase("child", observe), /Fresh clean Verify/);
+  snapshots.value = domainEvidence;
+
+  hooks.gate = () => true;
+  await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
+  assert.equal(record.args.intent, undefined);
+  const existing = await api.phase("child", begin);
+  assert.ok(existing && "nextAction" in existing && existing.nextAction?.kind === "observe");
+  assert.deepEqual(existing.nextAction, { kind: "observe", instruction: "Call openspec_loop_phase observe." });
+  hooks.processes = () => [4321];
+  const held = db.serialize();
+  await assert.rejects(api.phase("child", observe), /requires settlement/);
+  assert.deepEqual(db.serialize(), held);
 });
 
 test("two cleared Archives cannot authorize across a completed peer write", async (t) => {
