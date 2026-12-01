@@ -11,7 +11,9 @@ bb openspec-loop start add-search --brief 'Add search to the issue list and cove
 bb openspec-loop start add-search --from-existing-plan --brief 'Deliver the prepared search plan through archive.' --json
 ```
 
-Use the first form for a new change. The second admits an active plan after strict validation of its artifacts, canonical specs and described, unchecked tasks. Repo-local plans use the parent checkout. For an explicitly selected registered store, add `--store <id> --checkout <absolute-checkout>`. The parent needs stock Workflows enabled and the workspace host needs Git and OpenSpec 2.1.1. Start checks the selected phase skills before handing over the workspace.
+Use the first form for a new change. The second admits an active plan after strict validation of its artifacts, canonical specs and described, unchecked tasks. Repo-local plans use the parent checkout. For an explicitly selected registered store, add `--store <id> --checkout <absolute-checkout>`. The parent needs stock Workflows enabled and the workspace host needs Git and OpenSpec 2.1.1.
+
+Every live worker uses Codex `gpt-6.2-sol` with `medium` reasoning and inherits the parent’s effective BB permissions. The parent can use a provider and model of its choice. Start checks that the worker host offers the Codex selection and that the required phase skills are available to Codex.
 
 One caller receives `submit: true`, the handoff ID, checked arguments and packaged inline source. The parent submits that response once using the stock workflow tool, displays its preview, and binds the returned ID. The stock CLI equivalent uses `bb workflows run --script <source> --args <json>`. Duplicate starts inspect the existing handoff. After a lost submission response, status searches stock history for the matching origin, environment, source, arguments and predecessor. Missing or conflicting evidence keeps the submission pending. Workers wait until their own BB thread matches the bound run's live call.
 
@@ -46,6 +48,8 @@ bb openspec-loop resume <handoff> --json
 ```
 
 Loop restricts these controls to the owning parent. Stock project permissions also let a sibling cancel a workflow. Its cancellation appears in status. A sibling's direct stock resume gets a distinct run ID and cannot obtain Loop writer clearance. Owner resume requires a terminal predecessor and settled workers and processes. The parent submits the returned source and arguments with the stock `resumeRunId` or CLI `--resume <prior-run>`. A resumed worker receives the owner’s answers in order. An answered plan revision stays pending until Revise records completion for that decision and an independent Review clears it. Loop reads the settled stock call history to carry outstanding findings and repair evidence into the next independent check. A fresh submission identity makes the dependent checks run again. An outstanding closeout intent takes precedence over phase replay.
+
+Owner resume validates the same Codex model selection and uses it for each live call in the new run. On the first skill-backed resume of an older handoff, Loop resolves the phase skills for Codex. Archive intent observation can resume without resolving phase skills.
 
 ## Close a settled handoff
 

@@ -8,6 +8,10 @@ import { dirname, join } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 const root = process.env.LOOP_FIXTURE_ROOT;
+const configOptions = [{
+  id: "reasoning", name: "Reasoning", category: "thought_level", type: "select",
+  currentValue: "medium", options: [{ value: "medium", name: "Medium" }],
+}];
 const trace = (entry) => appendFileSync(join(root, "events.jsonl"), JSON.stringify(entry) + "\n");
 const send = (v) => process.stdout.write(JSON.stringify(v) + "\n");
 const text = (v) => ({ type: "text", text: v });
@@ -202,7 +206,10 @@ async function request(line) {
     result = {
       sessionId: m.params.sessionId || id,
       models: { currentModelId: "fixture", availableModels: [{ modelId: "fixture", name: "Fixture" }] },
+      configOptions,
     };
+  } else if (m.method === "session/set_config_option") {
+    result = { configOptions };
   } else if (m.method === "session/prompt") {
     let reply;
     try {

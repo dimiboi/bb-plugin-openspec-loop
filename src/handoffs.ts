@@ -50,6 +50,7 @@ export interface Record {
   workspace: Workspace;
   request: Request;
   skills: Selections;
+  skillProvider?: string;
   args: Submission;
   sourceHash: string;
   reservedAt: number;
@@ -167,7 +168,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     (
       target: Pick<
         Record,
-        "hostId" | "owner" | "projectId" | "environmentId" | "workspace" | "admitted" | "skills"
+        "hostId" | "owner" | "projectId" | "environmentId" | "workspace" | "admitted" | "skills" | "skillProvider"
       >,
       request: Request,
     ) => {

@@ -1,3 +1,5 @@
+export const workerSelection = { provider: "codex", model: "gpt-6.2-sol", reasoningLevel: "medium" };
+
 // Inline source is bundled with the server. Stock Workflows resolves file selectors
 // against the origin project, which usually does not contain the Loop plugin.
 export const workflowSource = String.raw`export const meta = {
@@ -53,7 +55,12 @@ async function call(stage, prior) {
       ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. Once the process settles, call observe. For observe, call openspec_loop_phase observe directly. If an early observe returns a corrective nextAction, follow it in this same call. Report an unsettled process as blocked. Submit the observed disposition directly via bb_workflow_result: done with the confirmed archive path and recorded checks, or blocked with the inspection report."
       : "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
   ].join("\n");
-  return await agent(prompt, { phase: stage, title: roles[stage] + " · " + args.change, schema });
+  return await agent(prompt, {
+    phase: stage, title: roles[stage] + " · " + args.change, schema,
+    provider: ${JSON.stringify(workerSelection.provider)},
+    model: ${JSON.stringify(workerSelection.model)},
+    reasoningLevel: ${JSON.stringify(workerSelection.reasoningLevel)}
+  });
 }
 function valid(result, checker, stage) {
   if (!result || !result.evidence.trim()) return false;
