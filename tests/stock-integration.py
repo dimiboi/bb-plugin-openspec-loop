@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import shlex
 import signal
 import socket
 import sqlite3
@@ -16,7 +18,7 @@ import time
 REPO = Path(__file__).resolve().parents[1]
 CLI = Path(os.environ.get("BB_CLI") or shutil.which("bb")).resolve()
 APP = Path(os.environ.get("BB_APP_PACKAGE", CLI.parents[2]))
-NODE = shutil.which("node")
+NODE = str(Path(shutil.which("node")).resolve())
 WORKER_PROVIDER = "acp-loop-fixture"
 WORKER_MODEL = "fixture"
 WORKER_REASONING = "medium"
@@ -40,9 +42,9 @@ def until(fn, timeout=45):
         time.sleep(.3)
 
 @contextlib.contextmanager
-def service(script, args, env, log):
+def service(script, args, env, log, runtime=NODE, runtime_args=()):
     with log.open("w") as output:
-        proc = subprocess.Popen([NODE, str(APP / "dist" / script), *args], env=env,
+        proc = subprocess.Popen([runtime, *runtime_args, str((APP / "dist" / script).resolve()), *args], env=env,
                                 stdout=output, stderr=output, start_new_session=True)
         try:
             yield
@@ -60,10 +62,20 @@ def inventory(directory):
                         content=hashlib.sha256(path.read_bytes()).hexdigest())
                    for path in directory.rglob("*") if path.is_file()), key=lambda entry: entry["path"])
 
-def fixture_package(root):
+def fixture_package(root, production_source=False):
     package = root / "plugin"
     shutil.copytree(REPO, package, symlinks=True,
                     ignore=lambda directory, _: {".git", "dist"} if Path(directory) == REPO else set())
+    if production_source:
+        # Record the launch prepared inside the plugin worker's process.
+        stock=package/"src/stock.ts"
+        source=stock.read_text()
+        anchor="      const { stdout } = await execute("
+        assert source.count(anchor)==1
+        stock.write_text('import { record } from "../tests/fixtures/stock-launch-audit.mjs";\n'
+                         +source.replace(anchor,
+                                         '      if (args[0] === "validate") record(launch.command, launch.args, launch.env, launch.args.at(-2));\n'+anchor))
+        return package
     workflow = package / "src/workflow.ts"
     source = workflow.read_text()
     production = 'export const workerSelection = { provider: "codex", model: "gpt-6.2-sol", reasoningLevel: "medium" };'
@@ -79,6 +91,58 @@ def run(root, case):
     env.update(BB_DATA_DIR=str(root/"instance"), BB_SERVER_URL=url, BB_SERVER_PORT=str(server),
                BB_HOST_DAEMON_PORT=str(daemon), BB_CLI=str(CLI), OPENSPEC_TELEMETRY="0", DO_NOT_TRACK="1")
     env["npm_config_cache"]=str(root/"npm-cache")
+    launch_case=case.startswith("launch-")
+    server_env=env
+    server_runtime=NODE
+    server_entry="bb-server.js"
+    server_args=["--data-dir",env["BB_DATA_DIR"],"--server-bind-host","127.0.0.1","--server-port",str(server)]
+    runtime_args=[]
+    launcher=None
+    if launch_case:
+        home=root/"home"
+        home.mkdir()
+        env["HOME"]=str(home)
+        server_env={**env, "PATH":"/usr/bin:/bin:/usr/sbin:/sbin", "BB_CLI_DIR":str(CLI.parent)}
+        # Enter the packaged server directly with the desktop server's environment.
+        # The standalone bb-server launcher removes BB_CLI_LAUNCHER.
+        server_entry="../server/dist/index.js"
+        server_args=[]
+        server_env.update(BB_SERVER_BIND_HOST="127.0.0.1", NODE_ENV="production")
+        assert shutil.which("node",path=server_env["PATH"]) is None
+        host_bin=root/"host-bin"
+        host_bin.mkdir()
+        codex=host_bin/"codex"
+        codex.write_text("#!/bin/sh\nexec "+shlex.join([NODE,str(REPO/"tests/fixtures/codex-catalog.mjs")])+"\n")
+        codex.chmod(0o755)
+        env["PATH"]=str(host_bin)+os.pathsep+env["PATH"]
+        server_env["LOOP_LAUNCH_AUDIT"]=str(root/"launch.jsonl")
+        runtime_args=["--import",(REPO/"tests/fixtures/stock-launch-audit.mjs").as_uri()]
+        if case in ["launch-desktop","launch-electron","launch-windows-shim"]:
+            server_runtime=os.environ["BB_ELECTRON_RUNTIME"]
+            server_env["ELECTRON_RUN_AS_NODE"]="1"
+        else:
+            # BB adds the directory of a runtime named node to the server's PATH.
+            # A private copy keeps the runtime available by absolute path only.
+            server_runtime=str(root/"standalone-runtime")
+            shutil.copy2(NODE,server_runtime)
+        if case=="launch-desktop":
+            launcher=Path(os.environ["BB_TEST_CLI_LAUNCHER"]).resolve()
+            server_env["BB_CLI_LAUNCHER"]=str(launcher)
+        if case in ["launch-stale-launcher","launch-foreign-launcher"]:
+            wrapper=root/"test-bb"
+            original=Path(os.environ["BB_TEST_CLI_LAUNCHER"]).read_text()
+            if case=="launch-stale-launcher":
+                key, path="runtime", root/"missing-runtime"
+            else:
+                key, path="entry", root/"other-install/dist/bb.js"
+                path.parent.mkdir(parents=True)
+                path.write_text('console.log(JSON.stringify({installation:"other"}));\n')
+            contents, count=re.subn(rf"^{key}=.*$", f"{key}="+shlex.quote(str(path)),
+                                   original, flags=re.MULTILINE)
+            assert count==1
+            wrapper.write_text(contents)
+            wrapper.chmod(0o755)
+            server_env["BB_CLI_LAUNCHER"]=str(wrapper)
     # Reuse the stock build toolchain when it is already installed locally.
     cache=Path(os.environ.get("BB_DATA_DIR",Path.home()/".bb"))/"plugins"
     for toolchain in cache.glob("toolchain-*"):
@@ -87,14 +151,25 @@ def run(root, case):
     checkout=root/"project"
     checkout.mkdir()
     subprocess.run(["git","init","-q",str(checkout)], check=True)
+    if launch_case:
+        subprocess.run(["git","-C",str(checkout),"-c","user.name=Loop Fixture","-c","user.email=loop@example.invalid",
+                        "commit","-qm","Fixture root","--allow-empty"], env=env,check=True)
     def bb(*args, context=None):
-        result=subprocess.run([CLI,*args,"--json"], cwd=checkout,env={**env,**(context or {})},capture_output=True,text=True,timeout=55)
+        result=subprocess.run([NODE,CLI,*args,"--json"], cwd=checkout,env={**env,**(context or {})},capture_output=True,text=True,timeout=55)
         if result.returncode: raise RuntimeError("bb " + " ".join(args[:2]) + ": " + (result.stderr or result.stdout)[-1400:])
         return json.loads(result.stdout)
     def listening():
         with socket.create_connection(("127.0.0.1",server),.25): return True
+    def services_closed():
+        for port_number in [server, daemon]:
+            with socket.socket() as sock:
+                sock.settimeout(.25)
+                if sock.connect_ex(("127.0.0.1",port_number))==0:
+                    return False
+        return True
     with contextlib.ExitStack() as stack:
-        stack.enter_context(service("bb-server.js",["--data-dir",env["BB_DATA_DIR"],"--server-bind-host","127.0.0.1","--server-port",str(server)],env,root/"server.log"))
+        stack.callback(until, services_closed, 8)
+        stack.enter_context(service(server_entry,server_args,server_env,root/"server.log",server_runtime,runtime_args))
         until(listening)
         stack.enter_context(service("bb-host-daemon.js",["join","--server-url",url,"--host-daemon-port",str(daemon)],env,root/"daemon.log"))
         def machine():
@@ -106,11 +181,108 @@ def run(root, case):
         base={"BB_PROJECT_ID":project_id}
         bb("plugin","enable","workflows")
         bb("plugin","enable","provider-acp")
+        if launch_case:
+            bb("plugin","enable","provider-codex")
         agent={"id":"loop-fixture","displayName":"Loop fixture","command":NODE,
                "args":[str(REPO/"tests/fixtures/agent.mjs")],"env":{"LOOP_FIXTURE_ROOT":str(root)},
                "nativeReasoning":{"configId":"reasoning","supportedLevels":[WORKER_REASONING],"defaultLevel":WORKER_REASONING},
                "nativeSkillRoots":{"project":["fixture-skills"]}}
         bb("plugin","config","provider-acp","set","customAgents",json.dumps([agent]))
+        if launch_case:
+            thread=bb("thread","spawn","--project",project_id,"--new-environment","worktree","--machine",m["id"],
+                      "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","Ready",context=base)
+            owner=thread.get("thread",thread)["id"]
+            def ready_environment():
+                environment=bb("thread","show",owner,context=base).get("environment")
+                if environment and environment.get("status") in ["failed", "error", "destroyed"]:
+                    raise RuntimeError(f"Fixture environment failed: {environment}")
+                return environment if environment and environment.get("status")=="ready" else None
+            environment=until(ready_environment)
+            ctx={**server_env, **base, "BB_THREAD_ID":owner}
+            source=subprocess.check_output([NODE,"--input-type=module","-e",
+                'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'],
+                cwd=REPO,text=True)
+            args=[CLI,"workflows","validate","--script",source,"--json"]
+            if case=="launch-baseline":
+                old=subprocess.run(args,env=ctx,cwd=checkout,capture_output=True,text=True,timeout=30)
+                assert old.returncode==127 and "env: node: No such file or directory" in old.stderr, old
+                absolute=subprocess.run([server_runtime,*runtime_args,*args],env=ctx,cwd=checkout,capture_output=True,text=True,timeout=30)
+                assert absolute.returncode==0 and json.loads(absolute.stdout)["valid"], absolute.stderr
+                print(json.dumps(dict(oldExit=old.returncode, oldError=old.stderr.strip(), valid=True)))
+            elif case=="launch-windows-shim":
+                shim=root/"bb.cmd"
+                shim.write_text('@echo off\nrem Written by bb: runs the bb command of the bb installed on this computer.\n'
+                                'set "ELECTRON_RUN_AS_NODE=1"\n:run\n'
+                                +f'"{server_runtime}" "{APP/"dist/bb.js"}" %*\n')
+                alias=root/"bb-alias"
+                alias.symlink_to(shim)
+                raw_bin=root/"raw-bin"
+                raw_bin.mkdir()
+                raw_alias=raw_bin/"bb.cmd"
+                raw_alias.symlink_to(CLI)
+                code="""import { execFileSync } from 'node:child_process';
+                    import { stockLaunch } from './src/stock.ts';
+                    import { record } from './tests/fixtures/stock-launch-audit.mjs';
+                    const launch = stockLaunch(process.argv.slice(1), process.env, {
+                      platform: 'win32', execPath: process.execPath, versions: process.versions,
+                    });
+                    record(launch.command, launch.args, launch.env, launch.args.at(-2));
+                    process.stdout.write(execFileSync(launch.command, launch.args, { env: launch.env }));"""
+                selections=[
+                    {"BB_CLI":str(alias)},
+                    {"BB_CLI":str(raw_alias)},
+                    {"BB_CLI":"bb","PATH":str(raw_bin),"PATHEXT":".CMD"},
+                    {"BB_CLI":"","PATH":str(raw_bin),"PATHEXT":".CMD"},
+                ]
+                for selection in selections:
+                    result=subprocess.check_output([NODE,"--input-type=module","-e",code,"--",*args[1:]], cwd=REPO,
+                                                   env={**ctx,**selection},text=True,timeout=30)
+                    assert json.loads(result)["valid"], result
+            else:
+                if case=="launch-stale-launcher":
+                    old=subprocess.run([server_env["BB_CLI_LAUNCHER"],*args[1:]],env=ctx,cwd=checkout,
+                                       capture_output=True,text=True,timeout=30)
+                    assert old.returncode==127 and "bb has moved or been removed" in old.stderr, old
+                    print(json.dumps(dict(oldExit=old.returncode, oldError=old.stderr.strip())))
+                if case=="launch-foreign-launcher":
+                    alternate=subprocess.check_output([server_env["BB_CLI_LAUNCHER"],*args[1:]],cwd=checkout,
+                                                      env={k:v for k,v in ctx.items() if k!="BB_CLI"},text=True,timeout=30)
+                    assert json.loads(alternate)=={"installation":"other"}, alternate
+                # The origin uses a fixture provider, while the plugin submits the production source.
+                package=fixture_package(root,production_source=True)
+                bb("plugin","install",str(package),"--yes")
+                workspace=Path(environment["path"])
+                (workspace/"openspec/changes").mkdir(parents=True)
+                (workspace/"openspec/specs").mkdir()
+                (workspace/"openspec/config.yaml").write_text("schema: spec-driven\n")
+                for name in ["apply-change","verify-change","update-change","propose"]:
+                    skill=workspace/".agents/skills"/("openspec-"+name)/"SKILL.md"
+                    skill.parent.mkdir(parents=True)
+                    skill.write_text(f"---\nname: openspec-{name}\ndescription: Fixture skill.\n---\n")
+                submission=bb("openspec-loop","start","launch-regression","--brief","Validate the full stock source.",
+                              context={**base,"BB_THREAD_ID":owner})
+                assert submission["submit"] and submission["script"]==source
+            rows=[json.loads(line) for line in (root/"launch.jsonl").read_text().splitlines()]
+            audit=[dict(row, source=None) for row in rows]
+            assert rows and all(not row["nodeOnPath"] for row in rows), audit
+            assert rows[0]["path"]==server_env["PATH"] and rows[0]["source"] is None
+            validations=[row for row in rows if row["source"] is not None]
+            assert validations and all(row["source"]==source for row in validations)
+            if case!="launch-baseline":
+                assert all(row["override"] is None for row in validations)
+            if launcher:
+                assert all(row["command"]==str(launcher) for row in validations), audit
+            elif case=="launch-windows-shim":
+                assert [(row["entry"],row["command"]) for row in validations]==[
+                    (str(APP/"dist/bb.js"),str(Path(server_runtime).resolve())),
+                    *[(str(CLI),NODE)]*3,
+                ], audit
+            else:
+                assert all(row["entry"]==str(CLI) and row["command"]==str(Path(server_runtime).resolve())
+                           for row in validations)
+            print(json.dumps(dict(case=case, launcher=str(launcher) if launcher else None,
+                                  bytes=len(source.encode()), invocations=audit)))
+            return
         bb("plugin","install",str(fixture_package(root)),"--yes")
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
@@ -386,7 +558,9 @@ def events(root):
 if __name__=="__main__":
     cases=["fresh","recovery","content","mode","close-apply","close-archive"]
     parser=argparse.ArgumentParser()
-    parser.add_argument("--case", choices=cases)
+    parser.add_argument("--case", choices=[*cases, "launch-baseline", "launch-standalone",
+                                          "launch-desktop", "launch-electron", "launch-windows-shim",
+                                          "launch-stale-launcher", "launch-foreign-launcher"])
     selected=parser.parse_args().case
     for case in [selected] if selected else cases:
         with tempfile.TemporaryDirectory(prefix="loop-stock-") as temp:
@@ -394,6 +568,7 @@ if __name__=="__main__":
             try: run(root, case)
             except Exception:
                 print("Fixture events",events(root)[-8:])
-                for file in [root/"daemon.log",root/"server.log",*list((root/"instance/logs").glob("*stdio.log"))]:
+                pattern="*.log" if case.startswith("launch-") else "*stdio.log"
+                for file in [root/"daemon.log",root/"server.log",*(root/"instance/logs").glob(pattern)]:
                     if file.exists(): print(file.name,file.read_text(errors="replace")[-1100:])
                 raise
