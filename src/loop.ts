@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { hostContract, sameWorkspace, type Evidence } from "./host-contract.ts";
+import { hostContract, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
   matches,
   openHandoffs,
@@ -131,12 +131,22 @@ const stockVerdict = z.strictObject({
   checks: z.array(stockText),
   findings: z.array(z.strictObject({ location: stockText, evidence: stockText, expected: stockText })),
 });
+const historicalArgs = z.object({
+  handoff: z.string(),
+  attempt: z.string().min(1),
+  change: z.string(),
+  workspace,
+  entry: z.enum(["propose", "revise", "review", "reconcile"]),
+  prior: z.unknown().optional(),
+  decision: z.unknown().optional(),
+});
+type SettlementArgs = z.infer<typeof historicalArgs>;
 
 // Check the observed phase trace against workflowSource, including the exact terminal return value.
-function checkCallOrder(r: Handoff, h: History) {
-  let expected: string | null = { propose: "Propose", revise: "Revise", review: "Review", reconcile: "Archive" }[r.args.entry];
-  let previous = "entry " + r.args.entry;
-  let prior: unknown = { decision: r.args.decision ?? null, prior: r.args.prior ?? null };
+function checkCallOrder(args: SettlementArgs, h: History) {
+  let expected: string | null = { propose: "Propose", revise: "Revise", review: "Review", reconcile: "Archive" }[args.entry];
+  let previous = "entry " + args.entry;
+  let prior: unknown = { decision: args.decision ?? null, prior: args.prior ?? null };
   let output: unknown;
   let round = 0;
   let previousFindings = "";
@@ -209,11 +219,11 @@ function checkTerminalError(row: History["run"] | History["calls"][number]) {
   }
 }
 
-async function checkSettlementHistory(r: Handoff, h: History, inventory: Map<string, string>,
-  readHistory: ReturnType<typeof stockCli>["history"]) {
+function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map<string, string>,
+  predecessor: History | undefined, bound?: Handoff) {
   const calls = new Map(h.calls.map(call => [call.id, call]));
-  const latest = r.latest?.attempt === r.args.attempt ? r.latest : undefined;
-  const witnesses = [...(r.priorWorkers ?? []), r.clearance, latest];
+  const latest = bound?.latest?.attempt === args.attempt ? bound?.latest : undefined;
+  const witnesses = [...(bound?.priorWorkers ?? []), bound?.clearance, latest];
   for (const witness of witnesses) {
     if (!witness) continue;
     const call = calls.get(witness.call);
@@ -228,12 +238,11 @@ async function checkSettlementHistory(r: Handoff, h: History, inventory: Map<str
     if (!calls.has(callId)) throw new Error("Missing call " + callId + " for worker " + threadId + " in run " + h.run.id);
     workerCounts.set(callId, (workerCounts.get(callId) ?? 0) + 1);
   }
-  if (h.run.status === "succeeded" && !h.calls.length) throw new Error("Missing calls for " + r.workflowId);
+  if (h.run.status === "succeeded" && !h.calls.length) throw new Error("Missing calls for " + h.run.id);
   const last = h.calls.at(-1);
   if (h.run.status !== "succeeded" && h.run.result != null)
     throw new Error("Conflicting result for " + h.run.status + " run " + h.run.id);
   checkTerminalError(h.run);
-  let predecessor: History | undefined;
   let firstLive: string | undefined;
   for (const [index, call] of h.calls.entries()) {
     if (!terminal(call.status)) throw new Error("Call " + call.id + " is " + call.status);
@@ -252,26 +261,20 @@ async function checkSettlementHistory(r: Handoff, h: History, inventory: Map<str
       throw new Error("Missing stock replay safety evidence for cached call " + call.id + " in run " + h.run.id);
     // Stock recovery marks an existing cached row same-run and keeps its original predecessor ID.
     if (replay && (call.replaySource === "resumed-run" || call.replaySource === "same-run") &&
-        r.predecessor && call.replayedFromCallId &&
+        predecessor && call.replayedFromCallId &&
         call.providerRetryAttempts === 0 && !call.childThreadId && !count) {
       if (call.repairAttempts !== 0)
         throw new Error("Childless cached call " + call.id + " requires zero recorded repairAttempts");
-      predecessor ??= await readHistory(r.predecessor, true).catch(error => {
-        throw new Error("Cannot verify predecessor " + r.predecessor + " for cached call " + call.id + ": " + error);
-      });
       const { run } = predecessor;
       checkTerminalError(run);
-      const args = z.object({ handoff: z.literal(r.id), attempt: z.string().min(1) }).safeParse(run.args);
-      if (run.id !== r.predecessor || run.id === h.run.id || run.originThreadId !== r.owner ||
-          run.projectId !== r.projectId || run.environmentId !== r.environmentId || !terminal(run.status) ||
-          run.replaySafetyVersion !== 1 || !args.success || args.data.attempt === r.args.attempt)
-        throw new Error("Conflicting predecessor run " + r.predecessor + " for cached call " + call.id);
+      if (run.replaySafetyVersion !== 1)
+        throw new Error("Conflicting predecessor run " + run.id + " for cached call " + call.id);
       const origin = predecessor.calls[index];
       if (origin) checkTerminalError(origin);
       if (origin?.id !== call.replayedFromCallId || origin.status !== "succeeded" || origin.phase !== call.phase ||
           !call.cacheKey || origin.cacheKey !== call.cacheKey || !isDeepStrictEqual(origin.result, call.result))
         throw new Error("Cached call " + call.id + " references " + call.replayedFromCallId +
-          ", conflicting with predecessor " + r.predecessor + " at index " + index + " (" + (origin?.id ?? "missing") + ")");
+          ", conflicting with predecessor " + run.id + " at index " + index + " (" + (origin?.id ?? "missing") + ")");
       continue;
     }
     if (replay && call.replaySource === "same-run" && call.childThreadId && call.replayedFromCallId !== null)
@@ -288,7 +291,7 @@ async function checkSettlementHistory(r: Handoff, h: History, inventory: Map<str
         ", retries " + (call.providerRetryAttempts ?? "unknown") + ", identified workers " + count + ").",
       );
   }
-  checkCallOrder(r, h);
+  checkCallOrder(args, h);
 }
 
 export function loop(bb: BbPluginApi, stock = stockCli) {
@@ -482,68 +485,122 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     await checkProcesses(r);
     return h;
   }
+  async function settlementChain(r: Handoff, boundId: string) {
+    const stock = stockFor(r);
+    const chain: { history: History; args: SettlementArgs }[] = [];
+    const runIds = new Set<string>();
+    const attempts = new Set([r.args.attempt]);
+    const callRuns = new Map<string, string>();
+    const childCalls = new Map<string, string>();
+    let runId: string | null = boundId;
+    while (runId !== null) {
+      if (!runId) throw new Error("Missing predecessor ID for run " + chain.at(-1)?.history.run.id);
+      if (runIds.has(runId)) throw new Error("Cycle in stock resume chain at run " + runId);
+      runIds.add(runId);
+      const history: History = await stock.history(runId, true).catch(error => {
+        throw new Error("Cannot verify stock history for " + runId + ": " + error);
+      });
+      const { run } = history;
+      let args: SettlementArgs;
+      if (runId === boundId) {
+        if (run.id !== boundId || !matches(r, run))
+          throw new Error("Stock run " + boundId + " does not match bound attempt " + r.args.attempt);
+        args = r.args;
+      } else {
+        const parsed = historicalArgs.safeParse(run.args);
+        if (run.id !== runId || run.originThreadId !== r.owner || run.projectId !== r.projectId ||
+            run.environmentId !== r.environmentId || !parsed.success || parsed.data.handoff !== r.id ||
+            parsed.data.change !== r.request.change || !sameWorkspace(parsed.data.workspace, r.workspace) ||
+            attempts.has(parsed.data.attempt))
+          throw new Error("Conflicting identity for predecessor run " + runId + " in handoff " + r.id);
+        args = parsed.data;
+        attempts.add(args.attempt);
+      }
+      if (!terminal(run.status)) throw new Error("Stock run " + runId + " is " + run.status);
+      for (const call of history.calls) {
+        if (callRuns.has(call.id))
+          throw new Error("Conflicting stock call " + call.id + " in run " + runId + ": already observed in the resume chain");
+        callRuns.set(call.id, runId);
+        if (call.childThreadId) {
+          if (childCalls.has(call.childThreadId))
+            throw new Error("Conflicting stock child " + call.childThreadId + " for call " + call.id + " in run " + runId);
+          childCalls.set(call.childThreadId, call.id);
+        }
+      }
+      chain.push({ history, args });
+      runId = run.resumedFromRunId;
+    }
+    return { chain, callRuns, childCalls };
+  }
   // Restart recovery can replace the stock call's child without counting a provider retry.
   // Stock seeds each worker with its run and call at spawn, before attaching it to the call.
-  async function workerInventory(r: Handoff, runId: string) {
-    const workers = new Map<string, string>();
+  async function workerInventory(r: Handoff, inventories: Map<string, Map<string, string>>,
+    callRuns: Map<string, string>, childCalls: Map<string, string>) {
+    const seen = new Set<string>();
     // One listing includes both live and archived threads even as stock cleans them up.
     const listed = await bb.sdk.threads.list({
       projectId: r.projectId, originPluginId: "workflows", includeHidden: true,
     });
-    const owned = listed.filter(t => t.lifecycleOwnerThreadId === r.owner);
-    for (let offset = 0; offset < owned.length; offset += 200) {
-      const batch = owned.slice(offset, offset + 200);
+    for (let offset = 0; offset < listed.length; offset += 200) {
+      const batch = listed.slice(offset, offset + 200);
       const threadIds = batch.map(t => t.id);
       const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "workflows", threadIds });
       const byId = new Map(threads.map(t => [t.threadId, t.metadata]));
-      for (const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction } of batch) {
+      if (byId.size !== threads.length)
+        throw new Error("Conflicting stock worker metadata for threads " + threadIds.join(", "));
+      for (const worker of batch) {
+        const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction } = worker;
         const m = byId.get(id);
-        if (m?.workflowWorker !== 1 || m.originThreadId !== r.owner ||
-            typeof m.runId !== "string" || !m.runId || typeof m.callId !== "string" || !m.callId)
-          throw new Error("Missing stock run or call identity for worker " + id);
-        if (m.runId !== runId) continue;
-        if (environmentId !== r.environmentId)
-          throw new Error("Worker " + id + " for call " + m.callId + " is in environment " +
-            environmentId + ", expected " + r.environmentId);
-        if (status !== "idle" || runtime?.displayStatus !== "idle")
-          throw new Error("Worker " + id + " for call " + m.callId + " is not settled (" + status + "/" + runtime?.displayStatus + ")");
-        if (hasPendingInteraction !== false)
-          throw new Error("Worker " + id + " for call " + m.callId + " has pending interaction status " +
-            (hasPendingInteraction ?? "unknown"));
-        if (queuedWork !== "none" || activity?.activeBackgroundAgentCount !== 0)
-          throw new Error("Worker " + id + " for call " + m.callId + " has queue state " + queuedWork +
-            " and background agent count " + activity?.activeBackgroundAgentCount);
-        if (activity?.activeBackgroundCommandCount !== 0)
-          throw new Error("Unsettled background commands for worker " + id + " in call " + m.callId);
-        if (activity?.activeWorkflowCount !== 0)
-          throw new Error("Worker " + id + " for call " + m.callId + " has active workflow count " +
-            (activity?.activeWorkflowCount ?? "unknown"));
-        workers.set(id, m.callId);
+        const recordedCall = childCalls.get(id);
+        const runId = typeof m?.runId === "string" ? m.runId : "";
+        const callRun = typeof m?.callId === "string" ? callRuns.get(m.callId) : undefined;
+        if (callRun && callRun !== runId)
+          throw new Error("Conflicting run for worker " + id + " in call " + m?.callId +
+            ": expected " + callRun + ", found " + (runId || "(unknown)"));
+        const workers = inventories.get(runId);
+        if (!workers && !recordedCall && worker.lifecycleOwnerThreadId !== r.owner) continue;
+        if (m?.workflowWorker !== 1 || m.originThreadId !== r.owner || !runId ||
+            typeof m.callId !== "string" || !m.callId ||
+            (recordedCall && recordedCall !== m.callId))
+          throw new Error("Missing or conflicting stock identity for worker " + id +
+            " in run " + ((recordedCall && callRuns.get(recordedCall)) || runId || "(unknown)") +
+            " for call " + (recordedCall ?? m?.callId ?? "(unknown)"));
+        if (!workers) continue;
+        try {
+          if (worker.lifecycleOwnerThreadId !== r.owner)
+            throw new Error("Conflicting lifecycle owner for worker " + id + " in call " + m.callId);
+          if (seen.has(id)) throw new Error("Conflicting inventory for worker " + id + " in call " + m.callId);
+          seen.add(id);
+          if (environmentId !== r.environmentId)
+            throw new Error("Worker " + id + " for call " + m.callId + " is in environment " +
+              environmentId + ", expected " + r.environmentId);
+          if (status !== "idle" || runtime?.displayStatus !== "idle")
+            throw new Error("Worker " + id + " for call " + m.callId + " is not settled (" + status + "/" + runtime?.displayStatus + ")");
+          if (hasPendingInteraction !== false)
+            throw new Error("Worker " + id + " for call " + m.callId + " has pending interaction status " +
+              (hasPendingInteraction ?? "unknown"));
+          if (queuedWork !== "none" || activity?.activeBackgroundAgentCount !== 0)
+            throw new Error("Worker " + id + " for call " + m.callId + " has queue state " + queuedWork +
+              " and background agent count " + activity?.activeBackgroundAgentCount);
+          if (activity?.activeBackgroundCommandCount !== 0)
+            throw new Error("Unsettled background commands for worker " + id + " in call " + m.callId);
+          if (activity?.activeWorkflowCount !== 0)
+            throw new Error("Worker " + id + " for call " + m.callId + " has active workflow count " +
+              (activity?.activeWorkflowCount ?? "unknown"));
+          workers.set(id, m.callId);
+        } catch (error) {
+          throw new Error("Cannot verify worker inventory for run " + runId + ": " + error);
+        }
       }
     }
-    return workers;
   }
-  async function close(owner: string, id: string) {
-    const r = records.owner(owner, id);
-    if (r.closed) return report(r);
-    if (r.intent) throw new Error("Inspect unresolved archive intent " + r.intent.id + " at " + r.workspace.planningRoot);
-    if (!r.workflowId) throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
-    const h = await stockFor(r).history(r.workflowId, true).catch(error => {
-      throw new Error("Cannot verify stock history for " + r.workflowId + ": " + error);
-    });
-    if (h.run.id !== r.workflowId || !matches(r, h.run))
-      throw new Error("Stock run " + r.workflowId + " does not match bound attempt " + r.args.attempt);
-    if (!terminal(h.run.status)) throw new Error("Stock run " + r.workflowId + " is " + h.run.status);
-    const inventory = await workerInventory(r, h.run.id).catch(error => {
-      throw new Error("Cannot verify worker inventory for run " + h.run.id + ": " + error);
-    });
-    await checkSettlementHistory(r, h, inventory, stockFor(r).history);
+  async function checkWorkers(r: Handoff, runId: string, inventory: Map<string, string>) {
     for (const [threadId, callId] of inventory) {
       try {
         const child = await bb.sdk.threads.get({ threadId });
         if (child.id !== threadId || child.projectId !== r.projectId || child.environmentId !== r.environmentId ||
             child.originPluginId !== "workflows" || child.lifecycleOwnerThreadId !== r.owner)
-          throw new Error("worker identity differs from bound run");
+          throw new Error("worker identity differs from stock run");
         if (child.status !== "idle" || child.runtime?.displayStatus !== "idle" || child.activeBackgroundAgentCount !== 0)
           throw new Error("worker is not settled (" + child.status + "/" + child.runtime?.displayStatus +
             ", background agents " + child.activeBackgroundAgentCount + ")");
@@ -556,10 +613,32 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         if (!Array.isArray(interactions)) throw new Error("interaction status unavailable");
         if (interactions.length) throw new Error("pending or resolving interaction");
       } catch (error) {
-        throw new Error("Cannot close while checking worker " + threadId + " for call " + callId + ": " + error);
+        throw new Error("Cannot close run " + runId + " while checking worker " + threadId + " for call " + callId + ": " + error);
       }
     }
+  }
+  async function close(owner: string, id: string) {
+    const r = records.owner(owner, id);
+    if (r.closed) return report(r);
+    if (r.intent) throw new Error("Inspect unresolved archive intent " + r.intent.id + " at " + r.workspace.planningRoot);
+    if (!r.workflowId) throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
+    const { chain, callRuns, childCalls } = await settlementChain(r, r.workflowId);
+    const inventories = new Map(chain.map(({ history }) => [history.run.id, new Map<string, string>()]));
+    await workerInventory(r, inventories, callRuns, childCalls).catch(error => {
+      throw new Error("Cannot verify workers for handoff " + r.id + ": " + error);
+    });
+    for (const [index, { history, args }] of chain.entries()) {
+      const runId = history.run.id;
+      const inventory = inventories.get(runId)!;
+      try {
+        checkSettlementHistory(args, history, inventory, chain[index + 1]?.history, index === 0 ? r : undefined);
+      } catch (error) {
+        throw new Error("Cannot verify settlement history for run " + runId + ": " + error);
+      }
+      await checkWorkers(r, runId, inventory);
+    }
     await checkProcesses(r);
+    const h = chain[0].history;
     const last = h.calls.at(-1);
     records.close(r, owner, {
       phase: h.run.phase,
