@@ -68,8 +68,19 @@ export interface Record {
   nativePid?: number;
   outcome?: Outcome;
   closed?: boolean;
+  ownerClosure?: {
+    phase: string | null;
+    callId?: string | null;
+    callPhase?: string | null;
+    child: string | null;
+    stockResult?: unknown;
+    stockError?: string | null;
+    callResult?: unknown;
+    callError?: string | null;
+  };
   started?: boolean;
   applied?: Evidence;
+  priorWorkers?: { call: string; child: string; phase: string }[];
   latest?: {
     fingerprint: string;
     phase: string;
@@ -215,12 +226,15 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       return { record: r, submit: true };
     },
   );
+  function current(expected: Record, r = get(expected.id)) {
+    if (!isDeepStrictEqual(r, JSON.parse(JSON.stringify(expected))))
+      throw new Error("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
+    return r;
+  }
   function update<T>(expected: Record, fn: (r: Record) => T) {
     return db
       .transaction(() => {
-        const r = get(expected.id);
-        if (!isDeepStrictEqual(r, JSON.parse(JSON.stringify(expected))))
-          throw new Error("Loop evidence changed concurrently. Inspect the current handoff.");
+        const r = current(expected);
         peer(r);
         const result = fn(r);
         save(r);
@@ -247,6 +261,21 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     existing,
     create,
     update,
+    current,
+    close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
+      const row = get(expected.id);
+      if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");
+      if (row.ownerClosure) {
+        current({ ...expected, closed: true, ownerClosure: closure }, row);
+        return;
+      }
+      current(expected, row);
+      if (row.closed || !row.workflowId || row.intent)
+        throw new Error("Handoff is no longer eligible for close: " + row.id);
+      row.closed = true;
+      row.ownerClosure = closure;
+      save(row);
+    }).immediate,
     legacy,
     peer,
     owner(owner: string, id: string) {

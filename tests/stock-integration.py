@@ -144,7 +144,9 @@ def run(root, case):
             output=subprocess.check_output([CLI,"workflows","history",run_id,"--limit","100"],
                                            env={**env,**ctx},cwd=checkout,text=True)
             return [row for line in output.splitlines() if (row:=json.loads(line))["type"]=="call"]
-        if case == "fresh":
+        if case.startswith("close-"):
+            (root/case).touch()
+        elif case == "fresh":
             (root/"early-observe").touch()
         elif case == "content":
             (root/"pause-observe").touch()
@@ -189,6 +191,34 @@ def run(root, case):
                 hold=db.execute("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?",
                                 (record["hostId"], str(checkout))).fetchone()
             return record, hold
+
+        if case.startswith("close-"):
+            until(lambda:any(e.get("notification")==workflow for e in events(root)),120)
+            record, hold=stored()
+            assert hold is None and not record.get("intent")
+            phase="Apply" if case=="close-apply" else "Archive"
+            if phase=="Archive":
+                assert record["assessed"] and record["latest"]["phase"]=="Verify"
+                subprocess.run(["openspec","archive","show-greeting","--yes","--json"],env=env,cwd=checkout,check=True,capture_output=True)
+                assert not change.exists()
+            else:
+                assert record["decision"]["question"]=="Which authentication method?"
+                assert "answer" not in record["decision"] and (checkout/"partial.txt").exists()
+            before=inventory(checkout)
+            key=workflow if phase=="Archive" else submission["handoff"]
+            status=bb("openspec-loop","close",key,context=ctx)
+            assert status["disposition"]=="owner-closed" and status["stockStatus"]=="succeeded", status
+            assert status["phase"]==phase and status["ownerClosure"]["callResult"]["kind"]=="blocked"
+            assert stored()[0]=={**record,"closed":True,"ownerClosure":status["ownerClosure"]} and stored()[1] is None
+            assert inventory(checkout)==before
+            new=bb("openspec-loop","start","next-change","--brief","Move on.",context=ctx)
+            assert new["submit"] and new["handoff"]!=submission["handoff"]
+            for command in ["status","close","resume"]:
+                for key in [workflow,submission["handoff"]]:
+                    assert bb("openspec-loop",command,key,context=ctx)==status
+            assert inventory(checkout)==before
+            print(json.dumps(dict(case=case, disposition=status["disposition"], phase=phase, stock=status["stockStatus"])))
+            return
 
         until(lambda:any(e["action"]=="live-archive" for e in events(root)),120)
         record, hold=stored()
@@ -290,7 +320,7 @@ def run(root, case):
         # Check the installed entry points against public examples and try a new
         # proposal whose selected skill disappears before the first live call.
         help_text=subprocess.check_output([CLI,"openspec-loop","--help"],env={**env,**ctx},cwd=checkout,text=True)
-        for command in ["start","status","stop","resume","answer","resolve","legacy","phase"]:
+        for command in ["start","status","stop","resume","answer","resolve","close","legacy","phase"]:
             assert command in help_text, command
         fresh=bb("openspec-loop","start","new-proposal","--brief","Prepare a new proposal.",context=ctx)
         assert fresh["args"]["entry"]=="propose" and fresh["args"]["brief"]=="Prepare a new proposal."
@@ -315,7 +345,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","recovery","content","mode"]
+    cases=["fresh","recovery","content","mode","close-apply","close-archive"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=cases)
     selected=parser.parse_args().case
