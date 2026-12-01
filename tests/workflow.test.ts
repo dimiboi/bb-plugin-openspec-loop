@@ -48,7 +48,7 @@ function harness(t: TestContext) {
   const stock = {
     validate: async (_script: string) => ({ valid: true as const }),
     list: async () => (history ? [history.run] : []),
-    history: async (id: string) => {
+    history: async (id: string, _complete?: boolean) => {
       if (published.has(id)) return published.get(id)!;
       if (!history) throw Error("missing stock history");
       return history;
@@ -1361,6 +1361,176 @@ function closeFixture(t: TestContext, phase = "Apply") {
   return { ...f, h, r: f.store.get(record.id) };
 }
 
+function completeHistory(h: History, id: string, totalCalls = h.calls.length) {
+  return readHistory(id, async () => [
+    { ...h.run, resultAvailable: h.run.result !== null },
+    ...h.calls.map((call, callIndex) => ({ ...call, callIndex, runId: h.run.id, resultAvailable: call.result !== null })),
+    { type: "page", runId: h.run.id, cursor: 0, limit: 10, returned: h.calls.length, totalCalls,
+      hasMore: false, nextCursor: null },
+  ].map(row => JSON.stringify(row)).join("\n"), true);
+}
+
+async function resumedCloseFixture(t: TestContext) {
+  const f = harness(t);
+  const { api, store, hooks, publish, stock, workers } = f;
+  const { record } = store.create(target, request);
+  const runs: History[] = [];
+  hooks.queue = id => id === "original-worker" ? [{ payload: { kind: "retry" } }] : [];
+  for (const name of ["original", "middle", "bound"]) {
+    const h = publish(record.id, "Propose");
+    runs.push(h);
+    workers.delete("child");
+    const callId = name + "-call", workerId = name + "-worker";
+    Object.assign(h.calls[0], { id: callId, childThreadId: workerId });
+    workers.set(workerId, { callId, runId: h.run.id, archived: name !== "bound" });
+    assert.equal((await api.status(record.owner, record.id))?.workflowId, h.run.id);
+    h.run.status = h.calls[0].status = "succeeded";
+    h.calls[0].result = blocked;
+    h.run.result = { kind: "blocked", prior: blocked };
+    if (name !== "bound") {
+      const resumed = await api.resume(record.owner, record.id);
+      assert.ok(resumed?.submit && "resumeRunId" in resumed && resumed.resumeRunId === h.run.id);
+    }
+  }
+  delete hooks.queue;
+  const [original, middle, bound] = runs;
+  original.run.sourceHash = "older-workflow-source";
+  const r = store.get(record.id);
+  const read = stock.history;
+  const historyById = new Map(runs.map(h => [h.run.id, h]));
+  const historyReads: string[] = [];
+  stock.history = async (id, complete) => {
+    if (!complete) return read(id);
+    historyReads.push(id);
+    const h = historyById.get(id);
+    if (!h) throw Error("history expired");
+    return completeHistory(h, id);
+  };
+  const reject = async (reason: RegExp) => {
+    await assert.rejects(api.close(r.owner, r.id), reason);
+    assert.deepEqual(store.get(r.id), r);
+    await assert.rejects(api.start(r.owner, { ...request, change: "other" }), /owns/);
+  };
+  return { ...f, r, original, middle, bound, historyReads, reject };
+}
+
+test("close verifies complete terminal history and identity back to the first stock attempt", async t => {
+  const { api, stock, r, original, middle, bound, historyReads, reject } = await resumedCloseFixture(t);
+  const originalId = original.run.id;
+  middle.run.resumedFromRunId = "expired-run";
+  await reject(/stock history for expired-run.*history expired/);
+  middle.run.resumedFromRunId = originalId;
+  const read = stock.history;
+  stock.history = async (id, complete) =>
+    id === originalId ? completeHistory(original, id, 2) : read(id, complete);
+  await reject(new RegExp("Incomplete or conflicting stock history for " + originalId));
+  stock.history = read;
+
+  for (const key of ["id", "originThreadId", "projectId", "environmentId"] as const) {
+    const saved = original.run[key];
+    original.run[key] = "conflicting";
+    await reject(new RegExp("(Conflicting identity for predecessor run|Conflicting history header for) " + originalId));
+    original.run[key] = saved;
+  }
+  const args = r.args;
+  const saved = original.run.args;
+  for (const patch of [
+    { handoff: "other" }, { attempt: "" }, { attempt: args.attempt },
+    { attempt: (middle.run.args as typeof args).attempt }, { change: "other" }, { entry: "other" },
+    ...Object.keys(args.workspace).concat("store").map(key => ({ workspace: { ...args.workspace, [key]: "other" } })),
+  ]) {
+    original.run.args = { ...saved as typeof args, ...patch };
+    await reject(new RegExp("Conflicting identity for predecessor run " + originalId));
+  }
+  original.run.args = saved;
+  original.run.status = "running";
+  await reject(new RegExp("Stock run " + originalId + " is running"));
+  original.run.status = "succeeded";
+  original.calls[0].status = "running";
+  await reject(new RegExp("run " + originalId + ".*Call original-call is running"));
+  original.calls[0].status = "succeeded";
+  original.calls[0].id = middle.calls[0].id;
+  await reject(new RegExp("Conflicting stock call middle-call in run " + originalId));
+  original.calls[0].id = "original-call";
+  for (const ancestor of [original, middle, bound]) {
+    original.run.resumedFromRunId = ancestor.run.id;
+    await reject(new RegExp("Cycle in stock resume chain at run " + ancestor.run.id));
+  }
+  original.run.resumedFromRunId = null;
+  historyReads.length = 0;
+  assert.equal((await api.close(r.owner, r.id)).disposition, "owner-closed");
+  assert.deepEqual(historyReads, [bound.run.id, middle.run.id, originalId]);
+});
+
+test("earlier retries and background work, including replaced workers, retain the checkout claim", async t => {
+  const { api, reload, store, r, original, middle, hooks, workers, reject } = await resumedCloseFixture(t);
+  const originalId = original.run.id, middleId = middle.run.id;
+  workers.set("retired-worker", { runId: originalId, callId: "original-call", archived: true });
+
+  hooks.queue = id => id === "original-worker" ? [{ payload: { kind: "retry" } }] : [];
+  await reject(new RegExp(originalId + ".*worker original-worker for call original-call.*queued work or retry"));
+  delete hooks.queue;
+  hooks.listed = id => id === "middle-worker" ? { queuedWork: "waiting" } : {};
+  await reject(new RegExp(middleId + ".*Worker middle-worker for call middle-call has queue state waiting"));
+  delete hooks.listed;
+  hooks.commands = id => id === "retired-worker" ? 1 : 0;
+  await reject(new RegExp(originalId + ".*background commands for worker retired-worker in call original-call"));
+  delete hooks.commands;
+
+  hooks.thread = id => {
+    if (id === "retired-worker") throw Error("worker unavailable");
+    return {};
+  };
+  await reject(new RegExp(originalId + ".*worker retired-worker for call original-call.*unavailable"));
+  hooks.thread = id => id === "retired-worker" ? { status: "error", archivedAt: 1 } : {};
+  await reject(new RegExp(originalId + ".*worker retired-worker for call original-call.*not settled"));
+  delete hooks.thread;
+  workers.get("retired-worker")!.callId = "unknown";
+  await reject(new RegExp("Missing call unknown for worker retired-worker in run " + originalId));
+  workers.get("retired-worker")!.callId = "original-call";
+  workers.get("retired-worker")!.runId = "unrelated-run";
+  await reject(new RegExp("Conflicting run for worker retired-worker in call original-call.*" + originalId));
+  workers.get("retired-worker")!.runId = originalId;
+  hooks.listed = id => id === "retired-worker" ? { lifecycleOwnerThreadId: "other-parent" } : {};
+  await reject(new RegExp(originalId + ".*Conflicting lifecycle owner for worker retired-worker in call original-call"));
+  delete hooks.listed;
+  original.calls[0].providerRetryAttempts = 2;
+  await reject(new RegExp(originalId + ".*call original-call.*retries 2, identified workers 2"));
+  original.calls[0].providerRetryAttempts = 0;
+  workers.get("original-worker")!.callId = "";
+  await reject(new RegExp("identity for worker original-worker in run " + originalId + " for call original-call"));
+  workers.delete("original-worker");
+  await reject(new RegExp(originalId + ".*call original-call.*child original-worker"));
+  workers.set("original-worker", { runId: originalId, callId: "original-call", archived: true });
+
+  assert.equal((await reload().close(r.owner, r.id)).disposition, "owner-closed");
+  hooks.preflight = () => ({ ...workspace, changeDir: "/fixture/openspec/changes/other" });
+  const next = await api.start(r.owner, { ...request, change: "other" });
+  assert.ok(next?.submit && next.handoff !== r.id);
+  assert.equal(store.get(next.handoff).workspace.checkout, r.workspace.checkout);
+});
+
+test("an unresolved archive intent takes the existing inspection route before close reads ancestry", async t => {
+  const { api, db, store, r, hooks, historyReads } = await resumedCloseFixture(t);
+  const intent = { id: "archive-held", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
+  store.reserve(r, intent, 4321, store.rootGeneration(r));
+  const held = store.get(r.id);
+  await assert.rejects(api.close(r.owner, r.id), /Inspect unresolved archive intent archive-held at \/fixture/);
+  assert.deepEqual(historyReads, []);
+  assert.deepEqual(store.get(r.id), held);
+  hooks.observe = input => {
+    assert.deepEqual(input, { intent, settled: true });
+    return { kind: "inspection", intentId: intent.id, differences: ["Archive proof is incomplete."] };
+  };
+  const result = await api.resume(r.owner, r.id);
+  assert.ok(result && "disposition" in result);
+  assert.equal(result.disposition, "inspection");
+  assert.equal(result.submit, false);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.deepEqual(db.prepare("SELECT handoff,intent FROM workflow_archive_holds").all(),
+    [{ handoff: r.id, intent: intent.id }]);
+});
+
 test("close requires exact binding, complete calls and positive worker and queue evidence", async t => {
   const f = closeFixture(t);
   const { api, r, h, hooks, store } = f;
@@ -1849,16 +2019,12 @@ test("childless replays must match a cached prefix from the bound predecessor, i
     store.update(r, row => { row.predecessor = previous.run.id; });
     h.run.resumedFromRunId = previous.run.id;
     const before = store.get(r.id);
-    const history = (id: string) => readHistory(id, async () => [
-      { ...h.run, resultAvailable: true },
-      ...h.calls.map((call, callIndex) => ({ ...call, callIndex, runId: id, resultAvailable: true })),
-      { type: "page", runId: id, cursor: 0, limit: 10, returned: h.calls.length, totalCalls: h.calls.length,
-        hasMore: false, nextCursor: null },
-    ].map(row => JSON.stringify(row)).join("\n"), true);
-    stock.history = async id => id === previous.run.id ? previous : history(id);
+    stock.history = async id => completeHistory(id === previous.run.id ? previous : h, id);
     for (const [index, call] of previous.calls.entries()) {
       call.cacheKey = h.calls[index].cacheKey = "key-" + index;
       call.id = "old-" + call.id;
+      call.childThreadId = "old-" + call.childThreadId;
+      workers.set(call.childThreadId, { callId: call.id, runId: previous.run.id, archived: true });
     }
     function cache(index: number) {
       const call = h.calls[index];
@@ -1910,14 +2076,14 @@ test("childless replays must match a cached prefix from the bound predecessor, i
       Object.assign(origin, saved);
     }
     previous.run.status = "running";
-    await reject(/Conflicting predecessor run old-run for cached call propose/);
+    await reject(/Stock run old-run is running/);
     previous.run.status = "succeeded";
     const boundHistory = stock.history;
     stock.history = async id => {
       if (id === previous.run.id) throw Error("history expired");
-      return history(id);
+      return boundHistory(id);
     };
-    await reject(/predecessor old-run for cached call propose.*expired/);
+    await reject(/stock history for old-run.*expired/);
     stock.history = boundHistory;
     assert.equal((await api.close(r.owner, r.id)).disposition, "owner-closed");
   }

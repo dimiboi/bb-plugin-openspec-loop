@@ -480,7 +480,7 @@ Archive begin clearance SHALL supply exactly one explicit `nextAction` selected 
 
 ### Requirement: Owner closure of a settled handoff
 
-The owning parent SHALL be able to issue `bb openspec-loop close <handoff-or-run>` on explicit owner instruction. Loop SHALL release the parent and workspace claims only for an open, exactly bound, settled attempt before archive intent is recorded. This operation SHALL write only handoff metadata and SHALL never release an archive hold.
+The owning parent SHALL be able to issue `bb openspec-loop close <handoff-or-run>` on explicit owner instruction. Loop SHALL release the parent and workspace claims only for an open handoff whose exactly bound attempt and every predecessor in its stock resume chain are proven settled before archive intent is recorded. This operation SHALL write only handoff metadata and SHALL never release an archive hold.
 
 #### Scenario: Assessed Archive stopped before authorization
 
@@ -527,6 +527,25 @@ The owning parent SHALL be able to issue `bb openspec-loop close <handoff-or-run
 
 - **WHEN** close wins and an old assignment, provider retry, repeated clearance request, worker result, decision answer, resume or archive authorization arrives
 - **THEN** none can obtain write authority, change either handoff, issue an archive command or submit a replacement
+
+#### Scenario: An earlier worker still has pending work
+
+- **GIVEN** the bound attempt is settled and a worker from any predecessor, including an attributed replacement, has a queued retry or active background work
+- **WHEN** the owner requests close, including after a resume performed before this change
+- **THEN** close identifies the blocking run, call, worker, and activity when known and retains the claims
+- **AND** a conflicting start is refused
+- **WHEN** all relevant workers settle and the owner successfully closes the handoff
+- **THEN** the same parent can start a different change in the same checkout
+
+#### Scenario: Predecessor settlement evidence is unavailable or conflicts
+
+- **WHEN** close encounters a missing, incomplete, nonterminal, cyclic, or conflicting predecessor chain or insufficient predecessor worker evidence
+- **THEN** close identifies the unavailable or conflicting evidence and relevant run, call, or worker when known and retains the claims
+
+#### Scenario: An unresolved archive intent requires inspection
+
+- **WHEN** the owner requests close for a handoff with an unresolved archive intent
+- **THEN** close directs the owner to the existing archive inspection route and retains the claims and archive hold
 
 ### Requirement: Durable owner-closed reporting
 
