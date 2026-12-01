@@ -46,7 +46,7 @@ function harness(t: TestContext) {
   const reads: string[] = [];
   const snapshots = { value: { ...domainEvidence } };
   const stock = {
-    validate: async () => ({ valid: true as const }),
+    validate: async (_script: string) => ({ valid: true as const }),
     list: async () => (history ? [history.run] : []),
     history: async (id: string) => {
       if (published.has(id)) return published.get(id)!;
@@ -173,6 +173,110 @@ function harness(t: TestContext) {
   }
   return { api, reload, store, db, reads, publish, snapshots, stock, hooks, workers };
 }
+
+test("stock model rejection leaves start and resume without a new submission", async (t) => {
+  const { api, store, publish, stock } = harness(t);
+  const validate = stock.validate;
+  const unavailable = new Error("Model mismatch for literal workflow selection codex/gpt-6.2-sol/medium");
+  const reject = async (script: string) => {
+    assert.equal(script, workflowSource);
+    throw unavailable;
+  };
+  stock.validate = reject;
+  await assert.rejects(api.start("parent", request), unavailable);
+  assert.deepEqual(store.rows(), []);
+
+  stock.validate = validate;
+  const started = (await api.start("parent", request))!;
+  const history = publish(started.handoff, "Propose");
+  await api.status("parent", started.handoff);
+  history.run.status = history.calls[0].status = "cancelled";
+  const bound = store.get(started.handoff);
+  stock.validate = reject;
+  await assert.rejects(api.resume("parent", bound.id), unavailable);
+  assert.deepEqual(store.get(bound.id), bound);
+});
+
+test("start resolves skills for Codex from a different parent provider", async (t) => {
+  const { api, store, hooks } = harness(t);
+  hooks.thread = () => ({ providerId: "claude-code" });
+  const names: string[] = [];
+  hooks.nativeSkill = ({ checkout, provider, name }) => {
+    assert.equal(checkout, workspace.checkout);
+    assert.equal(provider, "codex");
+    names.push(name);
+    return { name, path: "/codex/" + name, digest: "abc" };
+  };
+  const started = await api.start("parent", { ...request, fromExistingPlan: true });
+  assert.ok(started && "args" in started && started.submit);
+  assert.deepEqual(names, ["openspec-update-change", "openspec-apply-change", "openspec-verify-change"]);
+  const record = store.get(started.handoff);
+  assert.equal(record.skillProvider, "codex");
+  assert.deepEqual(started.args.skills, record.skills);
+  assert.equal(record.skills.Propose, undefined);
+  assert.equal(record.skills.Apply?.path, "/codex/openspec-apply-change");
+});
+
+test("legacy resume replaces skill selections once the worker provider can resolve them", async (t) => {
+  const { api, store, publish, hooks } = harness(t);
+  const legacySkills = { Apply: { name: "openspec-apply-change", path: "/legacy/apply", digest: "old" } };
+  const { record } = store.create({ ...target, skills: legacySkills }, request);
+  const previous = publish(record.id, "Propose");
+  await api.status(record.owner, record.id);
+  previous.run.status = previous.calls[0].status = "cancelled";
+  const bound = store.get(record.id);
+
+  hooks.nativeSkill = () => null;
+  await assert.rejects(api.resume(record.owner, record.id), /requires one resolvable installed skill/);
+  assert.deepEqual(store.get(record.id), bound);
+
+  hooks.nativeSkill = ({ provider, name }) => {
+    assert.equal(provider, "codex");
+    return { name, path: "/codex/" + name, digest: "new" };
+  };
+  const resumed = await api.resume(record.owner, record.id);
+  assert.ok(resumed && "args" in resumed && resumed.submit);
+  const migrated = store.get(record.id);
+  assert.notEqual(migrated.args.attempt, bound.args.attempt);
+  assert.equal(migrated.predecessor, previous.run.id);
+  assert.equal(migrated.skillProvider, "codex");
+  assert.equal(migrated.skills.Apply?.path, "/codex/openspec-apply-change");
+  assert.deepEqual(resumed.args.skills, migrated.skills);
+  assert.deepEqual(previous.run.args, bound.args);
+
+  const replacement = publish(record.id, "Propose");
+  await api.status(record.owner, record.id);
+  replacement.run.status = replacement.calls[0].status = "cancelled";
+  hooks.nativeSkill = () => { throw Error("Pinned skills should be reused"); };
+  const retried = await api.resume(record.owner, record.id);
+  assert.ok(retried && "args" in retried && retried.submit);
+  assert.deepEqual(retried.args.skills, migrated.skills);
+});
+
+test("legacy resume with an archive intent observes without resolving phase skills", async (t) => {
+  const { api, store, publish, hooks } = harness(t);
+  const { record } = store.create(target, request);
+  const previous = publish(record.id, "Archive");
+  await api.status(record.owner, record.id);
+  previous.run.status = previous.calls[0].status = "cancelled";
+  const bound = store.get(record.id);
+  const intent = { id: "archive-intent", destination: "/archive/feature" } as NonNullable<typeof bound.intent>;
+  store.reserve(bound, intent, 4321, store.rootGeneration(bound));
+  hooks.nativeSkill = () => { throw Error("Archive should not resolve phase skills"); };
+  hooks.observe = ({ intent: observed, settled }) => {
+    assert.deepEqual(observed, intent);
+    assert.equal(settled, true);
+    return { kind: "success", intentId: intent.id };
+  };
+  const resumed = await api.resume(record.owner, record.id);
+  assert.ok(resumed && "args" in resumed && resumed.submit);
+  assert.equal(resumed.args.entry, "reconcile");
+  assert.equal(resumed.args.intent, intent.id);
+  const reconciling = store.get(record.id);
+  assert.deepEqual(reconciling.intent, intent);
+  assert.equal(reconciling.skillProvider, undefined);
+  assert.equal(reconciling.outcome, undefined);
+});
 
 test("confirmed archive and checks remain visible when stock history becomes unavailable", async (t) => {
   const { api, store, publish, stock } = harness(t);
@@ -337,8 +441,15 @@ test("changed handoff and changed reviewed inputs withhold the first writer", as
 });
 
 type FixtureVerdict = { kind: string; evidence: string; findings: (typeof issue)[]; checks: string[] };
+type WorkerOptions = {
+  phase: string;
+  title: string;
+  provider: string;
+  model: string;
+  reasoningLevel: string;
+};
 async function trace(entry: string, results: FixtureVerdict[]) {
-  const calls: { stage: string; prompt: string; title: string }[] = [];
+  const calls: { stage: string; prompt: string; title: string; options: WorkerOptions }[] = [];
   // Execute the exact packaged script against canned stock call responses.
   const execute = Object.getPrototypeOf(async () => {}).constructor(
     "args",
@@ -348,8 +459,8 @@ async function trace(entry: string, results: FixtureVerdict[]) {
   );
   const outcome = await execute(
     { entry, change: "feature", workspace, skills: {} },
-    (prompt: string, opts: { phase: string; title: string }) => {
-      calls.push({ stage: opts.phase, prompt, title: opts.title });
+    (prompt: string, opts: WorkerOptions) => {
+      calls.push({ stage: opts.phase, prompt, title: opts.title, options: opts });
       assert.ok(results.length, "Unexpected " + opts.phase);
       return results.shift();
     },
@@ -357,6 +468,19 @@ async function trace(entry: string, results: FixtureVerdict[]) {
   );
   return { outcome, calls };
 }
+test("the packaged workflow pins the worker selection in every phase", async () => {
+  const normal = await trace("propose", [done, finding, done, clean, done, finding, done, clean, done]);
+  const recovery = await trace("reconcile", [done]);
+  const calls = [...normal.calls, ...recovery.calls];
+  assert.deepEqual(calls.map(c => c.stage), [
+    "Propose", "Review", "Revise", "Review", "Apply", "Verify", "Apply", "Verify", "Archive", "Archive",
+  ]);
+  for (const { options } of calls) {
+    assert.equal(options.provider, "codex");
+    assert.equal(options.model, "gpt-6.2-sol");
+    assert.equal(options.reasoningLevel, "medium");
+  }
+});
 test("only Archive follows nextAction and submits its observation directly to stock", async () => {
   const { calls } = await trace("propose", [done, finding, done, clean, done, clean, done]);
   for (const { stage, prompt } of calls) {

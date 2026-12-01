@@ -17,6 +17,9 @@ REPO = Path(__file__).resolve().parents[1]
 CLI = Path(os.environ.get("BB_CLI") or shutil.which("bb")).resolve()
 APP = Path(os.environ.get("BB_APP_PACKAGE", CLI.parents[2]))
 NODE = shutil.which("node")
+WORKER_PROVIDER = "acp-loop-fixture"
+WORKER_MODEL = "fixture"
+WORKER_REASONING = "medium"
 
 def port():
     with socket.socket() as sock:
@@ -57,6 +60,18 @@ def inventory(directory):
                         content=hashlib.sha256(path.read_bytes()).hexdigest())
                    for path in directory.rglob("*") if path.is_file()), key=lambda entry: entry["path"])
 
+def fixture_package(root):
+    package = root / "plugin"
+    shutil.copytree(REPO, package, symlinks=True,
+                    ignore=lambda directory, _: {".git", "dist"} if Path(directory) == REPO else set())
+    workflow = package / "src/workflow.ts"
+    source = workflow.read_text()
+    production = 'export const workerSelection = { provider: "codex", model: "gpt-6.2-sol", reasoningLevel: "medium" };'
+    assert source.count(production) == 1
+    selection = dict(provider=WORKER_PROVIDER, model=WORKER_MODEL, reasoningLevel=WORKER_REASONING)
+    workflow.write_text(source.replace(production, f"export const workerSelection = {json.dumps(selection)};"))
+    return package
+
 def run(root, case):
     server, daemon = port(), port()
     url = f"http://127.0.0.1:{server}"
@@ -93,9 +108,10 @@ def run(root, case):
         bb("plugin","enable","provider-acp")
         agent={"id":"loop-fixture","displayName":"Loop fixture","command":NODE,
                "args":[str(REPO/"tests/fixtures/agent.mjs")],"env":{"LOOP_FIXTURE_ROOT":str(root)},
+               "nativeReasoning":{"configId":"reasoning","supportedLevels":[WORKER_REASONING],"defaultLevel":WORKER_REASONING},
                "nativeSkillRoots":{"project":["fixture-skills"]}}
         bb("plugin","config","provider-acp","set","customAgents",json.dumps([agent]))
-        bb("plugin","install",str(REPO),"--yes")
+        bb("plugin","install",str(fixture_package(root)),"--yes")
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
         for capability in ["arrival", "departure"]:
@@ -118,7 +134,7 @@ def run(root, case):
             path.parent.mkdir(parents=True)
             path.write_text("---\nname: openspec-"+name+"\ndescription: Fixture skill.\n---\nRecord the evidence word fixture-"+name+".\n")
         thread=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
-                  "--provider","acp-loop-fixture","--model","fixture","--prompt","LOOP_FIXTURE_START",context=base)
+                  "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","LOOP_FIXTURE_START",context=base)
         parent=thread.get("thread",thread)["id"]
         ctx={**base,"BB_THREAD_ID":parent}
         def prepared():
@@ -127,7 +143,11 @@ def run(root, case):
             return json.loads((root/"submission.json").read_text())
         submission=until(prepared)
         assert submission["submit"] and not (checkout/".bb/workflows").exists()
-        assert bb("workflows","validate","--script",submission["script"],context=ctx)["valid"]
+        validated=bb("workflows","validate","--script",submission["script"],context=ctx)
+        assert validated["valid"]
+        selection,=validated["literalSelections"]
+        assert (selection["provider"],selection["model"],selection["reasoningLevel"]) == (
+            WORKER_PROVIDER,WORKER_MODEL,WORKER_REASONING)
         def prepare_resume():
             try:
                 prepared=bb("openspec-loop","resume",submission["handoff"],context=ctx)
@@ -140,10 +160,12 @@ def run(root, case):
                       "--resume",prepared["resumeRunId"],context=ctx)["runId"]
             assert bb("openspec-loop","status",submission["handoff"],"--workflow",run_id,context=ctx)["workflowId"]==run_id
             return run_id
-        def calls_for(run_id):
+        def history_for(run_id):
             output=subprocess.check_output([CLI,"workflows","history",run_id,"--limit","100"],
                                            env={**env,**ctx},cwd=checkout,text=True)
-            return [row for line in output.splitlines() if (row:=json.loads(line))["type"]=="call"]
+            return [json.loads(line) for line in output.splitlines()]
+        def calls_for(run_id):
+            return [row for row in history_for(run_id) if row["type"]=="call"]
         if case.startswith("close-"):
             (root/case).touch()
         elif case == "fresh":
@@ -154,7 +176,7 @@ def run(root, case):
             (root/"drop-response").touch()
         if case == "recovery":
             sibling=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
-                       "--provider","acp-loop-fixture","--model","fixture","--prompt","LOOP_FIXTURE_SIBLING",context=base)
+                       "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","LOOP_FIXTURE_SIBLING",context=base)
             sibling_ctx={**base,"BB_THREAD_ID":sibling.get("thread",sibling)["id"]}
             (root/"pause-first").touch()
             launch=bb("workflows","run","--script",submission["script"],"--args",json.dumps(submission["args"]),context=ctx)
@@ -314,6 +336,23 @@ def run(root, case):
             assert worker[0]["nextAction"]["kind"]=="observe"
             assert sum(e["action"]=="helper-launch" for e in trace)==1
         assert worker[-1]["outcome"]==result
+        if case=="fresh":
+            # Supply the model through args so stock resolves it at dispatch.
+            script = """export const meta = { name: "dispatch-rejection", description: "Check an unavailable worker model" };
+phase("Review");
+return await agent("Review", args.selection);"""
+            missing_model = "unavailable-fixture-model"
+            args = dict(selection=dict(provider=WORKER_PROVIDER, model=missing_model, reasoningLevel=WORKER_REASONING,
+                                       title="Rejected fixture worker"))
+            assert bb("workflows","validate","--script",script,context=ctx)["valid"]
+            rejected_run=bb("workflows","run","--script",script,"--args",json.dumps(args),context=ctx)["runId"]
+            until(lambda: bb("workflows","status",rejected_run,context=ctx)["status"]=="failed")
+            run_row,page=history_for(rejected_run)
+            assert run_row["type"]=="run" and run_row["status"]=="failed" and run_row["phase"]=="Review"
+            assert missing_model in run_row["error"] and "not available" in run_row["error"]
+            assert page["type"]=="page" and page["totalCalls"]==0
+            threads=bb("thread","list","--project",project_id,"--include-hidden","--include-archived",context=ctx)
+            assert all(thread["title"]!="Rejected fixture worker" for thread in threads)
         print(json.dumps(dict(case=case, disposition="confirmed-archive", archive=result["archive"], checks=result["checks"], live=1, held=False)))
         if case=="fresh": return
         assert any(e["action"]=="cleared" and e["stage"]=="Archive" and e["runId"]==recovery_id for e in events(root))

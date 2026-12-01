@@ -14,7 +14,7 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { stockCli, type History } from "./stock.ts";
-import { workflowSource } from "./workflow.ts";
+import { workerSelection, workflowSource } from "./workflow.ts";
 
 const location = z.string().trim().min(1);
 const finding = z.object({ location, evidence: location, expected: location });
@@ -301,9 +301,9 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     environmentId: string,
     hostId: string,
     checkout: string,
-    provider: string,
     existing: boolean,
   ) {
+    const { provider } = workerSelection;
     const workspace = { projectId, environmentId };
     const { skills } = await bb.sdk.skills.list(workspace);
     const selected: Selections = {};
@@ -404,7 +404,6 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       env.id,
       env.hostId,
       env.path,
-      parent.providerId,
       !!request.fromExistingPlan,
     );
     const input = { cwd: env.path, change: request.change, checkout: request.checkout, store: request.store };
@@ -420,6 +419,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         workspace: target.workspace,
         admitted: target.handoff,
         skills,
+        skillProvider: workerSelection.provider,
       },
       request,
     );
@@ -688,6 +688,9 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     if (r.started && !r.intent)
       requireScopeAnswer(r, await host.call("snapshot", r.workspace, options(r)), true);
     await stockFor(r).validate(workflowSource);
+    const refreshedSkills = !r.intent && r.skillProvider !== workerSelection.provider
+      ? await selections(r.projectId, r.environmentId, r.hostId, r.workspace.checkout, !!r.request.fromExistingPlan)
+      : undefined;
     const answers = ownerAnswers(r);
     const revision = pendingRevision(r);
     const rechecks = r.intent ? undefined : outstandingRechecks(r, history);
@@ -698,8 +701,13 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       delete v.workflowId;
       delete v.clearance;
       delete v.priorWorkers;
+      if (refreshedSkills) {
+        v.skills = refreshedSkills;
+        v.skillProvider = workerSelection.provider;
+      }
       v.args = {
         ...v.args,
+        skills: v.skills,
         attempt: randomUUID(),
         entry: v.intent
           ? "reconcile"
