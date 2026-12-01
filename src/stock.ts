@@ -10,7 +10,9 @@ export const stockRun = z.object({
   projectId: z.string(),
   environmentId: z.string(),
   sourceHash: z.string(),
+  replaySafetyVersion: z.number().nullable().optional(),
   result: z.unknown().optional(),
+  error: z.string().nullable().optional(),
   args: z.unknown(),
   resumedFromRunId: z.string().nullable(),
   status: z.string(),
@@ -22,7 +24,15 @@ const stockCall = z.object({
   status: z.string(),
   phase: z.string().nullable(),
   source: z.string(),
-  childThreadId: z.string().nullable(),
+  childThreadId: z.string().min(1).nullable(),
+  runId: z.string().optional(),
+  callIndex: z.number().int().nonnegative().optional(),
+  cacheKey: z.string().nullable().optional(),
+  providerRetryAttempts: z.number().int().nonnegative().optional(),
+  repairAttempts: z.unknown().optional(),
+  replaySource: z.string().nullable().optional(),
+  replayedFromCallId: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
   result: z.unknown(),
 });
 export type History = { run: z.infer<typeof stockRun>; calls: z.infer<typeof stockCall>[] };
@@ -59,28 +69,56 @@ export function stockCli(serverUrl: string, projectId: string, threadId: string)
         )
         .parse(JSON.parse(await invoke(["list", "--limit", "50"]))),
     stop: async (id: string) => JSON.parse(await invoke(["stop", id])),
-    async history(id: string): Promise<History> {
-      let cursor: number | null = 0;
-      let run: History["run"] | undefined;
-      const calls: History["calls"] = [];
-      do {
-        const rows: Record<string, unknown>[] = (
-          await invoke(["history", id, "--cursor", String(cursor), "--limit", "10"])
-        )
-          .trim()
-          .split("\n")
-          .map((row) => JSON.parse(row));
-        if (cursor === 0) run = stockRun.parse(rows[0]);
-        calls.push(...rows.filter((row) => row.type === "call").map((row) => stockCall.parse(row)));
-        const page = z
-          .object({ type: z.literal("page"), nextCursor: z.number().int().nullable() })
-          .parse(rows.at(-1));
-        if (page.nextCursor !== null && page.nextCursor <= cursor)
-          throw new Error("Stock history cursor failed to advance.");
-        cursor = page.nextCursor;
-      } while (cursor !== null);
-      if (!run || run.id !== id) throw new Error("Missing stock run history for " + id);
-      return { run, calls };
-    },
+    history: (id: string, complete = false) =>
+      readHistory(id, (cursor) => invoke(["history", id, "--cursor", String(cursor), "--limit", "10"]), complete),
   };
+}
+
+// Active runs can grow between pages. Only release requires a stable, complete snapshot.
+export async function readHistory(id: string, readPage: (cursor: number) => Promise<string>, complete: boolean): Promise<History> {
+  let cursor: number | null = 0;
+  let run: History["run"] | undefined;
+  let total: number | undefined;
+  const calls: History["calls"] = [];
+  const ids = new Set<string>();
+  do {
+    const rows: Record<string, unknown>[] = (await readPage(cursor)).trim().split("\n").map(row => JSON.parse(row));
+    if (complete) {
+      for (const row of rows.slice(cursor === 0 ? 0 : 1, -1)) {
+        if (row.result === undefined || row.resultAvailable !== (row.result !== null))
+          throw new Error("Missing or conflicting result availability for " + row.type + " " + row.id + " in run " + id);
+      }
+    }
+    if (cursor === 0) run = stockRun.parse(rows[0]);
+    const next = z.object({ type: z.literal("page"), nextCursor: z.number().int().nullable() }).parse(rows.at(-1));
+    const batch = rows.slice(1, -1).map(row => stockCall.parse(row));
+    if (complete) {
+      const header = rows[0], page = rows.at(-1)!;
+      const end: number = cursor + batch.length;
+      if (typeof page.totalCalls !== "number") throw new Error("Missing call count for " + id);
+      total ??= page.totalCalls;
+      if (
+        header.type !== (cursor === 0 ? "run" : "run-reference") || header.id !== id ||
+        header.status !== run?.status || header.phase !== run?.phase
+      ) throw new Error("Conflicting history header for " + id + " at cursor " + cursor);
+      const more = end < total;
+      if (
+        page.runId !== id || page.cursor !== cursor || page.returned !== batch.length ||
+        page.limit !== 10 || !Number.isSafeInteger(total) || total !== page.totalCalls ||
+        batch.length !== Math.min(page.limit, total - cursor) ||
+        page.hasMore !== more || next.nextCursor !== (more ? end : null)
+      ) throw new Error("Incomplete or conflicting stock history for " + id + " at cursor " + cursor);
+      for (const [offset, call] of batch.entries()) {
+        if (!call.id || call.runId !== id || call.callIndex !== cursor + offset || ids.has(call.id))
+          throw new Error("Conflicting stock call " + call.id + " at index " + (cursor + offset) + " for " + id);
+        ids.add(call.id);
+      }
+    }
+    calls.push(...batch);
+    if (next.nextCursor !== null && next.nextCursor <= cursor)
+      throw new Error("Stock history cursor failed to advance for " + id);
+    cursor = next.nextCursor;
+  } while (cursor !== null);
+  if (!run || run.id !== id) throw new Error("Missing stock run history for " + id);
+  return { run, calls };
 }

@@ -123,6 +123,174 @@ export function assertLive(record: Handoff, history: History, thread: string, ph
   return calls[0];
 }
 
+// Stock's output schema accepts whitespace. workflowSource.valid checks its meaning before routing.
+const stockText = z.string().min(1);
+const stockVerdict = z.strictObject({
+  ...verdict.shape,
+  evidence: stockText,
+  checks: z.array(stockText),
+  findings: z.array(z.strictObject({ location: stockText, evidence: stockText, expected: stockText })),
+});
+
+// Check the observed phase trace against workflowSource, including the exact terminal return value.
+function checkCallOrder(r: Handoff, h: History) {
+  let expected: string | null = { propose: "Propose", revise: "Revise", review: "Review", reconcile: "Archive" }[r.args.entry];
+  let previous = "entry " + r.args.entry;
+  let prior: unknown = { decision: r.args.decision ?? null, prior: r.args.prior ?? null };
+  let output: unknown;
+  let round = 0;
+  let previousFindings = "";
+  let repairInput: unknown;
+  for (const call of h.calls) {
+    if (!expected || call.phase !== expected)
+      throw new Error("Conflicting call " + call.id + " (" + call.phase + ") after " + previous +
+        ": expected " + (expected ?? "workflow end"));
+    previous = "call " + call.id;
+    if (call.status !== "succeeded" && call.result == null) break;
+    const parsed = stockVerdict.safeParse(call.result);
+    if (!parsed.success) throw new Error("Missing or invalid stock verdict for call " + call.id);
+    if (call.status !== "succeeded") break;
+    // Keep the original JSON for stock's progress key and returned evidence.
+    const result = call.result as Verdict;
+    const validEvidence = !!result.evidence.trim();
+    if (call.phase === "Archive") {
+      output = result;
+      expected = null;
+    } else if (call.phase === "Review" || call.phase === "Verify") {
+      round++;
+      if (validEvidence && result.kind === "blocked") {
+        output = result;
+        expected = null;
+      } else if (validEvidence && result.kind === "clean" && !result.findings.length &&
+          (call.phase === "Review" || result.checks.some(c => c.trim()))) {
+        expected = call.phase === "Review" ? "Apply" : "Archive";
+        round = 0;
+        previousFindings = "";
+      } else if (validEvidence && result.kind === "findings" && result.findings.length && verdict.safeParse(result).success) {
+        const key = JSON.stringify([result.evidence.split(" ")[0], result.findings]);
+        if (round === 8 || key === previousFindings) {
+          output = { kind: "blocked", reason: "Review or repair made insufficient progress", verdict: result };
+          expected = null;
+        } else {
+          expected = call.phase === "Review" ? "Revise" : "Apply";
+          repairInput = result;
+          previousFindings = key;
+        }
+      } else if (round === 8) {
+        const correction = "Invalid checker verdict. Repeat the full check with located findings or a valid clean result.";
+        output = { kind: "blocked", reason: "Checker did not produce a valid verdict in eight rounds",
+          prior: { prior, correction, verdict: result } };
+        expected = null;
+      }
+    } else if (validEvidence && result.kind === "done" && !result.findings.length) {
+      prior = round ? { verdict: repairInput, repair: result } : result;
+      expected = call.phase === "Apply" ? "Verify" : "Review";
+    } else {
+      const field = round ? "repair" : call.phase === "Apply" ? "applied" : "prior";
+      output = { kind: "blocked", [field]: result };
+      expected = null;
+    }
+  }
+  const last = h.calls.at(-1);
+  if (!last && h.run.phase !== null && h.run.phase !== expected)
+    throw new Error("Missing calls for run " + h.run.id + " to reach phase " + h.run.phase + " from " + previous);
+  if (h.run.status === "succeeded" && (expected || h.run.phase !== last?.phase || !isDeepStrictEqual(h.run.result, output)))
+    throw new Error("Conflicting result for run " + h.run.id + " and final " + previous);
+  if (last && h.run.phase !== last.phase && (expected === null || h.run.phase !== expected))
+    throw new Error("Conflicting phase " + h.run.phase + " for run " + h.run.id + " after " + previous);
+}
+
+function checkTerminalError(row: History["run"] | History["calls"][number]) {
+  if (row.status === "succeeded" && row.error != null)
+    throw new Error("Conflicting error for succeeded " + row.type + " " + row.id);
+  if (row.type === "run" && !row.error?.trim()) {
+    if (row.status === "failed") throw new Error("Missing failure evidence for run " + row.id);
+    if (row.status === "cancelled") throw new Error("Missing cancellation reason for run " + row.id);
+  }
+}
+
+async function checkSettlementHistory(r: Handoff, h: History, inventory: Map<string, string>,
+  readHistory: ReturnType<typeof stockCli>["history"]) {
+  const calls = new Map(h.calls.map(call => [call.id, call]));
+  const latest = r.latest?.attempt === r.args.attempt ? r.latest : undefined;
+  const witnesses = [...(r.priorWorkers ?? []), r.clearance, latest];
+  for (const witness of witnesses) {
+    if (!witness) continue;
+    const call = calls.get(witness.call);
+    if (!call || call.phase !== witness.phase ||
+        (witness === latest && call.result != null && !isDeepStrictEqual(call.result, latest.result)))
+      throw new Error("Missing or conflicting stock evidence for recorded call " + witness.call);
+    if (inventory.get(witness.child) !== witness.call)
+      throw new Error("Missing or conflicting worker " + witness.child + " for recorded call " + witness.call);
+  }
+  const workerCounts = new Map<string, number>();
+  for (const [threadId, callId] of inventory) {
+    if (!calls.has(callId)) throw new Error("Missing call " + callId + " for worker " + threadId + " in run " + h.run.id);
+    workerCounts.set(callId, (workerCounts.get(callId) ?? 0) + 1);
+  }
+  if (h.run.status === "succeeded" && !h.calls.length) throw new Error("Missing calls for " + r.workflowId);
+  const last = h.calls.at(-1);
+  if (h.run.status !== "succeeded" && h.run.result != null)
+    throw new Error("Conflicting result for " + h.run.status + " run " + h.run.id);
+  checkTerminalError(h.run);
+  let predecessor: History | undefined;
+  let firstLive: string | undefined;
+  for (const [index, call] of h.calls.entries()) {
+    if (!terminal(call.status)) throw new Error("Call " + call.id + " is " + call.status);
+    checkTerminalError(call);
+    if (call.status !== "succeeded" && (h.run.status === "succeeded" || call !== last))
+      throw new Error("Conflicting history: run " + h.run.id + " is " + h.run.status + ", call " + call.id + " is " + call.status);
+    if (call.status === "succeeded" && call.result == null)
+      throw new Error("Missing settled result for call " + call.id);
+    const count = workerCounts.get(call.id) ?? 0;
+    const replay = call.source === "cached" && call.status === "succeeded";
+    if (replay && firstLive)
+      throw new Error("Cached call " + call.id + " follows live call " + firstLive + " outside the replay prefix");
+    if (replay && call.replayedFromCallId != null && calls.has(call.replayedFromCallId))
+      throw new Error("Replay call " + call.id + " references current-run call " + call.replayedFromCallId);
+    if (replay && h.run.replaySafetyVersion !== 1)
+      throw new Error("Missing stock replay safety evidence for cached call " + call.id + " in run " + h.run.id);
+    // Stock recovery marks an existing cached row same-run and keeps its original predecessor ID.
+    if (replay && (call.replaySource === "resumed-run" || call.replaySource === "same-run") &&
+        r.predecessor && call.replayedFromCallId &&
+        call.providerRetryAttempts === 0 && !call.childThreadId && !count) {
+      if (call.repairAttempts !== 0)
+        throw new Error("Childless cached call " + call.id + " requires zero recorded repairAttempts");
+      predecessor ??= await readHistory(r.predecessor, true).catch(error => {
+        throw new Error("Cannot verify predecessor " + r.predecessor + " for cached call " + call.id + ": " + error);
+      });
+      const { run } = predecessor;
+      checkTerminalError(run);
+      const args = z.object({ handoff: z.literal(r.id), attempt: z.string().min(1) }).safeParse(run.args);
+      if (run.id !== r.predecessor || run.id === h.run.id || run.originThreadId !== r.owner ||
+          run.projectId !== r.projectId || run.environmentId !== r.environmentId || !terminal(run.status) ||
+          run.replaySafetyVersion !== 1 || !args.success || args.data.attempt === r.args.attempt)
+        throw new Error("Conflicting predecessor run " + r.predecessor + " for cached call " + call.id);
+      const origin = predecessor.calls[index];
+      if (origin) checkTerminalError(origin);
+      if (origin?.id !== call.replayedFromCallId || origin.status !== "succeeded" || origin.phase !== call.phase ||
+          !call.cacheKey || origin.cacheKey !== call.cacheKey || !isDeepStrictEqual(origin.result, call.result))
+        throw new Error("Cached call " + call.id + " references " + call.replayedFromCallId +
+          ", conflicting with predecessor " + r.predecessor + " at index " + index + " (" + (origin?.id ?? "missing") + ")");
+      continue;
+    }
+    if (replay && call.replaySource === "same-run" && call.childThreadId && call.replayedFromCallId !== null)
+      throw new Error("Same-run replay call " + call.id + " lacks local execution provenance (predecessor " +
+        (call.replayedFromCallId ?? "unknown") + ")");
+    const live = call.source === "live" && call.replaySource == null && call.replayedFromCallId == null;
+    if (live) firstLive ??= call.id;
+    if ((!live && !(replay && call.replaySource === "same-run")) || !call.childThreadId ||
+        inventory.get(call.childThreadId) !== call.id ||
+        call.providerRetryAttempts === undefined || count < 1 + call.providerRetryAttempts)
+      throw new Error(
+        "Cannot account for every worker or retry of call " + call.id +
+        " (source " + call.source + ", child " + (call.childThreadId ?? "missing") +
+        ", retries " + (call.providerRetryAttempts ?? "unknown") + ", identified workers " + count + ").",
+      );
+  }
+  checkCallOrder(r, h);
+}
+
 export function loop(bb: BbPluginApi, stock = stockCli) {
   const records = openHandoffs(bb.storage.database());
   const host = bb.hosts.experimental_client({ contract: hostContract });
@@ -271,6 +439,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const stockStatus = h?.run.status ?? (r.workflowId ? "unavailable" : "submission-pending");
     const inspection = r.closed ? r.inspection : (unsettled ?? r.inspection);
     const disposition = r.outcome ? "confirmed-archive"
+      : r.ownerClosure ? "owner-closed"
       : r.closed ? "owner-resolved"
       : inspection ? "inspection"
       : "pending";
@@ -283,10 +452,11 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       change: r.request.change,
       attempt: r.args.attempt,
       submit: false,
-      state: r.closed ? (r.outcome ? "archived" : "resolved") : stockStatus,
-      phase: call?.phase,
-      child: call?.childThreadId,
-      stockResult: h?.run.result ?? call?.result,
+      state: r.ownerClosure ? "owner-closed" : r.closed ? (r.outcome ? "archived" : "resolved") : stockStatus,
+      phase: r.ownerClosure ? r.ownerClosure.phase : call?.phase,
+      child: r.ownerClosure ? r.ownerClosure.child : call?.childThreadId,
+      stockResult: r.ownerClosure ? r.ownerClosure.stockResult : h?.run.result ?? call?.result,
+      ...(r.ownerClosure && { ownerClosure: r.ownerClosure }),
       latest: r.latest,
       decision: r.decision,
       outcome: r.outcome,
@@ -312,6 +482,97 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     await checkProcesses(r);
     return h;
   }
+  // Restart recovery can replace the stock call's child without counting a provider retry.
+  // Stock seeds each worker with its run and call at spawn, before attaching it to the call.
+  async function workerInventory(r: Handoff, runId: string) {
+    const workers = new Map<string, string>();
+    // One listing includes both live and archived threads even as stock cleans them up.
+    const listed = await bb.sdk.threads.list({
+      projectId: r.projectId, originPluginId: "workflows", includeHidden: true,
+    });
+    const owned = listed.filter(t => t.lifecycleOwnerThreadId === r.owner);
+    for (let offset = 0; offset < owned.length; offset += 200) {
+      const batch = owned.slice(offset, offset + 200);
+      const threadIds = batch.map(t => t.id);
+      const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "workflows", threadIds });
+      const byId = new Map(threads.map(t => [t.threadId, t.metadata]));
+      for (const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction } of batch) {
+        const m = byId.get(id);
+        if (m?.workflowWorker !== 1 || m.originThreadId !== r.owner ||
+            typeof m.runId !== "string" || !m.runId || typeof m.callId !== "string" || !m.callId)
+          throw new Error("Missing stock run or call identity for worker " + id);
+        if (m.runId !== runId) continue;
+        if (environmentId !== r.environmentId)
+          throw new Error("Worker " + id + " for call " + m.callId + " is in environment " +
+            environmentId + ", expected " + r.environmentId);
+        if (status !== "idle" || runtime?.displayStatus !== "idle")
+          throw new Error("Worker " + id + " for call " + m.callId + " is not settled (" + status + "/" + runtime?.displayStatus + ")");
+        if (hasPendingInteraction !== false)
+          throw new Error("Worker " + id + " for call " + m.callId + " has pending interaction status " +
+            (hasPendingInteraction ?? "unknown"));
+        if (queuedWork !== "none" || activity?.activeBackgroundAgentCount !== 0)
+          throw new Error("Worker " + id + " for call " + m.callId + " has queue state " + queuedWork +
+            " and background agent count " + activity?.activeBackgroundAgentCount);
+        if (activity?.activeBackgroundCommandCount !== 0)
+          throw new Error("Unsettled background commands for worker " + id + " in call " + m.callId);
+        if (activity?.activeWorkflowCount !== 0)
+          throw new Error("Worker " + id + " for call " + m.callId + " has active workflow count " +
+            (activity?.activeWorkflowCount ?? "unknown"));
+        workers.set(id, m.callId);
+      }
+    }
+    return workers;
+  }
+  async function close(owner: string, id: string) {
+    const r = records.owner(owner, id);
+    if (r.closed) return report(r);
+    if (r.intent) throw new Error("Inspect unresolved archive intent " + r.intent.id + " at " + r.workspace.planningRoot);
+    if (!r.workflowId) throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
+    const h = await stockFor(r).history(r.workflowId, true).catch(error => {
+      throw new Error("Cannot verify stock history for " + r.workflowId + ": " + error);
+    });
+    if (h.run.id !== r.workflowId || !matches(r, h.run))
+      throw new Error("Stock run " + r.workflowId + " does not match bound attempt " + r.args.attempt);
+    if (!terminal(h.run.status)) throw new Error("Stock run " + r.workflowId + " is " + h.run.status);
+    const inventory = await workerInventory(r, h.run.id).catch(error => {
+      throw new Error("Cannot verify worker inventory for run " + h.run.id + ": " + error);
+    });
+    await checkSettlementHistory(r, h, inventory, stockFor(r).history);
+    for (const [threadId, callId] of inventory) {
+      try {
+        const child = await bb.sdk.threads.get({ threadId });
+        if (child.id !== threadId || child.projectId !== r.projectId || child.environmentId !== r.environmentId ||
+            child.originPluginId !== "workflows" || child.lifecycleOwnerThreadId !== r.owner)
+          throw new Error("worker identity differs from bound run");
+        if (child.status !== "idle" || child.runtime?.displayStatus !== "idle" || child.activeBackgroundAgentCount !== 0)
+          throw new Error("worker is not settled (" + child.status + "/" + child.runtime?.displayStatus +
+            ", background agents " + child.activeBackgroundAgentCount + ")");
+        if (child.queuedMessageCount !== 0 || (await bb.sdk.threads.queue.list({ threadId })).length !== 0)
+          throw new Error("queued work or retry");
+        // The summary flag only counts pending interactions. The list also includes resolving ones.
+        const interactions = await bb.sdk.threads.interactions.list({ threadId }).catch(error => {
+          throw new Error("interaction lookup failed: " + error);
+        });
+        if (!Array.isArray(interactions)) throw new Error("interaction status unavailable");
+        if (interactions.length) throw new Error("pending or resolving interaction");
+      } catch (error) {
+        throw new Error("Cannot close while checking worker " + threadId + " for call " + callId + ": " + error);
+      }
+    }
+    await checkProcesses(r);
+    const last = h.calls.at(-1);
+    records.close(r, owner, {
+      phase: h.run.phase,
+      callId: last?.id ?? null,
+      callPhase: last?.phase ?? null,
+      child: last?.childThreadId ?? null,
+      stockResult: h.run.result,
+      stockError: h.run.error,
+      callResult: last?.result,
+      callError: last?.error,
+    });
+    return report(records.get(r.id));
+  }
   async function checkProcesses(r: Handoff) {
     if (r.intent && !r.nativePid)
       throw new Error("Native process identity missing for " + r.intent.destination);
@@ -319,12 +580,17 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       ...(r.clearance?.processes ?? []),
       ...(r.nativePid ? ["pid:" + r.nativePid + " native OpenSpec Archive"] : []),
     ];
-    const pids = reports.map((s) => Number(/^pid:(\d+)\b/.exec(s)?.[1]));
-    if (
-      pids.some((p) => !Number.isSafeInteger(p) || p < 2) ||
-      (pids.length && (await host.call("processes", pids, options(r))).length)
-    ) {
-      throw new Error("Earlier process requires settlement: " + reports.join(", "));
+    const pids = reports.map((s) => Number(/^pid:(\d+)(?:\s|$)/.exec(s)?.[1]));
+    if (pids.some((p) => !Number.isSafeInteger(p) || p < 2))
+      throw new Error("Unparseable process evidence on " + r.hostId + ": " + reports.join(", "));
+    if (pids.length) {
+      let live: number[];
+      try {
+        live = await host.call("processes", pids, options(r));
+      } catch (error) {
+        throw new Error("Cannot verify processes " + pids.join(", ") + " on " + r.hostId + ": " + error);
+      }
+      if (live.length) throw new Error("Earlier process requires settlement on " + r.hostId + ": " + live.join(", "));
     }
   }
   function scopeChange(r: Handoff, current: Evidence) {
@@ -431,6 +697,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       v.predecessor = v.workflowId!;
       delete v.workflowId;
       delete v.clearance;
+      delete v.priorWorkers;
       v.args = {
         ...v.args,
         attempt: randomUUID(),
@@ -577,18 +844,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       ) {
         throw new Error("The prior worker for this call may have edited the workspace.");
       }
-      await live(r, thread, input);
       if (source) await checkPlanningRoot(r);
-      if (r.clearance?.call === call.id && r.clearance.child === thread) {
-        if (stage === "Archive" && !isDeepStrictEqual(records.get(r.id), r))
-          throw new Error("Archive state changed during clearance. Repeat begin.");
-        if (before.full !== r.clearance.before.full && !r.intent)
-          throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
-      } else {
-        records.update(r, (v) => {
-          v.clearance = { child: thread, phase: stage, call: call.id, before };
-        });
-      }
       const checks =
         stage === "Review"
           ? await host.call(
@@ -597,6 +853,20 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
               opts,
             )
           : [];
+      await live(r, thread, input);
+      if (r.clearance?.call === call.id && r.clearance.child === thread) {
+        records.current(r);
+        if (before.full !== r.clearance.before.full && !r.intent)
+          throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
+      } else {
+        records.update(r, (v) => {
+          if (v.clearance) {
+            const { call, child, phase } = v.clearance;
+            (v.priorWorkers ??= []).push({ call, child, phase });
+          }
+          v.clearance = { child: thread, phase: stage, call: call.id, before };
+        });
+      }
       return {
         clearance: true,
         phase: stage,
@@ -748,7 +1018,8 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         attempt: r.args.attempt,
         result: accepted,
       };
-      v.clearance!.processes = input.processes;
+      if (input.processes?.length)
+        v.clearance!.processes = [...new Set([...(c.processes ?? []), ...input.processes])];
       if (requestedDecision) v.decision = { ...requestedDecision, id: randomUUID() };
       if (stage === "Propose" && result.kind === "done") v.proposalComplete = true;
       if (stage === "Revise" && result.kind === "done" && v.args.revisionId)
@@ -771,6 +1042,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     start,
     status,
     resume,
+    close,
     phase,
     legacy: records.legacy,
     async stop(owner: string, id: string) {
@@ -780,7 +1052,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     },
     answer(owner: string, id: string, attempt: string, decisionId: string, answer: string) {
       const r = records.owner(owner, id);
-      if (r.args.attempt !== attempt || r.decision?.id !== decisionId || r.decision.answer)
+      if (r.closed || r.args.attempt !== attempt || r.decision?.id !== decisionId || r.decision.answer)
         throw new Error("Stale owner decision.");
       records.update(r, (v) => {
         v.decision!.answer = answer;

@@ -7,6 +7,7 @@ import { phaseInput, type loop } from "./loop.ts";
 const usages = {
   start: "<change> --brief <text> [--from-existing-plan] [--store <id>] [--checkout <path>]",
   status: "[<handoff-or-run>] [--workflow <run-id>]",
+  close: "<handoff-or-run>",
   stop: "<handoff-or-run>",
   resume: "<handoff-or-run>",
   answer: "<handoff> <attempt> <decision> --answer <text>",
@@ -62,6 +63,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           if (positionals.length > 1) throw new Error(help);
           result = await api.status(owner, id, v.workflow);
           break;
+        case "close":
         case "stop":
         case "resume":
           if (positionals.length !== 1) throw new Error(help);

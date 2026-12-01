@@ -128,11 +128,20 @@ async function turn(prompt) {
     evidence = instruction[1];
   }
   if (stage === "Apply") {
+    if (existsSync(join(root, "close-apply"))) {
+      writeFileSync(join(checkout, "partial.txt"), "Partial authentication edits\n");
+      return JSON.stringify(phase("result", {
+        result: {kind: "blocked", evidence: "Authentication design pending", checks: [], findings: []},
+        decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", planRevision: false},
+      }));
+    }
     const file = join(args.workspace.changeDir, "tasks.md");
     writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
   }
   if (stage === "Archive") {
+    if (existsSync(join(root, "close-archive")))
+      return JSON.stringify({kind: "blocked", evidence: "Stopped before authorization", checks: [], findings: []});
     let action = clearance.nextAction;
     if (existsSync(join(root, "early-observe"))) {
       const correction = phase("observe");
