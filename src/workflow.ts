@@ -29,7 +29,11 @@ const directions = {
   Propose: "Create the named change and complete its planning artifacts. Call openspec_loop_phase created as soon as the new change directory exists and before populating it.",
   Review: "Read-only independent review. Check the entire plan against the brief, canonical scenarios, strict validation and the scratch native archive assessment.",
   Revise: "Resolve the located findings in the planning artifacts. Preserve every unaffected requirement and scenario.",
-  Apply: "Implement the reviewed plan, update existing checkboxes, and repair outstanding findings even if all tasks are checked. Return material revisions for an owner decision before editing.",
+  Apply: "Implement the reviewed plan and repair outstanding findings even if all tasks are checked. " +
+    "Preserve every reviewed artifact, including proposal.md, design.md, spec deltas, and all task wording. " +
+    "The only permitted plan edit is marking an existing checkbox complete in tasks.md by changing [ ] to [x]. " +
+    "Record implementation notes, repair details, and test evidence in the phase result. " +
+    "If the work requires a plan revision, submit a blocked phase result with the proposed revision for the owner and set planRevision to true before editing the plan.",
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks.",
   Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
