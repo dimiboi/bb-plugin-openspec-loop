@@ -389,7 +389,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         submissionBlocker: "Stock cannot prove retention coverage for this pending submission. Inspect the owning handoff.",
       }),
       state: r.ownerClosure ? "owner-closed" : r.closed ? (r.outcome ? "archived" : "resolved") : stockStatus,
-      phase: r.ownerClosure ? r.ownerClosure.phase : call?.phase,
+      phase: r.ownerClosure ? r.ownerClosure.phase : h?.run.phase ?? call?.phase,
       child: r.ownerClosure ? r.ownerClosure.child : call?.childThreadId,
       stockResult: r.ownerClosure ? r.ownerClosure.stockResult : h?.run.result ?? call?.result,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }),
