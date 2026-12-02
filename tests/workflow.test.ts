@@ -334,6 +334,43 @@ async function trace(entry: string, results: FixtureVerdict[], rechecks?: Rechec
   );
   return { outcome, calls };
 }
+
+function assertReviewedPlanDirections(prompt: string) {
+  assert.match(prompt, /Preserve every reviewed artifact[^\n]*proposal\.md[^\n]*design\.md[^\n]*spec deltas[^\n]*task wording/);
+  assert.match(prompt, /only permitted plan edit[^\n]*existing checkbox complete in tasks\.md[^\n]*\[ \] to \[x\]/);
+  assert.match(prompt, /implementation notes, repair details, and test evidence in the phase result/);
+  assert.match(prompt, /blocked phase result with the proposed revision for the owner[^\n]*planRevision to true before editing the plan/);
+}
+
+test("the initial Apply assignment protects the reviewed plan", async () => {
+  const { calls } = await trace("review", [clean, done, clean, done]);
+  const apply = calls.find(({ stage }) => stage === "Apply");
+  assert.ok(apply);
+  assert.equal(apply.title, "Apply: return-after-workflow-handoff");
+  assertReviewedPlanDirections(apply.prompt);
+});
+
+test("Repair assignments protect the reviewed plan and carry outstanding Verify findings", async () => {
+  const allTasksChecked = { ...done, evidence: "All tasks are checked" };
+  const savedRecheck = { verdict: finding, repairs: [] };
+  const direct = await trace("review", [clean, allTasksChecked, finding, done, clean, done]);
+  const resumed = await trace("review", [clean, done, clean, done], { Verify: savedRecheck });
+
+  for (const [run, deliveredFindings] of [
+    [direct, "Prior evidence " + JSON.stringify(finding)],
+    [resumed, "Outstanding findings and repair evidence for independent recheck " + JSON.stringify(savedRecheck)],
+  ] as const) {
+    const repairs = run.calls.filter(({ title }) => title === "Repair: return-after-workflow-handoff");
+    assert.equal(repairs.length, 1);
+    const { stage, prompt } = repairs[0];
+    assert.equal(stage, "Apply");
+    assert.ok(prompt.includes(deliveredFindings));
+    assert.match(prompt, /repair outstanding findings even if all tasks are checked/);
+    assertReviewedPlanDirections(prompt);
+    assert.equal(run.outcome.kind, "done");
+  }
+});
+
 test("the packaged workflow names assignments by action and pins the worker selection", async () => {
   const normal = await trace("propose", [done, clean, done, clean, done]);
   const existing = await trace("review", [finding, done, clean, done, finding, done, clean, done]);
