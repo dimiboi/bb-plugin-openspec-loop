@@ -252,17 +252,34 @@ export function stockCli(serverUrl: string, projectId: string, threadId: string)
   return {
     validate: async (script: string) =>
       z.object({ valid: z.literal(true) }).parse(JSON.parse(await invoke(["validate", "--script", script]))),
-    list: async () =>
-      z
-        .array(
-          z.object({
-            id: z.string(),
-            originThreadId: z.string(),
-            environmentId: z.string(),
-            createdAt: z.number().optional(),
-          }),
-        )
-        .parse(JSON.parse(await invoke(["list", "--limit", "50"]))),
+    async launch(script: string, args: unknown, predecessor: string | null) {
+      const response = await fetch(new URL("/api/v1/plugins/workflows/cli", serverUrl), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        redirect: "error",
+        body: JSON.stringify({
+          projectId,
+          threadId,
+          argv: ["run", "--script", script, "--args", JSON.stringify(args),
+            ...(predecessor ? ["--resume", predecessor] : []), "--json"],
+        }),
+      });
+      if (!response.ok) throw new Error("Stock launch returned HTTP " + response.status);
+      const envelope = z.object({
+        exitCode: z.number().int(), stdout: z.string(), stderr: z.string(),
+      }).parse(await response.json());
+      if (envelope.exitCode === 0)
+        return z.object({ runId: z.string().min(1) }).parse(JSON.parse(envelope.stdout));
+      const failure = z.object({
+        ok: z.literal(false),
+        error: z.object({ code: z.string().min(1), message: z.string() }),
+      }).parse(JSON.parse(envelope.stdout));
+      const message = failure.error.message;
+      if (envelope.exitCode === 1 && failure.error.code === "command_failed" && predecessor &&
+          message === "Cannot resume workflow run " + predecessor + " from a different environment or workspace")
+        return { rejectedResume: message };
+      throw new Error("Stock launch failed: " + message);
+    },
     stop: async (id: string) => JSON.parse(await invoke(["stop", id])),
     history: (id: string, complete = false) =>
       readHistory(id, (cursor) => invoke(["history", id, "--cursor", String(cursor), "--limit", "10"]), complete),

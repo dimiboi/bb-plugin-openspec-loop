@@ -120,6 +120,56 @@ async function fixture(t: TestContext, store = false, populated = true) {
   };
 }
 
+function settledLoop(
+  f: Awaited<ReturnType<typeof fixture>>,
+  processes: (pids: number[]) => number[],
+  stockAvailable = () => true,
+) {
+  const r = f.records.get(f.id);
+  const id = r.workflowId!;
+  const worker = {
+    id: "child", projectId: r.projectId, environmentId: r.environmentId,
+    originPluginId: "workflows", lifecycleOwnerThreadId: r.owner,
+    status: "idle", runtime: { displayStatus: "idle" }, hasPendingInteraction: false,
+    queuedWork: "none", queuedMessageCount: 0, activeBackgroundAgentCount: 0,
+    activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0 },
+  };
+  return loop({
+    storage: { database: () => f.db },
+    server: { loopbackBaseUrl: "fixture" },
+    hosts: { experimental_client: () => ({
+      call: (method: string, input: { intent: typeof f.intent; settled: boolean }) => {
+        if (method === "processes") return processes(input as unknown as number[]);
+        if (method === "observe") return reconcile(input.intent, input.settled);
+        throw Error(method);
+      },
+    }) },
+    sdk: {
+      terminals: { list: async () => ({ sessions: [] }) },
+      threads: {
+        list: async () => [worker],
+        get: async () => worker,
+        experimental_listPluginMetadata: async () => ({ threads: [{
+          threadId: worker.id, metadata: { workflowWorker: 1, originThreadId: r.owner, runId: id, callId: "call" },
+        }] }),
+        queue: { list: async () => [] },
+        interactions: { list: async () => [] },
+        events: { list: async () => [] },
+      },
+    },
+  } as unknown as BbPluginApi, (() => ({
+    history: async () => {
+      if (!stockAvailable()) throw new Error("History unavailable");
+      return {
+        run: { id, status: "succeeded", phase: "Archive", originThreadId: r.owner, projectId: r.projectId,
+          environmentId: r.environmentId, resumedFromRunId: r.predecessor, sourceHash: r.sourceHash, args: r.args },
+        calls: [{ id: "call", source: "live", status: "succeeded", phase: "Archive",
+          childThreadId: worker.id, providerRetryAttempts: 0 }],
+      };
+    },
+  })) as unknown as typeof stockCli);
+}
+
 test("main-spec digest preserves historical Verify bytes after RPC reorders fields", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "verify-inventory-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -205,7 +255,7 @@ test("partial multi-spec write holds the physical root across reload and peer in
         456,
         0,
       ),
-    /unresolved intent/,
+    /Archive intent/,
   );
   assert.equal(reopened.get(peer.id).intent, undefined);
   assert.deepEqual(await readTree(f.workspace.planningRoot), before);
@@ -334,27 +384,7 @@ test("contradictory paths and missing verified evidence remain in place until ex
     record.workflowId = "terminal-workflow";
   });
   let stockAvailable = true;
-  const api = loop(
-    {
-      storage: { database: () => f.db },
-      server: { loopbackBaseUrl: "fixture" },
-      hosts: {
-        experimental_client: () => ({
-          call: (method: string, input: { intent: typeof f.intent; settled: boolean }) => {
-            if (method === "processes") return [];
-            if (method === "observe") return reconcile(input.intent, input.settled);
-            throw Error(method);
-          },
-        }),
-      },
-    } as unknown as BbPluginApi,
-    (() => ({
-      history: async () => {
-        if (!stockAvailable) throw new Error("History unavailable");
-        return { run: { status: "succeeded" }, calls: [] };
-      },
-    })) as unknown as typeof stockCli,
-  );
+  const api = settledLoop(f, () => [], () => stockAvailable);
   const unresolved = await api.status("parent", f.id);
   assert.equal(unresolved?.disposition, "inspection");
   assert.equal(unresolved?.inspectionReason, r.differences[0]);
@@ -369,6 +399,7 @@ test("contradictory paths and missing verified evidence remain in place until ex
   assert.equal(resolved?.disposition, "owner-resolved");
   assert.equal(resolved?.stockStatus, "succeeded");
   assert.equal(resolved?.outcome, undefined);
+  assert.deepEqual(await api.resolve("parent", f.id, f.intent.id, r.observation), resolved);
   stockAvailable = false;
   const unavailable = await api.status("parent", f.id);
   assert.equal(unavailable?.stockStatus, "unavailable");
@@ -605,35 +636,14 @@ test("an interrupted launcher leaves the native CLI pid fenced before its first 
     await assert.rejects(realpath(join(dirname(f.intent.destination), ".openspec-archive.lock")), {
       code: "ENOENT",
     });
-    const api = loop(
-      {
-        storage: { database: () => f.db },
-        server: { loopbackBaseUrl: "fixture" },
-        hosts: {
-          experimental_client: () => ({
-            call: (name: string, input: any) => {
-              if (name === "processes") return input.filter(running);
-              if (name === "observe") return reconcile(input.intent, input.settled);
-              throw Error(name);
-            },
-          }),
-        },
-      } as unknown as BbPluginApi,
-      (() => ({
-        history: async () => ({ run: { status: "cancelled" }, calls: [] }),
-      })) as unknown as typeof stockCli,
-    );
+    const api = settledLoop(f, pids => pids.filter(running));
     const state = await api.resume("parent", f.id);
-    assert.ok(
-      state &&
-        "inspection" in state &&
-        state.disposition === "inspection" &&
-        state.inspectionReason === state.inspection?.differences[0] &&
-        state.stockStatus === "cancelled" &&
-        state.inspection?.kind === "inspection" &&
-        !state.inspection.observation,
-    );
-    await assert.rejects(api.resolve("parent", f.id, f.intent.id, "stale"), /process requires settlement/);
+    assert.ok(state?.settlement);
+    assert.equal(state.disposition, "pending");
+    assert.match(state.settlement, /process requires settlement/i);
+    assert.equal(state.stockStatus, "succeeded");
+    f.records.finish(f.records.get(f.id), { ...await reconcile(f.intent, false), observation: "prior-inspection" });
+    await assert.rejects(api.resolve("parent", f.id, f.intent.id, "prior-inspection"), /process requires settlement/);
     assert.ok(!f.records.get(f.id).closed);
   } finally {
     await writeFile(release, "done");

@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import type { TestContext } from "node:test";
+import Database from "better-sqlite3";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { openHandoffs, type Submission } from "../../src/handoffs.ts";
+import { loop } from "../../src/loop.ts";
+import { stockRun, type History } from "../../src/stock.ts";
+import { workflowSource } from "../../src/workflow.ts";
+import type { Evidence } from "../../src/host-contract.ts";
+
+export const workspace = {
+  checkout: "/fixture",
+  planningRoot: "/fixture",
+  changeDir: "/fixture/openspec/changes/feature",
+};
+export const target = {
+  owner: "parent",
+  hostId: "host",
+  projectId: "project",
+  environmentId: "environment",
+  workspace,
+  skills: {},
+};
+export const request = { change: "feature", brief: "Original brief" };
+export const domainEvidence = {
+  full: "input-hash",
+  meaning: "plan",
+  plan: "plan",
+  mainSpecs: "specs",
+  implementation: "code",
+  gitStatus: [],
+} as unknown as Evidence;
+export function harness(t: Pick<TestContext, "after">, db = new Database(":memory:")) {
+  const hooks: { [method: string]: (input: any) => unknown } = {};
+  const published = new Map<string, History>();
+  const workers = new Map<string, { callId: string; runId: string; archived?: boolean; environmentId?: string }>();
+  t.after(() => db.close());
+  let history: History | undefined;
+  const reads: string[] = [];
+  const snapshots = { value: { ...domainEvidence } };
+  const dispatches: Submission[] = [];
+  const stock = {
+    launch: async (_script: string, input: unknown, predecessor: string | null): Promise<{ runId: string } | { rejectedResume: string }> => {
+      const args = input as Submission;
+      dispatches.push(args);
+      const r = store.get(args.handoff);
+      const run = stockRun.parse({
+        type: "run", id: "stock-" + args.attempt, originThreadId: r.owner, projectId: r.projectId,
+        environmentId: r.environmentId, args: JSON.parse(JSON.stringify(args)), sourceHash: r.sourceHash,
+        resumedFromRunId: predecessor, status: "running", phase: null,
+      });
+      published.set(run.id, { run, calls: [] });
+      return { runId: run.id };
+    },
+    validate: async (_script: string) => ({ valid: true as const }),
+    history: async (id: string, _complete?: boolean) => {
+      if (published.has(id)) return published.get(id)!;
+      if (!history) throw Error("missing stock history");
+      return history;
+    },
+    stop: async () => ({}),
+  };
+  const mock = {
+    pluginId: "openspec-loop",
+    storage: { database: () => db },
+    server: { loopbackBaseUrl: "fixture" },
+    sdk: {
+      system: { version: async () => ({ currentVersion: "0.50.1" }) },
+      terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
+        ({ sessions: hooks.terminals?.(scope.threadId) ?? [] }) },
+      threads: {
+        events: { list: async ({ threadId }: { threadId: string }) => hooks.events?.(threadId) ?? [] },
+        list: async ({ archived, includeHidden, environmentId }: { archived?: boolean; includeHidden: boolean; environmentId?: string }) => {
+          assert.equal(includeHidden, true);
+          return [...workers].filter(([, w]) => archived === undefined || !!w.archived === archived)
+            .filter(([, w]) => !environmentId || environmentId === (w.environmentId ?? "environment"))
+            .map(([id, w]) => ({ id, lifecycleOwnerThreadId: "parent", environmentId: w.environmentId ?? "environment",
+              status: "idle", runtime: { displayStatus: "idle" }, queuedWork: "none", hasPendingInteraction: false,
+              activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: hooks.commands?.(id) ?? 0, activeWorkflowCount: 0 },
+              ...hooks.listed?.(id) as object }));
+        },
+        experimental_listPluginMetadata: async ({ pluginId, threadIds }: {pluginId: string; threadIds: string[]}) => {
+          assert.equal(pluginId, "workflows");
+          return { threads: threadIds.map(threadId => ({
+            threadId, metadata: { workflowWorker: 1, originThreadId: "parent", ...workers.get(threadId) }
+          })) };
+        },
+        queue: { list: async ({threadId}: {threadId: string}) => hooks.queue?.(threadId) ?? [] },
+        interactions: { list: async ({ threadId }: { threadId: string }) =>
+          hooks.interactions ? hooks.interactions(threadId) : [] },
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          originPluginId: workers.has(threadId) ? "workflows" : null,
+          lifecycleOwnerThreadId: "parent",
+          runtime: { displayStatus: "idle" },
+          queuedMessageCount: 0,
+          activeBackgroundAgentCount: 0,
+          environmentId: workers.get(threadId)?.environmentId ?? "environment",
+          projectId: "project",
+          providerId: "codex",
+          status: "idle",
+          ...hooks.thread?.(threadId) as object,
+        }),
+      },
+      environments: {
+        get: async () => ({
+          id: "environment",
+          hostId: "host",
+          path: hooks.environmentPath?.(null) as string ?? "/fixture",
+          status: "ready",
+          hostLifecycle: "active",
+          projectId: "project",
+        }),
+      },
+      skills: { list: async () => ({ skills: [] }) },
+    },
+    hosts: {
+      experimental_client: () => ({
+        call: async (method: string, input: { name?: string }, options: {hostId: string}) => {
+          if (method === "processes") assert.equal(options.hostId, target.hostId);
+          reads.push(method);
+          if (hooks[method]) return hooks[method](input);
+          switch (method) {
+            case "nativeSkill":
+              return { name: input.name, path: "/" + input.name, digest: "abc" };
+            case "preflight":
+              return workspace;
+            case "snapshot":
+              return snapshots.value;
+            case "intake": {
+              const intake = input as { identify: boolean; fromExistingPlan?: boolean };
+              return {
+                workspace: hooks.preflight ? await hooks.preflight(input) : workspace,
+                ...(!intake.identify && intake.fromExistingPlan && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs" } }),
+              };
+            }
+            case "identity":
+              return history?.run.args && (history.run.args as { entry: string }).entry === "propose"
+                ? null
+                : "admitted";
+            case "review":
+            case "processes":
+              return [];
+            case "writable":
+              return true;
+            default:
+              throw Error(method);
+          }
+        },
+      }),
+    },
+  };
+  const reload = () => loop(mock as unknown as BbPluginApi, () => stock);
+  const api = reload();
+  const store = openHandoffs(db);
+  function publish(id: string, phase: string) {
+    const r = store.get(id);
+    history = {
+      run: stockRun.parse({
+        type: "run",
+        id: "stock-" + r.args.attempt,
+        originThreadId: r.owner,
+        projectId: "project",
+        environmentId: "environment",
+        args: JSON.parse(JSON.stringify(r.args)),
+        sourceHash: createHash("sha256").update(workflowSource).digest("hex"),
+        resumedFromRunId: r.predecessor,
+        status: "running",
+        phase,
+      }),
+      calls: [
+        {
+          type: "call",
+          id: "call",
+          providerRetryAttempts: 0,
+          phase,
+          source: "live",
+          status: "running",
+          childThreadId: "child",
+          result: null,
+        },
+      ],
+    };
+    published.set(history.run.id, history);
+    workers.set("child", { callId: "call", runId: history.run.id });
+    return history;
+  }
+  function bindFixture(id: string) {
+    const row = store.get(id);
+    if (!row.workflowId) {
+      assert.equal(history?.run.args && (history.run.args as Submission).handoff, id);
+      store.submission(row, (r) => { r.workflowId = history!.run.id; });
+    }
+  }
+  return { api, reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
+}

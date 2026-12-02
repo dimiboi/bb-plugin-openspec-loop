@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Selections } from "./phase-skills.ts";
-import type { Workspace, Handoff, Evidence } from "./host-contract.ts";
+import type { Workspace, Handoff, Evidence, ClaimKeys } from "./host-contract.ts";
 import type { History } from "./stock.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import { workflowSource } from "./workflow.ts";
@@ -41,6 +41,14 @@ export interface Submission {
   intent?: string;
   existingProposal?: boolean;
 }
+export interface Writer {
+  run: string;
+  attempt: string;
+  call: string;
+  child: string;
+  phase: string;
+  processes?: string[];
+}
 export interface Record {
   id: string;
   owner: string;
@@ -56,6 +64,8 @@ export interface Record {
   reservedAt: number;
   predecessor: string | null;
   workflowId?: string;
+  submissionDiagnostic?: string;
+  rejectedResume?: { attempt: string; diagnostic: string };
   admitted?: Handoff;
   proposed?: string;
   proposalComplete?: boolean;
@@ -70,6 +80,7 @@ export interface Record {
   outcome?: Outcome;
   closed?: boolean;
   ownerClosure?: {
+    reason?: string;
     phase: string | null;
     callId?: string | null;
     callPhase?: string | null;
@@ -81,6 +92,7 @@ export interface Record {
   };
   started?: boolean;
   applied?: Evidence;
+  writerEvidence?: { complete: boolean; grants: Writer[] };
   priorWorkers?: { call: string; child: string; phase: string }[];
   latest?: {
     fingerprint: string;
@@ -102,14 +114,21 @@ export interface Record {
   answers?: Answer[];
   inspection?: Outcome;
 }
+const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
 const sourceHash = createHash("sha256").update(workflowSource).digest("hex");
+export function hasExecutionEvidence(r: Record) {
+  return !!(r.clearance || r.priorWorkers?.length || r.latest || r.proposed || r.proposalComplete ||
+    r.started || r.revisedDecision || r.reviewedDecision || r.reviewed || r.applied || r.decision ||
+    r.answers?.length || r.verified || r.checks?.length || r.assessed || r.intent || r.nativePid ||
+    r.outcome || r.inspection || r.ownerClosure || r.writerEvidence?.grants.length);
+}
 export const matches = (r: Record, h: History["run"]) =>
   h.originThreadId === r.owner &&
   h.projectId === r.projectId &&
   h.environmentId === r.environmentId &&
   h.sourceHash === r.sourceHash &&
   h.resumedFromRunId === r.predecessor &&
-  isDeepStrictEqual(h.args, r.args);
+  isDeepStrictEqual(h.args, JSON.parse(JSON.stringify(r.args)));
 export const terminal = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
 export type Store = ReturnType<typeof openHandoffs>;
 export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>) {
@@ -130,19 +149,17 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     db
       .prepare("INSERT INTO workflow_handoffs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body")
       .run(record.id, JSON.stringify(record));
-  function peer(r: Pick<Record, "hostId" | "workspace" | "id">) {
-    const hold = db
-      .prepare("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?")
-      .get(r.hostId, r.workspace.planningRoot) as { handoff: string; intent: string } | undefined;
-    if (hold && hold.handoff !== r.id)
-      throw new Error(
-        "Inspect unresolved intent " +
-          hold.intent +
-          " for " +
-          hold.handoff +
-          " at " +
-          r.workspace.planningRoot,
-      );
+  const archiveHold = (host: string, root: string) =>
+    db.prepare("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?")
+      .get(host, root) as { handoff: string; intent: string } | undefined;
+  function conflict(resource: string, id: string, owner: string, inspect = "status " + id): never {
+    throw new Error(resource + " is claimed by " + id + ", owning parent " + owner +
+      ". In that parent, run bb openspec-loop " + inspect + " --json.");
+  }
+  function peer(host: string, root: string, id?: string) {
+    const hold = archiveHold(host, root);
+    if (hold && hold.handoff !== id)
+      conflict("Archive intent " + hold.intent + " at " + root, hold.handoff, get(hold.handoff).owner);
   }
   function legacy() {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get()) return [];
@@ -159,10 +176,31 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       !!a.fromExistingPlan === !!b.fromExistingPlan
     );
   }
-  function existing(owner: string, request: Request) {
-    const r = rows().find((r) => r.owner === owner && !r.closed);
-    if (r && !sameRequest(r.request, request)) throw new Error("Parent already owns " + r.id);
-    return r;
+  function existing(owner: string, request: Request, host?: string, keys: ClaimKeys = {}) {
+    const open = rows().filter(r => !r.closed);
+    const owned = open.find(r => r.owner === owner);
+    if (owned) {
+      if (sameRequest(owned.request, request)) return owned;
+      conflict("Parent " + owner, owned.id, owner);
+    }
+    for (const other of open) {
+      if (other.hostId !== host) continue;
+      if (keys.checkout && keys.checkout === other.workspace.checkout)
+        conflict("Checkout " + keys.checkout, other.id, other.owner);
+      if (keys.changeDir && keys.changeDir === other.workspace.changeDir)
+        conflict("Active change " + keys.changeDir, other.id, other.owner);
+    }
+    for (const other of legacy()) {
+      if (other.parentId === owner)
+        conflict("Parent " + owner + " with legacy run", other.id, other.parentId, "legacy");
+      if (host && other.hostId === host) {
+        if (keys.checkout && keys.checkout === other.workspace.checkout)
+          conflict("Checkout " + keys.checkout + " with legacy run", other.id, other.parentId, "legacy");
+        if (keys.planningRoot && keys.planningRoot === other.workspace.planningRoot)
+          conflict("Planning root " + keys.planningRoot + " with legacy run", other.id, other.parentId, "legacy");
+      }
+    }
+    if (host && keys.planningRoot) peer(host, keys.planningRoot);
   }
   const create = db.transaction(
     (
@@ -172,7 +210,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       >,
       request: Request,
     ) => {
-      const previous = existing(target.owner, request);
+      const previous = existing(target.owner, request, target.hostId, target.workspace);
       if (previous) return { record: previous, submit: false };
       const id = randomUUID();
       const r: Record = {
@@ -182,6 +220,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
         sourceHash,
         reservedAt: Date.now(),
         predecessor: null,
+        writerEvidence: { complete: true, grants: [] },
         args: {
           handoff: id,
           attempt: randomUUID(),
@@ -192,37 +231,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
           entry: request.fromExistingPlan ? "review" : "propose",
         },
       };
-      peer(r);
-      for (const other of legacy()) {
-        if (
-          other.parentId === r.owner ||
-          (r.hostId === other.hostId &&
-            (other.workspace.checkout === r.workspace.checkout ||
-              other.workspace.planningRoot === r.workspace.planningRoot))
-        )
-          throw new Error(
-            "Inspect legacy run " +
-              other.id +
-              " at " +
-              other.workspace.changeDir +
-              ". Last recorded phase: " +
-              other.phase +
-              " (" +
-              other.state +
-              ").",
-          );
-      }
-      if (
-        rows().some(
-          (o) =>
-            !o.closed &&
-            o.hostId === r.hostId &&
-            (o.workspace.checkout === r.workspace.checkout ||
-              o.workspace.changeDir === r.workspace.changeDir),
-        )
-      ) {
-        throw new Error("An open Loop handoff already claims the checkout or active change.");
-      }
       save(r);
       return { record: r, submit: true };
     },
@@ -236,7 +244,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     return db
       .transaction(() => {
         const r = current(expected);
-        peer(r);
+        peer(r.hostId, r.workspace.planningRoot, r.id);
         const result = fn(r);
         save(r);
         return result;
@@ -259,8 +267,33 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
   return {
     get,
     rows,
+    submission: db.transaction((expected: Record, change: (r: Record) => Record | void) => {
+      const row = get(expected.id);
+      if (row.closed || row.workflowId || row.args.attempt !== expected.args.attempt ||
+          !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected)))) return row;
+      const next = change(row) ?? row;
+      save(next);
+      return next;
+    }).immediate,
+    abandon: db.transaction((id: string, owner: string, attempt: string) => {
+      const row = get(id);
+      if (row.owner !== owner || row.id !== id || row.args.attempt !== attempt)
+        throw new Error("Abandonment requires the owning parent and exact handoff and attempt.");
+      if (row.closed && row.ownerClosure?.reason === abandoned)
+        return row;
+      if (row.closed || row.workflowId || row.predecessor || hasExecutionEvidence(row))
+        throw new Error("Only an initial unbound submission without execution evidence can be abandoned.");
+      row.closed = true;
+      row.ownerClosure = {
+        reason: abandoned,
+        phase: null,
+        child: null,
+      };
+      save(row);
+      return row;
+    }).immediate,
     existing,
-    create,
+    create: create.immediate,
     update,
     current,
     close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
@@ -278,7 +311,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       save(row);
     }).immediate,
     legacy,
-    peer,
     owner(owner: string, id: string) {
       const r = get(id);
       if (r.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
@@ -287,7 +319,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     rootGeneration,
     reserve(expected: Record, intent: ArchiveIntent, pid: number, generation: number) {
       return update(expected, (r) => {
-        if (r.intent || r.outcome) throw new Error("Archive already has a recorded intent.");
+        if (r.closed || r.intent || r.outcome) throw new Error("Archive handoff is closed or already has an intent.");
         if (rootGeneration(r) !== generation)
           throw new Error("Peer closeout changed the shared spec root during the archive gate.");
         db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)").run(
@@ -303,20 +335,24 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     finish(expected: Record, outcome: Outcome) {
       return update(expected, (r) => {
         if (r.intent?.id !== outcome.intentId) throw new Error("Archive intent changed.");
-        if (outcome.kind === "success") {
-          r.outcome ??= outcome;
-          db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=? AND intent=?").run(
-            r.id,
-            outcome.intentId,
-          );
-          r.closed = true;
-        } else r.inspection = outcome;
-        return r.outcome ?? r.inspection;
+        if (r.closed || r.outcome) throw new Error("Archive disposition already recorded.");
+        if (outcome.kind === "success") r.outcome = outcome;
+        else r.inspection = outcome;
+        return r;
+      });
+    },
+    release(expected: Record) {
+      return update(expected, (r) => {
+        if (r.closed || !r.outcome || !r.intent || r.outcome.intentId !== r.intent.id)
+          throw new Error("No open confirmed archive to release.");
+        db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=? AND intent=?").run(r.id, r.intent.id);
+        r.closed = true;
+        return r;
       });
     },
     resolve(expected: Record, intentId: string, resolution: string) {
       return update(expected, (r) => {
-        if (!resolution.trim() || r.inspection?.observation !== resolution || r.intent?.id !== intentId)
+        if (r.closed || r.outcome || !resolution.trim() || r.inspection?.observation !== resolution || r.intent?.id !== intentId)
           throw new Error("Resolution must match the inspected archive intent.");
         db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=? AND intent=?").run(r.id, intentId);
         r.closed = true;

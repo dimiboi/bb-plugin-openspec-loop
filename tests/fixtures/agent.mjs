@@ -44,19 +44,17 @@ async function turn(prompt) {
               "show-greeting",
               "--from-existing-plan",
               "--brief",
-              "Follow the prepared greeting plan.",
+              "\"'".repeat(8000),
               "--json",
             ],
-            (e, stdout) => (e ? reject(e) : resolve(JSON.parse(stdout))),
+            (e, stdout, stderr) => (e ? reject(Error(stderr || e.message)) : resolve(JSON.parse(stdout))),
           ),
         );
       const submissions = await Promise.all([prepare(), prepare()]);
-      if (
-        submissions.filter((v) => v.submit).length !== 1 ||
-        submissions[0].handoff !== submissions[1].handoff
-      )
+      if (submissions[0].handoff !== submissions[1].handoff || submissions.some(v => v.submit))
         throw Error("Concurrent submissions lost exclusivity.");
-      const out = submissions.find((v) => v.submit);
+      const out = submissions.find(v => v.workflowId);
+      if (!out) throw Error("Missing acknowledged stock run: " + JSON.stringify(submissions));
       writeFileSync(join(root, "submission.json"), JSON.stringify(out));
       return "prepared";
     }
@@ -91,6 +89,9 @@ async function turn(prompt) {
   const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
   const phase = (action, more = {}) =>
     bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
+  if (stage === "Propose") {
+    while (existsSync(join(root, "pause-propose"))) await delay(50);
+  }
   let clearance;
   for (let i = 0; i < 45; i++) {
     try {
@@ -164,16 +165,16 @@ async function turn(prompt) {
       );
       const drop = existsSync(join(root, "drop-response"));
       log("live-archive", { stage });
+      while (existsSync(join(root, "pause-observe"))) await delay(100);
       if (drop) {
         // Simulate loss between the completed move and recording Loop's result.
         return JSON.stringify({
-          kind: "done",
+          kind: "blocked",
           checks: [],
           findings: [],
           evidence: "Native invocation settled; confirmation response lost",
         });
       }
-      while (existsSync(join(root, "pause-observe"))) await delay(100);
     } else if (action.kind !== "observe") throw Error("Unknown Archive action: " + action.kind);
     const outcome = phase("observe");
     log("observation", { outcome });
