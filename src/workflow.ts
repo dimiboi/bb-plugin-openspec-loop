@@ -23,8 +23,6 @@ const schema = {
     findings, checks: { type: "array", items: text }, evidence: text
   }
 };
-const roles = { Propose: "Author", Review: "Reviewer", Revise: "Author",
-  Apply: "Implementer", Verify: "Verifier", Archive: "Implementer" };
 const skills = { Propose: "openspec-propose", Revise: "openspec-update-change",
   Apply: "openspec-apply-change", Verify: "openspec-verify-change" };
 const directions = {
@@ -41,6 +39,9 @@ async function call(stage, prior) {
   phase(stage);
   const outstanding = stage === "Review" || stage === "Revise" ? rechecks.Review :
     stage === "Apply" || stage === "Verify" ? rechecks.Verify : undefined;
+  let action = stage;
+  if (stage === "Apply" && (prior?.kind === "findings" || outstanding)) action = "Repair";
+  if (stage === "Archive" && args.entry === "reconcile") action = "Inspect";
   const prompt = [
     stage + " " + args.change,
     stage === "Propose" && args.existingProposal ? "Continue the owned proposal in the existing change directory. Inspect and complete its unfinished planning artifacts before independent Review." : directions[stage],
@@ -56,7 +57,7 @@ async function call(stage, prior) {
       : "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
   ].join("\n");
   return await agent(prompt, {
-    phase: stage, title: roles[stage] + " · " + args.change, schema,
+    phase: stage, title: action + ": " + args.change, schema,
     provider: ${JSON.stringify(workerSelection.provider)},
     model: ${JSON.stringify(workerSelection.model)},
     reasoningLevel: ${JSON.stringify(workerSelection.reasoningLevel)}

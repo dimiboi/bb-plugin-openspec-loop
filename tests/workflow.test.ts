@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { Worker } from "node:worker_threads";
-import { openHandoffs, matches, type Request, type Submission } from "../src/handoffs.ts";
+import { openHandoffs, matches, type Rechecks, type Request, type Submission } from "../src/handoffs.ts";
 import { assertLive, checkVerdict } from "../src/loop.ts";
 import { readHistory, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
@@ -314,7 +314,7 @@ type WorkerOptions = {
   model: string;
   reasoningLevel: string;
 };
-async function trace(entry: string, results: FixtureVerdict[]) {
+async function trace(entry: string, results: FixtureVerdict[], rechecks?: Rechecks) {
   const calls: { stage: string; prompt: string; title: string; options: WorkerOptions }[] = [];
   // Execute the exact packaged script against canned stock call responses.
   const execute = Object.getPrototypeOf(async () => {}).constructor(
@@ -324,7 +324,7 @@ async function trace(entry: string, results: FixtureVerdict[]) {
     workflowSource.slice(workflowSource.indexOf("const text =")),
   );
   const outcome = await execute(
-    { entry, change: "feature", workspace, skills: {} },
+    { entry, change: "return-after-workflow-handoff", workspace, skills: {}, rechecks },
     (prompt: string, opts: WorkerOptions) => {
       calls.push({ stage: opts.phase, prompt, title: opts.title, options: opts });
       assert.ok(results.length, "Unexpected " + opts.phase);
@@ -334,14 +334,38 @@ async function trace(entry: string, results: FixtureVerdict[]) {
   );
   return { outcome, calls };
 }
-test("the packaged workflow pins the worker selection in every phase", async () => {
-  const normal = await trace("propose", [done, finding, done, clean, done, finding, done, clean, done]);
-  const recovery = await trace("reconcile", [done]);
-  const calls = [...normal.calls, ...recovery.calls];
-  assert.deepEqual(calls.map(c => c.stage), [
-    "Propose", "Review", "Revise", "Review", "Apply", "Verify", "Apply", "Verify", "Archive", "Archive",
+test("the packaged workflow names assignments by action and pins the worker selection", async () => {
+  const normal = await trace("propose", [done, clean, done, clean, done]);
+  const existing = await trace("review", [finding, done, clean, done, finding, done, clean, done]);
+  const resumed = await trace("review", [clean, done, clean, done], { Verify: { verdict: finding, repairs: [] } });
+  const inspection = await trace("reconcile", [done]);
+  assert.deepEqual(normal.calls.map(({ stage, title }) => [stage, title]), [
+    ["Propose", "Propose: return-after-workflow-handoff"],
+    ["Review", "Review: return-after-workflow-handoff"],
+    ["Apply", "Apply: return-after-workflow-handoff"],
+    ["Verify", "Verify: return-after-workflow-handoff"],
+    ["Archive", "Archive: return-after-workflow-handoff"],
   ]);
-  for (const { options } of calls) {
+  assert.deepEqual(existing.calls.map(({ stage, title }) => [stage, title]), [
+    ["Review", "Review: return-after-workflow-handoff"],
+    ["Revise", "Revise: return-after-workflow-handoff"],
+    ["Review", "Review: return-after-workflow-handoff"],
+    ["Apply", "Apply: return-after-workflow-handoff"],
+    ["Verify", "Verify: return-after-workflow-handoff"],
+    ["Apply", "Repair: return-after-workflow-handoff"],
+    ["Verify", "Verify: return-after-workflow-handoff"],
+    ["Archive", "Archive: return-after-workflow-handoff"],
+  ]);
+  assert.deepEqual(resumed.calls.map(({ stage, title }) => [stage, title]), [
+    ["Review", "Review: return-after-workflow-handoff"],
+    ["Apply", "Repair: return-after-workflow-handoff"],
+    ["Verify", "Verify: return-after-workflow-handoff"],
+    ["Archive", "Archive: return-after-workflow-handoff"],
+  ]);
+  assert.deepEqual(inspection.calls.map(({ stage, title }) => [stage, title]), [
+    ["Archive", "Inspect: return-after-workflow-handoff"],
+  ]);
+  for (const { options } of [...normal.calls, ...existing.calls, ...resumed.calls, ...inspection.calls]) {
     assert.equal(options.provider, "codex");
     assert.equal(options.model, "gpt-6.2-sol");
     assert.equal(options.reasoningLevel, "medium");
@@ -398,7 +422,7 @@ test("independent rechecks follow partial repairs with all boxes checked, includ
   assert.match(calls[6].prompt, /Empty input failed/);
   assert.match(calls[7].prompt, /feature.ts:3/);
   assert.match(calls[9].prompt, /feature.ts:8/);
-  assert.equal(calls[9].title, "Verifier · feature");
+  assert.equal(calls[9].title, "Verify: return-after-workflow-handoff");
   assert.equal(outcome.kind, "done");
   assert.equal((await trace("review", [finding, done, finding])).outcome.kind, "blocked");
   assert.equal((await trace("revise", [done, clean, blocked])).calls[0].stage, "Revise");
