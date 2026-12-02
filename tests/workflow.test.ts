@@ -24,6 +24,19 @@ function gate() {
   return { open, wait };
 }
 
+test("the parent report prefers the stock run phase and falls back to the latest call", async (t) => {
+  const { api, publish } = harness(t);
+  const started = (await api.start("parent", request))!;
+  assert.equal(started.stockStatus, "running");
+  assert.equal(started.phase, undefined);
+
+  const history = publish(started.handoff, "Review");
+  history.run.phase = "Apply";
+  assert.equal((await api.status("parent", started.workflowId!))?.phase, "Apply");
+  history.run.phase = null;
+  assert.equal((await api.status("parent", started.workflowId!))?.phase, "Review");
+});
+
 test("stock model rejection leaves start and resume without a new submission", async (t) => {
   const { api, store, publish, stock, bindFixture } = harness(t);
   const validate = stock.validate;

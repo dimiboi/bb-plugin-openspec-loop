@@ -23,6 +23,14 @@ let checkout;
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
+function receipt(command, { workflowId, stockStatus, phase }) {
+  if (!workflowId || !["queued", "running"].includes(stockStatus))
+    throw Error("Expected a bound active run from " + command);
+  const preview = `::workflow-preview{run="${workflowId}"}`;
+  const report = `${workflowId} is ${stockStatus} (${phase ?? "phase pending"}). Workflows continues independently.`;
+  log("parent-receipt", { command, workflowId, stockStatus, phase, preview, report });
+  return report + "\n\n" + preview;
+}
 async function turn(prompt) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
   const match = /^Assignment (\{[^\n]+\})$/m.exec(message);
@@ -56,25 +64,33 @@ async function turn(prompt) {
       const out = submissions.find(v => v.workflowId);
       if (!out) throw Error("Missing acknowledged stock run: " + JSON.stringify(submissions));
       writeFileSync(join(root, "submission.json"), JSON.stringify(out));
-      return "prepared";
+      return receipt("start", out);
     }
     if (
       !existsSync(join(root, "owner")) ||
       readFileSync(join(root, "owner"), "utf8") !== process.env.BB_THREAD_ID
     )
       return "ready";
-    if (existsSync(join(root, "submission.json"))) {
-      const status = bb(
-        "openspec-loop",
-        "status",
-        JSON.parse(readFileSync(join(root, "submission.json"))).handoff,
-      );
-      const { disposition, inspectionReason, stockStatus, outcome } = status;
-      const report = { disposition, inspectionReason, stockStatus, outcome };
-      log("parent-report", { ...report, notification: /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message)?.[1] });
-      return JSON.stringify(report);
+    if (message.includes("LOOP_FIXTURE_RESUME")) {
+      const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
+      return receipt("resume", bb("openspec-loop", "resume", handoff));
     }
-    return "ready";
+    const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
+    if (!notice) return "ready";
+    const [, notification] = notice;
+    let status;
+    try {
+      status = bb("openspec-loop", "status", notification);
+    } catch (error) {
+      if (!/Unknown Loop handoff|Only the owning parent/.test(String(error.stderr))) throw error;
+      log("parent-unmatched", { notification });
+      return "No matching Loop run.";
+    }
+    if (status.workflowId !== notification) throw Error("Completion status selected another run.");
+    const { disposition, inspectionReason, stockStatus, outcome } = status;
+    const report = { disposition, inspectionReason, stockStatus, outcome };
+    log("parent-report", { ...report, notification, notice: notice[0] });
+    return JSON.stringify(report);
   }
   const args = JSON.parse(match[1]);
   const stage = message

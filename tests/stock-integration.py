@@ -117,7 +117,8 @@ def run(root, case):
     env["npm_config_cache"]=str(root/"npm-cache")
     launch_case=case.startswith("launch-")
     launch_control=case in ("ownership", "retention")
-    if launch_control:
+    lifecycle=case in ("fresh", "recovery")
+    if launch_control or lifecycle:
         env["LOOP_LAUNCH_CONTROL"]=str(root)
     if case=="retention":
         clock=root/"clock.mjs"
@@ -317,7 +318,7 @@ def run(root, case):
             print(json.dumps(dict(case=case, launcher=str(launcher) if launcher else None,
                                   bytes=len(source.encode()), invocations=audit)))
             return
-        package=fixture_package(root,launch_control=launch_control)
+        package=fixture_package(root,launch_control=launch_control or lifecycle)
         bb("plugin","install",str(package),"--yes")
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
@@ -353,7 +354,7 @@ def run(root, case):
             (root/"pause-observe").touch()
         else:
             (root/"drop-response").touch()
-        if case == "recovery":
+        if lifecycle:
             (root/"pause-first").touch()
         if case in ("fresh","mode"):
             (root/"pause-observe").touch()
@@ -371,35 +372,53 @@ def run(root, case):
         source=subprocess.check_output([NODE,"--input-type=module","-e",
                 'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'],
                 cwd=package,text=True)
-        def prepare_resume(previous):
-            try:
-                resumed=bb("openspec-loop","resume",submission["handoff"],context=ctx)
-                if resumed.get("workflowId")!=previous: return resumed["workflowId"]
-            except RuntimeError as exc:
-                if "active" in str(exc) or "terminal" in str(exc): return None
-                raise
         def history_for(run_id):
             output=subprocess.check_output([CLI,"workflows","history",run_id,"--limit","100"],
                                            env={**env,**ctx},cwd=checkout,text=True)
             return [json.loads(line) for line in output.splitlines()]
         def calls_for(run_id):
             return [row for row in history_for(run_id) if row["type"]=="call"]
+        def parent_event(action, **fields):
+            return next((e for e in events(root) if e.get("thread")==parent and e["action"]==action
+                         and all(e.get(key)==value for key,value in fields.items())),None)
+        def assert_active_after_receipt(receipt):
+            run_id=receipt["workflowId"]
+            bb("thread","wait",parent,"--status","idle","--timeout","30s",context=ctx)
+            until(lambda:any(e["action"]=="cleared" and e.get("runId")==run_id and e["stage"]=="Review"
+                             for e in events(root)))
+            run=history_for(run_id)[0]
+            assert run["originThreadId"]==parent and run["status"]=="running" and run["phase"]=="Review",run
+            assert receipt["stockStatus"] in ("queued","running"),receipt
+            phase=receipt.get("phase")
+            assert phase in (None,"Review") and (phase or "phase pending") in receipt["report"],receipt
+            assert receipt["preview"]==f'::workflow-preview{{run="{run_id}"}}',receipt
+            assert not parent_event("parent-report",notification=run_id)
         original=history_for(workflow)[0]
         brief=(chr(34)+chr(39))*8000
         assert original["args"]["brief"]==brief and original["sourceHash"]==hashlib.sha256(source.encode()).hexdigest()
         runs=bb("workflows","list",context=ctx)
         assert [row["id"] for row in runs]==[workflow], runs
+        if lifecycle:
+            receipt=until(lambda:parent_event("parent-receipt",command="start",workflowId=workflow))
+            assert_active_after_receipt(receipt)
+            dispatch,=fixture_dispatches(root)
+            assert dispatch["args"]==original["args"] and dispatch["script"]==source
+        if case=="fresh":
+            (root/"pause-first").unlink()
         if case == "recovery":
             sibling=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
                        "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","LOOP_FIXTURE_SIBLING",context=base)
             sibling_ctx={**base,"BB_THREAD_ID":sibling.get("thread",sibling)["id"]}
-            until(lambda:any(e["action"]=="cleared" for e in events(root)))
             try: bb("openspec-loop","stop",submission["handoff"],context=sibling_ctx)
             except RuntimeError as exc: assert "owning parent" in str(exc)
             else: raise AssertionError("Sibling controlled a Loop handoff")
             bb("workflows","stop",workflow,context=sibling_ctx)
             (root/"pause-first").unlink()
             assert bb("openspec-loop","status",submission["handoff"],context=ctx)["state"]=="cancelled"
+            cancelled=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="cancelled"))
+            review=calls_for(workflow)[0]
+            bb("thread","wait",review["childThreadId"],"--status","idle","--timeout","30s",context=ctx)
+            bb("thread","wait",parent,"--status","idle","--timeout","30s",context=ctx)
             (root/"direct-resume").write_text(original["args"]["attempt"])
             separate=bb("workflows","run","--script",source,"--args",json.dumps(original["args"]),
                         "--resume",workflow,context=sibling_ctx)["runId"]
@@ -407,10 +426,20 @@ def run(root, case):
             assert not any(e["action"]=="cleared" and e.get("runId")==separate for e in events(root))
             (root/"direct-resume").unlink()
             previous=workflow
-            workflow=until(lambda:prepare_resume(previous))
+            (root/"pause-first").touch()
+            bb("thread","tell",parent,"LOOP_FIXTURE_RESUME",context=ctx)
+            receipt=until(lambda:parent_event("parent-receipt",command="resume"))
+            workflow=receipt["workflowId"]
+            assert workflow!=previous
+            assert_active_after_receipt(receipt)
             resumed=history_for(workflow)[0]
             assert resumed["resumedFromRunId"]==previous and resumed["args"]["brief"]==brief
             assert resumed["args"]["attempt"]!=original["args"]["attempt"]
+            _,resume=fixture_dispatches(root)
+            assert resume["predecessor"]==previous and resume["args"]==resumed["args"] and resume["script"]==source
+            bb("thread","tell",parent,cancelled["notice"],context=ctx)
+            until(lambda:parent_event("parent-unmatched",notification=previous))
+            (root/"pause-first").unlink()
 
         def stored():
             database=root/"instance/plugins/openspec-loop/data.db"
@@ -459,7 +488,7 @@ def run(root, case):
             return {row["id"] for row in bb("workflows","list",context=ctx)}
         runs_before_reconcile=run_ids()
         assert live_count()==1
-        assert hold==(submission["handoff"],intent["id"])
+        assert hold==(submission["handoff"],intent["id"]) and not record.get("outcome")
         if case == "fresh":
             pending=bb("openspec-loop","resume",submission["handoff"],context=ctx)
             assert pending.get("settlement") and not pending.get("outcome"), pending
@@ -480,7 +509,10 @@ def run(root, case):
                 actual=format(file.stat().st_mode,"o")
             changed=inventory(root_spec)
             (root/"pause-observe").unlink()
-            until(lambda:any(e.get("notification")==workflow for e in events(root)))
+            report=until(lambda:parent_event("parent-report",notification=workflow))
+            reason=f"{file} expected {case} {expected}, observed {actual}"
+            assert report["disposition"]=="inspection" and report["inspectionReason"]==reason,report
+            assert report["stockStatus"]=="succeeded" and not report.get("outcome"),report
             if case=="content":
                 verdict=calls_for(workflow)[-1]["result"]
                 assert verdict["kind"]=="blocked" and json.loads(verdict["evidence"])["settlement"]
@@ -490,7 +522,6 @@ def run(root, case):
                 if state.get("inspection",{}).get("observation"): return state
             for _ in range(2):
                 state=until(inspect)
-                reason=f"{file} expected {case} {expected}, observed {actual}"
                 assert state["disposition"]=="inspection" and state["inspectionReason"]==reason, state
                 assert state["inspection"]["differences"]==[reason] and not state.get("outcome")
                 assert state==bb("openspec-loop","status",submission["handoff"],context=ctx)
@@ -499,28 +530,22 @@ def run(root, case):
                 assert run_ids()==runs_before_reconcile and live_count()==1
             print(json.dumps(dict(case=case, disposition=state["disposition"], reason=reason, live=1, held=True)))
             return
-        def outcome():
+        def reported():
             errors=[e for e in events(root) if e["action"]=="error"]
             if errors: raise RuntimeError(str(errors[-1]))
-            status=bb("openspec-loop","resume",submission["handoff"],context=ctx)
-            if status.get("outcome"):
-                assert status["disposition"]=="confirmed-archive" and "stockStatus" in status
-                return status["outcome"]
-            if status["state"] in ["failed","succeeded","cancelled"] and not status.get("settlement"): raise RuntimeError(str(status))
-        result=until(outcome,120)
+            return parent_event("parent-report",notification=workflow)
+        report=until(reported,120)
+        assert report["disposition"]=="confirmed-archive" and report["stockStatus"]=="succeeded",report
+        result=report["outcome"]
         record, hold=stored()
         assert hold is None and record["outcome"]==result and record["closed"]
         assert run_ids()==runs_before_reconcile and live_count()==1
         assert result["archive"]==intent["destination"] and result["checks"]==intent["checks"] and result["checks"]
         assert inventory(specs)==intent["expected"] and result["differences"]==[]
-        def reported():
-            return any(e["action"]=="parent-report" and e.get("outcome")==result and
-                       e.get("disposition")=="confirmed-archive" and e.get("stockStatus")=="succeeded"
-                       for e in events(root))
-        until(reported)
-        # Repeat the origin notification after its first delivery acknowledgement is lost.
-        bb("thread","tell",parent,"LOOP_FIXTURE_READ",context=ctx)
-        until(lambda:sum(e.get("outcome")==result and e["action"]=="parent-report" for e in events(root))>=2)
+        # Replay the exact notice as a duplicate delivery.
+        bb("thread","tell",parent,report["notice"],context=ctx)
+        until(lambda:sum(e==report for e in events(root))==2)
+        assert run_ids()==runs_before_reconcile and live_count()==1
         calls=calls_for(workflow)
         assert [c["phase"] for c in calls]==["Review","Apply","Verify","Archive"]
         assert len({c["childThreadId"] for c in calls})==4
@@ -561,6 +586,7 @@ return await agent("Review", args.selection);"""
             assert bb("workflows","validate","--script",script,context=ctx)["valid"]
             rejected_run=bb("workflows","run","--script",script,"--args",json.dumps(args),context=ctx)["runId"]
             until(lambda: bb("workflows","status",rejected_run,context=ctx)["status"]=="failed")
+            until(lambda:parent_event("parent-unmatched",notification=rejected_run))
             run_row,page=history_for(rejected_run)
             assert run_row["type"]=="run" and run_row["status"]=="failed" and run_row["phase"]=="Review"
             assert missing_model in run_row["error"] and "not available" in run_row["error"]

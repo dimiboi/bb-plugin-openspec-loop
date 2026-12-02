@@ -563,6 +563,19 @@ Loop SHALL lead its status and parent closeout report with the durable closeout 
 - **AND** the operation can finish reporting while status shows the durable outcome and the settlement blocker, the checkout claim and archive hold remain in place, and further workspace write authority is withheld
 - **AND** Loop releases the exact checkout claim and archive hold only after full settlement, including settlement of the reporting operation
 
+#### Scenario: Stock completion wakes the origin
+
+- **WHEN** BB delivers a completion notice for the bound run to its idle originating parent
+- **THEN** the parent reads Loop status for the matching handoff and reports the recorded disposition, any inspection reason and stock execution status separately
+- **AND** existing archive proof, owner decision and inspection rules govern the report
+
+#### Scenario: A completion notice is repeated or refers to another run
+
+- **WHEN** BB repeats a completion notice for the same bound run
+- **THEN** the parent may repeat the report from status and performs no additional submission or archive invocation
+- **WHEN** a completion notice cannot be matched to the currently bound run of a Loop handoff owned by that parent
+- **THEN** the parent performs no mutating control and does not attribute another run's outcome to that notice
+
 ### Requirement: Archive worker's next action
 
 Archive begin clearance SHALL supply exactly one explicit `nextAction` selected from the handoff's persisted intent state. The Archive assignment and installed worker instructions SHALL direct the worker to follow that action. The existing native authorization, settlement and closeout proof requirements SHALL govern execution and reporting.
@@ -766,3 +779,32 @@ Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected
 - **WHEN** an inspected resolution races archive confirmation and confirmation commits first, or an owner repeats resolution for a closed handoff
 - **THEN** Loop preserves the winning disposition and evidence and performs no release through inspected resolution, even if disk matches the old observation again
 - **AND** an open confirmed archive keeps its exact hold until confirmed archive settlement releases it
+
+### Requirement: Parent returns after a bound workflow launch
+
+After start or owner-authorized resume returns a bound active run, the originating parent SHALL report its launch and end the turn by default. The parent SHALL use the existing status and recovery paths for terminal runs and unproven bindings.
+
+#### Scenario: An active run is bound
+
+- **WHEN** start or owner-authorized resume returns an exactly bound stock run that is queued or running
+- **THEN** the parent reports the workflow run ID, stock status and observed phase, or says that the phase is pending when no phase is recorded
+- **AND** the parent surfaces the stock preview for that run when available
+- **AND** by default the parent ends its turn without waiting for a phase or routinely polling while Workflows continues independently
+
+#### Scenario: The owner requests monitoring or status
+
+- **WHEN** the owner explicitly requests continuous monitoring of the run
+- **THEN** the parent continues observing it using the existing stock status and bounded history interfaces
+- **WHEN** the owner requests status on demand
+- **THEN** existing run and handoff status remain available in the owning parent
+
+#### Scenario: The bound run is already terminal
+
+- **WHEN** start or owner-authorized resume returns a bound run that has already succeeded, failed or been cancelled
+- **THEN** the parent reports the recorded outcome using Loop status and the existing rules for closeout and inspection
+
+#### Scenario: Submission is still unproven
+
+- **WHEN** start or owner-authorized resume leaves the submission pending, including after a lost acknowledgement
+- **THEN** the parent inspects the same handoff using existing recovery and reports its concrete binding blocker if it remains unproven
+- **AND** the parent performs no resubmission or launch receipt for an unbound run

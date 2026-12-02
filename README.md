@@ -19,13 +19,15 @@ An open handoff owns the physical Git worktree in the current BB host and plugin
 
 Loop reserves once, then submits the full payload to stock Workflows through BB's loopback JSON route. It returns the handoff and the workflow ID after verifying the stock record's pinned identity. Exact duplicate starts return the same reservation even after plan changes. Workers wait for the bound run and their own live call. If the stock acknowledgement is lost before binding, the installed history interface cannot establish retention coverage. Status reports the pending reservation, and a workflow ID supplied as a hint cannot establish a binding.
 
+For a bound run that is queued or running, the parent reports the run ID, stock status and observed phase, or “phase pending”. It includes the stock workflow preview when available and ends the turn by default. Workflows continues independently and BB wakes the parent on completion. Owner-authorized resume uses the same receipt. An already-terminal run goes through the recorded outcome report. A rejected resume or an existing inspection takes precedence. If binding remains unproven, the parent checks the same handoff and reports the recorded blocker and diagnostic. The reservation stays pending for inspection.
+
 ```sh
 bb openspec-loop status <handoff> --json
 bb workflows status <run-id>
 bb workflows history <run-id> --cursor 0 --limit 10
 ```
 
-For detailed stock history redirect a bounded page into thread storage. The Loop status includes the current worker, latest result, pending decision, and confirmed archive or inspection report.
+Ask the parent for progress at any time or explicitly ask it to monitor continuously. For detailed stock history redirect a bounded page into thread storage. The Loop status includes the current worker, latest result, pending decision, and confirmed archive or inspection report.
 
 ## Review, repair and resume
 
@@ -66,7 +68,7 @@ Report `owner-closed` with the original change, attempt, last phase, blocked res
 
 Loop checks the tracker itself because native `--yes` accepts incomplete tasks. Verify records the implementation and staged evidence, change artifacts and configuration, canonical spec inventory, and the expected spec inventory obtained from an isolated native archive. Before a live invocation Loop checks freshness and the destination, then persists the intent and claims the physical main-spec root. A peer closeout that finishes during the final check invalidates that check. The native OpenSpec CLI obtains authorization in its own process, so settlement can be checked if its launcher exits. On BB 0.50.1, the Archive worker reports its pending settlement or inspection to Workflows and finishes. The owning parent checks status after full settlement of the native invocation, the run and its prior writers. Loop then takes a fresh observation, immediately records matching archive proof, and releases its exact checkout and store claims after settlement. An existing confirmation stays visible while release is pending. A registered store uses a private registry entry pointing at the verified physical store, with its existing identity checked.
 
-On completion, read `bb openspec-loop status <handoff> --json`. Lead the report with `disposition` and any `inspectionReason`. Show `stockStatus` separately, including `unavailable` if the bound run’s history cannot be read. A `pending` disposition gives the phase, latest verdict or settlement blocker. The parent reports confirmed success from Loop status.
+When BB delivers completion to the originating parent, the parent reads `bb openspec-loop status <run-id> --json` using the ID in the notice. It leads with the matching handoff's `disposition` and any `inspectionReason`. It shows `stockStatus` separately, including `unavailable` if the bound run’s history cannot be read. A `pending` disposition gives the phase, latest verdict or settlement blocker. The parent reports confirmed success from Loop status after proving the archive. Duplicate notices can repeat the recorded outcome via status. Unknown or superseded run IDs leave the handoffs untouched.
 
 | Observation | Parent report |
 | --- | --- |
