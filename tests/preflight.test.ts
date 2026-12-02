@@ -5,7 +5,7 @@ import { cp, mkdir, readFile, mkdtemp, readdir, realpath, rename, rm, rmdir, sym
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { PreflightInput } from "../src/host-contract.ts";
+import type { ClaimKeys, PreflightInput } from "../src/host-contract.ts";
 import { admitPlan } from "../src/native-closeout.ts";
 import { planStatus, snapshot } from "../src/host-evidence.ts";
 import { type Command, command, confirmWritable, nativeSkillOrigin, resolveWorkspace } from "../src/host-workspace.ts";
@@ -100,6 +100,25 @@ test("host preflight resolves the checkout and registered store without writing 
   assert.equal((await resolveWorkspace({ cwd: declaration, change }, undefined, run)).planningRoot, store);
   assert.deepEqual(await readdir(join(store, "openspec", "changes")), []);
   assert.deepEqual(await readdir(join(implementation)), [".git"]);
+});
+
+test("claim identity collapses a symlink and distinguishes a linked Git worktree", async t => {
+  const temp = await tempFixture(t);
+  const checkout = join(temp, "primary");
+  const linked = join(temp, "linked");
+  const alias = join(temp, "alias");
+  await createRepo(checkout, true);
+  await commit(checkout);
+  await command("git", ["worktree", "add", "--detach", linked], checkout);
+  await addPlanningRoot(linked);
+  await symlink(checkout, alias, "junction");
+  const change = "reserved";
+  const primary = await resolveWorkspace({ cwd: checkout, change });
+  await mkdir(primary.changeDir);
+  const identify = (cwd: string) => resolveWorkspace({ cwd, change }, undefined, command, undefined, true);
+  assert.deepEqual(await identify(alias), primary);
+  assert.equal((await identify(linked)).checkout, linked);
+  await assert.rejects(resolveWorkspace({ cwd: alias, change }), /without a loop claim/);
 });
 
 test("Git checkout roots preserve filename whitespace and still reject a mismatched root", async (t) => {
@@ -408,7 +427,18 @@ test("existing plan admission requires active, complete, unchecked work on the c
   await assert.rejects(admitPlan(stored, undefined, duringValidation(() => remap(store), () => remap(cwd))), /scenario/i);
   await writeFile(delta, invalid + extra);
   assert.equal((await admitPlan(stored)).workspace.planningRoot, cwd);
-  await assert.rejects(admitPlan(stored, undefined, duringValidation(() => remap(store))), /workspace changed/);
+  let keys: ClaimKeys = {};
+  const remappedDir = join(store, "openspec", "changes", change);
+  await assert.rejects(admitPlan(stored, undefined, duringValidation(async () => {
+    await remap(store);
+    await rm(remappedDir, { recursive: true });
+  }), observed => { keys = observed; }), /No active plan/);
+  assert.deepEqual(keys, { checkout: implementation, planningRoot: store, changeDir: remappedDir });
+  await remap(cwd);
+  await assert.rejects(admitPlan(stored, undefined, duringValidation(async () => {
+    await command("openspec", ["store", "unregister", stored.store, "--json"], implementation);
+  }), observed => { keys = observed; }), /store/i);
+  assert.deepEqual(keys, { checkout: implementation });
   await mkdir(join(cwd, "openspec", "changes", "archive"));
   await rename(changeDir, join(cwd, "openspec", "changes", "archive", "2026-11-27-" + change));
   await assert.rejects(admitPlan(input), /No active plan/);

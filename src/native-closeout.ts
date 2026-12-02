@@ -104,9 +104,14 @@ async function withPlanCopy<T>(
   }
 }
 
-export async function admitPlan(input: PreflightInput, signal?: AbortSignal, run: Command = command) {
+export async function admitPlan(
+  input: PreflightInput,
+  signal?: AbortSignal,
+  run: Command = command,
+  onKeys?: Parameters<typeof resolveWorkspace>[3],
+) {
   const selection = { ...input, fromExistingPlan: true };
-  const workspace = await resolveWorkspace(selection, signal, run);
+  const workspace = await resolveWorkspace(selection, signal, run, onKeys);
   const identity = await directoryIdentity(workspace);
   if (!identity) throw new Error(`No active plan at ${workspace.changeDir}.`);
   const inputs = await capturePlanningInputs(workspace);
@@ -119,7 +124,7 @@ export async function admitPlan(input: PreflightInput, signal?: AbortSignal, run
       throw error;
     }
   });
-  const pinned = await resolveWorkspace({ ...selection, provider: undefined }, signal, run);
+  const pinned = await resolveWorkspace({ ...selection, provider: undefined }, signal, run, onKeys);
   if (!sameWorkspace(workspace, pinned))
     throw new Error("The selected OpenSpec workspace changed during admission.");
   const current = await capturePlanningInputs(pinned, false);

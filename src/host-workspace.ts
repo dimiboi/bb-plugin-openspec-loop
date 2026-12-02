@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
-import type { PreflightInput, Workspace } from "./host-contract.ts";
+import type { ClaimKeys, PreflightInput, Workspace } from "./host-contract.ts";
 import { workspaceEvidence } from "./evidence-reader.ts";
 import { archiveName } from "./worker-helpers.ts";
 
@@ -167,12 +167,20 @@ async function confirmWorkflows(checkout: string, provider: string, available: s
   }
 }
 
-export async function resolveWorkspace(input: PreflightInput, signal?: AbortSignal, run: Command = command): Promise<Workspace> {
+export async function resolveWorkspace(
+  input: PreflightInput,
+  signal?: AbortSignal,
+  run: Command = command,
+  onKeys?: (keys: ClaimKeys) => void,
+  identify = false,
+): Promise<Workspace> {
+  onKeys?.({});
   if (!isAbsolute(input.cwd)) throw new Error("The parent environment has no absolute checkout path.");
   const cwd = await realpath(input.cwd);
   const top = await run("git", ["rev-parse", "--show-toplevel"], cwd, signal);
   const checkout = await realpath(workspaceEvidence.gitPath(top));
   if (checkout !== cwd) throw new Error("The parent environment must point at the root of its checkout.");
+  onKeys?.({ checkout });
   if (input.checkout && (!isAbsolute(input.checkout) || await realpath(input.checkout) !== checkout)) {
     throw new Error("The selected implementation checkout differs from the parent environment.");
   }
@@ -185,6 +193,11 @@ export async function resolveWorkspace(input: PreflightInput, signal?: AbortSign
   if (!listing.root || listing.root.source === "implicit") throw new Error("No usable OpenSpec root. Select a registered store or use an OpenSpec checkout.");
   const planningRoot = await realpath(listing.root.path);
   const store = listing.root.store_id;
+  const specRoot = join(planningRoot, "openspec");
+  const changeDir = join(specRoot, "changes", input.change);
+  const workspace: Workspace = { checkout, planningRoot, changeDir, store };
+  onKeys?.({ checkout, planningRoot, changeDir });
+  if (identify) return workspace;
   if (store) {
     const declared = await declaringRoot(checkout, store);
     if (declared && declared !== checkout) throw new Error(`OpenSpec declares implementation in ${declared}, which differs from the parent checkout.`);
@@ -193,9 +206,6 @@ export async function resolveWorkspace(input: PreflightInput, signal?: AbortSign
     throw new Error(`OpenSpec resolved ${planningRoot}, which differs from the parent checkout.`);
   }
 
-  const specRoot = join(planningRoot, "openspec");
-  const changeDir = join(specRoot, "changes", input.change);
-  const workspace: Workspace = { checkout, planningRoot, changeDir, store };
   await assertManagedPathsOutsideGitlinks(workspace, input.change, signal);
   for (const folder of [specRoot, join(specRoot, "changes"), join(specRoot, "specs")]) {
     if (!(await stat(folder)).isDirectory() || await realpath(folder) !== folder) {

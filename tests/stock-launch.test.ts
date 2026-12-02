@@ -90,7 +90,7 @@ test("keeps the selected shebang and its options when Node is on PATH",
       t.after(() => { if (prior === undefined) delete process.env[key]; else process.env[key] = prior; });
       process.env[key] = value;
     }
-    assert.deepEqual(await stockCli("http://127.0.0.1:42", "project", "owner").list(), []);
+    assert.deepEqual(await stockCli("http://127.0.0.1:42", "project", "owner").stop("run"), []);
   });
 
 test("passes Node shebang options to the absolute runtime on a Node-free PATH", t => {
@@ -201,7 +201,7 @@ test("selects the explicitly chosen Windows installation and delivers the full s
     const prior = process.env.BB_CLI;
     try {
       process.env.BB_CLI = generic;
-      assert.deepEqual(await stockCli("http://127.0.0.1:42", "project", "owner").list(), []);
+      assert.deepEqual(await stockCli("http://127.0.0.1:42", "project", "owner").stop("run"), []);
     } finally {
       if (prior === undefined) delete process.env.BB_CLI;
       else process.env.BB_CLI = prior;
@@ -238,15 +238,49 @@ test("passes owner context to every stock command and dispatches a failing stop 
   }
   const cli = stockCli("http://127.0.0.1:42", "project", "owner");
   assert.deepEqual(await cli.validate(workflowSource), { valid: true });
-  assert.equal((await cli.list())[0].id, "run");
   assert.deepEqual((await cli.history("run")).calls.map(call => call.id), ["call-0", "call-1"]);
   await assert.rejects(cli.stop("run"), /Stock BB Workflows stop failed. stock rejected stop/);
   const rows = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  assert.deepEqual(rows.map(row => row.args[1]), ["validate", "list", "history", "history", "stop"]);
+  assert.deepEqual(rows.map(row => row.args[1]), ["validate", "history", "history", "stop"]);
   assert.deepEqual(rows[0].args, validation);
   for (const row of rows) {
     assert.equal(row.BB_SERVER_URL, "http://127.0.0.1:42");
     assert.equal(row.BB_PROJECT_ID, "project");
     assert.equal(row.BB_THREAD_ID, "owner");
   }
+});
+
+test("the loopback POST accepts only the complete exact stock resume rejection", async t => {
+  const script = workflowSource;
+  const args = { brief: "\"'".repeat(8000), prior: { evidence: '"'.repeat(35000) }, attempt: "attempt" };
+  const predecessor = "wfr_predecessor";
+  const message = "Cannot resume workflow run " + predecessor + " from a different environment or workspace";
+  const failure = (code: string, value: string) => JSON.stringify({ ok: false, error: { code, message: value } });
+  let response = new Response("\n\n" + JSON.stringify({
+    exitCode: 1, stdout: failure("command_failed", message), stderr: message,
+  }));
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    requests++;
+    assert.equal(url.href, "http://127.0.0.1:42/api/v1/plugins/workflows/cli");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.method, "POST");
+    assert.deepEqual(JSON.parse(init.body as string), {
+      projectId: "project", threadId: "owner",
+      argv: ["run", "--script", script, "--args", JSON.stringify(args), "--resume", predecessor, "--json"],
+    });
+    return response;
+  });
+  const cli = stockCli("http://127.0.0.1:42", "project", "owner");
+  assert.deepEqual(await cli.launch(script, args, predecessor), { rejectedResume: message });
+  for (const [status, payload] of [
+    [500, { exitCode: 1, stdout: failure("command_failed", message), stderr: message }],
+    [200, { exitCode: 1, stderr: message }],
+    [200, { exitCode: 1, stdout: failure("unknown_error", message), stderr: message }],
+    [200, { exitCode: 1, stdout: failure("command_failed", message.replace(predecessor, "wfr_other")), stderr: message }],
+  ] as const) {
+    response = Response.json(payload, { status });
+    await assert.rejects(cli.launch(script, args, predecessor));
+  }
+  assert.equal(requests, 5);
 });

@@ -1,5 +1,5 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
-import { hostContract } from "./src/host-contract.ts";
+import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
 import { snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
 import { confirmWritable, directoryIdentity, nativeSkill, resolveWorkspace } from "./src/host-workspace.ts";
@@ -8,7 +8,16 @@ export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
     preflight: (input, { signal }) => resolveWorkspace(input, signal),
-    admit: (input, { signal }) => admitPlan(input, signal),
+    intake: async (input, { signal }) => {
+      let keys: ClaimKeys = {};
+      const onKeys = (resolved: ClaimKeys) => { keys = resolved; };
+      try {
+        if (!input.identify && input.fromExistingPlan) return await admitPlan(input, signal, undefined, onKeys);
+        return { workspace: await resolveWorkspace(input, signal, undefined, onKeys, input.identify) };
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error), keys };
+      }
+    },
     snapshot: (workspace, { signal }) => snapshot(workspace, undefined, signal),
     nativeSkill: ({ checkout, provider, name }) => nativeSkill(checkout, provider, name),
     identity: directoryIdentity,

@@ -13,6 +13,9 @@ export const workspace = z.object({
 });
 export type Workspace = z.infer<typeof workspace>;
 
+const claimKeys = workspace.pick({ checkout: true, planningRoot: true, changeDir: true }).partial();
+export type ClaimKeys = z.infer<typeof claimKeys>;
+
 export function sameWorkspace(a: Workspace, b: Workspace) {
   return (
     a.checkout === b.checkout &&
@@ -82,7 +85,13 @@ const outcome = z.object({
 });
 export const hostContract = defineRpcContract({
   preflight: { input: preflightInput, output: workspace },
-  admit: { input: preflightInput, output: z.object({ workspace, handoff }) },
+  intake: {
+    input: preflightInput.extend({ identify: z.boolean() }),
+    output: z.union([
+      z.object({ workspace, handoff: handoff.optional() }),
+      z.object({ error: z.string(), keys: claimKeys }),
+    ]),
+  },
   nativeSkill: {
     input: z.object({ checkout: z.string(), provider: z.string(), name: z.string() }),
     output: z.object({ name: z.string(), path: z.string(), digest: z.string() }).nullable(),

@@ -7,7 +7,7 @@ import { phaseInput, type loop } from "./loop.ts";
 const usages = {
   start: "<change> --brief <text> [--from-existing-plan] [--store <id>] [--checkout <path>]",
   status: "[<handoff-or-run>] [--workflow <run-id>]",
-  close: "<handoff-or-run>",
+  close: "<handoff-or-run> [--abandon-unbound <attempt>]",
   stop: "<handoff-or-run>",
   resume: "<handoff-or-run>",
   answer: "<handoff> <attempt> <decision> --answer <text>",
@@ -44,9 +44,11 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           workflow: { type: "string" },
           answer: { type: "string" },
           observation: { type: "string" },
+          "abandon-unbound": { type: "string" },
         },
       });
       const [id, attempt, decision] = positionals;
+      if (command !== "close" && v["abandon-unbound"] !== undefined) throw new Error(help);
       let result;
       switch (command) {
         case "start":
@@ -64,6 +66,9 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           result = await api.status(owner, id, v.workflow);
           break;
         case "close":
+          if (positionals.length !== 1) throw new Error(help);
+          result = await api.close(owner, id, v["abandon-unbound"]);
+          break;
         case "stop":
         case "resume":
           if (positionals.length !== 1) throw new Error(help);
