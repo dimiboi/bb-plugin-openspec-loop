@@ -371,6 +371,16 @@ test("Repair assignments protect the reviewed plan and carry outstanding Verify 
   }
 });
 
+test("stock stops on an accepted Apply or Repair block before dispatching another Verify", async () => {
+  const initial = await trace("review", [clean, blocked]);
+  assert.deepEqual(initial.calls.map(({ stage }) => stage), ["Review", "Apply"]);
+  assert.deepEqual(initial.outcome, { kind: "blocked", applied: blocked });
+  const repair = await trace("review", [clean, done, finding, blocked]);
+  assert.deepEqual(repair.calls.map(({ stage }) => stage), ["Review", "Apply", "Verify", "Apply"]);
+  assert.equal(repair.calls.at(-1)?.title, "Repair: return-after-workflow-handoff");
+  assert.deepEqual(repair.outcome, { kind: "blocked", repair: blocked });
+});
+
 test("the packaged workflow names assignments by action and pins the worker selection", async () => {
   const normal = await trace("propose", [done, clean, done, clean, done]);
   const existing = await trace("review", [finding, done, clean, done, finding, done, clean, done]);
@@ -717,13 +727,30 @@ test("changed task meaning after Apply starts records a scoped decision and comp
   h.run.status = "succeeded";
   h.calls[0].status = "succeeded";
   await assert.rejects(api.resume("parent", r.id), /pending decision/);
+  h.run.status = h.calls[0].status = "running";
   api.answer("parent", r.id, scope.attempt, decision.id, "Revise with the new criterion");
+  await assert.rejects(api.phase("child", { ...scope, action: "begin" }), new RegExp(decision.id));
+  assert.deepEqual(await api.phase("child", { ...scope, action: "result", result: done }), result);
+  assert.equal(store.get(r.id).applied, undefined);
+  h.run.status = h.calls[0].status = "succeeded";
+  h.calls[0].result = result;
   const next = await api.resume("parent", r.id);
   assert.ok(next?.workflowId && store.get(next.handoff).args.entry === "revise");
   assert.equal(store.get(next.handoff).args.decision?.id, decision.id);
   const resumed = publish(r.id, "Revise");
   await api.status("parent", r.id);
   resumed.calls = [];
+  async function deniedBeforeReview(phase: "Apply" | "Review") {
+    const thread = "premature-" + phase;
+    resumed.calls.push({ type: "call", id: thread, source: "live", status: "running",
+      childThreadId: thread, phase, result: null });
+    await assert.rejects(api.phase(thread, {
+      handoff: r.id, attempt: store.get(r.id).args.attempt, phase, action: "begin",
+    }), new RegExp(decision.id));
+    resumed.calls.pop();
+  }
+  await deniedBeforeReview("Review");
+  await deniedBeforeReview("Apply");
   const execute = Object.getPrototypeOf(async () => {}).constructor(
     "args",
     "agent",
@@ -759,6 +786,7 @@ test("changed task meaning after Apply starts records a scoped decision and comp
         phase === "Review" ? clean : phase === "Verify" ? { ...clean, kind: "blocked" as const } : done;
       call.result = await api.phase(phase, { ...context, action: "result", result: verdict });
       call.status = "succeeded";
+      if (phase === "Revise") await deniedBeforeReview("Apply");
       return call.result;
     },
     () => {},
@@ -1000,7 +1028,7 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
   const history = f.publish(id, "Review");
   await f.api.status(r.owner, id);
   history.calls = [];
-  async function begin(stage: TestStage) {
+  async function open(stage: TestStage) {
     const callId = r.args.attempt + "-" + history.calls.length;
     const thread = "worker-" + callId;
     const call: History["calls"][number] = {
@@ -1014,10 +1042,16 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
     };
     history.calls.push(call);
     const scope = { handoff: id, attempt: r.args.attempt, phase: stage };
-    await f.api.phase(thread, { ...scope, action: "begin", roots: [workspace.checkout] });
+    const phase = (input: Omit<Parameters<typeof f.api.phase>[1], keyof typeof scope>) =>
+      f.api.phase(thread, { ...scope, ...input });
+    await phase({ action: "begin", roots: [workspace.checkout] });
     const skill = r.skills[stage as keyof typeof r.skills];
-    if (skill)
-      await f.api.phase(thread, { ...scope, action: "opened", source: skill.path, digest: skill.digest });
+    const opened = () => skill && phase({ action: "opened", source: skill.path, digest: skill.digest });
+    await opened();
+    return { call, phase, opened };
+  }
+  async function begin(stage: TestStage) {
+    const { call, phase } = await open(stage);
     return async (
       result:
         | typeof done
@@ -1026,7 +1060,7 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
         | (Omit<typeof clean, "kind"> & { kind: "blocked" }),
       decision?: TestDecision,
     ) => {
-      call.result = await f.api.phase(thread, { ...scope, action: "result", result, decision });
+      call.result = await phase({ action: "result", result, decision });
       call.status = "succeeded";
       return call.result;
     };
@@ -1063,8 +1097,121 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
       () => {},
     );
   }
-  return { begin, cancel, execute };
+  return { begin, open, cancel, execute };
 }
+
+for (const [action, origin] of [["Apply", "begin"], ["Repair", "result"]] as const)
+  test(action + " preserves a drift decision first recorded at " + origin, async (t) => {
+    const f = harness(t);
+    const id = (await f.api.start("parent", { ...request, fromExistingPlan: true }))!.handoff;
+    const run = await phaseRun(f, id);
+    await (await run.begin("Review"))(clean);
+    if (action === "Repair") {
+      await (await run.begin("Apply"))(done);
+      await (await run.begin("Verify"))(finding);
+    }
+    const applied = f.store.get(id).applied;
+    const { phase, opened } = await run.open("Apply");
+    const drift = { ...domainEvidence, full: "changed", meaning: "different" };
+    f.snapshots.value = drift;
+    if (origin === "begin")
+      await assert.rejects(phase({ action: "begin" }), /Answer the pending owner decision/);
+    else
+      await phase({ action: "result", result: done });
+    const original = f.store.get(id).decision!;
+    assert.ok(original.id);
+    const replacement = {
+      question: "Replace the decision?", evidence: "Replacement evidence",
+      consequence: "Replacement consequence", planRevision: false,
+    };
+    for (const [snapshot, process] of [[drift, "pid:1234 first"], [domainEvidence, "pid:5678 second"]] as const) {
+      f.snapshots.value = snapshot;
+      await assert.rejects(phase({ action: "begin" }), new RegExp(original.id));
+      await assert.rejects(opened()!, new RegExp(original.id));
+      const accepted = await phase({
+        action: "result", result: blocked, decision: replacement, processes: [process],
+      });
+      assert.deepEqual(accepted, { ...blocked, evidence: snapshot.full + " " + original.evidence });
+      const current = f.store.get(id);
+      assert.deepEqual(current.decision, original);
+      assert.equal(current.latest?.fingerprint, snapshot.full);
+      assert.deepEqual(current.applied, applied);
+    }
+    const current = f.store.get(id);
+    const processes = ["pid:1234 first", "pid:5678 second"];
+    assert.deepEqual(current.clearance?.processes, processes);
+    assert.deepEqual(current.writerEvidence?.grants.at(-1)?.processes, processes);
+    assert.deepEqual(await phase({ action: "result", result: done }), current.latest?.result);
+  });
+
+for (const legacy of [false, true])
+  test("Apply resumes only after a fresh bound clarification" + (legacy ? " in the single-answer field" : ""), async (t) => {
+    const f = harness(t);
+    const id = (await f.api.start("parent", { ...request, fromExistingPlan: true }))!.handoff;
+    const first = await phaseRun(f, id);
+    await (await first.begin("Review"))(clean);
+    const { call, phase, opened } = await first.open("Apply");
+    const requestDecision = { question: "Use the fixture?", evidence: "Existing fixture", consequence: "Use the selected input", planRevision: false };
+    const result = await phase({ action: "result", result: blocked, decision: requestDecision });
+    const current = f.store.get(id);
+    f.api.answer("parent", id, current.args.attempt, current.decision!.id, "Use the fixture");
+    const answered = f.store.get(id).decision;
+    await assert.rejects(phase({ action: "begin" }), new RegExp(answered!.id));
+    await assert.rejects(opened()!, new RegExp(answered!.id));
+    call.result = await phase({ action: "result", result: done });
+    assert.deepEqual(call.result, { ...result, evidence: domainEvidence.full + " " + requestDecision.evidence });
+    assert.deepEqual(f.store.get(id).decision, answered);
+    call.status = "succeeded";
+    first.cancel();
+
+    await f.api.resume("parent", id);
+    const resumed = f.store.get(id);
+    assert.notEqual(resumed.args.attempt, current.args.attempt);
+    assert.deepEqual(resumed.args.decision, answered);
+    if (legacy) {
+      // Retained submissions can predate the array of delivered answers.
+      f.store.update(resumed, (row) => { delete row.args.answers; });
+    } else {
+      assert.deepEqual(resumed.args.answers, [answered]);
+    }
+    const next = await phaseRun(f, id);
+    await (await next.begin("Review"))(clean);
+    await (await next.begin("Apply"))(done);
+    assert.deepEqual(f.store.get(id).applied, domainEvidence);
+  });
+
+test("Apply retries a transient block without a decision", async (t) => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", { ...request, fromExistingPlan: true }))!.handoff;
+  const run = await phaseRun(f, id);
+  await (await run.begin("Review"))(clean);
+  const { phase, opened } = await run.open("Apply");
+  const transient = { ...blocked, evidence: "Dependency temporarily unavailable" };
+  assert.deepEqual(await phase({ action: "result", result: transient }), {
+    ...transient, evidence: domainEvidence.full + " " + transient.evidence,
+  });
+  assert.equal(f.store.get(id).decision, undefined);
+  await phase({ action: "begin" });
+  await opened();
+  await phase({ action: "result", result: done });
+  assert.deepEqual(f.store.get(id).applied, domainEvidence);
+});
+
+test("Verify denies clearance when stock-only Apply completion conflicts with Loop's block", async (t) => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", { ...request, fromExistingPlan: true }))!.handoff;
+  const run = await phaseRun(f, id);
+  await (await run.begin("Review"))(clean);
+  const { call, phase } = await run.open("Apply");
+  f.snapshots.value = { ...domainEvidence, full: "changed", meaning: "different" };
+  const accepted = await phase({ action: "result", result: done });
+  f.snapshots.value = domainEvidence;
+  assert.ok(accepted && "kind" in accepted && accepted.kind === "blocked");
+  call.result = done;
+  call.status = "succeeded";
+  await assert.rejects(run.begin("Verify"), /Stock result differs from the independently recorded phase evidence/);
+  assert.equal(f.store.get(id).clearance?.phase, "Apply");
+});
 
 for (const checker of ["Review", "Verify"] as const)
   test(checker + " keeps repair evidence through invalid correction verdicts", async (t) => {

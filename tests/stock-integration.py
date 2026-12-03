@@ -387,7 +387,7 @@ def run(root, case):
             if case=="ownership": ownership_fixture(*args)
             else: retention_fixture(*args)
             return
-        if case.startswith("close-"):
+        if case.startswith("close-") or case=="apply-drift":
             (root/case).touch()
         elif case == "fresh":
             (root/"early-observe").touch()
@@ -491,6 +491,23 @@ def run(root, case):
                 hold=db.execute("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?",
                                 (record["hostId"], str(checkout))).fetchone()
             return record, hold
+
+        if case=="apply-drift":
+            report=until(lambda:parent_event("parent-report",notification=workflow),120)
+            calls=calls_for(workflow)
+            assert [call["phase"] for call in calls]==["Review","Apply"],calls
+            drift,restored=[event["verdict"] for event in events(root)
+                            if event.get("runId")==workflow and event["action"] in ("apply-drift","apply-restored")]
+            assert drift["kind"]==restored["kind"]=="blocked"
+            assert calls[-1]["status"]=="succeeded" and calls[-1]["result"]==restored,calls[-1]
+            assert report["runResult"]=={"kind":"blocked","applied":restored},report
+            record,_=stored()
+            assert "applied" not in record and record["latest"]["result"]==restored
+            assert restored["evidence"]==record["reviewed"]["full"]+" "+record["decision"]["evidence"]
+            assert drift["evidence"].split(" ",1)[1]==record["decision"]["evidence"]
+            assert (change/"tasks.md").read_bytes()==b"- [ ] Create greeting.txt\n"
+            print(json.dumps(dict(case=case, phases=[call["phase"] for call in calls], result=restored["kind"])))
+            return
 
         if case.startswith("close-"):
             until(lambda:any(e.get("notification")==workflow for e in events(root)),120)
@@ -999,7 +1016,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch"]
+    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "launch-baseline", "launch-standalone",
                                           "launch-desktop", "launch-electron", "launch-windows-shim",
