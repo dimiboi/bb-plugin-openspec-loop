@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "bb": ">=0.50",
-    "bbPluginSdk": ">=0.6.157"
+    "bb": ">=0.51.0",
+    "bbPluginSdk": ">=0.6.216"
   },
   "bb": {
     "name": "OpenSpec Loop",
@@ -22,7 +22,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.157",
+    "@get-bb/plugin-sdk": "0.6.216",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "better-sqlite3": "^12.0.0",

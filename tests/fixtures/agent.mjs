@@ -40,6 +40,8 @@ async function turn(prompt) {
       const skill = bb("skill", "show", own.id).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
+      if (!["runPhase", "stockError", "callPhase", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
+        throw Error("Parent skill is missing the stock reporting instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
       const prepare = () =>
@@ -87,8 +89,11 @@ async function turn(prompt) {
       return "No matching Loop run.";
     }
     if (status.workflowId !== notification) throw Error("Completion status selected another run.");
-    const { disposition, inspectionReason, stockStatus, outcome } = status;
-    const report = { disposition, inspectionReason, stockStatus, outcome };
+    const { disposition, inspectionReason, stockStatus, outcome, runPhase, stockError, failedDispatch,
+      runResult, callId, callPhase, callChild, callResult, callError, settlement } = status;
+    const report = { disposition, inspectionReason, stockStatus, outcome, runPhase, stockError, runResult,
+      callId, callPhase, callChild, callResult, callError, settlement,
+      workerReport: failedDispatch ? "No " + runPhase + " worker started" : undefined };
     log("parent-report", { ...report, notification, notice: notice[0] });
     return JSON.stringify(report);
   }

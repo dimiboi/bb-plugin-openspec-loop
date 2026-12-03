@@ -254,7 +254,8 @@ test("the loopback POST accepts only the complete exact stock resume rejection",
   const script = workflowSource;
   const args = { brief: "\"'".repeat(8000), prior: { evidence: '"'.repeat(35000) }, attempt: "attempt" };
   const predecessor = "wfr_predecessor";
-  const message = "Cannot resume workflow run " + predecessor + " from a different environment or workspace";
+  const previousMessage = "Cannot resume workflow run " + predecessor + " from a different environment or workspace";
+  const message = "bb workflows failed: " + previousMessage;
   const failure = (code: string, value: string) => JSON.stringify({ ok: false, error: { code, message: value } });
   let response = new Response("\n\n" + JSON.stringify({
     exitCode: 1, stdout: failure("command_failed", message), stderr: message,
@@ -277,10 +278,11 @@ test("the loopback POST accepts only the complete exact stock resume rejection",
     [500, { exitCode: 1, stdout: failure("command_failed", message), stderr: message }],
     [200, { exitCode: 1, stderr: message }],
     [200, { exitCode: 1, stdout: failure("unknown_error", message), stderr: message }],
+    [200, { exitCode: 1, stdout: failure("command_failed", previousMessage), stderr: previousMessage }],
     [200, { exitCode: 1, stdout: failure("command_failed", message.replace(predecessor, "wfr_other")), stderr: message }],
   ] as const) {
     response = Response.json(payload, { status });
     await assert.rejects(cli.launch(script, args, predecessor));
   }
-  assert.equal(requests, 5);
+  assert.equal(requests, 6);
 });

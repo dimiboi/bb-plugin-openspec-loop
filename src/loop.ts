@@ -48,6 +48,8 @@ export const phaseInput = z.object({
 });
 type Input = z.infer<typeof phaseInput>;
 type Verdict = z.infer<typeof verdict>;
+type BackgroundActivity = { label: string; count: number; matches: (taskType: string) => boolean };
+const isBackgroundAgentTaskType = (type: string) => type === "local_agent" || type === "local_subagent";
 function archiveNextAction(r: Handoff) {
   if (r.intent) return { kind: "observe" as const, instruction: "Call openspec_loop_phase observe." };
   return {
@@ -226,7 +228,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         continue;
       }
       const candidates = skills.filter(
-        (s) => s.name === name && (s.provider === null || s.provider === provider),
+        (s) => s.name === name && (!s.providers.length || s.providers.includes(provider)),
       );
       const skill = candidates[0];
       if (!skill || candidates.length !== 1)
@@ -255,7 +257,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       const acknowledgement = await client.launch(workflowSource, r.args, r.predecessor);
       if ("rejectedResume" in acknowledgement) {
         diagnostic = acknowledgement.rejectedResume;
-        if (predecessor && (process.env.BB_APP_VERSION ?? (await bb.sdk.system.version()).currentVersion) === "0.50.1")
+        if (predecessor && (await bb.sdk.system.version().catch(() => undefined))?.currentVersion === "0.51.0")
           rejection = diagnostic;
       } else {
         acknowledgedRunId = acknowledgement.runId;
@@ -344,7 +346,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const r = id ? records.owner(owner, id) : records.rows().find((item) => item.owner === owner);
     if (!r) return null;
     if (r.intent && r.workflowId && !r.closed) return reconcileIntent(r);
-    return report(r);
+    return report(r, undefined, true);
   }
   async function reconcileIntent(r: Handoff) {
     try {
@@ -360,12 +362,37 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       return report(r, String(error));
     }
   }
-  async function report(r: Handoff, settlement?: string) {
+  async function report(r: Handoff, settlement?: string, inspectSettlement = false) {
     const h = r.workflowId ? await stockFor(r).history(r.workflowId).catch(() => undefined) : undefined;
+    if (inspectSettlement && !r.closed && h && terminal(h.run.status)) {
+      try {
+        await releaseProof(r);
+      } catch (error) {
+        settlement = String(error);
+      }
+    }
     // Include closeout recorded during the history read only for the same bound attempt.
     const latest = records.get(r.id);
     if (latest.args.attempt === r.args.attempt && latest.workflowId === r.workflowId) r = latest;
     const call = h?.calls.at(-1);
+    const execution = r.ownerClosure ?? {
+      phase: h?.run.phase,
+      stockResult: h?.run.result,
+      stockError: h?.run.error,
+      callId: call?.id,
+      callPhase: call?.phase,
+      child: call?.childThreadId,
+      callResult: call?.result,
+      callError: call?.error,
+    };
+    let failedDispatch: boolean | undefined;
+    if (h?.run.status === "failed" && h.run.error && h.run.phase && call?.phase !== h.run.phase) {
+      const history = await stockFor(r).history(h.run.id, true).catch(() => undefined);
+      const last = history?.calls.at(-1);
+      if (history && matches(r, history.run) && history.run.status === h.run.status &&
+          history.run.phase === h.run.phase && history.run.error === h.run.error && isDeepStrictEqual(last, call))
+        failedDispatch = true;
+    }
     const stockStatus = h?.run.status ?? (r.workflowId ? "unavailable" : r.closed ? "submission-outcome-unknown" : "submission-pending");
     const inspection = r.inspection;
     const disposition = r.outcome ? "confirmed-archive"
@@ -392,6 +419,15 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       phase: r.ownerClosure ? r.ownerClosure.phase : h?.run.phase ?? call?.phase,
       child: r.ownerClosure ? r.ownerClosure.child : call?.childThreadId,
       stockResult: r.ownerClosure ? r.ownerClosure.stockResult : h?.run.result ?? call?.result,
+      runPhase: execution.phase,
+      runResult: execution.stockResult,
+      stockError: execution.stockError,
+      callId: execution.callId,
+      callPhase: execution.callPhase,
+      callChild: execution.child,
+      callResult: execution.callResult,
+      callError: execution.callError,
+      failedDispatch,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }),
       latest: r.latest,
       decision: r.decision,
@@ -405,6 +441,75 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         ...(r.nativePid && !r.closed ? ["pid:" + r.nativePid + " native OpenSpec Archive"] : []),
       ],
     };
+  }
+  async function listWorkers(projectId: string) {
+    const pageSize = 200;
+    const { currentVersion } = await bb.sdk.system.version().catch(() => ({ currentVersion: "unavailable" }));
+    // The verified 0.51.0 SDK route applies the requested limit without a cap.
+    const proveShort = () => {
+      if (currentVersion !== "0.51.0")
+        throw new Error("Worker inventory coverage unavailable: effective thread list limit is unknown on BB " + currentVersion);
+    };
+    const page = (limit: number, offset: number) => bb.sdk.threads.list({
+      projectId, originPluginId: "workflows", includeHidden: true, limit, offset,
+    }).catch(error => {
+      throw new Error("Worker inventory coverage unavailable: thread list at offset " + offset + ", limit " + limit + ": " + error);
+    });
+    const first = await page(pageSize, 0);
+    const ids = new Set(first.map(worker => worker.id));
+    if (first.length > pageSize || ids.size !== first.length)
+      throw new Error("Worker inventory coverage unavailable: conflicting thread list at offset 0");
+    if (first.length < pageSize) {
+      proveShort();
+      return first;
+    }
+    for (let offset = pageSize; ; offset += pageSize) {
+      const batch = await page(pageSize, offset);
+      if (batch.length > pageSize)
+        throw new Error("Worker inventory coverage unavailable: oversized thread page at offset " + offset);
+      for (const { id } of batch) {
+        if (ids.has(id)) throw new Error("Worker inventory coverage unavailable: duplicate thread " + id + " at offset " + offset);
+        ids.add(id);
+      }
+      if (batch.length < pageSize) break;
+    }
+    const witness = await page(ids.size + 1, 0);
+    if (witness.length !== ids.size || new Set(witness.map(worker => worker.id)).size !== ids.size ||
+        witness.some(worker => !ids.has(worker.id)))
+      throw new Error("Worker inventory coverage unavailable: membership witness differs from paged discovery");
+    proveShort();
+    return witness;
+  }
+  async function checkBackgroundTasks(threadId: string, activity: BackgroundActivity[] = []) {
+    let tasks: { itemId: string; taskType: string; description: string }[];
+    try {
+      const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });
+      if (!Array.isArray(backgroundTasks) || backgroundTasks.some(task =>
+        !task || typeof task.itemId !== "string" || !task.itemId || typeof task.description !== "string" ||
+        typeof task.taskType !== "string" || !task.taskType) ||
+        new Set(backgroundTasks.map(task => task.itemId)).size !== backgroundTasks.length)
+        throw new Error("incomplete or conflicting task list");
+      tasks = backgroundTasks;
+    } catch (error) {
+      const observed = activity.map(({ label, count }) => label + count).join(", ");
+      throw new Error((observed ? observed + "; task details unavailable" : "Background task coverage unavailable") + ": " + error);
+    }
+    const describe = (task: typeof tasks[number]) => task.itemId + " (" + (task.description || "description unavailable") + ")";
+    const reported = new Set<string>();
+    const diagnostics = activity.map(({ label, count, matches }) => {
+      const matching = tasks.filter(task => matches(task.taskType)).slice(0, count);
+      const details = matching.map(task => {
+        reported.add(task.itemId);
+        return describe(task);
+      });
+      if (matching.length < count) details.push("task details unavailable (" + (count - matching.length) + " missing)");
+      return label + count + ": " + details.join(", ");
+    });
+    const additional = tasks.filter(task => !reported.has(task.itemId));
+    if (additional.length)
+      diagnostics.push((activity.length ? "Additional background tasks observed" : "Unsettled background tasks") +
+        ": " + additional.map(describe).join(", "));
+    if (diagnostics.length) throw new Error(diagnostics.join("; "));
   }
   async function settled(r: Handoff) {
     if (!r.workflowId) throw new Error("Stock submission is still pending.");
@@ -469,11 +574,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
   // Stock seeds each worker with its run and call at spawn, before attaching it to the call.
   async function workerInventory(r: Handoff, inventories: Map<string, Map<string, string>>,
     callRuns: Map<string, string>, childCalls: Map<string, string>) {
-    const seen = new Set<string>();
-    // One listing includes both live and archived threads even as stock cleans them up.
-    const listed = await bb.sdk.threads.list({
-      projectId: r.projectId, originPluginId: "workflows", includeHidden: true,
-    });
+    const listed = await listWorkers(r.projectId);
     for (let offset = 0; offset < listed.length; offset += 200) {
       const batch = listed.slice(offset, offset + 200);
       const threadIds = batch.map(t => t.id);
@@ -502,24 +603,29 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         try {
           if (worker.lifecycleOwnerThreadId !== r.owner)
             throw new Error("Conflicting lifecycle owner for worker " + id + " in call " + m.callId);
-          if (seen.has(id)) throw new Error("Conflicting inventory for worker " + id + " in call " + m.callId);
-          seen.add(id);
           if (environmentId !== r.environmentId)
             throw new Error("Worker " + id + " for call " + m.callId + " is in environment " +
               environmentId + ", expected " + r.environmentId);
+          const workerLabel = "Worker " + id + " for call " + m.callId;
+          const counts: (Omit<BackgroundActivity, "count"> & { count: number | undefined })[] = [
+            { label: "Unsettled background commands for worker " + id + " in call " + m.callId + ", count ",
+              count: activity?.activeBackgroundCommandCount, matches: type => type === "local_bash" },
+            { label: workerLabel + " has background agent count ",
+              count: activity?.activeBackgroundAgentCount, matches: isBackgroundAgentTaskType },
+            { label: workerLabel + " has active workflow count ",
+              count: activity?.activeWorkflowCount, matches: type => type === "local_workflow" },
+          ];
+          const active = counts.filter((item): item is BackgroundActivity => item.count !== undefined && item.count > 0);
+          if (active.length) await checkBackgroundTasks(id, active);
+          const unknown = counts.find(({ count }) => count !== 0);
+          if (unknown) throw new Error("Background task coverage unavailable: " + unknown.label + unknown.count);
           if (status !== "idle" || runtime?.displayStatus !== "idle")
             throw new Error("Worker " + id + " for call " + m.callId + " is not settled (" + status + "/" + runtime?.displayStatus + ")");
           if (hasPendingInteraction !== false)
             throw new Error("Worker " + id + " for call " + m.callId + " has pending interaction status " +
               (hasPendingInteraction ?? "unknown"));
-          if (queuedWork !== "none" || activity?.activeBackgroundAgentCount !== 0)
-            throw new Error("Worker " + id + " for call " + m.callId + " has queue state " + queuedWork +
-              " and background agent count " + activity?.activeBackgroundAgentCount);
-          if (activity?.activeBackgroundCommandCount !== 0)
-            throw new Error("Unsettled background commands for worker " + id + " in call " + m.callId);
-          if (activity?.activeWorkflowCount !== 0)
-            throw new Error("Worker " + id + " for call " + m.callId + " has active workflow count " +
-              (activity?.activeWorkflowCount ?? "unknown"));
+          if (queuedWork !== "none")
+            throw new Error("Worker " + id + " for call " + m.callId + " has queue state " + queuedWork);
           workers.set(id, m.callId);
         } catch (error) {
           throw new Error("Cannot verify worker inventory for run " + runId + ": " + error);
@@ -564,9 +670,13 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         if (child.id !== threadId || child.projectId !== r.projectId || child.environmentId !== r.environmentId ||
             child.originPluginId !== "workflows" || child.lifecycleOwnerThreadId !== r.owner)
           throw new Error("worker identity differs from stock run");
-        if (child.status !== "idle" || child.runtime?.displayStatus !== "idle" || child.activeBackgroundAgentCount !== 0)
-          throw new Error("worker is not settled (" + child.status + "/" + child.runtime?.displayStatus +
-            ", background agents " + child.activeBackgroundAgentCount + ")");
+        await checkBackgroundTasks(threadId, child.activeBackgroundAgentCount > 0
+          ? [{ label: "Unsettled background agents, count ", count: child.activeBackgroundAgentCount, matches: isBackgroundAgentTaskType }]
+          : []);
+        if (child.activeBackgroundAgentCount !== 0)
+          throw new Error("Background agent count unavailable");
+        if (child.status !== "idle" || child.runtime?.displayStatus !== "idle")
+          throw new Error("worker is not settled (" + child.status + "/" + child.runtime?.displayStatus + ")");
         if (child.queuedMessageCount !== 0 || (await bb.sdk.threads.queue.list({ threadId })).length !== 0)
           throw new Error("queued work or retry");
         // The summary flag only counts pending interactions. The list also includes resolving ones.

@@ -145,6 +145,7 @@ function settledLoop(
       },
     }) },
     sdk: {
+      system: { version: async () => ({ currentVersion: "0.51.0" }) },
       terminals: { list: async () => ({ sessions: [] }) },
       threads: {
         list: async () => [worker],
@@ -153,6 +154,7 @@ function settledLoop(
           threadId: worker.id, metadata: { workflowWorker: 1, originThreadId: r.owner, runId: id, callId: "call" },
         }] }),
         queue: { list: async () => [] },
+        experimental_backgroundTasks: { list: async () => ({ backgroundTasks: [] }) },
         interactions: { list: async () => [] },
         events: { list: async () => [] },
       },
