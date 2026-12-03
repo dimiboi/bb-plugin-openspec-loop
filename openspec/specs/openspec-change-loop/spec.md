@@ -80,7 +80,7 @@ The loop SHALL use BB's inherited effective permission policy and give each assi
 - **THEN** the loop discards the verdict, surfaces the unexpected changes, and pauses if the checker may have made them
 
 ### Requirement: Independent plan review
-The loop SHALL give the plan author and read-only reviewer distinct workflow calls in the pinned workspace. Review SHALL accept a clean verdict only with zero findings, including when consuming a saved result.
+The loop SHALL give the plan author and read-only reviewer distinct workflow calls in the pinned workspace. Review SHALL accept a clean verdict only with zero findings, including when consuming a saved result. The reviewer SHALL independently assess the complete plan against the agreed brief and applicable canonical requirements and scenarios.
 
 #### Scenario: Plan requires revision
 - **WHEN** the reviewer reports actionable findings against the current artifacts
@@ -111,8 +111,14 @@ The loop SHALL give the plan author and read-only reviewer distinct workflow cal
 - **THEN** Review identifies the delta path, requirement and missing scenario, and returns the plan for revision before Apply
 - **AND** the next Review compares the complete revised block against the canonical requirement and assesses the full plan again
 
+#### Scenario: Review receives current native clearance evidence
+- **WHEN** Loop provides the current Review call with its native assessment at clearance
+- **THEN** the reviewer uses that assessment for strict validation and isolated native archive and addresses any clearance findings while independently reviewing the full plan
+- **AND** the reviewer performs any agreed additional check whose expected result the clearance assessment does not establish
+- **AND** Loop rechecks input freshness and repeats its native assessment when recording a non-blocked Review result
+
 ### Requirement: Independent implementation verification
-The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned workspace. Each verification SHALL assess the agreed scope, the plan, implementation, and check evidence for the work being delivered. A clean Verify SHALL have zero findings and at least one check containing a non-whitespace character, both at submission and when a saved verdict is consumed.
+The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned workspace. Each verification SHALL assess the agreed scope, the plan, implementation, and check evidence for the work being delivered. A clean Verify SHALL have zero findings and at least one check containing a non-whitespace character, both at submission and when a saved verdict is consumed. Verify SHALL run and record all agreed final checks before reporting clean.
 
 #### Scenario: Tests pass with an unresolved defect
 - **WHEN** tasks are checked and tests pass but the verifier finds an unmet requirement
@@ -137,6 +143,27 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 - **WHEN** the coordinator recovers a pending clean Verify result with findings or without a nonblank check
 - **THEN** the loop withholds Archive and returns the verdict to the verifier for correction
 - **AND** a corrected findings result enters the existing repair round, while a corrected clean result with a nonblank check can advance once the freshness checks pass
+
+#### Scenario: The project declares test prerequisites
+- **WHEN** Apply, Repair, or Verify prepares to run repository tests in a project that declares a runtime pin or dependency prerequisites
+- **THEN** its assignment directs the worker to select and verify the declared runtime when pinned and check that required dependencies are usable in the actual test environment before testing
+
+#### Scenario: A focused check can expose a defect before the matrix
+- **WHEN** Apply, Repair, or Verify is preparing an expensive test matrix and a relevant lower-cost check can expose a candidate defect
+- **THEN** its assignment directs the worker to run the focused check first
+
+#### Scenario: Verify reproduces a defect before final checks finish
+- **WHEN** Verify reproduces a defect in the current candidate that prevents acceptance
+- **THEN** the verifier promptly submits located evidence and the expected correction as findings once its commands settle, without starting remaining expensive checks on that candidate
+- **AND** the result takes the existing repair route and a fresh independent Verify checks the repaired candidate
+
+#### Scenario: A test prerequisite prevents verification
+- **WHEN** an unmet test prerequisite prevents Verify from establishing that the candidate is acceptable or reproducing a candidate defect
+- **THEN** the verifier reports a blocked result identifying the prerequisite and the affected checks
+
+#### Scenario: The final candidate is ready for its agreed checks
+- **WHEN** Verify finds the current candidate eligible for final validation
+- **THEN** the verifier runs all agreed final checks on that candidate and records their results before reporting clean
 
 ### Requirement: Decisions in the change thread
 The loop SHALL resolve routine handoffs within the approved scope and bring decisions requiring new authority or a change in acceptance criteria to the parent. The outstanding decision SHALL survive interruption. An outstanding Apply decision SHALL retain its ID and original evidence and block Apply until a fresh owner-authorized bound attempt receives the answer. Material changes SHALL also require Revise and independent Review.

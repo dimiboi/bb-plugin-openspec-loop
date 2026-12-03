@@ -94,4 +94,25 @@ Run `bb openspec-loop legacy --json` in the original parent to inspect unfinishe
 
 ## Development
 
-Run `npm test`, `npm run typecheck`, `bb plugin types --check` and `bb plugin build`. Run `npm run test:stock` for the packaged integration fixture. It starts and shuts down a disposable stock BB server and host with separate storage, installs the candidate there, and uses a deterministic ACP provider to exercise the parent skill, CLI, worker skill reads, stock history and native closeout. Set `BB_APP_PACKAGE` to the local bb-app package directory when it cannot be inferred from `BB_CLI`.
+Select the Node version in `.node-version` (currently `24.22.1`) with your version manager. Put it first on the `PATH` inherited by npm, Python, and their child processes. The stock runner resolves `node` when Python loads the script. From the checkout or disposable copy where tests will run, confirm the runtime and smoke-test the dependencies used by your checks. Use `npm ci` with the lockfile when installation is needed.
+
+```sh
+test "$(node --version)" = "v$(cat .node-version)"
+node -p 'require("node:child_process").execFileSync("node", ["--version"], {encoding: "utf8"}).trim()'
+node -p 'require.resolve("@get-bb/plugin-sdk")'
+node -e 'const db = new (require("better-sqlite3"))(":memory:"); console.log(db.prepare("SELECT 1 AS ok").get()); db.close()'
+```
+
+Confirm the child prints the pinned version, the SDK resolves to its `dist` entry point, and the SQLite query returns `{ ok: 1 }`.
+
+Run the relevant regression or direct reproduction before starting an expensive test matrix. Use `npm run test:stock -- --case fresh` to check packaged prompt delivery and the clean lifecycle, or select the case that exercises the affected behavior. Run `npm run test:stock` for the full stock matrix. The fixture starts and shuts down a disposable stock BB server and host with separate storage, installs the candidate there, and uses a deterministic ACP provider to exercise the parent skill, CLI, worker skill reads, stock history and native closeout. Set `BB_APP_PACKAGE` to the local bb-app package directory when it cannot be inferred from `BB_CLI`.
+
+Run and record all checks agreed for final acceptance on the final candidate. The development checks include `npm test`, `npm run typecheck`, `bb plugin types --check`, and `bb plugin build`.
+
+### Verification timing
+
+Start both elapsed measurements when the first independent Verify call starts. The first interval ends when Loop first accepts an actionable finding. The second ends when Loop accepts a clean Verify for the final candidate after its agreed checks.
+
+After clean Verify is accepted or the run ends, use the run record to report both intervals. Mark a finding milestone as absent when the record shows no accepted actionable finding. If the run ends without clean Verify acceptance, mark final acceptance as not reached. Mark a duration as unavailable if a required timestamp is missing. Report individual command durations and overlapping work separately.
+
+In the earlier run, the direct reproducer took 429 ms and finished 10 minutes 18 seconds before the passing stock matrix on the same candidate. Other work overlapped that interval. Estimating time saved requires separate evidence.

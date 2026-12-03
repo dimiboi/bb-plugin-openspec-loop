@@ -25,16 +25,26 @@ const schema = {
 };
 const skills = { Propose: "openspec-propose", Revise: "openspec-update-change",
   Apply: "openspec-apply-change", Verify: "openspec-verify-change" };
+const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
+  "Run a relevant focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix when the focused check can expose a candidate defect.";
 const directions = {
   Propose: "Create the named change and complete its planning artifacts. Call openspec_loop_phase created as soon as the new change directory exists and before populating it.",
-  Review: "Read-only independent review. Check the entire plan against the brief, canonical scenarios, strict validation and the scratch native archive assessment.",
+  Review: "Read-only independent review. Independently check the entire plan against the agreed brief and applicable canonical requirements and scenarios. " +
+    "Use the native assessment from this call's begin clearance for strict validation and isolated native archive, and address any clearance findings. " +
+    "Run any agreed additional check whose expected result the clearance assessment does not establish. " +
+    "Loop checks input freshness and repeats its native assessment when recording a non-blocked Review result.",
   Revise: "Resolve the located findings in the planning artifacts. Preserve every unaffected requirement and scenario.",
   Apply: "Implement the reviewed plan and repair outstanding findings even if all tasks are checked. " +
     "Preserve every reviewed artifact, including proposal.md, design.md, spec deltas, and all task wording. " +
     "The only permitted plan edit is marking an existing checkbox complete in tasks.md by changing [ ] to [x]. " +
     "Record implementation notes, repair details, and test evidence in the phase result. " +
-    "If the work requires a plan revision, submit a blocked phase result with the proposed revision for the owner and set planRevision to true before editing the plan.",
-  Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks.",
+    "If the work requires a plan revision, submit a blocked phase result with the proposed revision for the owner and set planRevision to true before editing the plan. " +
+    testPreparation,
+  Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks. " +
+    testPreparation + " " +
+    "If you reproduce a defect that prevents acceptance, promptly submit findings with the location, reproduction evidence, and expected correction once your commands settle. Skip the remaining expensive checks on that candidate. " +
+    "If an unmet test prerequisite prevents you from verifying the candidate or establishing a candidate defect, return blocked and identify the prerequisite and affected checks. " +
+    "Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
   Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
 const { rechecks: savedRechecks, prior: previousResult, ...assignment } = args;

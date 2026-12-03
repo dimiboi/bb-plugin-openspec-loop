@@ -391,6 +391,7 @@ def run(root, case):
             (root/case).touch()
         elif case == "fresh":
             (root/"early-observe").touch()
+            (root/"check-assignment-delivery").touch()
         elif case == "content":
             (root/"pause-observe").touch()
         else:
@@ -735,6 +736,9 @@ def run(root, case):
         worker=[e for e in trace if e.get("thread")==archive_call["childThreadId"] and e["action"]!="waiting"]
         actions=[e["action"] for e in worker]
         if case=="fresh":
+            checked=[(e["stage"], e["thread"]) for e in trace
+                     if e["action"]=="assignment-checked" and e["runId"]==workflow]
+            assert checked==[(c["phase"], c["childThreadId"]) for c in calls[:-1]], checked
             assert actions==["cleared","early-observe","helper-launch","live-archive","observation"], actions
             action=worker[0]["nextAction"]
             assert action["kind"]=="run-helper" and worker[1]["nextAction"]==action

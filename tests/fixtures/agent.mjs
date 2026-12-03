@@ -153,6 +153,34 @@ async function turn(prompt) {
       throw Error("Expected an instruction only in the installed skill.");
     evidence = instruction[1];
   }
+  if (existsSync(join(root, "check-assignment-delivery"))) {
+    const testPreparation = [
+      "select and verify the repository-declared runtime",
+      "required dependencies are usable in the actual test environment",
+      "focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix",
+    ];
+    const expected = {
+      Review: [
+        "Independently check the entire plan against the agreed brief",
+        "begin clearance for strict validation and isolated native archive",
+        "Run any agreed additional check",
+        "repeats its native assessment when recording a non-blocked Review result",
+      ],
+      Apply: testPreparation,
+      Verify: [
+        ...testPreparation,
+        "expected correction once your commands settle",
+        "return blocked and identify the prerequisite and affected checks",
+        "run all agreed final checks on the final candidate and record their results",
+      ],
+    }[stage];
+    if (expected) {
+      for (const instruction of expected) {
+        if (!message.includes(instruction)) throw Error(stage + " assignment is missing: " + instruction);
+      }
+      log("assignment-checked", { stage, runId });
+    }
+  }
   if (stage === "Apply") {
     if (existsSync(join(root, "close-apply"))) {
       writeFileSync(join(checkout, "partial.txt"), "Partial authentication edits\n");

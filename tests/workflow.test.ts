@@ -351,12 +351,28 @@ function assertReviewedPlanDirections(prompt: string) {
   assert.match(prompt, /blocked phase result with the proposed revision for the owner[^\n]*planRevision to true before editing the plan/);
 }
 
+function assertTestPreparation(prompt: string) {
+  assert.match(prompt, /select and verify the repository-declared runtime.*version child processes resolve.*dependencies are usable in the actual test environment/);
+  assert.match(prompt, /focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix/);
+}
+
+test("Review reuses current native clearance and independently assesses the full plan", async () => {
+  const { calls } = await trace("review", [finding, done, clean, blocked]);
+  for (const { prompt } of [calls[0], calls[2]]) {
+    assert.match(prompt, /Independently check the entire plan against the agreed brief and applicable canonical requirements and scenarios/);
+    assert.match(prompt, /native assessment from this call's begin clearance for strict validation and isolated native archive, and address any clearance findings/);
+    assert.match(prompt, /Run any agreed additional check whose expected result the clearance assessment does not establish/);
+    assert.match(prompt, /checks input freshness and repeats its native assessment when recording a non-blocked Review result/);
+  }
+});
+
 test("the initial Apply assignment protects the reviewed plan", async () => {
   const { calls } = await trace("review", [clean, done, clean, done]);
   const apply = calls.find(({ stage }) => stage === "Apply");
   assert.ok(apply);
   assert.equal(apply.title, "Apply: return-after-workflow-handoff");
   assertReviewedPlanDirections(apply.prompt);
+  assertTestPreparation(apply.prompt);
 });
 
 test("Repair assignments protect the reviewed plan and carry outstanding Verify findings", async () => {
@@ -376,8 +392,16 @@ test("Repair assignments protect the reviewed plan and carry outstanding Verify 
     assert.ok(prompt.includes(deliveredFindings));
     assert.match(prompt, /repair outstanding findings even if all tasks are checked/);
     assertReviewedPlanDirections(prompt);
+    assertTestPreparation(prompt);
     assert.equal(run.outcome.kind, "done");
   }
+});
+
+test("Verify reports a failed prerequisite and stops before Repair or Archive", async () => {
+  const prerequisiteBlock = { ...blocked, evidence: "Pinned Node is unavailable, blocking the focused regression" };
+  const { calls, outcome } = await trace("review", [clean, done, prerequisiteBlock]);
+  assert.deepEqual(calls.map(({ stage }) => stage), ["Review", "Apply", "Verify"]);
+  assert.deepEqual(outcome, prerequisiteBlock);
 });
 
 test("stock stops on an accepted Apply or Repair block before dispatching another Verify", async () => {
@@ -479,6 +503,13 @@ test("independent rechecks follow partial repairs with all boxes checked, includ
   assert.match(calls[7].prompt, /feature.ts:3/);
   assert.match(calls[9].prompt, /feature.ts:8/);
   assert.equal(calls[9].title, "Verify: return-after-workflow-handoff");
+  for (const { prompt } of calls.filter(({ stage }) => stage === "Verify")) {
+    assertTestPreparation(prompt);
+    assert.match(prompt, /submit findings with the location, reproduction evidence, and expected correction once your commands settle.*Skip the remaining expensive checks/);
+    assert.match(prompt, /unmet test prerequisite.*return blocked and identify the prerequisite and affected checks/);
+    assert.match(prompt, /Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them/);
+  }
+  assert.ok(calls[10].prompt.includes("Prior evidence " + JSON.stringify(clean)));
   assert.equal(outcome.kind, "done");
   assert.equal((await trace("review", [finding, done, finding])).outcome.kind, "blocked");
   assert.equal((await trace("revise", [done, clean, blocked])).calls[0].stage, "Revise");
