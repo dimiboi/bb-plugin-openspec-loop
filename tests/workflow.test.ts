@@ -1441,8 +1441,155 @@ test("earlier retries and background work, including replaced workers, retain th
   assert.equal(store.get(next.handoff).workspace.checkout, r.workspace.checkout);
 });
 
-test("an unresolved archive intent takes the existing inspection route before close reads ancestry", async t => {
-  const { api, db, store, r, hooks, historyReads } = await resumedCloseFixture(t);
+test("full pages require a complete membership witness and include archived predecessor replacements", async t => {
+  const { api, r, original, hooks, workers, reject } = await resumedCloseFixture(t);
+  while (workers.size < 200) workers.set("filler-" + workers.size, { runId: "unrelated", callId: "other" });
+  const pages: number[][] = [];
+  hooks.page = ({ listed, offset, limit }) => {
+    pages.push([offset, limit]);
+    return listed.slice(offset, offset + limit);
+  };
+  assert.equal((await api.status(r.owner, r.id))?.settlement, undefined);
+  assert.deepEqual(pages, [[0, 200], [200, 200], [0, 201]]);
+  workers.set("retired-worker", { runId: original.run.id, callId: "original-call", archived: true });
+  hooks.commands = id => id === "retired-worker" ? 1 : 0;
+  hooks.backgroundTasks = () => ({ backgroundTasks: [{ itemId: "task-1", taskType: "local_bash", description: "Compile predecessor" }] });
+  await reject(new RegExp(original.run.id + ".*retired-worker.*original-call.*task-1.*Compile predecessor"));
+
+  hooks.page = ({ listed, offset, limit }) => offset ? [] : listed.slice(0, limit);
+  await reject(/inventory coverage.*membership witness/);
+  hooks.page = ({ listed, offset, limit }) => offset ? listed.slice(0, 1) : listed.slice(0, limit);
+  await reject(/inventory coverage.*duplicate thread/);
+  hooks.page = ({ listed, offset, limit }) => limit === 202
+    ? [...listed.slice(1), { ...listed[0], id: "new-member" }]
+    : listed.slice(offset, offset + limit);
+  await reject(/inventory coverage.*membership witness/);
+  hooks.page = ({ listed, offset, limit }) => {
+    if (offset) throw Error("page unavailable");
+    return listed.slice(0, limit);
+  };
+  await reject(/inventory coverage.*offset 200.*page unavailable/);
+  delete hooks.page;
+  delete hooks.commands;
+  delete hooks.backgroundTasks;
+  assert.equal((await api.close(r.owner, r.id)).disposition, "owner-closed");
+});
+
+for (const action of ["close", "confirm", "resolve"] as const) {
+  test(action + " retains ownership with capped inventory or unsettled fresh background evidence", async t => {
+    const { api, db, store, r, h, hooks, workers } = closeFixture(t, action === "close" ? "Apply" : "Archive");
+    const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
+    if (action !== "close") store.reserve(r, intent, 4321, store.rootGeneration(r));
+    const inspection = archiveOutcome(store.get(r.id), "inspection");
+    if (action === "resolve") store.finish(store.get(r.id), inspection);
+    const held = store.get(r.id);
+    hooks.observe = () => action === "resolve" ? inspection : archiveOutcome(held, "success");
+    const settle = () => action === "close" ? api.close(r.owner, r.id)
+      : action === "confirm" ? api.status(r.owner, r.id)
+      : api.resolve(r.owner, r.id, intent.id, inspection.observation);
+    const reject = async (reason: RegExp) => {
+      if (action === "confirm") assert.match((await settle())?.settlement ?? "", reason);
+      else await assert.rejects(settle, reason);
+      assert.deepEqual(store.get(r.id), held);
+      assert.equal(db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get(),
+        action === "close" ? undefined : r.id);
+      await assert.rejects(api.start(r.owner, { ...request, change: "other" }), /owning parent/);
+    };
+    while (workers.size < 201) workers.set("filler-" + workers.size, { runId: "unrelated", callId: "other" });
+    const pages: number[][] = [];
+    hooks.version = () => "0.51.1";
+    hooks.page = ({ listed, limit, offset }) => {
+      pages.push([offset, limit]);
+      return listed.slice(offset, offset + Math.min(limit, 100));
+    };
+    await reject(/inventory coverage.*effective thread list limit is unknown/);
+    assert.deepEqual(pages.splice(0), [[0, 200]]);
+    hooks.page = ({ listed, limit, offset }) => {
+      pages.push([offset, limit]);
+      if (offset) return [];
+      return listed.slice(0, Math.min(limit, 200));
+    };
+    await reject(/inventory coverage.*effective thread list limit is unknown/);
+    assert.deepEqual(pages, [[0, 200], [200, 200], [0, 201]]);
+    delete hooks.version;
+    delete hooks.page;
+
+    // The local workflow starts after inventory. Worker detail still shows idle and zero agents.
+    hooks.backgroundTasks = id => ({ backgroundTasks: id === "child" ? [
+      { itemId: "local-workflow-1", taskType: "local_workflow", description: "Stage generated files" },
+      { itemId: "local-workflow-2", taskType: "local_workflow", description: "Copy fixture evidence" },
+    ] : [] });
+    const identified = new RegExp(h.run.id + ".*worker child for call call.*local-workflow-1.*Stage generated files.*local-workflow-2.*Copy fixture evidence");
+    await reject(identified);
+    if (action === "close") assert.match((await api.status(r.owner, r.id))?.settlement ?? "", identified);
+    hooks.backgroundTasks = id => {
+      if (id === "child") throw Error("stock task list unavailable");
+      return { backgroundTasks: [] };
+    };
+    await reject(/worker child.*Background task coverage unavailable.*stock task list unavailable/);
+    delete hooks.backgroundTasks;
+    await settle();
+    assert.equal(store.get(r.id).closed, true);
+    assert.equal(db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get(), undefined);
+  });
+}
+
+test("background inventory diagnoses active workers and retains observed activity when details disappear", async t => {
+  const { api, store, r, h, hooks } = closeFixture(t);
+  for (const [kind, taskType] of [
+    ["activeWorkflowCount", "local_workflow"],
+    ["activeBackgroundAgentCount", "local_subagent"],
+    ["activeBackgroundCommandCount", "local_bash"],
+  ]) {
+    hooks.listed = id => id === "child" ? { status: "active", activity: {
+      activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0, [kind]: 1,
+    } } : {};
+    hooks.backgroundTasks = () => ({ backgroundTasks: [{ itemId: "observed-item", taskType, description: "Refresh results" }] });
+    await assert.rejects(api.close(r.owner, r.id), new RegExp(h.run.id + ".*child.*call.*observed-item.*Refresh results"));
+    hooks.backgroundTasks = () => ({ backgroundTasks: [] });
+    await assert.rejects(api.close(r.owner, r.id), /child.*task details unavailable/);
+    hooks.backgroundTasks = () => { throw Error("list failed"); };
+    await assert.rejects(api.close(r.owner, r.id), /child.*task details unavailable.*list failed/);
+    assert.deepEqual(store.get(r.id), r);
+  }
+  delete hooks.listed;
+  hooks.thread = id => id === "child" ? { status: "active", activeBackgroundAgentCount: 1 } : {};
+  hooks.backgroundTasks = () => ({ backgroundTasks: [{ itemId: "agent-item", taskType: "local_agent", description: "Check results" }] });
+  await assert.rejects(api.close(r.owner, r.id),
+    new RegExp(h.run.id + ".*child.*call.*background agents.*agent-item.*Check results"));
+  assert.deepEqual(store.get(r.id), r);
+});
+
+test("settlement distinguishes disappearing activity, partial details and newly observed tasks", async t => {
+  const { api, db, store, r, h, hooks } = closeFixture(t, "Archive");
+  hooks.listed = id => id === "child" ? { activity: {
+    activeWorkflowCount: 1, activeBackgroundAgentCount: 3, activeBackgroundCommandCount: 0,
+  } } : {};
+  hooks.backgroundTasks = () => ({ backgroundTasks: [
+    { itemId: "new-command", taskType: "local_bash", description: "New shell command" },
+    { itemId: "agent-item", taskType: "local_agent", description: "Check results" },
+    { itemId: "subagent-item", taskType: "local_subagent", description: "Review evidence" },
+  ] });
+  const expected = new RegExp(h.run.id + ".*child.*call.*background agent count 3: " +
+    "agent-item \\(Check results\\), subagent-item \\(Review evidence\\), task details unavailable \\(1 missing\\); " +
+    ".*active workflow count 1: task details unavailable \\(1 missing\\); " +
+    "Additional background tasks observed: new-command \\(New shell command\\)");
+  assert.match((await api.status(r.owner, r.id))?.settlement ?? "", expected);
+
+  const intent = { id: "archive-held", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
+  store.reserve(r, intent, 4321, store.rootGeneration(r));
+  const held = store.get(r.id);
+  assert.match((await api.status(r.owner, r.id))?.settlement ?? "", expected);
+  assert.deepEqual(store.get(r.id), held);
+  assert.equal(db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get(), r.id);
+  await assert.rejects(api.start(r.owner, { ...request, change: "other" }), /owning parent/);
+});
+
+test("an unresolved archive intent from an earlier workflow source keeps its inspection route", async t => {
+  const { api, db, store, r: current, bound, hooks, historyReads, dispatches } = await resumedCloseFixture(t);
+  store.update(current, row => { row.sourceHash = bound.run.sourceHash = "earlier-workflow-digest"; });
+  const r = store.get(current.id);
+  const submissionCount = dispatches.length;
   const intent = { id: "archive-held", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
   store.reserve(r, intent, 4321, store.rootGeneration(r));
   const held = store.get(r.id);
@@ -1457,6 +1604,9 @@ test("an unresolved archive intent takes the existing inspection route before cl
   assert.ok(result && "disposition" in result);
   assert.equal(result.disposition, "inspection");
   assert.equal(result.submit, false);
+  assert.equal(result.workflowId, r.workflowId);
+  assert.equal(result.attempt, r.args.attempt);
+  assert.equal(dispatches.length, submissionCount);
   assert.equal(store.get(r.id).closed, undefined);
   assert.deepEqual(db.prepare("SELECT handoff,intent FROM workflow_archive_holds").all(),
     [{ handoff: r.id, intent: intent.id }]);
@@ -2055,6 +2205,13 @@ for (const [status, reason, missing] of [
       await assert.rejects(api.start(bound.owner, { ...request, change: "other" }), /owning parent/);
     }
     h.run.error = reason;
+    const open = await api.status(bound.owner, h.run.id);
+    assert.equal(open?.runPhase, "Propose");
+    assert.equal(open?.stockError, reason);
+    assert.equal(open?.failedDispatch, status === "failed" ? true : undefined);
+    assert.equal(open?.callId, undefined);
+    assert.equal(open?.callResult, undefined);
+    assert.equal(store.get(bound.id).closed, undefined);
     assert.equal((await api.close(bound.owner, bound.id)).disposition, "owner-closed");
     stock.history = async () => { throw Error("history expired"); };
     const report = await reload().status(bound.owner, h.run.id);
@@ -2066,7 +2223,7 @@ for (const [status, reason, missing] of [
 }
 
 test("stock failure details survive history expiry, while missing history before close preserves the claim", async t => {
-  const { api, store, r, h, stock } = closeFixture(t);
+  const { api, store, r, h, stock } = closeFixture(t, "Verify");
   const history = stock.history;
   stock.history = async () => { throw Error("history expired"); };
   await assert.rejects(api.close(r.owner, r.id), /Cannot verify stock history.*expired/);
@@ -2076,6 +2233,15 @@ test("stock failure details survive history expiry, while missing history before
   h.run.result = h.calls.at(-1)!.result = null;
   h.run.error = "Workflow failed";
   h.calls.at(-1)!.error = "Worker output lost";
+  const open = await api.status(r.owner, r.id);
+  assert.equal(open?.disposition, "pending");
+  assert.equal(open?.runPhase, "Verify");
+  assert.equal(open?.stockError, "Workflow failed");
+  assert.equal(open?.callId, "call");
+  assert.equal(open?.callPhase, "Verify");
+  assert.equal(open?.callChild, "child");
+  assert.equal(open?.callError, "Worker output lost");
+  assert.equal(open?.failedDispatch, undefined);
   const { ownerClosure } = await api.close(r.owner, r.id);
   stock.history = async () => { throw Error("history expired"); };
   const status = await api.status(r.owner, r.id);
@@ -2094,6 +2260,23 @@ test("failure entering Archive preserves its run error and the last Verify call 
   h.run.error = "Archive dispatch failed";
   h.calls.at(-1)!.result = clean;
   store.update(r, row => { row.latest!.result = clean; });
+  const open = await api.status(r.owner, h.run.id);
+  assert.equal(open?.disposition, "pending");
+  assert.equal(open?.runPhase, "Archive");
+  assert.equal(open?.stockError, "Archive dispatch failed");
+  assert.equal(open?.runResult, null);
+  assert.equal(open?.failedDispatch, true);
+  assert.equal(open?.callId, "call");
+  assert.equal(open?.callPhase, "Verify");
+  assert.equal(open?.callChild, "child");
+  assert.deepEqual(open?.callResult, clean);
+  const history = stock.history;
+  stock.history = async (id, complete) => {
+    if (complete) throw Error("history coverage unavailable");
+    return history(id);
+  };
+  assert.equal((await api.status(r.owner, h.run.id))?.failedDispatch, undefined);
+  stock.history = history;
   await api.close(r.owner, r.id);
   stock.history = async () => { throw Error("history expired"); };
   const report = await reload().status(r.owner, h.run.id);
@@ -2105,6 +2288,28 @@ test("failure entering Archive preserves its run error and the last Verify call 
   assert.equal(report?.ownerClosure?.callPhase, "Verify");
   assert.equal(report?.ownerClosure?.child, "child");
   assert.deepEqual(report?.ownerClosure?.callResult, clean);
+});
+
+test("an earlier workflow source stays bound through inspection and an authorized resume", async t => {
+  const { api, store, r, h, dispatches } = closeFixture(t, "Review");
+  store.update(r, row => {
+    row.sourceHash = h.run.sourceHash = "earlier-workflow-digest";
+    h.run.status = "succeeded";
+    h.run.result = { kind: "blocked", prior: blocked };
+  });
+  const previous = store.get(r.id);
+  const status = await api.status(previous.owner, h.run.id);
+  assert.equal(status?.workflowId, h.run.id);
+  assert.equal(status?.attempt, previous.args.attempt);
+  assert.equal(status?.stockStatus, "succeeded");
+  assert.deepEqual(status?.runResult, h.run.result);
+  assert.equal(status?.disposition, "pending");
+  assert.deepEqual(store.get(previous.id), previous);
+  const resumed = await api.resume(previous.owner, h.run.id);
+  assert.ok(resumed?.workflowId && resumed.workflowId !== h.run.id);
+  assert.equal(store.get(previous.id).predecessor, h.run.id);
+  assert.notEqual(store.get(previous.id).sourceHash, previous.sourceHash);
+  assert.equal(dispatches.length, 1);
 });
 
 test("a stale worker result cannot replace the original evidence after close", async t => {
@@ -2660,7 +2865,7 @@ test("late trusted rejection cannot restore over a changed resume reservation", 
     assert.equal(predecessor, h.run.id);
     entered.open();
     await pause.wait;
-    return { rejectedResume: "Proven stock rejection" };
+    return { rejectedResume: "bb workflows failed: Cannot resume workflow run " + predecessor + " from a different environment or workspace" };
   };
   const resumed = api.resume(r.owner, r.id);
   await entered.wait;
@@ -2671,6 +2876,19 @@ test("late trusted rejection cannot restore over a changed resume reservation", 
   assert.equal((await resumed)?.attempt, pending.args.attempt);
   assert.deepEqual(store.get(r.id), expected);
   assert.equal(expected.workflowId, undefined);
+});
+
+test("a resume rejection from an unverified BB version stays pending", async t => {
+  const { api, store, stock, hooks, r, h } = closeFixture(t);
+  const diagnostic = "bb workflows failed: Cannot resume workflow run " + h.run.id + " from a different environment or workspace";
+  stock.launch = async () => ({ rejectedResume: diagnostic });
+  hooks.version = () => { throw Error("Stock version unavailable"); };
+  const status = await api.resume(r.owner, r.id);
+  assert.notEqual(status?.attempt, r.args.attempt);
+  assert.equal(status?.workflowId, undefined);
+  assert.equal(status?.rejectedResume, undefined);
+  assert.equal(status?.submissionDiagnostic, diagnostic);
+  assert.equal(store.get(r.id).predecessor, h.run.id);
 });
 
 test("returning to a previously cleared worker preserves its earlier process reports", async t => {

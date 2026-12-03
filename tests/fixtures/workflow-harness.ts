@@ -66,25 +66,37 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     storage: { database: () => db },
     server: { loopbackBaseUrl: "fixture" },
     sdk: {
-      system: { version: async () => ({ currentVersion: "0.50.1" }) },
+      system: { version: async () => ({ currentVersion: hooks.version?.(null) ?? "0.51.0" }) },
       terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
         ({ sessions: hooks.terminals?.(scope.threadId) ?? [] }) },
       threads: {
         events: { list: async ({ threadId }: { threadId: string }) => hooks.events?.(threadId) ?? [] },
-        list: async ({ archived, includeHidden, environmentId }: { archived?: boolean; includeHidden: boolean; environmentId?: string }) => {
+        list: async ({ archived, includeHidden, environmentId, projectId, originPluginId, limit, offset = 0 }: {
+          archived?: boolean; includeHidden: boolean; environmentId?: string; projectId: string; originPluginId: string;
+          limit: number; offset?: number;
+        }) => {
           assert.equal(includeHidden, true);
-          return [...workers].filter(([, w]) => archived === undefined || !!w.archived === archived)
+          assert.equal(projectId, "project");
+          assert.equal(originPluginId, "workflows");
+          const listed = [...workers].filter(([, w]) => archived === undefined || !!w.archived === archived)
             .filter(([, w]) => !environmentId || environmentId === (w.environmentId ?? "environment"))
             .map(([id, w]) => ({ id, lifecycleOwnerThreadId: "parent", environmentId: w.environmentId ?? "environment",
               status: "idle", runtime: { displayStatus: "idle" }, queuedWork: "none", hasPendingInteraction: false,
               activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: hooks.commands?.(id) ?? 0, activeWorkflowCount: 0 },
               ...hooks.listed?.(id) as object }));
+          return hooks.page ? hooks.page({ listed, limit, offset }) : listed.slice(offset, offset + limit);
         },
         experimental_listPluginMetadata: async ({ pluginId, threadIds }: {pluginId: string; threadIds: string[]}) => {
           assert.equal(pluginId, "workflows");
+          assert.ok(threadIds.length <= 200);
           return { threads: threadIds.map(threadId => ({
             threadId, metadata: { workflowWorker: 1, originThreadId: "parent", ...workers.get(threadId) }
           })) };
+        },
+        experimental_backgroundTasks: {
+          list: async ({ threadId }: { threadId: string }) =>
+            hooks.backgroundTasks ? hooks.backgroundTasks(threadId) : { backgroundTasks: [] },
+          stop: async () => assert.fail("Settlement must not stop background tasks"),
         },
         queue: { list: async ({threadId}: {threadId: string}) => hooks.queue?.(threadId) ?? [] },
         interactions: { list: async ({ threadId }: { threadId: string }) =>

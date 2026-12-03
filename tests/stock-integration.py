@@ -64,7 +64,7 @@ def inventory(directory):
                         content=hashlib.sha256(path.read_bytes()).hexdigest())
                    for path in directory.rglob("*") if path.is_file()), key=lambda entry: entry["path"])
 
-def fixture_package(root, production_source=False, launch_control=False):
+def fixture_package(root, production_source=False, launch_control=False, case=None):
     package = root / "plugin"
     shutil.copytree(REPO, package, symlinks=True,
                     ignore=lambda directory, _: {".git", "dist"} if Path(directory) == REPO else set())
@@ -84,6 +84,48 @@ def fixture_package(root, production_source=False, launch_control=False):
     assert source.count(production) == 1
     selection = dict(provider=WORKER_PROVIDER, model=WORKER_MODEL, reasoningLevel=WORKER_REASONING)
     workflow.write_text(source.replace(production, f"export const workerSelection = {json.dumps(selection)};"))
+    if case=="archive-dispatch":
+        source=workflow.read_text()
+        anchor="  return await agent(prompt, {"
+        assert source.count(anchor)==1
+        workflow.write_text(source.replace(anchor,
+            '  const archiveOptions = {\n'
+            '    phase: stage, title: action + ": " + args.change, schema,\n'
+            '    provider: ${JSON.stringify(workerSelection.provider)},\n'
+            '    model: "unavailable-fixture-model",\n'
+            '    reasoningLevel: ${JSON.stringify(workerSelection.reasoningLevel)}\n'
+            '  };\n'
+            '  if (stage === "Archive") return await agent(prompt, archiveOptions);\n'+anchor))
+    if case=="recovery":
+        loop=package/"src/loop.ts"
+        source=loop.read_text()
+        anchor="      throw new Error(\"Worker inventory coverage unavailable: thread list at offset \" + offset + \", limit \" + limit + \": \" + error);\n    });"
+        assert source.count(anchor)==1
+        source=source.replace(anchor, anchor[:-1]+'.then(rows => {\n'
+            '      appendFileSync(fixturePath("inventory.jsonl"), JSON.stringify({ limit, offset, rows: rows.map(r => [r.id, r.activity]) }) + "\\n");\n'
+            '      return offset && existsSync(fixturePath("drop-inventory-tail")) ? [] : rows;\n'
+            '    });')
+        anchor="    const listed = await listWorkers(r.projectId);"
+        assert source.count(anchor)==1
+        source=source.replace(anchor, anchor+'\n'
+            '    if (existsSync(fixturePath("pause-after-inventory"))) {\n'
+            '      writeFileSync(fixturePath("inventory-ready"), "");\n'
+            '      while (existsSync(fixturePath("pause-after-inventory"))) await delay(50);\n'
+            '    }')
+        anchor="      const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });"
+        assert source.count(anchor)==1
+        source=source.replace(anchor,
+            '      if (existsSync(fixturePath("fail-task-detail"))) throw Error("Fixture task detail read failed");\n'+anchor)
+        anchor="  const records = openHandoffs(bb.storage.database());"
+        assert source.count(anchor)==1
+        source=source.replace(anchor, anchor+'\n'
+            '  const tasks = bb.sdk.threads.experimental_backgroundTasks;\n'
+            '  const stop = tasks.stop.bind(tasks);\n'
+            '  tasks.stop = args => { appendFileSync(fixturePath("unexpected-stop"), JSON.stringify(args)); return stop(args); };')
+        loop.write_text('import { appendFileSync, existsSync, writeFileSync } from "node:fs";\n'
+            'import { join } from "node:path";\n'
+            'import { setTimeout as delay } from "node:timers/promises";\n'
+            'const fixturePath = (name: string) => join(process.env.LOOP_LAUNCH_CONTROL!, name);\n'+source)
     if launch_control:
         stock=package/"src/stock.ts"
         source=stock.read_text()
@@ -127,22 +169,21 @@ def run(root, case):
                          'Date.now=()=>{try{return now()+Number(readFileSync(new URL("./clock-offset",import.meta.url)));}'
                          'catch{return now();}};\n')
         env["NODE_OPTIONS"]=(env.get("NODE_OPTIONS","")+" --import="+clock.as_uri()).strip()
-    server_env=env
+    server_env={**env, "BB_SERVER_BIND_HOST":"127.0.0.1", "NODE_ENV":"production",
+                "BB_APP_VERSION":json.loads((APP/"package.json").read_text())["version"]}
     server_runtime=NODE
-    server_entry="bb-server.js"
-    server_args=["--data-dir",env["BB_DATA_DIR"],"--server-bind-host","127.0.0.1","--server-port",str(server)]
+    # Keep the packaged server in the fixture's process group. The CLI launcher can detach it.
+    server_entry="../server/dist/index.js"
+    server_args=[]
     runtime_args=[]
     launcher=None
     if launch_case:
         home=root/"home"
         home.mkdir()
         env["HOME"]=str(home)
-        server_env={**env, "PATH":"/usr/bin:/bin:/usr/sbin:/sbin", "BB_CLI_DIR":str(CLI.parent)}
+        server_env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", BB_CLI_DIR=str(CLI.parent))
         # Enter the packaged server directly with the desktop server's environment.
         # The standalone bb-server launcher removes BB_CLI_LAUNCHER.
-        server_entry="../server/dist/index.js"
-        server_args=[]
-        server_env.update(BB_SERVER_BIND_HOST="127.0.0.1", NODE_ENV="production")
         assert shutil.which("node",path=server_env["PATH"]) is None
         host_bin=root/"host-bin"
         host_bin.mkdir()
@@ -318,7 +359,7 @@ def run(root, case):
             print(json.dumps(dict(case=case, launcher=str(launcher) if launcher else None,
                                   bytes=len(source.encode()), invocations=audit)))
             return
-        package=fixture_package(root,launch_control=launch_control or lifecycle)
+        package=fixture_package(root,launch_control=launch_control or lifecycle,case=case)
         bb("plugin","install",str(package),"--yes")
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
@@ -356,7 +397,7 @@ def run(root, case):
             (root/"drop-response").touch()
         if lifecycle:
             (root/"pause-first").touch()
-        if case in ("fresh","mode"):
+        if case in ("fresh","mode","recovery"):
             (root/"pause-observe").touch()
         thread=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
                   "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","LOOP_FIXTURE_START",context=base)
@@ -405,6 +446,7 @@ def run(root, case):
             assert dispatch["args"]==original["args"] and dispatch["script"]==source
         if case=="fresh":
             (root/"pause-first").unlink()
+        predecessor_worker=None
         if case == "recovery":
             sibling=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
                        "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","LOOP_FIXTURE_SIBLING",context=base)
@@ -417,6 +459,7 @@ def run(root, case):
             assert bb("openspec-loop","status",submission["handoff"],context=ctx)["state"]=="cancelled"
             cancelled=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="cancelled"))
             review=calls_for(workflow)[0]
+            predecessor_worker=(workflow,review["id"],review["childThreadId"])
             bb("thread","wait",review["childThreadId"],"--status","idle","--timeout","30s",context=ctx)
             bb("thread","wait",parent,"--status","idle","--timeout","30s",context=ctx)
             (root/"direct-resume").write_text(original["args"]["attempt"])
@@ -466,6 +509,7 @@ def run(root, case):
             status=bb("openspec-loop","close",key,context=ctx)
             assert status["disposition"]=="owner-closed" and status["stockStatus"]=="succeeded", status
             assert status["phase"]==phase and status["ownerClosure"]["callResult"]["kind"]=="blocked"
+            assert status["callResult"]["kind"]=="blocked" and status["runPhase"]==phase
             assert stored()[0]=={**record,"closed":True,"ownerClosure":status["ownerClosure"]} and stored()[1] is None
             assert inventory(checkout)==before
             new=bb("openspec-loop","start","next-change","--brief","Move on.",context=ctx)
@@ -475,6 +519,28 @@ def run(root, case):
                     assert bb("openspec-loop",command,key,context=ctx)==status
             assert inventory(checkout)==before
             print(json.dumps(dict(case=case, disposition=status["disposition"], phase=phase, stock=status["stockStatus"])))
+            return
+
+        if case=="archive-dispatch":
+            report=until(lambda:parent_event("parent-report",notification=workflow),120)
+            run_row=history_for(workflow)[0]
+            assert run_row["phase"]=="Archive" and run_row["status"]=="failed",run_row
+            assert "unavailable-fixture-model" in run_row["error"] and "not available" in run_row["error"]
+            calls=calls_for(workflow)
+            assert [call["phase"] for call in calls]==["Review","Apply","Verify"],calls
+            verify=calls[-1]
+            assert verify["result"]["kind"]=="clean"
+            status=bb("openspec-loop","status",workflow,context=ctx)
+            assert status["failedDispatch"] is True and status["runResult"] is None
+            assert report["workerReport"]=="No Archive worker started"
+            for value in (status,report):
+                assert value["disposition"]=="pending" and value["stockStatus"]=="failed"
+                assert value["runPhase"]=="Archive" and value["stockError"]==run_row["error"]
+                assert value["callId"]==verify["id"] and value["callPhase"]=="Verify"
+                assert value["callChild"]==verify["childThreadId"] and value["callResult"]==verify["result"]
+            record,hold=stored()
+            assert hold is None and not record.get("closed") and not record.get("intent")
+            print(json.dumps(dict(case=case, error=run_row["error"], lastCall=verify["id"], worker=verify["childThreadId"])))
             return
 
         until(lambda:any(e["action"]=="live-archive" for e in events(root)),120)
@@ -497,6 +563,92 @@ def run(root, case):
             (root/"pause-observe").unlink()
         if case in ("mode","recovery"):
             (root/"drop-response").unlink()
+        if case=="recovery":
+            retired=seed_worker_inventory(root,*predecessor_worker)
+            run,call,_=predecessor_worker
+            (root/"drop-inventory-tail").touch()
+            (root/"pause-observe").unlink()
+            pending=until(lambda:parent_event("parent-report",notification=workflow))
+            assert pending["disposition"]=="pending" and "membership witness" in pending["settlement"],pending
+            assert stored()==(record,hold)
+            assert_checkout_held(bb,ctx)
+            (root/"drop-inventory-tail").unlink()
+
+            def pages():
+                return [json.loads(line) for line in (root/"inventory.jsonl").read_text().splitlines()]
+            page_start=len(pages())
+            pause=root/"pause-after-inventory"
+            pause.touch()
+            task_id="late-local-workflow"
+            description="Prepare predecessor fixture evidence"
+            try:
+                bb("thread","tell",parent,pending["notice"],context=ctx)
+                until((root/"inventory-ready").exists)
+                first,tail,witness=pages()[page_start:]
+                assert (first["offset"],first["limit"],len(first["rows"]))==(0,200,200)
+                assert tail["offset"]==200 and retired in [row[0] for row in tail["rows"]]
+                quiet=dict(witness["rows"])[retired]
+                assert witness["limit"]==len(witness["rows"])+1
+                assert quiet["activeWorkflowCount"]==quiet["activeBackgroundAgentCount"]==quiet["activeBackgroundCommandCount"]==0
+                stock_background_event(root,retired,task_id,description)
+                task,=bb("thread","background-tasks","list",retired,context=ctx)["backgroundTasks"]
+                assert task["itemId"]==task_id and task["description"]==description and task["taskType"]=="local_workflow"
+                worker=bb("thread","show",retired,context=ctx)["thread"]
+                assert worker["status"]=="idle" and worker["activeBackgroundAgentCount"]==0,worker
+            finally:
+                pause.unlink()
+            def reported_task():
+                return next((e for e in events(root) if e["action"]=="parent-report" and e.get("notification")==workflow
+                             and task_id in e.get("settlement","")),None)
+            diagnostic=until(reported_task)["settlement"]
+            assert all(value in diagnostic for value in (run,call,retired,task_id,description)),diagnostic
+            assert "while checking worker" in diagnostic,diagnostic
+            assert stored()==(record,hold)
+            assert_checkout_held(bb,ctx)
+            assert bb("thread","background-tasks","list",retired,context=ctx)["backgroundTasks"]==[task]
+            assert not (root/"unexpected-stop").exists()
+            unavailable=root/"fail-task-detail"
+            unavailable.touch()
+            try:
+                bb("thread","tell",parent,pending["notice"],context=ctx)
+                report=until(lambda:next((e for e in events(root) if e["action"]=="parent-report"
+                    and e.get("notification")==workflow and "task details unavailable" in e.get("settlement","")),None))
+                assert all(value in report["settlement"] for value in (run,call,retired)),report
+                assert report["disposition"]=="pending" and stored()==(record,hold)
+            finally:
+                unavailable.unlink()
+            (root/"inventory-ready").unlink()
+            page_start=len(pages())
+            command_id="replacement-shell-command"
+            command_description="Check predecessor files"
+            pause.touch()
+            try:
+                bb("thread","tell",parent,pending["notice"],context=ctx)
+                until((root/"inventory-ready").exists)
+                _,_,witness=pages()[page_start:]
+                activity=dict(witness["rows"])[retired]
+                assert activity["activeWorkflowCount"]==1 and activity["activeBackgroundCommandCount"]==0,activity
+                stock_background_event(root,retired,task_id,description,completed=True)
+                stock_background_event(root,retired,command_id,command_description,task_type="local_bash")
+                command,=bb("thread","background-tasks","list",retired,context=ctx)["backgroundTasks"]
+                assert command["itemId"]==command_id and command["taskType"]=="local_bash",command
+            finally:
+                pause.unlink()
+            report=until(lambda:next((e for e in events(root) if e["action"]=="parent-report"
+                and e.get("notification")==workflow and command_id in e.get("settlement","")),None))
+            diagnostic=report["settlement"]
+            assert all(value in diagnostic for value in (run,call,retired)),diagnostic
+            assert "active workflow count 1: task details unavailable (1 missing)" in diagnostic,diagnostic
+            assert f"Additional background tasks observed: {command_id} ({command_description})" in diagnostic,diagnostic
+            assert report["disposition"]=="pending" and stored()==(record,hold)
+            assert_checkout_held(bb,ctx)
+            assert not (root/"unexpected-stop").exists()
+            stock_background_event(root,retired,command_id,command_description,completed=True,task_type="local_bash")
+            assert not bb("thread","background-tasks","list",retired,context=ctx)["backgroundTasks"]
+            bb("thread","tell",parent,pending["notice"],context=ctx)
+            print(json.dumps(dict(case="recovery-inventory", run=run, call=call, worker=retired, item=task_id,
+                                  description=description, coverageHeld=True, lateTaskHeld=True, disappearanceHeld=True,
+                                  stopRequests=0)))
         if case in ("content","mode"):
             file=specs/"arrival/spec.md"
             expected=next(e for e in baseline if e["path"]=="arrival/spec.md")[case]
@@ -533,7 +685,7 @@ def run(root, case):
         def reported():
             errors=[e for e in events(root) if e["action"]=="error"]
             if errors: raise RuntimeError(str(errors[-1]))
-            return parent_event("parent-report",notification=workflow)
+            return parent_event("parent-report",notification=workflow,disposition="confirmed-archive")
         report=until(reported,120)
         assert report["disposition"]=="confirmed-archive" and report["stockStatus"]=="succeeded",report
         result=report["outcome"]
@@ -618,6 +770,50 @@ def fixture_parent(bb, base, project, machine, directory):
     bb("thread","wait",owner,"--status","idle","--timeout","30s",context=ctx)
     return ctx,bb("thread","show",owner,context=base)["environment"]["id"]
 
+def seed_worker_inventory(root, run, call, worker):
+    # Give the copied predecessor worker the oldest activity. Newer unrelated
+    # Workflows rows force the SDK to find it beyond the first stock page.
+    retired="thr_fixture_retired"
+    with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+        db.execute("""INSERT INTO threads
+            (id, project_id, environment_id, provider_id, title, status, archived_at, latest_attention_at,
+             created_at, updated_at, origin_kind, origin_plugin_id, visibility, lifecycle_owner_thread_id)
+            SELECT ?, project_id, environment_id, provider_id, 'Superseded predecessor fixture', 'idle', 1, 1,
+                   1, 1, origin_kind, origin_plugin_id, 'hidden', lifecycle_owner_thread_id
+            FROM threads WHERE id=?""",(retired,worker))
+        db.execute("INSERT INTO thread_plugin_metadata VALUES (?, 'workflows', ?)",
+                   (retired,json.dumps(dict(workflowWorker=1,runId=run,callId=call,
+                        originThreadId=db.execute("SELECT lifecycle_owner_thread_id FROM threads WHERE id=?",(worker,)).fetchone()[0]))))
+        now=int(time.time()*1000)
+        db.executemany("""INSERT INTO threads
+            (id, project_id, environment_id, provider_id, title, status, latest_attention_at, created_at,
+             updated_at, origin_kind, origin_plugin_id)
+            SELECT ?, project_id, environment_id, provider_id, 'Unrelated fixture', 'idle', ?, ?, ?,
+                   origin_kind, origin_plugin_id FROM threads WHERE id=?""",
+            ((f"thr_fixture_{index}",now+index,now+index,now+index,worker) for index in range(201)))
+        db.commit()
+    return retired
+
+def stock_background_event(root, worker, item_id, description, completed=False, task_type="local_workflow"):
+    item=dict(type="backgroundTask",id=item_id,taskType=task_type,description=description,
+              status="completed" if completed else "pending",taskStatus="completed" if completed else "running",
+              skipTranscript=False,foreground=False,stoppable=True)
+    with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+        sequence=db.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE thread_id=?", (worker,)).fetchone()[0]
+        db.execute("""INSERT INTO events
+            (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, data, created_at)
+            SELECT ?, id, environment_id, ?, ?, 'fixture-session', ?, ?, ?, 'backgroundTask', ?, ? FROM threads WHERE id=?""",
+            (item_id+("-completed" if completed else "-started"),
+             "thread" if completed else "turn",None if completed else "fixture-turn",sequence,
+             "item/backgroundTask/completed" if completed else "item/started",
+             item_id,json.dumps(dict(item=item)),int(time.time()*1000),worker))
+        db.commit()
+
+def assert_checkout_held(bb,context):
+    try: bb("openspec-loop","start","other-change","--brief","Check the held checkout.",context=context)
+    except RuntimeError as error: assert "owning parent" in str(error),error
+    else: raise AssertionError("Unsettled checkout was released")
+
 def fixture_record(root, handoff):
     path=root/"instance/plugins/openspec-loop/data.db"
     with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as db:
@@ -663,7 +859,9 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
         with ThreadPoolExecutor(max_workers=1) as pool:
             future=pool.submit(bb,"openspec-loop",*argv,context=ctx)
             try:
-                until(ready.exists)
+                until(lambda: ready.exists() or future.done())
+                if not ready.exists():
+                    raise AssertionError(f"Action completed before the launch pause: {future.result()}")
                 move(moved)
             finally: pause.unlink(missing_ok=True)
             result=future.result(timeout=55)
@@ -711,7 +909,8 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
     assert len(fixture_dispatches(root))==2
     resume=["resume",bound["handoff"]]
     restored=paused_action(resume)
-    assert restored.get("workflowId")==bound["workflowId"] and restored.get("rejectedResume"),restored
+    expected_rejection="bb workflows failed: Cannot resume workflow run "+bound["workflowId"]+" from a different environment or workspace"
+    assert restored.get("workflowId")==bound["workflowId"] and restored.get("rejectedResume",{}).get("diagnostic")==expected_rejection, +        {key:restored.get(key) for key in ("workflowId","rejectedResume","submissionDiagnostic")}
     restored_record=fixture_record(root,bound["handoff"])
     assert restored_record=={**before,"rejectedResume":restored["rejectedResume"]}
     assert len(bb("workflows","list",context=ctx))==2
@@ -800,7 +999,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention"]
+    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "launch-baseline", "launch-standalone",
                                           "launch-desktop", "launch-electron", "launch-windows-shim",
