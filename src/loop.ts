@@ -50,6 +50,8 @@ type Input = z.infer<typeof phaseInput>;
 type Verdict = z.infer<typeof verdict>;
 type BackgroundActivity = { label: string; count: number; matches: (taskType: string) => boolean };
 const isBackgroundAgentTaskType = (type: string) => type === "local_agent" || type === "local_subagent";
+const verifiedInventoryVersion = "0.51.0";
+const verifiedMovedEnvironmentRejectionVersion = "0.51.0";
 function archiveNextAction(r: Handoff) {
   if (r.intent) return { kind: "observe" as const, instruction: "Call openspec_loop_phase observe." };
   return {
@@ -247,6 +249,31 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     }
     return selected;
   }
+  async function detectedVersion() {
+    try {
+      const version = (await bb.sdk.system.version())?.currentVersion;
+      if (typeof version === "string" && version.trim()) return version;
+    } catch {
+      return undefined;
+    }
+  }
+  function versionMismatch(detected: string | undefined, verified: string) {
+    const observation = detected === undefined
+      ? "Detected BB server version unavailable"
+      : "Detected BB server version " + JSON.stringify(detected);
+    return observation + "; verified stock BB version " + verified + ".";
+  }
+  function heldClaims(r: Handoff) {
+    const hold = records.archiveHold(r.hostId, r.workspace.planningRoot);
+    return " Handoff " + r.id + " retains the checkout claim at " + r.workspace.checkout +
+      (hold?.handoff === r.id ? " and archive hold " + hold.intent + " at planning root " + r.workspace.planningRoot : "") + ".";
+  }
+  async function qualifySubmission(r?: Handoff) {
+    const detected = await detectedVersion();
+    if (detected !== verifiedInventoryVersion)
+      throw new Error("Loop submission refused. " + versionMismatch(detected, verifiedInventoryVersion) +
+        (r ? heldClaims(r) : " This request acquired no reservation."));
+  }
   async function launch(r: Handoff, predecessor?: Handoff) {
     const client = stockFor(r);
     let run: History["run"] | undefined;
@@ -257,8 +284,12 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       const acknowledgement = await client.launch(workflowSource, r.args, r.predecessor);
       if ("rejectedResume" in acknowledgement) {
         diagnostic = acknowledgement.rejectedResume;
-        if (predecessor && (await bb.sdk.system.version().catch(() => undefined))?.currentVersion === "0.51.0")
-          rejection = diagnostic;
+        if (predecessor) {
+          const detected = await detectedVersion();
+          if (detected === verifiedMovedEnvironmentRejectionVersion) rejection = diagnostic;
+          else diagnostic += ". Cannot qualify the stock resume rejection. " +
+            versionMismatch(detected, verifiedMovedEnvironmentRejectionVersion) + heldClaims(r);
+        }
       } else {
         acknowledgedRunId = acknowledgement.runId;
         const observed = (await client.history(acknowledgedRunId)).run;
@@ -280,9 +311,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     });
     return report(current);
   }
-  async function start(owner: string, request: Request) {
-    const existing = records.existing(owner, request);
-    if (existing) return status(owner, existing.id);
+  async function identifyStart(owner: string, request: Request) {
     const parent = await bb.sdk.threads.get({ threadId: owner });
     if (
       parent.originPluginId === "workflows" ||
@@ -306,21 +335,36 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     };
     const opts = { hostId: env.hostId };
     const identity = await host.call("intake", { ...input, identify: true }, opts);
-    const replay = records.existing(owner, request, env.hostId, "error" in identity ? identity.keys : identity.workspace);
+    return { parent, env, input, opts, identity };
+  }
+  async function start(owner: string, request: Request) {
+    const existing = records.existing(owner, request);
+    if (existing) return status(owner, existing.id);
+    const identified = await identifyStart(owner, request).catch(error => {
+      const winning = records.existing(owner, request, {});
+      if (winning) return { winning };
+      throw error;
+    });
+    if ("winning" in identified) return status(owner, identified.winning.id);
+    const { parent, env, input, opts, identity } = identified;
+    const replay = records.existing(owner, request, "error" in identity
+      ? { ...opts, keys: identity.keys }
+      : { ...opts, workspace: identity.workspace });
     if (replay) return status(owner, replay.id);
     if ("error" in identity) throw new Error(identity.error);
     let skills: Selections;
     try {
+      await qualifySubmission();
       await stock(bb.server.loopbackBaseUrl, parent.projectId, owner).validate(workflowSource);
       skills = await selections(parent.projectId, env.id, env.hostId, identity.workspace.checkout, !!request.fromExistingPlan);
     } catch (error) {
-      const winning = records.existing(owner, request, env.hostId, identity.workspace);
+      const winning = records.existing(owner, request, { ...opts, workspace: identity.workspace });
       if (winning) return status(owner, winning.id);
       throw error;
     }
     const target = await host.call("intake", { ...input, identify: false }, opts);
     if ("error" in target) {
-      const winning = records.existing(owner, request, env.hostId, target.keys);
+      const winning = records.existing(owner, request, { ...opts, keys: target.keys });
       if (winning) return status(owner, winning.id);
       throw new Error(target.error);
     }
@@ -442,16 +486,17 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       ],
     };
   }
-  async function listWorkers(projectId: string) {
+  async function listWorkers(r: Handoff) {
     const pageSize = 200;
-    const { currentVersion } = await bb.sdk.system.version().catch(() => ({ currentVersion: "unavailable" }));
+    const detected = await detectedVersion();
     // The verified 0.51.0 SDK route applies the requested limit without a cap.
     const proveShort = () => {
-      if (currentVersion !== "0.51.0")
-        throw new Error("Worker inventory coverage unavailable: effective thread list limit is unknown on BB " + currentVersion);
+      if (detected !== verifiedInventoryVersion)
+        throw new Error("Worker inventory coverage unavailable: effective thread list limit is unknown. " +
+          versionMismatch(detected, verifiedInventoryVersion) + heldClaims(r));
     };
     const page = (limit: number, offset: number) => bb.sdk.threads.list({
-      projectId, originPluginId: "workflows", includeHidden: true, limit, offset,
+      projectId: r.projectId, originPluginId: "workflows", includeHidden: true, limit, offset,
     }).catch(error => {
       throw new Error("Worker inventory coverage unavailable: thread list at offset " + offset + ", limit " + limit + ": " + error);
     });
@@ -574,7 +619,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
   // Stock seeds each worker with its run and call at spawn, before attaching it to the call.
   async function workerInventory(r: Handoff, inventories: Map<string, Map<string, string>>,
     callRuns: Map<string, string>, childCalls: Map<string, string>) {
-    const listed = await listWorkers(r.projectId);
+    const listed = await listWorkers(r);
     for (let offset = 0; offset < listed.length; offset += 200) {
       const batch = listed.slice(offset, offset + 200);
       const threadIds = batch.map(t => t.id);
@@ -858,6 +903,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     if (!r.workflowId || r.closed || r.intent) return status(owner, id);
     const history = await settled(r);
     if (r.decision && !r.decision.answer) throw new Error("Answer the pending decision " + r.decision.id);
+    await qualifySubmission(r);
     const identity = await host.call("identity", r.workspace, options(r));
     if (identity && !r.admitted && r.proposed !== identity)
       throw new Error("Uncertain proposal ownership at " + r.workspace.changeDir);

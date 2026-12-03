@@ -10,6 +10,7 @@ import { assertLive, checkVerdict } from "../src/loop.ts";
 import { readHistory, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
+import { loopCommand } from "../src/cli.ts";
 
 import { domainEvidence, harness, request, target, workspace } from "./fixtures/workflow-harness.ts";
 
@@ -18,6 +19,14 @@ const done = { ...clean, kind: "done" as const };
 const issue = { location: "feature.ts:3", expected: "Handle all inputs", evidence: "Empty input failed" };
 const finding = { ...clean, kind: "findings" as const, findings: [issue] };
 const blocked = { ...clean, kind: "blocked" as const, evidence: "Owner decision required" };
+const versionRefusals = [
+  { label: "newer", read: () => "0.52.0", diagnostic: /Detected BB server version "0\.52\.0"; verified stock BB version 0\.51\.0/ },
+  { label: "failed", read: () => { throw Error("Stock version endpoint failed"); },
+    diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
+  { label: "blank", read: () => "  ", diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
+  { label: "missing", read: () => undefined, diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
+  { label: "non-string", read: () => 51, diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
+];
 function gate() {
   let open!: () => void;
   const wait = new Promise<void>(resolve => { open = resolve; });
@@ -1622,26 +1631,41 @@ test("full pages require a complete membership witness and include archived pred
   assert.equal((await api.close(r.owner, r.id)).disposition, "owner-closed");
 });
 
-for (const action of ["close", "confirm", "resolve"] as const) {
+for (const action of ["close", "confirm", "release", "resolve"] as const) {
   test(action + " retains ownership with capped inventory or unsettled fresh background evidence", async t => {
     const { api, db, store, r, h, hooks, workers } = closeFixture(t, action === "close" ? "Apply" : "Archive");
     const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
     if (action !== "close") store.reserve(r, intent, 4321, store.rootGeneration(r));
     const inspection = archiveOutcome(store.get(r.id), "inspection");
     if (action === "resolve") store.finish(store.get(r.id), inspection);
+    if (action === "release") store.finish(store.get(r.id), archiveOutcome(store.get(r.id), "success"));
     const held = store.get(r.id);
     hooks.observe = () => action === "resolve" ? inspection : archiveOutcome(held, "success");
+    const statusPath = action === "confirm" || action === "release";
     const settle = () => action === "close" ? api.close(r.owner, r.id)
-      : action === "confirm" ? api.status(r.owner, r.id)
+      : statusPath ? api.status(r.owner, r.id)
       : api.resolve(r.owner, r.id, intent.id, inspection.observation);
     const reject = async (reason: RegExp) => {
-      if (action === "confirm") assert.match((await settle())?.settlement ?? "", reason);
+      if (statusPath) assert.match((await settle())?.settlement ?? "", reason);
       else await assert.rejects(settle, reason);
       assert.deepEqual(store.get(r.id), held);
       assert.equal(db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get(),
         action === "close" ? undefined : r.id);
       await assert.rejects(api.start(r.owner, { ...request, change: "other" }), /owning parent/);
     };
+    for (const version of versionRefusals.slice(0, 2)) {
+      hooks.version = version.read;
+      const expected = new RegExp(version.diagnostic.source + ".*" + r.id + ".*checkout claim at " +
+        r.workspace.checkout + (action === "close" ? "" : ".*archive hold " + intent.id + ".*planning root " + r.workspace.planningRoot));
+      await reject(expected);
+      const report = await api.status(r.owner, r.id);
+      assert.match(report?.settlement ?? "", expected);
+      assert.equal(report?.workflowId, h.run.id);
+      assert.equal(report?.attempt, r.args.attempt);
+      assert.deepEqual(report?.outcome, held.outcome);
+      if (statusPath) assert.deepEqual(await api.resume(r.owner, r.id), report);
+      assert.equal(store.get(r.id).closed, undefined);
+    }
     while (workers.size < 201) workers.set("filler-" + workers.size, { runId: "unrelated", callId: "other" });
     const pages: number[][] = [];
     hooks.version = () => "0.51.1";
@@ -3004,6 +3028,118 @@ test("prepared replay keeps exact options after failed admission and later plan 
   assert.equal(dispatches.length, 1);
 });
 
+test("concurrent explicit checkout aliases share the original pending and bound Git worktree receipt", { timeout: 30_000 }, async t => {
+  const { api, hooks, dispatches, stock, store } = harness(t);
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), "loop-alias-")));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const repo = join(temp, "repo");
+  const checkout = join(temp, "worktree");
+  const alias = join(temp, "alias");
+  mkdirSync(repo);
+  await command("git", ["init", "--quiet"], repo);
+  await command("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "--allow-empty", "-qm", "fixture"], repo);
+  await command("git", ["worktree", "add", "--detach", checkout], repo);
+  mkdirSync(join(checkout, "openspec", "changes"), { recursive: true });
+  mkdirSync(join(checkout, "openspec", "specs"));
+  symlinkSync(checkout, alias, "junction");
+
+  const aliasEntered = gate(), admitAlias = gate(), firstDispatch = gate(), bind = gate();
+  const launch = stock.launch;
+  stock.launch = async (...args) => { firstDispatch.open(); await bind.wait; return launch(...args); };
+  hooks.environmentPath = () => checkout;
+  hooks.intake = async ({ identify, ...input }) => {
+    const workspace = await resolveWorkspace(input, undefined, undefined, undefined, identify);
+    if (!identify && input.checkout === alias) {
+      aliasEntered.open();
+      await admitAlias.wait;
+    }
+    return { workspace };
+  };
+  const original = { ...request, checkout };
+  const aliased = { ...request, checkout: alias };
+  const slow = api.start(target.owner, aliased);
+  await aliasEntered.wait;
+  const starting = api.start(target.owner, original);
+  await firstDispatch.wait;
+  try {
+    const pending = store.rows()[0];
+    admitAlias.open();
+    assert.deepEqual(await slow, await api.status(target.owner, pending.id));
+    for (const version of versionRefusals.slice(0, 2)) {
+      hooks.version = version.read;
+      const expected = await api.status(target.owner, pending.id);
+      assert.deepEqual(await api.start(target.owner, aliased), expected);
+      assert.deepEqual(await api.start(target.owner, original), expected);
+      assert.deepEqual(await api.resume(target.owner, pending.id), expected);
+      assert.equal(expected?.attempt, pending.args.attempt);
+      assert.equal(expected?.stockStatus, "submission-pending");
+    }
+    assert.equal(dispatches.length, 0);
+  } finally { bind.open(); }
+  const receipt = await starting;
+  assert.ok(receipt?.workflowId);
+  for (const version of versionRefusals.slice(0, 2)) {
+    hooks.version = version.read;
+    assert.deepEqual(await api.start(target.owner, aliased), receipt);
+    assert.deepEqual(await api.start(target.owner, original), receipt);
+    assert.deepEqual(await api.status(target.owner, receipt.handoff), receipt);
+  }
+  assert.equal(dispatches.length, 1);
+  assert.equal(store.rows().length, 1);
+  assert.deepEqual(store.get(receipt.handoff).request, original);
+});
+
+test("checkout alias replay requires successful complete identity on the pinned host", async t => {
+  const { api, hooks, store, dispatches } = harness(t);
+  const original = { ...request, checkout: workspace.checkout };
+  const aliased = { ...request, checkout: "/alias" };
+  const receipt = (await api.start(target.owner, original))!;
+  const deny = () => assert.rejects(api.start(target.owner, aliased), /Parent parent.*is claimed.*owning parent/);
+  await assert.rejects(api.start("sibling", aliased), /Checkout .*is claimed.*owning parent/);
+  await assert.rejects(api.start(target.owner, request), /owning parent/);
+  await assert.rejects(api.start(target.owner, { ...aliased, brief: "Changed" }), /owning parent/);
+  hooks.environment = () => ({ hostId: "different-host" });
+  await deny();
+  delete hooks.environment;
+  for (const observed of [
+    { ...workspace, checkout: "/different-checkout" },
+    { ...workspace, planningRoot: "/different-root" },
+    { ...workspace, changeDir: "/different-change" },
+    { ...workspace, store: "different-store" },
+    { checkout: workspace.checkout },
+  ]) {
+    hooks.intake = () => ({ workspace: observed });
+    await deny();
+  }
+  for (const keys of [{ checkout: workspace.checkout }, workspace]) {
+    hooks.intake = () => ({ error: "Identity failed", keys });
+    await deny();
+    await assert.rejects(api.start("sibling", aliased), /Checkout .*is claimed.*owning parent/);
+  }
+  hooks.intake = () => { throw Error("Host disconnected"); };
+  await deny();
+  assert.deepEqual(await api.start(target.owner, original), receipt);
+  assert.equal(dispatches.length, 1);
+  assert.equal(store.rows().length, 1);
+});
+
+test("a claim won during the version lookup can replay through its checkout alias", async t => {
+  const { api, hooks, store, dispatches } = harness(t);
+  const reading = gate(), release = gate();
+  hooks.version = async () => { reading.open(); await release.wait; return "0.52.0"; };
+  const waiting = api.start(target.owner, { ...request, checkout: "/alias" });
+  await reading.wait;
+  delete hooks.version;
+  try {
+    const winner = await api.start(target.owner, { ...request, checkout: workspace.checkout });
+    release.open();
+    assert.deepEqual(await waiting, winner);
+    assert.equal(dispatches.length, 1);
+    assert.equal(store.rows().length, 1);
+  } finally { release.open(); }
+});
+
 test("late trusted rejection cannot restore over a changed resume reservation", async t => {
   const { api, store, stock, r, h } = closeFixture(t);
   const entered = gate();
@@ -3025,17 +3161,103 @@ test("late trusted rejection cannot restore over a changed resume reservation", 
   assert.equal(expected.workflowId, undefined);
 });
 
-test("a resume rejection from an unverified BB version stays pending", async t => {
-  const { api, store, stock, hooks, r, h } = closeFixture(t);
-  const diagnostic = "bb workflows failed: Cannot resume workflow run " + h.run.id + " from a different environment or workspace";
-  stock.launch = async () => ({ rejectedResume: diagnostic });
-  hooks.version = () => { throw Error("Stock version unavailable"); };
-  const status = await api.resume(r.owner, r.id);
-  assert.notEqual(status?.attempt, r.args.attempt);
-  assert.equal(status?.workflowId, undefined);
-  assert.equal(status?.rejectedResume, undefined);
-  assert.equal(status?.submissionDiagnostic, diagnostic);
-  assert.equal(store.get(r.id).predecessor, h.run.id);
+for (const version of versionRefusals.slice(0, 2)) {
+  test("a dispatch-time " + version.label + " BB version leaves the moved-environment rejection pending", async t => {
+    const { api, store, stock, hooks, r, h, db } = closeFixture(t);
+    const rejection = "bb workflows failed: Cannot resume workflow run " + h.run.id + " from a different environment or workspace";
+    let launches = 0;
+    stock.launch = async (_script, _args, predecessor) => {
+      launches++;
+      assert.equal(predecessor, h.run.id);
+      hooks.version = version.read;
+      // Exercise reporting a persisted hold independently of resume eligibility.
+      db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)")
+        .run(r.hostId, r.workspace.planningRoot, r.id, "existing-hold");
+      return { rejectedResume: rejection };
+    };
+    const status = await api.resume(r.owner, r.id);
+    assert.equal(launches, 1);
+    assert.notEqual(status?.attempt, r.args.attempt);
+    assert.equal(status?.workflowId, undefined);
+    assert.equal(status?.stockStatus, "submission-pending");
+    assert.equal(status?.rejectedResume, undefined);
+    const diagnostic = status?.submissionDiagnostic ?? "";
+    assert.ok(diagnostic.includes(rejection));
+    assert.match(diagnostic, version.diagnostic);
+    assert.ok(diagnostic.includes("Handoff " + r.id + " retains the checkout claim at " + r.workspace.checkout));
+    assert.ok(diagnostic.includes("archive hold existing-hold at planning root " + r.workspace.planningRoot));
+    const pending = store.get(r.id);
+    assert.equal(pending.predecessor, h.run.id);
+    assert.deepEqual(pending.latest, r.latest);
+    assert.deepEqual(pending.writerEvidence, r.writerEvidence);
+    assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot)?.handoff, r.id);
+    await assert.rejects(api.start("sibling", request), /Checkout .*is claimed/);
+    assert.deepEqual(await api.resume(r.owner, r.id), status);
+    assert.equal(launches, 1);
+  });
+}
+
+test("the submission gate refuses fresh starts and submitting resumes before admission or scope decisions", async t => {
+  const { api, dispatches, hooks, r, store, stock, reads, snapshots } = closeFixture(t, "Review");
+  store.update(r, row => {
+    row.started = true;
+    row.reviewed = domainEvidence;
+  });
+  const saved = store.get(r.id);
+  snapshots.value = { ...domainEvidence, meaning: "changed scope" };
+  const call = loopCommand(api);
+  const ctx = { threadId: r.owner } as Parameters<typeof call>[1];
+  const freshCtx = { ...ctx, threadId: "sibling" };
+  const freshWorkspace = { checkout: "/linked", planningRoot: "/linked", changeDir: "/linked/next" };
+  const validate = stock.validate;
+  stock.validate = async () => assert.fail("Version refusal must precede validation");
+  hooks.intake = ({ identify }) => {
+    assert.equal(identify, true, "Version refusal must precede mutable admission");
+    return { workspace: freshWorkspace };
+  };
+  for (const version of versionRefusals) {
+    hooks.version = version.read;
+    const fresh = await call(["start", "next", "--brief", "Fresh request", "--json"], freshCtx);
+    const resume = await call(["resume", r.id, "--json"], ctx);
+    for (const response of [fresh, resume]) {
+      assert.equal(response.exitCode, 1);
+      assert.deepEqual(JSON.parse(response.stdout!), { error: response.stderr });
+      assert.match(response.stderr!, version.diagnostic);
+    }
+    assert.match(fresh.stderr!, /This request acquired no reservation/);
+    assert.ok(resume.stderr!.includes("Handoff " + r.id + " retains the checkout claim at " + r.workspace.checkout));
+    assert.deepEqual(store.rows(), [saved]);
+    assert.equal(dispatches.length, 0);
+    assert.ok(!reads.includes("identity") && !reads.includes("snapshot"));
+  }
+  delete hooks.version;
+  stock.validate = validate;
+  await assert.rejects(api.resume(r.owner, r.id), /Answer the pending owner decision.*changed scope/);
+  const decision = store.get(r.id).decision!;
+  assert.equal(decision.planRevision, true);
+  api.answer(r.owner, r.id, r.args.attempt, decision.id, "Reconcile the approved scope");
+  const resumed = await api.resume(r.owner, r.id);
+  assert.ok(resumed?.workflowId);
+  assert.notEqual(resumed.attempt, r.args.attempt);
+  assert.equal(dispatches.length, 1);
+});
+
+test("a closed handoff retains the saved receipt and closure on version-blocked status and resume", async t => {
+  const { api, hooks, r, h, stock, dispatches } = closeFixture(t);
+  const closed = await api.close(r.owner, r.id);
+  stock.history = async () => { throw Error("History unavailable"); };
+  let versionReads = 0;
+  for (const version of versionRefusals.slice(0, 2)) {
+    hooks.version = () => { versionReads++; return version.read(); };
+    const status = await api.status(r.owner, h.run.id);
+    assert.deepEqual(await api.resume(r.owner, r.id), status, version.label);
+    assert.equal(status?.stockStatus, "unavailable");
+    assert.equal(status?.workflowId, closed.workflowId);
+    assert.equal(status?.attempt, closed.attempt);
+    assert.deepEqual(status?.ownerClosure, closed.ownerClosure);
+  }
+  assert.equal(versionReads, 0);
+  assert.equal(dispatches.length, 0);
 });
 
 test("returning to a previously cleared worker preserves its earlier process reports", async t => {

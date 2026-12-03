@@ -66,7 +66,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     storage: { database: () => db },
     server: { loopbackBaseUrl: "fixture" },
     sdk: {
-      system: { version: async () => ({ currentVersion: hooks.version?.(null) ?? "0.51.0" }) },
+      system: { version: async () => ({ currentVersion: hooks.version ? await hooks.version(null) : "0.51.0" }) },
       terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
         ({ sessions: hooks.terminals?.(scope.threadId) ?? [] }) },
       threads: {
@@ -123,6 +123,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
           status: "ready",
           hostLifecycle: "active",
           projectId: "project",
+          ...hooks.environment?.(null) as object,
         }),
       },
       skills: { list: async () => ({ skills: [] }) },
