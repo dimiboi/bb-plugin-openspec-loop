@@ -526,8 +526,11 @@ def run(root, case):
             key=workflow if phase=="Archive" else submission["handoff"]
             status=bb("openspec-loop","close",key,context=ctx)
             assert status["disposition"]=="owner-closed" and status["stockStatus"]=="succeeded", status
+            assert status["checkoutReleased"] is True
             assert status["phase"]==phase and status["ownerClosure"]["callResult"]["kind"]=="blocked"
             assert status["callResult"]["kind"]=="blocked" and status["runPhase"]==phase
+            if phase=="Archive":
+                assert status["callResult"]==dict(kind="blocked", evidence="Stopped before authorization", checks=[], findings=[])
             assert stored()[0]=={**record,"closed":True,"ownerClosure":status["ownerClosure"]} and stored()[1] is None
             assert inventory(checkout)==before
             new=bb("openspec-loop","start","next-change","--brief","Move on.",context=ctx)
@@ -576,6 +579,7 @@ def run(root, case):
         if case == "fresh":
             pending=bb("openspec-loop","resume",submission["handoff"],context=ctx)
             assert pending.get("settlement") and not pending.get("outcome"), pending
+            assert pending["checkoutReleased"] is False
             assert pending==bb("openspec-loop","status",submission["handoff"],context=ctx)
             assert stored()==(record,hold) and run_ids()==runs_before_reconcile and live_count()==1
             (root/"pause-observe").unlink()
@@ -683,9 +687,11 @@ def run(root, case):
             reason=f"{file} expected {case} {expected}, observed {actual}"
             assert report["disposition"]=="inspection" and report["inspectionReason"]==reason,report
             assert report["stockStatus"]=="succeeded" and not report.get("outcome"),report
+            assert report["checkoutReleased"] is False and report["inspection"]["differences"]==[reason]
             if case=="content":
                 verdict=calls_for(workflow)[-1]["result"]
-                assert verdict["kind"]=="blocked" and json.loads(verdict["evidence"])["settlement"]
+                observation=next(e["outcome"] for e in events(root) if e["action"]=="observation")
+                assert verdict==observation["workflowResult"] and verdict["kind"]=="awaiting-writer-settlement"
             def inspect():
                 state=bb("openspec-loop","resume",submission["handoff"],context=ctx)
                 assert not state["submit"]
@@ -694,10 +700,12 @@ def run(root, case):
                 state=until(inspect)
                 assert state["disposition"]=="inspection" and state["inspectionReason"]==reason, state
                 assert state["inspection"]["differences"]==[reason] and not state.get("outcome")
+                assert state["checkoutReleased"] is False
                 assert state==bb("openspec-loop","status",submission["handoff"],context=ctx)
                 current, held=stored()
                 assert not current.get("closed") and held==hold and inventory(root_spec)==changed
                 assert run_ids()==runs_before_reconcile and live_count()==1
+            assert_checkout_held(bb,ctx)
             print(json.dumps(dict(case=case, disposition=state["disposition"], reason=reason, live=1, held=True)))
             return
         def reported():
@@ -706,6 +714,7 @@ def run(root, case):
             return parent_event("parent-report",notification=workflow,disposition="confirmed-archive")
         report=until(reported,120)
         assert report["disposition"]=="confirmed-archive" and report["stockStatus"]=="succeeded",report
+        assert report["checkoutReleased"] is True
         result=report["outcome"]
         record, hold=stored()
         assert hold is None and record["outcome"]==result and record["closed"]
@@ -729,9 +738,6 @@ def run(root, case):
         assert live_count()==1
         archive_call=calls[-1]
         assert archive_call["phase"]=="Archive" and archive_call["source"]=="live"
-        if case=="fresh":
-            assert archive_call["result"]["kind"]=="blocked"
-            assert "pending full writer settlement" in archive_call["result"]["evidence"]
         trace=events(root)
         worker=[e for e in trace if e.get("thread")==archive_call["childThreadId"] and e["action"]!="waiting"]
         actions=[e["action"] for e in worker]
@@ -745,7 +751,10 @@ def run(root, case):
             assert action["handoff"]==submission["handoff"] and action["attempt"]==original["args"]["attempt"]
             assert "requires a recorded archive intent" in worker[1]["reason"]
             assert trace.index(worker[1]) < next(i for i,e in enumerate(trace) if e["action"]=="native-invocation")
-            assert worker[-1]["outcome"]["settlement"]
+            waiting=worker[-1]["outcome"]["workflowResult"]
+            assert archive_call["result"]==waiting==report["callResult"] and waiting["kind"]=="awaiting-writer-settlement"
+            assert "pending full writer settlement" in waiting["evidence"]
+            assert not any(e["action"]=="result-correction" for e in worker)
         else:
             assert actions==["cleared","helper-launch","live-archive"], actions
         if case=="fresh":

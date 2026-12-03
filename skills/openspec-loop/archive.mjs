@@ -69,6 +69,7 @@ function phase(handoff, attempt, action) {
   return JSON.parse(
     execFileSync(process.env.BB_CLI || "bb", ["openspec-loop", "phase", JSON.stringify(data), "--json"], {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
     }),
   );
 }
@@ -88,6 +89,7 @@ export function runNativeCli(handoff, attempt, args, cwd, env) {
     cwd,
     env: { ...env, OPENSPEC_LOOP_NATIVE: JSON.stringify({ handoff, attempt }) },
     encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
   });
 }
 if (process.env.OPENSPEC_LOOP_PROBE) {
@@ -100,17 +102,33 @@ if (process.env.OPENSPEC_LOOP_PROBE) {
         flag: "wx",
       });
   }
-} else if (process.env.OPENSPEC_LOOP_NATIVE) {
-  const { handoff, attempt } = JSON.parse(process.env.OPENSPEC_LOOP_NATIVE);
-  delete process.env.OPENSPEC_LOOP_NATIVE;
-  const { invocation } = phase(handoff, attempt, "authorize");
-  if (JSON.stringify(invocation) !== JSON.stringify(process.argv.slice(2)))
-    throw new Error("Native Archive arguments differ from the authorized command.");
-} else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [handoff, attempt] = process.argv.slice(2);
-  process.stdout.write(
-    nativeArchive(phase(handoff, attempt, "archive-info"), (args, cwd, env) =>
-      runNativeCli(handoff, attempt, args, cwd, env),
-    ),
-  );
+} else {
+  const native = process.env.OPENSPEC_LOOP_NATIVE;
+  try {
+    if (native) {
+      const { handoff, attempt } = JSON.parse(native);
+      delete process.env.OPENSPEC_LOOP_NATIVE;
+      const { invocation } = phase(handoff, attempt, "authorize");
+      if (JSON.stringify(invocation) !== JSON.stringify(process.argv.slice(2)))
+        throw new Error("Native Archive arguments differ from the authorized command.");
+    } else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+      const [handoff, attempt] = process.argv.slice(2);
+      process.stdout.write(
+        nativeArchive(phase(handoff, attempt, "archive-info"), (args, cwd, env) =>
+          runNativeCli(handoff, attempt, args, cwd, env),
+        ),
+      );
+    }
+  } catch (error) {
+    if (error.status == null && !error.signal) throw error;
+    if (error.stdout) writeFileSync(1, error.stdout);
+    if (error.stderr) writeFileSync(2, error.stderr);
+    if (error.signal)
+      writeFileSync(2, "\nCommand terminated by signal " + error.signal + "\n");
+    else if (!error.stdout && !error.stderr)
+      writeFileSync(2, error.message + "\n");
+    process.exitCode = error.status ?? 1;
+    // The preloaded authorization must stop the native entry point on failure.
+    if (native) process.exit(process.exitCode);
+  }
 }

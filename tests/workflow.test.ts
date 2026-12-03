@@ -6,7 +6,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { Worker } from "node:worker_threads";
 import { openHandoffs, matches, type Rechecks, type Request, type Submission } from "../src/handoffs.ts";
-import { assertLive, checkVerdict } from "../src/loop.ts";
+import { assertLive, checkVerdict, verdict } from "../src/loop.ts";
 import { readHistory, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
@@ -322,6 +322,7 @@ type WorkerOptions = {
   provider: string;
   model: string;
   reasoningLevel: string;
+  schema: { properties: { kind: { enum: string[] } } };
 };
 async function trace(entry: string, results: FixtureVerdict[], rechecks?: Rechecks) {
   const calls: { stage: string; prompt: string; title: string; options: WorkerOptions }[] = [];
@@ -452,18 +453,29 @@ test("the packaged workflow names assignments by action and pins the worker sele
   }
 });
 test("only Archive follows nextAction and submits its observation directly to stock", async () => {
-  const { calls } = await trace("propose", [done, finding, done, clean, done, clean, done]);
-  for (const { stage, prompt } of calls) {
+  const waiting = { kind: "awaiting-writer-settlement", evidence: "Waiting", checks: [], findings: [] };
+  const { calls, outcome } = await trace("propose", [done, finding, done, clean, done, clean, waiting]);
+  for (const { stage, prompt, options } of calls) {
+    const assignment = JSON.parse(prompt.match(/^Assignment (.+)$/m)![1]);
     if (stage === "Archive") {
+      assert.equal(assignment.archiveResult, true);
+      assert.deepEqual(options.schema.properties.kind.enum, [waiting.kind, "blocked"]);
       assert.match(prompt, /single nextAction/);
       assert.match(prompt, /run-helper.*nextAction.handoff and nextAction.attempt/);
-      assert.match(prompt, /For observe, call openspec_loop_phase observe directly/);
-      assert.match(prompt, /pending settlement or inspection directly as blocked via bb_workflow_result.*owning parent reports confirmation/);
+      assert.match(prompt, /directly for observe, call openspec_loop_phase observe with archiveResult: true/);
+      assert.match(prompt, /exact available diagnostic and exit code or signal/);
+      assert.match(prompt, /without observing or launching the helper again/);
+      assert.match(prompt, /Forward the returned workflowResult verbatim as the bb_workflow_result value/);
       assert.doesNotMatch(prompt, /openspec_loop_phase result/);
     } else {
+      assert.equal(assignment.archiveResult, undefined);
+      assert.deepEqual(options.schema.properties.kind.enum, verdict.shape.kind.options);
       assert.match(prompt, /Call openspec_loop_phase result.*bb_workflow_result/);
     }
   }
+  assert.equal(outcome, waiting);
+  assert.equal(verdict.safeParse(waiting).success, false);
+  assert.deepEqual((await trace("reconcile", [waiting])).calls[0].options.schema, calls.at(-1)!.options.schema);
 });
 
 test("independent rechecks follow partial repairs with all boxes checked, including corrected cached verdicts", async () => {
@@ -668,7 +680,7 @@ test("Archive clearance selects the persisted action and early observation prese
   const writes = () => db.prepare("SELECT total_changes()").pluck().get();
   const count = writes();
   const start = reads.length;
-  const correction = await api.phase("child", observe);
+  const correction = await api.phase("child", { ...observe, archiveResult: true });
   assert.ok(correction && "reason" in correction && correction.reason);
   assert.match(correction.reason, /requires a recorded archive intent/);
   assert.deepEqual(correction.nextAction, cleared.nextAction);
@@ -684,13 +696,23 @@ test("Archive clearance selects the persisted action and early observation prese
   hooks.gate = () => true;
   await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
   assert.equal(record.args.intent, undefined);
+  const awaiting = await api.phase("child", { ...observe, archiveResult: true });
+  assert.deepEqual(awaiting, {
+    workflowResult: { kind: "awaiting-writer-settlement", checks: [], findings: [],
+      evidence: "Archive is pending full writer settlement. The owning parent can run bb openspec-loop status " + record.id + " --json." },
+  });
   const existing = await api.phase("child", begin);
   assert.ok(existing && "nextAction" in existing && existing.nextAction?.kind === "observe");
   assert.deepEqual(existing.nextAction, { kind: "observe", instruction: "Call openspec_loop_phase observe." });
   hooks.processes = () => [4321];
   const held = db.serialize();
   hooks.observe = () => ({ kind: "inspection" });
-  assert.match((await api.phase("child", observe) as { settlement?: string }).settlement ?? "", /pending full writer settlement/);
+  const legacy = await api.phase("child", observe);
+  assert.match((legacy as { settlement?: string }).settlement ?? "", /pending full writer settlement.*Report blocked/);
+  assert.equal(legacy && "workflowResult" in legacy, false);
+  const beforeOptIn = reads.length;
+  assert.deepEqual(await api.phase("child", { ...observe, archiveResult: true }), awaiting);
+  assert.deepEqual(reads.slice(beforeOptIn), []);
   assert.deepEqual(db.serialize(), held);
 });
 
@@ -2725,6 +2747,60 @@ function archiveOutcome(r: ReturnType<ReturnType<typeof openHandoffs>["get"]>, k
   };
 }
 
+test("Archive helper failure remains execution evidence through settled closeout", async t => {
+  for (const move of ["before intent", "incomplete", "completed"] as const) {
+    await t.test(move, async t => {
+      const { api, store, r, h, hooks, dispatches } = closeFixture(t, "Archive");
+      const intent = { id: "intent", destination: "/archive/feature", invocation: ["archive", request.change] } as NonNullable<typeof r.intent>;
+      store.update(r, row => { row.assessed = intent; row.verified = domainEvidence; });
+      h.run.status = h.calls.at(-1)!.status = "running";
+      const scope = { handoff: r.id, attempt: r.args.attempt, phase: "Archive" as const };
+      const hold = () => store.archiveHold(r.hostId, r.workspace.planningRoot);
+      let nativeInvocations = 0;
+      hooks.gate = () => true;
+      if (move !== "before intent") {
+        await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
+        nativeInvocations++;
+      }
+      const failure = { kind: "blocked", checks: [], findings: [],
+        evidence: "Archive helper exit code 37\nexact helper failure: " + move + "\n  second line  \n" };
+      assert.equal(await trace("reconcile", [failure]).then(run => run.outcome), failure);
+      const call = h.calls.at(-1)!;
+      call.result = h.run.result = failure;
+      call.status = h.run.status = "succeeded";
+      let observations = 0;
+      hooks.observe = ({ settled }) => {
+        assert.equal(settled, true);
+        observations++;
+        return archiveOutcome(store.get(r.id), move === "completed" ? "success" : "inspection");
+      };
+      if (move !== "before intent") hooks.processes = () => [4321];
+      const pending = (await api.status(r.owner, r.id))!;
+      assert.equal(pending.disposition, "pending");
+      assert.equal(pending.checkoutReleased, false);
+      assert.equal(pending.callPhase, "Archive");
+      assert.deepEqual(pending.callResult, failure);
+      assert.equal(hold()?.handoff, move === "before intent" ? undefined : r.id);
+      assert.equal(observations, 0);
+      await assert.rejects(api.start(r.owner, { ...request, change: "other" }), /claimed by/);
+
+      if (move !== "before intent") {
+        delete hooks.processes;
+        const recovered = (await api.resume(r.owner, r.id))!;
+        assert.equal(recovered.disposition, move === "completed" ? "confirmed-archive" : "inspection");
+        assert.equal(recovered.checkoutReleased, move === "completed");
+        assert.equal(recovered.stockStatus, "succeeded");
+        assert.equal(recovered.callPhase, "Archive");
+        assert.deepEqual(recovered.callResult, failure);
+        assert.equal(hold()?.handoff, move === "completed" ? undefined : r.id);
+        assert.equal(observations, 1);
+        assert.equal(nativeInvocations, 1);
+      }
+      assert.equal(dispatches.length, 0);
+    });
+  }
+});
+
 test("Archive diagnostics cannot confirm across foreground turns or terminal stock with a live writer", async t => {
   const { api, store, r, h, hooks } = closeFixture(t, "Archive");
   const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
@@ -2772,10 +2848,21 @@ test("Archive diagnostics cannot confirm across foreground turns or terminal sto
   };
   const pendingRelease = await api.status(r.owner, r.id);
   assert.equal(pendingRelease?.disposition, "confirmed-archive");
+  assert.equal(pendingRelease?.stockStatus, "succeeded");
+  assert.equal(pendingRelease?.checkoutReleased, false);
+  assert.match(pendingRelease?.settlement ?? "", /queued/i);
+  assert.deepEqual(pendingRelease?.outcome, store.get(r.id).outcome);
+  assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot)?.handoff, r.id);
+  await assert.rejects(api.start(r.owner, { ...request, change: "fresh" }), /claimed by/);
   assert.equal(store.get(r.id).closed, undefined);
   assert.equal(testedDurability, true);
   await assert.rejects(api.phase("child", observer), /Wait read-only/);
-  assert.equal((await api.status(r.owner, r.id))?.disposition, "confirmed-archive");
+  const released = await api.status(r.owner, r.id);
+  assert.equal(released?.disposition, "confirmed-archive");
+  assert.equal(released?.checkoutReleased, true);
+  assert.equal(released?.settlement, undefined);
+  assert.deepEqual(released?.outcome, pendingRelease?.outcome);
+  assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot), undefined);
   assert.equal(store.get(r.id).closed, true);
   assert.deepEqual(observations, [false, false, true]);
   assert.ok((await api.start(r.owner, { ...request, change: "fresh" }))?.workflowId);
@@ -2840,7 +2927,10 @@ test("owner resume keeps both claims while an earlier writer is active and inspe
   commandSettled = true;
   const inspection = await api.resume(r.owner, r.id);
   assert.equal(inspection?.disposition, "inspection");
+  assert.equal(inspection?.checkoutReleased, false);
+  assert.equal(inspection?.stockStatus, "succeeded");
   assert.equal(inspection?.inspectionReason, "Verified implementation changed");
+  assert.deepEqual(inspection?.inspection?.differences, ["Verified implementation changed"]);
   assert.deepEqual(await api.status(r.owner, r.id), inspection);
   assert.deepEqual(observations, [
     { settled: false, kind: "success" },
@@ -2850,6 +2940,7 @@ test("owner resume keeps both claims while an earlier writer is active and inspe
   assert.equal(store.get(r.id).closed, undefined);
   assert.equal(store.get(r.id).outcome, undefined);
   assert.equal(holder(), r.id);
+  await assert.rejects(api.start(r.owner, { ...request, change: "other" }), /claimed by/);
   assert.equal(dispatches.length, dispatchCount);
 });
 

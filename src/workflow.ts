@@ -23,6 +23,10 @@ const schema = {
     findings, checks: { type: "array", items: text }, evidence: text
   }
 };
+const archiveSchema = {
+  ...schema,
+  properties: { ...schema.properties, kind: { enum: ["awaiting-writer-settlement", "blocked"] } }
+};
 const skills = { Propose: "openspec-propose", Revise: "openspec-update-change",
   Apply: "openspec-apply-change", Verify: "openspec-verify-change" };
 const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
@@ -59,7 +63,8 @@ async function call(stage, prior) {
   const prompt = [
     stage + " " + args.change,
     stage === "Propose" && args.existingProposal ? "Continue the owned proposal in the existing change directory. Inspect and complete its unfinished planning artifacts before independent Review." : directions[stage],
-    stage === "Apply" && args.decision ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer and its consequences even when the tracker is fully checked." : "", "Assignment " + JSON.stringify(assignment),
+    stage === "Apply" && args.decision ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer and its consequences even when the tracker is fully checked." : "",
+    "Assignment " + JSON.stringify(stage === "Archive" ? { ...assignment, archiveResult: true } : assignment),
     "Follow the recorded owner answers in order. A newer answer governs where answers conflict.",
     outstanding ? "Outstanding findings and repair evidence for independent recheck " + JSON.stringify(outstanding) : "",
     "Prior evidence " + JSON.stringify(prior),
@@ -67,11 +72,11 @@ async function call(stage, prior) {
     skills[stage] ? "After begin clearance resolve " + skills[stage] + " in your installed catalog, open the exact selected source using your normal file or provider resource reader, and follow its instructions for the named change. Report its source identity and digest with action opened before any edits. Missing, unreadable or mismatched source: record a blocked result naming the phase, selected skill and reason before editing." : "",
     "Use the pinned checkout and store. Run commands in the foreground. Report any uncertain process. If a required skill is missing, report blocked before edits.",
     stage === "Archive"
-      ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. Once the process settles, call observe. For observe, call openspec_loop_phase observe directly. If an early observe returns a corrective nextAction, follow it in this same call. Submit pending settlement or inspection directly as blocked via bb_workflow_result so the call can settle. On BB 0.51.0 the owning parent reports confirmation after checking Loop status once all writers settle."
+      ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe with archiveResult: true. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
       : "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
   ].join("\n");
   return await agent(prompt, {
-    phase: stage, title: action + ": " + args.change, schema,
+    phase: stage, title: action + ": " + args.change, schema: stage === "Archive" ? archiveSchema : schema,
     provider: ${JSON.stringify(workerSelection.provider)},
     model: ${JSON.stringify(workerSelection.model)},
     reasoningLevel: ${JSON.stringify(workerSelection.reasoningLevel)}

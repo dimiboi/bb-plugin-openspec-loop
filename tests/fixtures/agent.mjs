@@ -33,6 +33,8 @@ function receipt(command, { workflowId, stockStatus, phase }) {
 }
 async function turn(prompt) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
+  if (message.includes("Structured result missing or invalid (") && /Corrective turn \d+ of \d+/.test(message))
+    log("result-correction");
   const match = /^Assignment (\{[^\n]+\})$/m.exec(message);
   if (!match) {
     if (message.includes("LOOP_FIXTURE_START")) {
@@ -40,7 +42,7 @@ async function turn(prompt) {
       const skill = bb("skill", "show", own.id).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
-      if (!["runPhase", "stockError", "callPhase", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
+      if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the stock reporting instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
@@ -89,9 +91,9 @@ async function turn(prompt) {
       return "No matching Loop run.";
     }
     if (status.workflowId !== notification) throw Error("Completion status selected another run.");
-    const { disposition, inspectionReason, stockStatus, outcome, runPhase, stockError, failedDispatch,
+    const { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, failedDispatch,
       runResult, callId, callPhase, callChild, callResult, callError, settlement } = status;
-    const report = { disposition, inspectionReason, stockStatus, outcome, runPhase, stockError, runResult,
+    const report = { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, runResult,
       callId, callPhase, callChild, callResult, callError, settlement,
       workerReport: failedDispatch ? "No " + runPhase + " worker started" : undefined };
     log("parent-report", { ...report, notification, notice: notice[0] });
@@ -212,26 +214,35 @@ async function turn(prompt) {
     if (existsSync(join(root, "close-archive")))
       return JSON.stringify({kind: "blocked", evidence: "Stopped before authorization", checks: [], findings: []});
     let action = clearance.nextAction;
+    const observe = () => phase("observe", args.archiveResult ? { archiveResult: true } : {});
     if (existsSync(join(root, "early-observe"))) {
-      const correction = phase("observe");
+      const correction = observe();
       log("early-observe", correction);
       action = correction.nextAction;
     }
     if (action.kind === "run-helper") {
       const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
       log("helper-launch", { handoff: action.handoff, attempt: action.attempt });
-      execFileSync(
-        process.execPath,
-        [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
-        { encoding: "utf8", env: { ...process.env,
-          NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
-        } },
-      );
+      try {
+        execFileSync(
+          process.execPath,
+          [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env,
+            NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
+          } },
+        );
+      } catch (error) {
+        const status = error.signal ? "Archive helper signal " + error.signal
+          : error.status == null ? "Archive helper failed to start" : "Archive helper exit code " + error.status;
+        const evidence = [status, error.stdout, error.stderr].filter(Boolean).join("\n");
+        return JSON.stringify({ kind: "blocked", evidence: error.stdout || error.stderr ? evidence : evidence + "\n" + error.message,
+          checks: [], findings: [] });
+      }
       const drop = existsSync(join(root, "drop-response"));
       log("live-archive", { stage });
       while (existsSync(join(root, "pause-observe"))) await delay(100);
       if (drop) {
-        // Simulate loss between the completed move and recording Loop's result.
+        // Simulate loss between the completed move and a stock waiting result.
         return JSON.stringify({
           kind: "blocked",
           checks: [],
@@ -240,8 +251,12 @@ async function turn(prompt) {
         });
       }
     } else if (action.kind !== "observe") throw Error("Unknown Archive action: " + action.kind);
-    const outcome = phase("observe");
+    const outcome = observe();
     log("observation", { outcome });
+    if (args.archiveResult) {
+      if (!outcome.workflowResult) throw Error("Missing Loop-issued Archive result.");
+      return JSON.stringify(outcome.workflowResult);
+    }
     if (outcome.kind === "inspection")
       return JSON.stringify({ kind: "blocked", evidence: JSON.stringify(outcome), checks: outcome.checks, findings: [] });
     if (outcome.kind !== "success") throw Error("Unknown Archive observation: " + outcome.kind);
