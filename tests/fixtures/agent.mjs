@@ -162,6 +162,21 @@ async function turn(prompt) {
       }));
     }
     const file = join(args.workspace.changeDir, "tasks.md");
+    if (existsSync(join(root, "apply-drift"))) {
+      const reviewed = readFileSync(file);
+      const result = { kind: "done", evidence, checks: [], findings: [] };
+      writeFileSync(file, "- [ ] Implement a different greeting\n");
+      try {
+        const drift = phase("result", { result });
+        if (drift.kind !== "blocked") throw Error("Apply drift did not record a block.");
+        log("apply-drift", { runId, verdict: drift });
+      } finally {
+        writeFileSync(file, reviewed);
+      }
+      const retry = phase("result", { result });
+      log("apply-restored", { runId, verdict: retry });
+      return JSON.stringify(retry);
+    }
     writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
   }

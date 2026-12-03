@@ -814,6 +814,13 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
           .find((a) => a.planRevision);
     return revision?.id !== r.reviewedDecision ? revision : undefined;
   }
+  function pendingApplyDecision(r: Handoff) {
+    // The owner can answer during a live call, but only resume delivers that answer.
+    const { decision } = r;
+    const answers = r.args.answers ?? (r.args.decision ? [r.args.decision] : []);
+    if (decision && !answers.some((answer) => answer.id === decision.id)) return decision;
+    return pendingRevision(r);
+  }
   function requireScopeAnswer(r: Handoff, current: Evidence, revisionAllowed: boolean) {
     const revision = pendingRevision(r);
     if (revision) {
@@ -904,7 +911,9 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const h = await stockFor(r).history(r.workflowId);
     const call = assertLive(r, h, thread, input.phase);
     const index = h.calls.findIndex((c) => c.id === call.id);
-    if (index > 0 && input.action === "begin") {
+    // An Apply result supersedes the predecessor already checked at this call's clearance.
+    const retryingApply = input.phase === "Apply" && r.latest?.call === call.id;
+    if (index > 0 && input.action === "begin" && !retryingApply) {
       const previous = h.calls[index - 1];
       let correction = false;
       if (
@@ -938,6 +947,9 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const opts = options(r);
     const source = r.skills[stage as SkillPhase];
     if (stage in phaseSkills && !source) throw new Error("Missing installed skill selection for " + stage);
+    const pending = stage === "Apply" ? pendingApplyDecision(r) : undefined;
+    if (pending && (action === "begin" || action === "opened"))
+      throw new Error("Owner decision or independent plan review pending: " + pending.id + ". " + pending.evidence);
     if (action === "begin") {
       await checkProcesses(r);
       const before = await host.call("snapshot", r.workspace, opts);
@@ -1132,11 +1144,11 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     }
     if ((input.processes?.length || input.decision) && result.kind !== "blocked")
       throw new Error("Record pending processes or a scope decision in a blocked result.");
-    let requestedDecision = input.decision;
-    const drift = stage === "Apply" && scopeChange(r, after);
-    if (drift) {
-      requestedDecision = drift;
-      result = { kind: "blocked", findings: [], checks: result.checks, evidence: drift.evidence };
+    const drift = stage === "Apply" && !pending ? scopeChange(r, after) : undefined;
+    const requestedDecision = pending ? undefined : drift ?? input.decision;
+    const blocker = pending ?? drift;
+    if (blocker) {
+      result = { kind: "blocked", findings: [], checks: result.checks, evidence: blocker.evidence };
     }
     if (
       ["Propose", "Revise"].includes(stage) &&
