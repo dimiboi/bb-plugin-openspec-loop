@@ -191,7 +191,8 @@ test("selects the explicitly chosen Windows installation and delivers the full s
   const generic = file("generic.cmd", "@echo off\r\necho []\r\n");
   const genericEnv = { ...env, BB_CLI: generic };
   assert.equal(stockLaunch(["workflows", "list", "--json"], genericEnv, windows).shim, true);
-  const singleLine = workflowSource.replaceAll("\n", " ");
+  // Isolate escaping overhead from the size of the full workflow.
+  const singleLine = "/*" + " ".repeat(4096) + "*/";
   assert.ok(singleLine.length < 8191);
   assert.ok(singleLine.length + [...singleLine.matchAll(/[()[\]%!^"`<>&|;, *?]/g)].length > 8191);
   assert.throws(() => stockLaunch(["workflows", "validate", "--script", singleLine, "--json"], genericEnv, windows),
