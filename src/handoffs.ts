@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Selections } from "./phase-skills.ts";
-import type { Workspace, Handoff, Evidence, ClaimKeys } from "./host-contract.ts";
+import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys } from "./host-contract.ts";
 import type { History } from "./stock.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import { workflowSource } from "./workflow.ts";
@@ -167,20 +167,30 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       .map((row) => JSON.parse(row.body))
       .filter((r) => r.state !== "completed");
   }
-  function sameRequest(a: Request, b: Request) {
+  function sameOptions(a: Request, b: Request) {
     return (
       a.change === b.change &&
       a.brief === b.brief &&
       a.store === b.store &&
-      a.checkout === b.checkout &&
       !!a.fromExistingPlan === !!b.fromExistingPlan
     );
   }
-  function existing(owner: string, request: Request, host?: string, keys: ClaimKeys = {}) {
+  function existing(owner: string, request: Request, identity?:
+    { hostId: string; workspace: Workspace } | { hostId?: string; keys?: ClaimKeys }) {
+    const host = identity?.hostId;
+    const workspace = identity && "workspace" in identity ? identity.workspace : undefined;
+    const keys = workspace ?? (identity && "keys" in identity ? identity.keys : undefined) ?? {};
     const open = rows().filter(r => !r.closed);
     const owned = open.find(r => r.owner === owner);
     if (owned) {
-      if (sameRequest(owned.request, request)) return owned;
+      if (sameOptions(owned.request, request)) {
+        if (owned.request.checkout === request.checkout) return owned;
+        if (owned.request.checkout && request.checkout) {
+          if (!identity) return;
+          if (host && host === owned.hostId && workspace?.checkout && workspace.planningRoot && workspace.changeDir &&
+              sameWorkspace(owned.workspace, workspace)) return owned;
+        }
+      }
       conflict("Parent " + owner, owned.id, owner);
     }
     for (const other of open) {
@@ -210,7 +220,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       >,
       request: Request,
     ) => {
-      const previous = existing(target.owner, request, target.hostId, target.workspace);
+      const previous = existing(target.owner, request, target);
       if (previous) return { record: previous, submit: false };
       const id = randomUUID();
       const r: Record = {
@@ -293,6 +303,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       return row;
     }).immediate,
     existing,
+    archiveHold,
     create: create.immediate,
     update,
     current,

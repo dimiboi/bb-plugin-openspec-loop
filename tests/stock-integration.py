@@ -105,7 +105,7 @@ def fixture_package(root, production_source=False, launch_control=False, case=No
             '      appendFileSync(fixturePath("inventory.jsonl"), JSON.stringify({ limit, offset, rows: rows.map(r => [r.id, r.activity]) }) + "\\n");\n'
             '      return offset && existsSync(fixturePath("drop-inventory-tail")) ? [] : rows;\n'
             '    });')
-        anchor="    const listed = await listWorkers(r.projectId);"
+        anchor="    const listed = await listWorkers(r);"
         assert source.count(anchor)==1
         source=source.replace(anchor, anchor+'\n'
             '    if (existsSync(fixturePath("pause-after-inventory"))) {\n'
@@ -885,7 +885,10 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
         (root/"drop-ack").unlink(missing_ok=True)
         return result
 
-    start=["start","show-greeting","--from-existing-plan","--brief","Move during stock creation."]
+    alias=root/"checkout-alias"
+    alias.symlink_to(checkout, target_is_directory=True)
+    start=["start","show-greeting","--from-existing-plan","--brief","Move during stock creation.","--checkout",str(checkout)]
+    alias_start=[*start[:-1],str(alias)]
     denied=paused_action(start)
     assert not denied.get("workflowId") and original in denied["submissionDiagnostic"] and moved in denied["submissionDiagnostic"], denied
     assert bb("openspec-loop",*start,context=ctx)["handoff"]==denied["handoff"]
@@ -908,6 +911,9 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
     (root/"pause-first").touch()
     bound=bb("openspec-loop",*start,context=ctx)
     assert bound.get("workflowId") and bound["handoff"]!=denied["handoff"]
+    replay=bb("openspec-loop",*alias_start,context=ctx)
+    assert all(replay[key]==bound[key] for key in ["handoff","attempt","workflowId"]), replay
+    assert fixture_record(root,bound["handoff"])["request"]["checkout"]==str(checkout)
     stop_after_clearance(bound["workflowId"])
     decision={"id":"saved-decision","question":"What evidence should resume carry?",
               "evidence":"Recorded independently","consequence":"Carry the exact owner answer","planRevision":False}
@@ -947,7 +953,7 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
     assert fixture_record(root,bound["handoff"])["predecessor"]==resumed["workflowId"]
     assert len(bb("workflows","list",context=ctx))==3
     assert len(fixture_dispatches(root))==5
-    print(json.dumps(dict(case="ownership", wrongEnvironmentDenied=True, restoredResume=True,
+    print(json.dumps(dict(case="ownership", wrongEnvironmentDenied=True, restoredResume=True, aliasReplay=True,
                           largeResumeBound=True, lostRejectionPending=True)))
 
 def retention_fixture(bb, base, project, machine, checkout, root, url):
