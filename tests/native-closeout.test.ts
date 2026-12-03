@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { join, dirname } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { join, dirname, delimiter } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import { checkGate, prepareIntent, reconcile, reviewPlan, assessNative } from "../src/native-closeout.ts";
@@ -212,6 +213,57 @@ for (const lost of [false, true])
     assert.deepEqual(reopened.get(f.id).outcome, observed);
     assert.equal(f.count(), 1);
   });
+
+test("the foreground helper preserves exact command streams and nonzero exit codes", {
+  skip: process.platform === "win32",
+}, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "loop-helper-error-")));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const change = "show-greeting";
+  const changeDir = join(root, "openspec", "changes", change);
+  const bin = join(root, "bin");
+  await mkdir(changeDir, { recursive: true });
+  await mkdir(bin);
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "@fission-ai/openspec", bin: { openspec: "bin/openspec.js" } }));
+  const entry = join(bin, "openspec.js");
+  const { symlink } = await import("node:fs/promises");
+  await symlink(entry, join(bin, "openspec"));
+  const invocation = ["archive", change, "--yes", "--json"];
+  const info = { workspace: { checkout: root, planningRoot: root, changeDir }, change, timeZone: "UTC" };
+  await writeFile(entry, `#!/usr/bin/env node
+    const action = process.argv[2];
+    if (action === "--version") console.log("fixture");
+    else if (action === "list") console.log(JSON.stringify({ root: { path: process.cwd() }, changes: [{ name: ${JSON.stringify(change)} }] }));
+    else {
+      require("node:fs").appendFileSync(process.env.HELPER_TRACE, "live\\n");
+      process.stdout.write("  partial native output\\n");
+      process.stderr.write("native failure: line 1\\nline 2  \\n");
+      process.exitCode = 37;
+    }`, { mode: 0o755 });
+  const bb = join(bin, "bb");
+  await writeFile(bb, `#!/usr/bin/env node
+    const { action } = JSON.parse(process.argv[4]);
+    require("node:fs").appendFileSync(process.env.HELPER_TRACE, action + "\\n");
+    if (process.env.HELPER_FAILURE === action) {
+      process.stdout.write('{"error":"exact ' + action + ' failure"}\\n');
+      process.stderr.write("additional diagnostic for " + action + "\\n");
+      process.exitCode = 23;
+    } else console.log(JSON.stringify(action === "archive-info" ? ${JSON.stringify(info)} : { invocation: ${JSON.stringify(invocation)} }));
+  `, { mode: 0o755 });
+
+  const helper = fileURLToPath(new URL("../skills/openspec-loop/archive.mjs", import.meta.url));
+  for (const failure of ["archive-info", "authorize", "archive"]) {
+    const trace = join(root, failure + ".log");
+    const result = spawnSync(process.execPath, [helper, "handoff", "attempt"], { cwd: root, encoding: "utf8",
+      env: { ...process.env, PATH: bin + delimiter + process.env.PATH, BB_CLI: bb, HELPER_TRACE: trace, HELPER_FAILURE: failure } });
+    const live = failure === "archive";
+    assert.equal(result.status, live ? 37 : 23);
+    assert.equal(result.stdout, live ? "  partial native output\n" : `{"error":"exact ${failure} failure"}\n`);
+    assert.equal(result.stderr, live ? "native failure: line 1\nline 2  \n" : `additional diagnostic for ${failure}\n`);
+    assert.equal(await readFile(trace, "utf8"), failure === "archive-info" ? "archive-info\n" :
+      live ? "archive-info\nauthorize\nlive\n" : "archive-info\nauthorize\n");
+  }
+});
 
 test("partial multi-spec write holds the physical root across reload and peer intake", async (t) => {
   const f = await fixture(t);

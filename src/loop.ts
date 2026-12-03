@@ -45,6 +45,7 @@ export const phaseInput = z.object({
   processes: z.array(z.string()).optional(),
   decision: decision.optional(),
   pid: z.number().int().min(2).optional(),
+  archiveResult: z.boolean().optional(),
 });
 type Input = z.infer<typeof phaseInput>;
 type Verdict = z.infer<typeof verdict>;
@@ -446,6 +447,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       : "pending";
     return {
       disposition,
+      checkoutReleased: r.closed === true,
       settlement: r.closed ? undefined : settlement,
       inspectionReason: r.outcome ? undefined : inspection?.differences[0],
       stockStatus,
@@ -1136,6 +1138,17 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     }
     if (stage === "Archive") {
       if (action === "observe" && r.intent) {
+        if (input.archiveResult) {
+          records.current(r);
+          return {
+            workflowResult: {
+              kind: "awaiting-writer-settlement" as const,
+              findings: [],
+              checks: [],
+              evidence: "Archive is pending full writer settlement. The owning parent can run bb openspec-loop status " + r.id + " --json.",
+            },
+          };
+        }
         const diagnostic = await host.call("observe", { intent: r.intent, settled: false }, opts);
         await live(r, thread, input);
         records.current(r);
