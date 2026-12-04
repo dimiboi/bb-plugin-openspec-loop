@@ -558,6 +558,24 @@ def run(root, case):
                                 (record["hostId"], str(checkout))).fetchone()
             return record, hold
 
+        def verify_status():
+            return bb("openspec-loop","status",submission["handoff"],context=ctx)
+
+        def inspect_recovery():
+            before=stored(), fixture_dispatches(root)
+            status=verify_status()
+            assert verify_status()==status
+            assert (stored(), fixture_dispatches(root))==before
+            assert status["checkoutReleased"] is False
+            assert status.get("missingExitException")==before[0][0].get("missingExitException")
+            return status
+
+        def run_recovery_command(command):
+            executable,*argv=shlex.split(command)
+            assert executable=="bb"
+            return subprocess.run([NODE,CLI,*argv],cwd=checkout,env={**env,**ctx},
+                                  capture_output=True,text=True,timeout=55)
+
         if case in ("verify-only", "verify-fallback"):
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
             failed=calls_for(workflow)[-1]
@@ -577,16 +595,28 @@ def run(root, case):
             bb("thread","tell",worker,"Controlled settlement fixture no-op",context=ctx)
             bb("thread","wait",worker,"--status","idle","--timeout","30s",context=ctx)
             bb("thread","archive",worker,context=ctx)
-            assert not bb("openspec-loop","status",submission["handoff"],context=ctx).get("settlement")
+            settled=inspect_recovery()
+            assert not settled.get("settlement")
+            assert settled["stockError"]==original_failure["error"] and settled["callError"]==failed["error"]
+            strict=settled["recovery"]
+            assert strict["kind"]=="verify-only" and strict["apply"]==accepted
+            assert strict["checkpoint"]["fingerprint"]==accepted["fingerprint"]
+            assert strict["command"]==f'bb openspec-loop resume {submission["handoff"]} --verify-only --json'
+            assert stored()==saved and len(fixture_dispatches(root))==1
             if case=="verify-fallback":
                 (checkout/"greeting.txt").write_text("Owner edit after Apply\n")
+                recovery=inspect_recovery()["recovery"]
+                assert recovery["kind"]=="blocked" and "command" not in recovery, recovery
+                assert "Checkout differs" in recovery["blocker"] and "Use ordinary resume" in recovery["blocker"], recovery
                 blocked=plugin_route(url,ctx,(*args[1:],"--verify-only"),plugin="openspec-loop")
                 assert blocked["exitCode"]==1 and "Checkout differs" in blocked["stdout"],blocked
                 assert stored()==saved and len(fixture_dispatches(root))==1
                 continued=bb(*args,context=ctx)
                 expected=["Review","Apply","Verify","Archive"]
             else:
-                continued=bb(*args,"--verify-only",context=ctx)
+                result=run_recovery_command(strict["command"])
+                assert result.returncode==0, result
+                continued=json.loads(result.stdout)
                 expected=["Verify","Archive"]
             successor=continued["workflowId"]
             assert successor!=workflow and continued["attempt"]!=accepted["attempt"]
@@ -682,12 +712,33 @@ def run(root, case):
                         db.execute(f"INSERT INTO events ({columns}) VALUES ({placeholders})",evidence)
                         db.commit()
             stock_background_event(root,worker,"late-task","Fixture known writer",task_type="local_bash")
+            active=inspect_recovery()
+            assert active["recovery"]["kind"]=="blocked" and "command" not in active["recovery"], active
+            assert all(value in active["recovery"]["blocker"] for value in [
+                workflow, failed["id"], worker, "late-task", "Fixture known writer"]),active
+            assert active["stockError"]==report["stockError"] and active["callError"]==failed["error"]
             refuse(resume_args,"Fixture known writer")
             stock_background_event(root,worker,"late-task","Fixture known writer",completed=True,task_type="local_bash")
             conflict=checkout/"unexpected.txt"
             conflict.write_text("changed after Apply")
             refuse(resume_args,"Checkout differs")
             conflict.unlink()
+            settled=inspect_recovery()
+            candidate=settled["recovery"]
+            assert candidate["kind"]=="missing-exit" and candidate["command"].endswith("--risk-acceptance ''"), candidate
+            assert settled["stockError"]==report["stockError"] and settled["callError"]==failed["error"]
+            witness=candidate["witness"]
+            assert [witness[key] for key in ("run","call","worker","host","command","execFamily")]==[
+                workflow,failed["id"],worker,stored()[0]["hostId"],item,"fixture-exec"],witness
+            assert [witness["observations"][key] for key in ("commandLine","cwd","linkedTask")]==[
+                command["command"],str(checkout),"linked-"+item],witness
+            assert "full process family or the end of write activity" in witness["limits"], witness
+            assert "your own explicit risk-acceptance rationale" in candidate["instruction"]
+            assert "acceptedAt" not in witness and "riskAcceptance" not in witness
+            before_template=stored(), fixture_dispatches(root)
+            result=run_recovery_command(candidate["command"])
+            assert result.returncode==1 and "risk-acceptance" in (result.stdout+result.stderr), result
+            assert (stored(), fixture_dispatches(root))==before_template
             assert len(bb("workflows","list",context=ctx))==1 and not stored()[0].get("missingExitException")
             continued=bb(*resume_args,context=ctx)
             successor=continued["workflowId"]
@@ -709,6 +760,7 @@ def run(root, case):
             exception=receipt["missingExitException"]
             status=bb("openspec-loop","status",submission["handoff"],context=ctx)
             assert exception==audit==status["missingExitException"]==stored()[0]["missingExitException"]
+            assert "recovery" not in status and "recovery" not in receipt
             assert receipt["submit"] is False and receipt["attempt"]==continued["attempt"] and stored()==released
             assert released[0]["closed"] and released[1] is None
             assert exception["recordedExitCode"] is None and exception["riskAcceptance"]==approval

@@ -82,7 +82,7 @@ async function turn(prompt) {
         throw Error("Parent skill is missing the registered entry point.");
       if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the stock reporting instructions.");
-      if (!["--verify-only", "--accept-missing-exit", "--risk-acceptance", "missingExitException", "exact replay"].every(field => skill.includes(field)))
+      if (!["recovery", "--verify-only", "--accept-missing-exit", "--risk-acceptance ''", "missingExitException", "exact replay"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the Verify recovery instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
@@ -132,9 +132,9 @@ async function turn(prompt) {
     }
     if (status.workflowId !== notification) throw Error("Completion status selected another run.");
     const { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, failedDispatch,
-      runResult, callId, callPhase, callChild, callResult, callError, providerCause, settlement } = status;
+      runResult, callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery } = status;
     const report = { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, runResult,
-      callId, callPhase, callChild, callResult, callError, providerCause, settlement,
+      callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery,
       workerReport: failedDispatch ? "No " + runPhase + " worker started" : undefined };
     log("parent-report", { ...report, notification, notice: notice[0] });
     return JSON.stringify(report);
