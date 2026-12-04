@@ -1626,6 +1626,10 @@ test("strict and ordinary Verify recovery revalidate both settled predecessors a
 test("settled Verify mismatch uses ordinary Review and preserves strict refusal and revision gates", async t => {
   const { api, h, r, store, snapshots, dispatches } = failedVerifyFixture(t);
   snapshots.value = { ...domainEvidence, full: "plan changed", meaning: "new scope" };
+  const recovery = (await api.status(r.owner, r.id))?.recovery;
+  assert.equal(recovery?.kind, "blocked");
+  assert.match(recovery.blocker, /Checkout differs.*Use ordinary resume/);
+  assert.ok(!("command" in recovery));
   await assert.rejects(api.resume(r.owner, r.id, true), /Checkout differs/);
   assert.deepEqual(store.get(r.id), r);
   await assert.rejects(api.resume(r.owner, r.id), /Answer the pending owner decision/);
@@ -1637,6 +1641,40 @@ test("settled Verify mismatch uses ordinary Review and preserves strict refusal 
   assert.equal(store.get(r.id).predecessor, h.run.id);
   assert.equal(dispatches[0].entry, "revise");
   assert.equal(resumed.checkoutReleased, false);
+});
+
+test("owner status reports the settled Apply checkpoint and discards advice after a concurrent decision", async t => {
+  const { api, r, store, hooks, dispatches, db } = failedVerifyFixture(t);
+  const status = () => api.status(r.owner, r.id);
+  const changes = () => Number(db.prepare("SELECT total_changes()").pluck().get());
+  const before = changes();
+  const first = await status();
+  assert.equal(first?.recovery?.kind, "verify-only");
+  assert.equal(first.recovery.command, "bb openspec-loop resume " + r.id + " --verify-only --json");
+  assert.deepEqual(first.recovery.apply, r.latest);
+  assert.equal(first.recovery.checkpoint.fingerprint, domainEvidence.full);
+  assert.equal(first.checkoutReleased, false);
+  assert.deepEqual(await status(), first);
+  assert.deepEqual(store.get(r.id), r);
+  assert.equal(changes(), before);
+
+  const decision = { id: "waiting", question: "Proceed?", evidence: "new scope",
+    consequence: "review", planRevision: false };
+  const entered = gate(), finish = gate();
+  hooks.snapshot = async () => { entered.open(); await finish.wait; return domainEvidence; };
+  const pending = status();
+  await Promise.race([entered.wait, pending.then(() => assert.fail("Status never assessed the checkpoint"))]);
+  store.update(r, row => { row.decision = decision; });
+  finish.open();
+  const changed = await pending;
+  assert.equal(changed?.workflowId, first.workflowId);
+  assert.equal(changed?.attempt, first.attempt);
+  assert.equal(changed?.recovery, undefined);
+  assert.deepEqual(changed?.decision, decision);
+  const blocked = (await status())?.recovery;
+  assert.deepEqual(blocked, { kind: "blocked", blocker: "Error: Answer the pending decision waiting" });
+  assert.equal(changes(), before + 1);
+  assert.equal(dispatches.length, 0);
 });
 
 test("resume routes preserve durable receipts and apply only the requested side effects", async t => {
@@ -1705,6 +1743,8 @@ test("resume routes preserve durable receipts and apply only the requested side 
         const before = changes();
         const previousSubmissions = dispatches.length;
 
+        if (state === "closed archive" || state === "accepted Verify findings")
+          assert.equal((await api.status(r.owner, r.id))?.recovery, undefined);
         if (mode === "strict") {
           await assert.rejects(api.resume(r.owner, r.id, true), strict);
         } else if (mode === "replay") {
@@ -1723,6 +1763,7 @@ test("resume routes preserve durable receipts and apply only the requested side 
           const receipt = await api.resume(r.owner, r.id);
           assert.equal(receipt?.disposition, "confirmed-archive");
           assert.equal(receipt.checkoutReleased, true);
+          assert.equal(receipt.recovery, undefined);
         } else if (state === "changed inputs") {
           await assert.rejects(api.resume(r.owner, r.id), /Answer the pending owner decision/);
           assert.equal(store.get(r.id).decision?.planRevision, true);
@@ -1835,9 +1876,43 @@ function missingExitFixture(t: TestContext) {
 
 test("the owner exception waives one interrupted exit and refuses new writer or retry evidence", async t => {
   const { api, r, store, hooks, workers, snapshots, dispatches, stock, reload, failed,
-    approval, command, item, staleEvents, reusedCommand } = missingExitFixture(t);
+    approval, command, item, staleEvents, reusedCommand, db } = missingExitFixture(t);
   const retry = () => api.resume(r.owner, r.id, true, approval);
+  const status = () => api.status(r.owner, r.id);
+  const expectBlocker = async (reason: RegExp) => {
+    const report = await status();
+    assert.equal(report?.recovery?.kind, "blocked");
+    assert.match(report.recovery.blocker, reason);
+    assert.ok(!("command" in report.recovery) && !("witness" in report.recovery));
+    assert.equal(report.checkoutReleased, false);
+  };
   const cli = loopCommand(api);
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  const report = await status();
+  assert.ok(report);
+  const candidate = report.recovery;
+  assert.equal(candidate?.kind, "missing-exit");
+  assert.equal(candidate.command, "bb openspec-loop resume " + r.id + " --verify-only --json --failed-run " +
+    approval.run + " --accept-missing-exit '" + command + "' --risk-acceptance ''");
+  const { witness } = candidate;
+  assert.deepEqual([witness.run, witness.call, witness.worker, witness.host, witness.command, witness.execFamily],
+    [approval.run, failed.id, failed.childThreadId, r.hostId, command, "fixture-exec"]);
+  assert.deepEqual([witness.observations.commandLine, witness.observations.cwd, witness.observations.linkedTask],
+    [item.command, workspace.checkout, "linked"]);
+  assert.match(witness.limits, /do not establish termination of the full process family or the end of write activity/);
+  assert.match(candidate.instruction, /your own explicit risk-acceptance rationale/);
+  assert.equal(report.stockError, failed.error);
+  assert.equal(report.callError, failed.error);
+  assert.equal(report.missingExitException, undefined);
+  assert.ok(!("acceptedAt" in witness) && !("riskAcceptance" in witness));
+  assert.deepEqual(await status(), report);
+  const empty = await cli(candidate.command.split(" ").slice(2).map(arg => arg.replace(/^'|'$/g, "")),
+    { threadId: r.owner } as Parameters<typeof cli>[1]);
+  assert.equal(empty.exitCode, 1);
+  assert.deepEqual(store.get(r.id), r);
+  assert.equal(db.prepare("SELECT total_changes()").pluck().get(), before);
+  assert.equal(dispatches.length, 0);
+
   const tooBroad = await cli(["resume", r.id, "--verify-only", "--failed-run", approval.run,
     "--accept-missing-exit", "another-command", "--accept-missing-exit", command,
     "--risk-acceptance", approval.riskAcceptance, "--json"], { threadId: r.owner } as Parameters<typeof cli>[1]);
@@ -1861,14 +1936,40 @@ test("the owner exception waives one interrupted exit and refuses new writer or 
       item: { ...item, id: "another-command", status: "pending" } },
   }] : [];
   await assert.rejects(retry(), /Unsettled foreground operation: another-command/);
+  await expectBlocker(/Unsettled foreground operation: another-command/);
   hooks.events = id => id === "child" ? reusedCommand : [];
   await assert.rejects(retry(), /no exact interrupted/);
+  hooks.terminals = id => id === "child" ? [{ id: "still-writing-without-witness", status: "running" }] : [];
+  hooks.queue = id => id === "child" ? [{ id: "retry-without-witness" }] : [];
+  const ambiguous = await status();
+  assert.equal(ambiguous?.recovery?.kind, "blocked");
+  assert.ok(!("command" in ambiguous.recovery) && !("witness" in ambiguous.recovery));
+  assert.ok(ambiguous.recovery.blocker.includes(
+    "Run " + approval.run + ", call " + failed.id + ", worker child: Error: Unsettled terminal command still-writing-without-witness"));
+  assert.match(ambiguous.recovery.blocker, /queued work or retry/);
+  delete hooks.terminals;
+  delete hooks.queue;
   assert.deepEqual(store.get(r.id), r);
   assert.equal(dispatches.length, 0);
   hooks.events = id => id === "child" ? staleEvents : [];
+  hooks.backgroundTasks = id => ({ backgroundTasks: id === "child"
+    ? [{ itemId: "active-task", taskType: "local_bash", description: "Active fixture writer" }] : [] });
+  await expectBlocker(/active-task \(Active fixture writer\)/);
+  delete hooks.backgroundTasks;
   hooks.queue = id => id === "child" ? [{ id: "queued-retry" }] : [];
   await assert.rejects(retry(), /queued work or retry/);
+  await expectBlocker(/queued work or retry/);
   delete hooks.queue;
+  const history = stock.history;
+  stock.history = async (id, complete) => {
+    if (complete) throw Error("Incomplete stock call history");
+    return history(id);
+  };
+  await expectBlocker(/Incomplete stock call history/);
+  stock.history = history;
+  store.update(r, row => { delete row.writerEvidence; });
+  await expectBlocker(/Prior writer and process coverage cannot be established/);
+  store.update(store.get(r.id), row => { row.writerEvidence = r.writerEvidence; });
   hooks.terminals = id => id === "child" ? [{ id: "still-writing", status: "running" }] : [];
   await assert.rejects(retry(), /still-writing/);
   delete hooks.terminals;
@@ -1893,6 +1994,7 @@ test("the owner exception waives one interrupted exit and refuses new writer or 
   assert.match(audit?.limits ?? "", /full process family or the end of write activity/);
   const reloaded = reload();
   assert.deepEqual((await reloaded.status(r.owner, r.id))?.missingExitException, audit);
+  assert.equal((await reloaded.status(r.owner, r.id))?.recovery, undefined);
   const replay = await reloaded.resume(r.owner, r.id, true, approval);
   assert.deepEqual(replay?.missingExitException, audit);
   assert.equal(replay?.workflowId, resumed?.workflowId);
