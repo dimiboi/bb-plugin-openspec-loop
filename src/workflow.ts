@@ -113,6 +113,12 @@ async function assess(stage, writer, prior) {
   return { kind: "blocked", reason: "Checker did not produce a valid verdict in eight rounds", prior: checkerInput };
 }
 if (args.entry === "reconcile") return await call("Archive", args.intent);
+if (args.entry === "verify") {
+  const verified = await call("Verify", previousResult);
+  if (!valid(verified, true, "Verify")) return { kind: "blocked", reason: "Invalid Verify verdict" };
+  if (verified.kind !== "clean") return verified;
+  return await call("Archive", verified);
+}
 let prior = { decision: args.decision || null, prior: previousResult || null };
 if (args.entry === "revise") {
   prior = await call("Revise", prior);

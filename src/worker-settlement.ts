@@ -18,6 +18,19 @@ type Turn = {
 };
 type Lifecycle = { event: Request; rejected?: number; turn?: Turn };
 
+const lifecycleTypes = [
+  "client/turn/requested", "client/turn/rejected", "turn/started", "turn/input/accepted", "turn/completed",
+  "provider/error", "system/error", "system/operation", "system/thread/interrupted",
+  "item/started", "item/completed", "item/backgroundTask/completed",
+] as const;
+const lifecycleTypeSet = new Set<Event["type"]>(lifecycleTypes);
+
+export function lifecycleWitnesses(events: Event[], material = false) {
+  return events.filter(event => lifecycleTypeSet.has(event.type)).map(event =>
+    material ? [event.id, event.seq, event.type, event.createdAt, event.scope, event.data] :
+      [event.id, event.seq, event.type]);
+}
+
 export async function workerEvents(sdk: Sdk, threadId: string) {
   const pageSize = 100;
   const last = async () => {
@@ -244,7 +257,7 @@ export function checkRepairs(call: History["calls"][number], ordinals: Set<numbe
     throw new Error("Unresolved corrective send coverage for repair count " + count);
 }
 
-export function failureCause(events: Event[], call: History["calls"][number]) {
+export function failedCallTurn(events: Event[], call: History["calls"][number]) {
   const requests = workerLifecycle(events);
   const roots = [...requests.values()].filter(request => isSpawn(request.event));
   if (roots.length !== 1 || call.result != null ||
@@ -283,6 +296,13 @@ export function failureCause(events: Event[], call: History["calls"][number]) {
       (outcome.data.error?.message !== call.error && (turn.stockErrors.get(call.error) ?? Infinity) > call.finishedAt &&
         !(reopened && call.error === "Workflow worker failed while its retry was handed off"))) return undefined;
   checkRetryLineage(requests, outcome.seq);
-  const causes = [...turn.errors].filter(([, createdAt]) => createdAt <= call.finishedAt!);
+  return { outcome, errors: turn.errors, finishedAt: call.finishedAt };
+}
+
+export function failureCause(events: Event[], call: History["calls"][number]) {
+  const failed = failedCallTurn(events, call);
+  if (!failed) return undefined;
+  const { outcome, errors, finishedAt } = failed;
+  const causes = [...errors].filter(([, createdAt]) => createdAt <= finishedAt);
   return causes.length === 1 ? causes[0][0] : outcome.data.error?.message;
 }

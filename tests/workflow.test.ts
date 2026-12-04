@@ -1516,6 +1516,453 @@ function closeFixture(t: TestContext, phase = "Apply") {
   return { ...f, h, r: f.store.get(record.id) };
 }
 
+function failedVerifyFixture(t: TestContext) {
+  const f = closeFixture(t, "Verify");
+  const { h, r, store, hooks } = f;
+  const apply = h.calls.at(-2)!;
+  const failed = h.calls.at(-1)!;
+  Object.assign(failed, { status: "failed", error: "Verify interrupted", result: null });
+  Object.assign(h.run, { status: "failed", error: failed.error, result: null });
+  hooks.identity = () => "admitted";
+  store.update(r, record => {
+    record.proposed = "admitted";
+    record.started = true;
+    record.reviewed = record.applied = domainEvidence;
+    record.latest = { attempt: r.args.attempt, phase: "Apply", call: apply.id, child: apply.childThreadId!,
+      result: apply.result, fingerprint: domainEvidence.full };
+  });
+  return { ...f, r: store.get(r.id), apply, failed };
+}
+
+test("strict and ordinary Verify recovery revalidate both settled predecessors against the original Apply", async t => {
+  const { api, h, r, store, hooks, stock, workers, snapshots, dispatches, apply, failed } = failedVerifyFixture(t);
+  const begin = (child: string) => api.phase(child, {
+    action: "begin", phase: "Verify", handoff: r.id, attempt: store.get(r.id).args.attempt,
+  });
+  async function attach(runId: string, child: string) {
+    const history = await stock.history(runId);
+    history.run.phase = "Verify";
+    history.calls.push({ ...failed, runId, id: child + "-call", childThreadId: child, status: "running", error: null });
+    workers.set(child, { callId: child + "-call", runId });
+    return history;
+  }
+  const original = store.get(r.id);
+  const rejectResume = async (reason: RegExp) => {
+    const saved = store.get(r.id), launches = dispatches.length;
+    await assert.rejects(api.resume(r.owner, r.id, true), reason);
+    assert.deepEqual(store.get(r.id), saved);
+    assert.equal(dispatches.length, launches);
+  };
+  snapshots.value = { ...domainEvidence, full: "changed" };
+  await rejectResume(/Checkout differs/);
+  snapshots.value = domainEvidence;
+  const first = (await api.resume(r.owner, r.id, true))!;
+  const firstHistory = await attach(first.workflowId!, "first-recovery");
+  assert.equal(firstHistory.run.resumedFromRunId, h.run.id);
+  const rejectClearance = async (reason: RegExp) => {
+    const saved = store.get(r.id), launches = dispatches.length;
+    await assert.rejects(begin("first-recovery"), reason);
+    assert.deepEqual(store.get(r.id), saved);
+    assert.equal(dispatches.length, launches);
+  };
+  const exactResult = apply.result;
+  apply.result = { ...done, evidence: "different stock Apply result" };
+  await rejectClearance(/stock Apply call differs/);
+  apply.result = exactResult;
+  const sourceHash = h.run.sourceHash;
+  h.run.sourceHash = "changed";
+  await rejectClearance(/reserved Verify checkpoint/);
+  h.run.sourceHash = sourceHash;
+  hooks.identity = () => "replaced";
+  await rejectClearance(/pinned change directory/);
+  hooks.identity = () => "admitted";
+  hooks.preflight = () => ({ ...workspace, planningRoot: "/different" });
+  await rejectClearance(/planning root changed/);
+  delete hooks.preflight;
+  snapshots.value = { ...domainEvidence, full: "changed" };
+  await rejectClearance(/Checkout differs/);
+  snapshots.value = domainEvidence;
+  hooks.queue = id => id === "apply-worker" ? [{ id: "another-write" }] : [];
+  await rejectClearance(/queued work or retry/);
+  delete hooks.queue;
+  const firstClearance = await begin("first-recovery");
+  assert.ok("clearance" in firstClearance && firstClearance.clearance);
+  Object.assign(firstHistory.run, { status: "failed", error: "interrupted again", result: null });
+  Object.assign(firstHistory.calls[0], { status: "failed", error: "interrupted again" });
+
+  const exactLatest = original.latest!;
+  const intervening = { ...exactLatest, result: { ...done, evidence: "intervening accepted Apply" } };
+  store.update(store.get(r.id), record => { record.latest = intervening; });
+  await rejectResume(/stock Apply call differs/);
+  store.update(store.get(r.id), record => {
+    record.latest = { ...exactLatest, phase: "Verify", attempt: first.attempt,
+      call: firstHistory.calls[0].id, child: "first-recovery", result: blocked };
+  });
+  await rejectResume(/no later accepted verdict/);
+  store.update(store.get(r.id), record => { record.latest = exactLatest; });
+  firstHistory.run.resumedFromRunId = "conflicting";
+  await rejectResume(/Conflicting predecessor/);
+  firstHistory.run.resumedFromRunId = h.run.id;
+  h.run.sourceHash = "intervening-identity";
+  await rejectResume(/Verify retry history does not match/);
+  h.run.sourceHash = sourceHash;
+
+  const second = (await api.resume(r.owner, r.id))!;
+  const secondHistory = await attach(second.workflowId!, "second-recovery");
+  assert.equal(secondHistory.run.resumedFromRunId, first.workflowId);
+  assert.deepEqual(store.get(r.id).latest, original.latest);
+  assert.deepEqual(dispatches.map(args => args.entry), ["verify", "verify"]);
+  const before = store.get(r.id);
+  store.update(before, record => {
+    record.answers = [{ id: "intervening", answer: "changed", evidence: "new", consequence: "review", question: "scope?", planRevision: false }];
+  });
+  await assert.rejects(begin("second-recovery"), /Owner decisions changed/);
+  assert.equal(store.get(r.id).clearance, undefined);
+  store.update(store.get(r.id), record => { delete record.answers; });
+  const secondClearance = await begin("second-recovery");
+  assert.ok("clearance" in secondClearance && secondClearance.clearance);
+});
+
+test("settled Verify mismatch uses ordinary Review and preserves strict refusal and revision gates", async t => {
+  const { api, h, r, store, snapshots, dispatches } = failedVerifyFixture(t);
+  snapshots.value = { ...domainEvidence, full: "plan changed", meaning: "new scope" };
+  await assert.rejects(api.resume(r.owner, r.id, true), /Checkout differs/);
+  assert.deepEqual(store.get(r.id), r);
+  await assert.rejects(api.resume(r.owner, r.id), /Answer the pending owner decision/);
+  assert.equal(dispatches.length, 0);
+  const { decision } = store.get(r.id);
+  assert.equal(decision?.planRevision, true);
+  api.answer(r.owner, r.id, r.args.attempt, decision!.id, "review the new scope");
+  const resumed = (await api.resume(r.owner, r.id))!;
+  assert.equal(store.get(r.id).predecessor, h.run.id);
+  assert.equal(dispatches[0].entry, "revise");
+  assert.equal(resumed.checkoutReleased, false);
+});
+
+test("resume routes preserve durable receipts and apply only the requested side effects", async t => {
+  const staleApproval = { run: "recorded-predecessor", command: "missing-exit", riskAcceptance: "Accept this one missing exit." };
+  const cases = [
+    { state: "open archive intent", strict: /without an archive intent/, writes: 3, observations: 1, submissions: 0 },
+    { state: "closed archive", strict: /open bound handoff/, writes: 0, observations: 0, submissions: 0 },
+    { state: "changed inputs", strict: /Checkout differs/, writes: 1, observations: 0, submissions: 0 },
+    { state: "accepted Verify findings", strict: /no later accepted verdict/, writes: 2, observations: 0, submissions: 1 },
+  ];
+  for (const { state, strict, writes, observations, submissions } of cases) {
+    for (const mode of ["strict", "ordinary", "replay", "conflict", "new approval"]) {
+      await t.test(state + " / " + mode, async t => {
+        const archive = state.includes("archive");
+        const settledReplay = state === "open archive intent" && (mode === "replay" || mode === "ordinary");
+        const exception = settledReplay ? missingExitFixture(t) : undefined;
+        const f = exception ?? (archive ? { ...closeFixture(t, "Archive"), failed: undefined } : failedVerifyFixture(t));
+        const { api, db, store, r, failed, snapshots, hooks, dispatches } = f;
+        const approval = exception?.approval ?? staleApproval;
+        const intent = { id: "archive-intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
+        const outcome = {
+          kind: "success" as const, change: request.change, intentId: intent.id, checks: ["verified"],
+          active: workspace.changeDir, archive: intent.destination, specRoot: "/specs",
+          differences: [], lastAction: "authorized", gitStatus: [], observation: "disk",
+        };
+        let observed = 0;
+        hooks.observe = () => { observed++; return outcome; };
+        if (exception) {
+          const resumed = await api.resume(r.owner, r.id, true, approval);
+          const successor = await exception.stock.history(resumed!.workflowId!);
+          successor.run.status = "succeeded";
+          successor.run.phase = "Archive";
+          for (const phase of ["Verify", "Archive"]) {
+            const id = "successor-" + phase;
+            successor.calls.push({ ...exception.failed, phase, id, runId: successor.run.id, childThreadId: id,
+              status: "succeeded", error: null, result: phase === "Verify" ? clean : done });
+            exception.workers.set(id, { callId: id, runId: successor.run.id });
+          }
+        }
+        if (archive) {
+          store.reserve(store.get(r.id), intent, 4321, store.rootGeneration(r));
+          if (state === "closed archive") store.release(store.finish(store.get(r.id), outcome));
+        } else if (state === "changed inputs") {
+          snapshots.value = { ...domainEvidence, full: "changed inputs", meaning: "changed criteria" };
+        } else {
+          store.update(r, row => {
+            row.latest = { attempt: r.args.attempt, phase: "Verify", call: failed!.id, child: failed!.childThreadId!,
+              result: finding, fingerprint: domainEvidence.full };
+          });
+        }
+        if (!exception && (mode === "replay" || mode === "conflict")) {
+          store.update(store.get(r.id), row => {
+            row.missingExitException = {
+              ...approval, owner: r.owner, host: r.hostId, acceptedAt: 12, attempt: "earlier-attempt",
+              sourceHash: r.sourceHash, recordedExitCode: null, commandSequence: 4, execFamily: "family",
+              applyFingerprint: domainEvidence.full, runError: "failed run", callError: "failed call",
+              call: "earlier-call", worker: "earlier-worker", archiveTime: 11, eventDigest: "events",
+              limits: "One command only. Full process-family termination and the end of writes remain uncertain.",
+            };
+          });
+        }
+        const saved = store.get(r.id);
+        const hold = () => store.archiveHold(r.hostId, r.workspace.planningRoot);
+        const priorHold = hold();
+        const changes = () => Number(db.prepare("SELECT total_changes()").pluck().get());
+        const before = changes();
+        const previousSubmissions = dispatches.length;
+
+        if (mode === "strict") {
+          await assert.rejects(api.resume(r.owner, r.id, true), strict);
+        } else if (mode === "replay") {
+          const receipt = await api.resume(r.owner, r.id, true, approval);
+          assert.equal(receipt?.workflowId, saved.workflowId);
+          assert.equal(receipt?.attempt, saved.args.attempt);
+          assert.equal(receipt?.checkoutReleased, saved.closed === true);
+          assert.deepEqual(receipt?.outcome, saved.outcome);
+          assert.deepEqual(receipt?.missingExitException, saved.missingExitException);
+        } else if (mode === "conflict") {
+          await assert.rejects(api.resume(r.owner, r.id, true, { ...approval, command: "other-command" }), /exact request/);
+        } else if (mode === "new approval") {
+          await assert.rejects(api.resume(r.owner, r.id, true, approval),
+            archive ? /open bound handoff before archive/ : /name the current failed run/);
+        } else if (archive) {
+          const receipt = await api.resume(r.owner, r.id);
+          assert.equal(receipt?.disposition, "confirmed-archive");
+          assert.equal(receipt.checkoutReleased, true);
+        } else if (state === "changed inputs") {
+          await assert.rejects(api.resume(r.owner, r.id), /Answer the pending owner decision/);
+          assert.equal(store.get(r.id).decision?.planRevision, true);
+        } else {
+          await api.resume(r.owner, r.id);
+          assert.equal(dispatches[0].entry, "review");
+          assert.deepEqual(dispatches[0].rechecks?.Verify?.verdict, finding);
+        }
+
+        const expected = mode === "ordinary" ? [writes, observations, submissions] : [0, 0, 0];
+        assert.deepEqual([changes() - before, observed, dispatches.length - previousSubmissions], expected,
+          "database writes, observations, submissions");
+        if (expected[0] === 0) {
+          assert.deepEqual(store.get(r.id), saved);
+          assert.deepEqual(hold(), priorHold);
+        }
+      });
+    }
+  }
+});
+
+for (const result of [finding, blocked, clean]) {
+  test("direct Verify gates native Archive and preserves evidence after a " + result.kind + " verdict", async t => {
+    const { api, h, r, store, hooks, stock, workers, dispatches, failed } = failedVerifyFixture(t);
+    hooks.prepare = () => ({ id: "prepared", destination: "archive", verified: domainEvidence });
+    const repairs = { verdict: finding, repairs: [] };
+    store.update(r, record => { record.args.rechecks = { Verify: repairs }; });
+    const original = store.get(r.id);
+    h.run.args = JSON.parse(JSON.stringify(original.args));
+    const resumed = (await api.resume(r.owner, r.id))!;
+    const successor = await stock.history(resumed.workflowId!);
+    const phases: string[] = [];
+    const script = Object.getPrototypeOf(async () => {}).constructor(
+      "args", "agent", "phase", workflowSource.slice(workflowSource.indexOf("const text =")),
+    );
+    await script(dispatches[0], async (prompt: string, { phase }: { phase: "Verify" | "Archive" }) => {
+      phases.push(phase);
+      const child = "recovered-" + phase;
+      const call = { ...failed, phase, id: child + "-call", runId: successor.run.id,
+        childThreadId: child, status: "running", error: null };
+      successor.calls.push(call);
+      successor.run.phase = phase;
+      workers.set(child, { callId: call.id, runId: successor.run.id });
+      const input = { phase, handoff: r.id, attempt: resumed.attempt };
+      const clearance = await api.phase(child, { ...input, action: "begin", roots: [workspace.checkout] });
+      assert.ok("clearance" in clearance && clearance.clearance);
+      if (phase === "Archive") {
+        assert.equal(result.kind, "clean");
+        assert.equal(clearance.nextAction?.kind, "run-helper");
+        return blocked;
+      }
+      assert.ok(prompt.includes("Prior evidence " + JSON.stringify(original.latest!.result)));
+      const repaired = { ...repairs, repairs: [original.latest!.result] };
+      assert.ok(prompt.includes("Outstanding findings and repair evidence for independent recheck " + JSON.stringify(repaired)));
+      const skill = clearance.skill!;
+      await api.phase(child, { ...input, action: "opened", source: skill.path, digest: skill.digest });
+      call.result = await api.phase(child, { ...input, action: "result", result });
+      call.status = "succeeded";
+      return call.result;
+    }, () => {});
+    assert.deepEqual(phases, result.kind === "clean" ? ["Verify", "Archive"] : ["Verify"]);
+    assert.equal(Boolean(store.get(r.id).assessed), result.kind === "clean");
+    if (result.kind === "clean") return;
+    successor.run.status = "succeeded";
+    const saved = store.get(r.id);
+    hooks.queue = id => id === "apply-worker" ? [{ id: "late-ancestor" }] : [];
+    await assert.rejects(api.resume(r.owner, r.id), /queued work or retry/);
+    assert.deepEqual(store.get(r.id), saved);
+    delete hooks.queue;
+    const repaired = await api.resume(r.owner, r.id);
+    assert.ok(repaired?.workflowId);
+    assert.equal(dispatches[1].entry, "review");
+    assert.deepEqual(dispatches[1].rechecks?.Verify?.verdict,
+      result.kind === "findings" ? saved.latest!.result : finding);
+  });
+}
+
+function missingExitFixture(t: TestContext) {
+  const f = failedVerifyFixture(t);
+  const { h, hooks, workers, failed } = f;
+  Object.assign(failed, { startedAt: 1, lastActivityAt: 1, finishedAt: 10 });
+  workers.get("child")!.archived = true;
+  hooks.thread = hooks.listed = id => id === "child" ? { status: "error", runtime: { displayStatus: "error" } } : {};
+  hooks.lifecycle = id => {
+    const rows = lifecycleEvents(id, "spawn", id === "child" ? "failed" : "completed");
+    if (id === "child") Object.assign(rows.at(-1)!.data, { error: { message: failed.error } });
+    return rows;
+  };
+  hooks.retryDecision = id => id === "child" ? { requestId: "spawn", decision: { kind: "decline" } } : null;
+  const command = "missing-command";
+  const item = { id: command, type: "commandExecution", command: "printf fixture", cwd: workspace.checkout };
+  const scope = { kind: "turn", turnId: "spawn-turn" };
+  const threadId = "child";
+  const staleEvents = [
+    { id: "cmd-start", seq: 1, type: "item/started", threadId, scope,
+      data: { providerThreadId: "child-session", item: { ...item, status: "pending" } } },
+    { id: "cmd-interrupt", seq: 2, type: "item/completed", threadId, scope,
+      data: { providerThreadId: "child-session", item: { ...item, status: "interrupted" } } },
+    { id: "task-stop", seq: 3, type: "item/backgroundTask/completed", threadId, scope: { kind: "thread" },
+      data: { providerThreadId: "child-session", item: { id: "linked", type: "backgroundTask",
+        taskType: "local_bash", taskStatus: "stopped", parentToolCallId: command, familyId: "fixture-exec" } } },
+  ];
+  const reusedCommand = [...staleEvents, {
+    ...staleEvents[0], id: "another-start-same-command", seq: 4,
+  }];
+  hooks.events = id => id === "child" ? staleEvents : [];
+  const approval = { run: h.run.id, command, riskAcceptance: "I accept the risk from the missing fixture exit." };
+  return { ...f, approval, command, item, staleEvents, reusedCommand };
+}
+
+test("the owner exception waives one interrupted exit and refuses new writer or retry evidence", async t => {
+  const { api, r, store, hooks, workers, snapshots, dispatches, stock, reload, failed,
+    approval, command, item, staleEvents, reusedCommand } = missingExitFixture(t);
+  const retry = () => api.resume(r.owner, r.id, true, approval);
+  const cli = loopCommand(api);
+  const tooBroad = await cli(["resume", r.id, "--verify-only", "--failed-run", approval.run,
+    "--accept-missing-exit", "another-command", "--accept-missing-exit", command,
+    "--risk-acceptance", approval.riskAcceptance, "--json"], { threadId: r.owner } as Parameters<typeof cli>[1]);
+  assert.equal(tooBroad.exitCode, 1);
+  await assert.rejects(api.resume("sibling", r.id, true, approval), /owning parent/);
+  await assert.rejects(api.resume(r.owner, r.id), /not settled/);
+  await assert.rejects(api.resume(r.owner, r.id, true), /not settled/);
+  const archivedError = hooks.thread;
+  delete hooks.thread;
+  delete hooks.listed;
+  await assert.rejects(api.resume(r.owner, r.id), /Unsettled foreground operation: missing-command/);
+  await assert.rejects(api.resume(r.owner, r.id, true), /Unsettled foreground operation: missing-command/);
+  hooks.thread = hooks.listed = archivedError;
+  await assert.rejects(api.resume(r.owner, r.id, true, { ...approval, command: "different" }), /no exact interrupted/);
+  await assert.rejects(api.resume(r.owner, r.id, true, { ...approval, run: "different" }), /current failed run/);
+  hooks.environment = () => ({ hostId: "different" });
+  await assert.rejects(retry(), /original owner, active BB host and environment/);
+  delete hooks.environment;
+  hooks.events = id => id === "child" ? [...staleEvents, {
+    ...staleEvents[0], id: "another-start", seq: 4, data: { providerThreadId: "child-session",
+      item: { ...item, id: "another-command", status: "pending" } },
+  }] : [];
+  await assert.rejects(retry(), /Unsettled foreground operation: another-command/);
+  hooks.events = id => id === "child" ? reusedCommand : [];
+  await assert.rejects(retry(), /no exact interrupted/);
+  assert.deepEqual(store.get(r.id), r);
+  assert.equal(dispatches.length, 0);
+  hooks.events = id => id === "child" ? staleEvents : [];
+  hooks.queue = id => id === "child" ? [{ id: "queued-retry" }] : [];
+  await assert.rejects(retry(), /queued work or retry/);
+  delete hooks.queue;
+  hooks.terminals = id => id === "child" ? [{ id: "still-writing", status: "running" }] : [];
+  await assert.rejects(retry(), /still-writing/);
+  delete hooks.terminals;
+  snapshots.value = { ...domainEvidence, full: "changed" };
+  await assert.rejects(retry(), /Checkout differs/);
+  snapshots.value = domainEvidence;
+  store.update(r, record => {
+    record.answers = [{ id: "new", question: "Which scope?", evidence: "new owner answer",
+      consequence: "review", planRevision: false, answer: "changed" }];
+  });
+  await assert.rejects(retry(), /Owner decisions changed/);
+  store.update(store.get(r.id), record => { delete record.answers; });
+  assert.equal(dispatches.length, 0);
+  assert.equal(store.get(r.id).missingExitException, undefined);
+  const resumed = await retry();
+  assert.equal(store.get(r.id).args.entry, "verify");
+  assert.equal(resumed?.missingExitException?.recordedExitCode, null);
+  assert.equal(resumed?.missingExitException?.applyFingerprint, domainEvidence.full);
+  const audit = resumed?.missingExitException;
+  assert.equal(audit?.observations?.commandLine, item.command);
+  assert.equal(audit?.observations?.cwd, workspace.checkout);
+  assert.match(audit?.limits ?? "", /full process family or the end of write activity/);
+  const reloaded = reload();
+  assert.deepEqual((await reloaded.status(r.owner, r.id))?.missingExitException, audit);
+  const replay = await reloaded.resume(r.owner, r.id, true, approval);
+  assert.deepEqual(replay?.missingExitException, audit);
+  assert.equal(replay?.workflowId, resumed?.workflowId);
+  assert.equal(dispatches.length, 1);
+  await assert.rejects(api.resume(r.owner, r.id, true, { ...approval, riskAcceptance: "different waiver" }),
+    /exact request/);
+
+  const successor = await stock.history(resumed!.workflowId!);
+  const nextWorker = "fresh-verifier";
+  successor.calls.push({ ...failed, runId: successor.run.id, id: "fresh-call", childThreadId: nextWorker,
+    status: "running", error: null });
+  workers.set(nextWorker, { callId: "fresh-call", runId: successor.run.id });
+  hooks.queue = id => id === "child" ? [{ id: "queued-after-resume" }] : [];
+  const begin = { handoff: r.id, attempt: store.get(r.id).args.attempt, phase: "Verify", action: "begin" } as const;
+  await assert.rejects(api.phase(nextWorker, begin), /queued work or retry/);
+  delete hooks.queue;
+  const reserved = store.get(r.id);
+  hooks.events = id => id === "child" ? reusedCommand : [];
+  await assert.rejects(api.phase(nextWorker, begin), /Archived worker history changed/);
+  assert.deepEqual(store.get(r.id), reserved);
+  hooks.events = id => id === "child" ? staleEvents.map(event => ({
+    ...event,
+    data: { ...event.data, item: { ...event.data.item, description: "material event changed in place" } },
+  })) : [];
+  await assert.rejects(api.phase(nextWorker, begin), /Archived worker history changed/);
+  hooks.events = id => id === "child" ? staleEvents : [];
+  hooks.environment = () => ({ hostId: "changed after reservation" });
+  await assert.rejects(api.phase(nextWorker, begin), /original owner, active BB host and environment/);
+  delete hooks.environment;
+  snapshots.value = { ...domainEvidence, full: "changed after resume" };
+  await assert.rejects(api.phase(nextWorker, begin), /Checkout differs/);
+  assert.equal(store.get(r.id).clearance, undefined);
+  snapshots.value = domainEvidence;
+  const cleared = await api.phase(nextWorker, begin);
+  assert.ok("clearance" in cleared && cleared.clearance);
+
+  const skill = cleared.skill!;
+  await api.phase(nextWorker, { ...begin, action: "opened", source: skill.path, digest: skill.digest });
+  const accepted = await api.phase(nextWorker, { ...begin, action: "result", result: blocked });
+  successor.calls[0].result = accepted;
+  successor.calls[0].status = successor.run.status = "succeeded";
+  successor.run.phase = "Verify";
+  const saved = store.get(r.id);
+  hooks.events = id => id === "child" ? reusedCommand : [];
+  assert.match((await reloaded.status(r.owner, r.id))?.settlement ?? "", /Archived worker history changed/);
+  await assert.rejects(reloaded.close(r.owner, r.id), /Archived worker history changed/);
+  assert.deepEqual(store.get(r.id), saved);
+  hooks.events = id => id === "child" ? staleEvents.map(event => ({
+    ...event,
+    data: { ...event.data, item: { ...event.data.item, description: "changed after Verify" } },
+  })) : [];
+  assert.match((await reloaded.status(r.owner, r.id))?.settlement ?? "", /Archived worker history changed/);
+  await assert.rejects(reloaded.close(r.owner, r.id), /Archived worker history changed/);
+  assert.deepEqual(store.get(r.id), saved);
+  hooks.events = id => id === "child" ? staleEvents : [];
+  // The incident format used the original lifecycle digest and exact witness fields.
+  store.update(saved, record => {
+    const audit = record.missingExitException!;
+    delete audit.observations;
+    delete audit.limits;
+    delete audit.materialEventDigest;
+  });
+  const legacy = store.get(r.id).missingExitException;
+  assert.equal((await reloaded.status(r.owner, r.id))?.settlement, undefined);
+  assert.deepEqual((await reloaded.resume(r.owner, r.id, true, approval))?.missingExitException, legacy);
+  assert.equal((await reloaded.close(r.owner, r.id))?.checkoutReleased, true);
+  assert.deepEqual((await reloaded.resume(r.owner, r.id, true, approval))?.missingExitException, legacy);
+  assert.equal(dispatches.length, 1);
+});
+
 function completeHistory(h: History, id: string, totalCalls = h.calls.length) {
   return readHistory(id, async () => [
     { ...h.run, resultAvailable: h.run.result !== null },
