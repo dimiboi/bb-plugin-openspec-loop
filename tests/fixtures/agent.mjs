@@ -82,6 +82,8 @@ async function turn(prompt) {
         throw Error("Parent skill is missing the registered entry point.");
       if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the stock reporting instructions.");
+      if (!["--verify-only", "--accept-missing-exit", "--risk-acceptance", "missingExitException", "exact replay"].every(field => skill.includes(field)))
+        throw Error("Parent skill is missing the Verify recovery instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
       const prepare = () =>

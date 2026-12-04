@@ -11,12 +11,14 @@ import {
   type Record as Handoff,
   type Answer,
   type Rechecks,
+  type MissingExitException,
+  type VerifyCheckpoint,
   type Request,
   type Writer,
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { stockCli, type History } from "./stock.ts";
-import { checkDispatches, checkRepairs, failureCause, workerEvents } from "./worker-settlement.ts";
+import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleWitnesses, workerEvents } from "./worker-settlement.ts";
 import { workerSelection, workflowSource } from "./workflow.ts";
 
 const location = z.string().trim().min(1);
@@ -116,6 +118,85 @@ function ownerAnswers(r: Handoff): Answer[] {
   return answers;
 }
 
+function verifyRetryInputs(r: Handoff, current: Evidence, fingerprint: string | undefined) {
+  const previousAnswers = r.args.answers ?? (r.args.decision ? [r.args.decision] : []);
+  if ((r.decision && !r.decision.answer) || !isDeepStrictEqual(ownerAnswers(r), previousAnswers))
+    throw new Error("Owner decisions changed. Use ordinary resume to deliver them.");
+  if (!fingerprint || r.applied?.full !== fingerprint || current.full !== fingerprint)
+    throw new Error("Checkout differs from the accepted Apply checkpoint. Use ordinary resume for independent Review.");
+  if (!r.reviewed || current.meaning !== r.reviewed.meaning || current.mainSpecs !== r.reviewed.mainSpecs)
+    throw new Error("Verify-only resume requires an independently reviewed plan on the current main specs.");
+}
+
+function exceptionForWorker(recovery: MissingExitException | undefined, run: string, call: string, worker: string) {
+  return recovery?.run === run && recovery.call === call && recovery.worker === worker ? recovery : undefined;
+}
+
+function settledWorker(status: string, display: string | undefined, archivedAt: number | null | undefined,
+  recovery: MissingExitException | undefined) {
+  if (recovery) return archivedAt === recovery.archiveTime &&
+    ((status === "idle" && display === "idle") || (status === "error" && display === "error"));
+  return status === "idle" && display === "idle";
+}
+
+function workerEventDigest(events: Awaited<ReturnType<typeof workerEvents>>) {
+  return createHash("sha256").update(JSON.stringify(lifecycleWitnesses(events))).digest("hex");
+}
+
+function missingExitWitness(events: Awaited<ReturnType<typeof workerEvents>>, command: string, cwd: string) {
+  const completions = events.filter(event => event.type === "item/completed" &&
+    event.data.item.type === "commandExecution" && event.data.item.id === command);
+  const [completion] = completions;
+  if (completions.length !== 1 || completion.type !== "item/completed" || completion.scope.kind !== "turn" ||
+      completion.data.item.type !== "commandExecution" || completion.data.item.status !== "interrupted" ||
+      completion.data.item.exitCode !== undefined || completion.data.item.cwd !== cwd ||
+      !completion.data.item.command?.trim()) return;
+
+  const session = completion.data.providerThreadId;
+  const commandLine = completion.data.item.command;
+  const turn = completion.scope.turnId;
+  if (!session) return;
+  const starts = events.filter(event => event.type === "item/started" &&
+    event.data.item.type === "commandExecution" && event.data.item.id === command &&
+    event.data.providerThreadId === session && event.scope.kind === "turn" && event.scope.turnId === turn);
+  const [start] = starts;
+  const tasks = events.filter(event => event.type === "item/backgroundTask/completed" &&
+    event.data.item.type === "backgroundTask" && event.data.item.taskType === "local_bash" &&
+    event.data.item.parentToolCallId === command && event.data.item.taskStatus === "stopped");
+  const failedTurns = events.filter(event => event.type === "turn/completed" && event.data.status === "failed" &&
+    event.data.providerThreadId === session && isDeepStrictEqual(event.scope, completion.scope));
+  const [task] = tasks;
+  if (starts.length !== 1 || tasks.length !== 1 || failedTurns.length !== 1 ||
+      start.type !== "item/started" || start.data.item.type !== "commandExecution" ||
+      start.seq >= completion.seq || start.data.item.cwd !== cwd || start.data.item.command !== commandLine ||
+      task.type !== "item/backgroundTask/completed" || task.data.item.type !== "backgroundTask" ||
+      task.data.providerThreadId !== session || task.seq <= completion.seq || !task.data.item.familyId?.trim()) return;
+
+  return {
+    commandSequence: completion.seq,
+    execFamily: task.data.item.familyId,
+    observations: {
+      commandLine, cwd, providerSession: session, turn,
+      commandStartSequence: start.seq, interruptedSequence: completion.seq,
+      linkedTask: task.data.item.id, taskStopSequence: task.seq, failedTurnSequence: failedTurns[0].seq,
+    },
+  };
+}
+
+function checkExceptionHistory(r: Handoff, history: History, recovery: MissingExitException) {
+  const { run } = history;
+  const args = historicalArgs.safeParse(run.args).data;
+  const call = history.calls.at(-1);
+  if (recovery.recordedExitCode !== null || !recovery.riskAcceptance?.trim() || !args ||
+      args.handoff !== r.id || args.change !== r.request.change || args.attempt !== recovery.attempt ||
+      !sameWorkspace(args.workspace, r.workspace) || run.id !== recovery.run || run.sourceHash !== recovery.sourceHash ||
+      run.originThreadId !== r.owner || run.environmentId !== r.environmentId || run.projectId !== r.projectId ||
+      run.status !== "failed" || run.phase !== "Verify" || (run.error ?? null) !== recovery.runError ||
+      call?.id !== recovery.call || call.status !== "failed" || call.phase !== "Verify" || call.source !== "live" ||
+      call.childThreadId !== recovery.worker || (call.error ?? null) !== recovery.callError)
+    throw new Error("Missing-exit exception conflicts with the original failed Verify history.");
+}
+
 export function assertLive(record: Handoff, history: History, thread: string, phase: string) {
   const calls = history.calls.filter((c) => c.status === "running" && c.source === "live");
   if (
@@ -136,9 +217,58 @@ const historicalArgs = z.object({
   attempt: z.string().min(1),
   change: z.string(),
   workspace,
-  entry: z.enum(["propose", "revise", "review", "reconcile"]),
+  entry: z.enum(["propose", "revise", "review", "reconcile", "verify"]),
+  verifyFingerprint: z.string().min(1).optional(),
+  verifyCheckpoint: z.object({ fingerprint: z.string().min(1), historyDigest: z.string().min(1) }).optional(),
 });
 type SettlementArgs = z.infer<typeof historicalArgs>;
+
+function evidenceDigest(value: unknown) {
+  const json = JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+    : item);
+  return createHash("sha256").update(json).digest("hex");
+}
+
+function verifyRetryCheckpoint(r: Handoff, chain: { history: History; args: SettlementArgs }[]): VerifyCheckpoint {
+  const accepted = r.latest;
+  if (!accepted || accepted.phase !== "Apply" || accepted.fingerprint !== r.applied?.full ||
+      verdict.safeParse(accepted.result).data?.kind !== "done")
+    throw new Error("Verify-only resume requires an accepted Apply checkpoint and no later accepted verdict.");
+  const appliedIndex = chain.findIndex(({ args }) => args.attempt === accepted.attempt);
+  if (appliedIndex < 0) throw new Error("The accepted Apply checkpoint is missing from stock history.");
+  const apply = chain[appliedIndex].history.calls.at(-2);
+  if (apply?.id !== accepted.call || apply.phase !== "Apply" || apply.source !== "live" ||
+      apply.status !== "succeeded" || apply.childThreadId !== accepted.child ||
+      !isDeepStrictEqual(apply.result, accepted.result))
+    throw new Error("The prior stock Apply call differs from the accepted Apply checkpoint.");
+  // Each successor binds the settled history it inherited from its predecessor.
+  let historyDigest = evidenceDigest(accepted);
+  for (let index = chain.length - 1; index >= 0; index--) {
+    const { history, args } = chain[index];
+    if (index > appliedIndex) {
+      historyDigest = evidenceDigest([historyDigest, history]);
+      continue;
+    }
+    const last = history.calls.at(-1);
+    const submitted = history.run.args as Handoff["args"];
+    if (history.run.status !== "failed" || history.run.phase !== "Verify" || last?.phase !== "Verify" ||
+        last.status !== "failed" || last.source !== "live" || !last.childThreadId || last.result != null)
+      throw new Error("Verify-only resume requires a failed live Verify call.");
+    if (!isDeepStrictEqual(submitted.answers ?? (submitted.decision ? [submitted.decision] : []), ownerAnswers(r)))
+      throw new Error("Owner decisions changed. Use ordinary resume to deliver them.");
+    if (index === appliedIndex && (args.entry === "verify" || args.entry === "reconcile"))
+      throw new Error("The accepted Apply is outside the stock implementation entry.");
+    if (index < appliedIndex && (args.entry !== "verify" ||
+        history.calls.length !== 1 || !isDeepStrictEqual(submitted.prior, accepted.result) ||
+        (args.verifyCheckpoint
+          ? !isDeepStrictEqual(args.verifyCheckpoint, { fingerprint: accepted.fingerprint, historyDigest })
+          : args.verifyFingerprint !== accepted.fingerprint)))
+      throw new Error("The stock Verify retry history does not match the accepted Apply checkpoint.");
+    historyDigest = evidenceDigest([historyDigest, history]);
+  }
+  return { fingerprint: accepted.fingerprint, historyDigest };
+}
 
 function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map<string, string>,
   predecessor: History | undefined, writers: Writer[], bound?: Handoff) {
@@ -158,7 +288,9 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
     if (!calls.has(callId)) throw new Error("Missing call " + callId + " for worker " + threadId + " in run " + h.run.id);
     workerCounts.set(callId, (workerCounts.get(callId) ?? 0) + 1);
   }
-  const firstPhase = { propose: "Propose", revise: "Revise", review: "Review", reconcile: "Archive" }[args.entry];
+  const firstPhase = { propose: "Propose", revise: "Revise", review: "Review", reconcile: "Archive", verify: "Verify" }[args.entry];
+  if (args.entry === "verify" && h.calls.some((call, index) => call.phase !== ["Verify", "Archive"][index]))
+    throw new Error("Stock calls are outside the Verify-only phase sequence in run " + h.run.id);
   if (!h.calls.length && (h.run.status === "succeeded" || (h.run.phase !== null && h.run.phase !== firstPhase)))
     throw new Error("Missing calls for run " + h.run.id + " in phase " + h.run.phase);
   if (!h.calls.length && !h.run.error?.trim()) {
@@ -306,7 +438,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     }
     const current = records.submission(r, (v) => {
       if (rejection && predecessor) return {
-        ...predecessor, rejectedResume: { attempt: r.args.attempt, diagnostic: rejection },
+        ...predecessor, missingExitException: r.missingExitException, rejectedResume: { attempt: r.args.attempt, diagnostic: rejection },
       };
       if (run) v.workflowId = run.id;
       else v.submissionDiagnostic = diagnostic;
@@ -474,6 +606,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       submit: false,
       submissionDiagnostic: r.submissionDiagnostic,
       rejectedResume: r.rejectedResume,
+      missingExitException: r.missingExitException,
       ...(r.workflowId || r.closed ? {} : {
         submissionBlocker: "Stock cannot prove retention coverage for this pending submission. Inspect the owning handoff.",
       }),
@@ -592,7 +725,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       });
       const { run } = history;
       let args: SettlementArgs;
-      if (runId === boundId) {
+      if (runId === r.workflowId) {
         if (run.resumedFromRunId !== r.predecessor)
           throw new Error("Conflicting predecessor for bound run " + boundId + ", bound attempt " + r.args.attempt + ": expected " +
             (r.predecessor ?? "(none)") + ", found " + (run.resumedFromRunId ?? "(none)"));
@@ -628,7 +761,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
   // Restart recovery can replace the stock call's child without counting a provider retry.
   // Stock seeds each worker with its run and call at spawn, before attaching it to the call.
   async function workerInventory(r: Handoff, inventories: Map<string, Map<string, string>>,
-    callRuns: Map<string, string>, childCalls: Map<string, string>) {
+    callRuns: Map<string, string>, childCalls: Map<string, string>, recovery?: MissingExitException) {
     const listed = await listWorkers(r);
     for (let offset = 0; offset < listed.length; offset += 200) {
       const batch = listed.slice(offset, offset + 200);
@@ -638,7 +771,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       if (byId.size !== threads.length)
         throw new Error("Conflicting stock worker metadata for threads " + threadIds.join(", "));
       for (const worker of batch) {
-        const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction } = worker;
+        const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction, archivedAt } = worker;
         const m = byId.get(id);
         const recordedCall = childCalls.get(id);
         const runId = typeof m?.runId === "string" ? m.runId : "";
@@ -674,7 +807,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
           if (active.length) await checkBackgroundTasks(id, active);
           const unknown = counts.find(({ count }) => count !== 0);
           if (unknown) throw new Error("Background task coverage unavailable: " + unknown.label + unknown.count);
-          if (status !== "idle" || runtime?.displayStatus !== "idle")
+          if (!settledWorker(status, runtime?.displayStatus, archivedAt, exceptionForWorker(recovery, runId, m.callId, id)))
             throw new Error("Worker " + id + " for call " + m.callId + " is not settled (" + status + "/" + runtime?.displayStatus + ")");
           if (hasPendingInteraction !== false)
             throw new Error("Worker " + id + " for call " + m.callId + " has pending interaction status " +
@@ -695,11 +828,22 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const active = sessions.find(session => session.status !== "exited");
     if (active) throw new Error("Unsettled terminal command " + active.id + " (" + active.status + ")");
   }
-  async function checkCommands(threadId: string) {
+  async function checkCommands(r: Handoff, threadId: string, call: History["calls"][number] | undefined,
+    recovery?: MissingExitException) {
     await checkTerminals(threadId);
-    const pending = new Map<string, string>();
+    const pending = new Map<string, { id: string; seq: number }>();
     const background = new Map<string, string>();
     const events = await workerEvents(bb.sdk, threadId);
+    const witness = recovery && missingExitWitness(events, recovery.command, r.workspace.checkout);
+    if (recovery) {
+      if (!witness || witness.commandSequence !== recovery.commandSequence || witness.execFamily !== recovery.execFamily ||
+          !call || failedCallTurn(events, call)?.outcome.seq !== witness.observations.failedTurnSequence ||
+          workerEventDigest(events) !== recovery.eventDigest ||
+          (recovery.materialEventDigest !== undefined &&
+            (evidenceDigest(lifecycleWitnesses(events, true)) !== recovery.materialEventDigest ||
+              !isDeepStrictEqual(witness.observations, recovery.observations))))
+        throw new Error("Archived worker history changed since the missing-exit exception was recorded.");
+    }
     for (const event of events) {
       if (event.type === "item/backgroundTask/completed") {
         background.delete(event.data.item.id);
@@ -719,23 +863,30 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       const key = JSON.stringify([
         event.data.providerThreadId, event.scope.kind === "turn" ? event.scope.turnId : null, item.type, item.id,
       ]);
+      if (witness && event.seq === witness.commandSequence) {
+        if (pending.get(key)?.seq !== witness.observations.commandStartSequence)
+          throw new Error("Interrupted command differs from the accepted missing-exit exception.");
+        pending.delete(key);
+        continue;
+      }
       // Interruption alone cannot prove the underlying operation stopped.
       if (event.type === "item/started" || item.status === "pending" ||
           (item.status === "interrupted" && (item.type !== "commandExecution" || item.exitCode === undefined)))
-        pending.set(key, item.id);
+        pending.set(key, { id: item.id, seq: event.seq });
       else pending.delete(key);
     }
     if (background.size) throw new Error("Unsettled background tasks: " + [...background.values()].join(", "));
-    if (pending.size) throw new Error("Unsettled foreground operation: " + [...pending.values()].join(", "));
+    if (pending.size) throw new Error("Unsettled foreground operation: " + [...pending.values()].map(item => item.id).join(", "));
     return events;
   }
-  async function checkWorkers(r: Handoff, history: History, inventory: Map<string, string>) {
+  async function checkWorkers(r: Handoff, history: History, inventory: Map<string, string>, recovery?: MissingExitException) {
     const runId = history.run.id;
     const repairs = new Map<string, Set<number>>();
     const singleTurns = new Map<string, Awaited<ReturnType<typeof checkDispatches>>["singleTurn"]>();
     let restartBlocker: string | undefined;
     for (const [threadId, callId] of inventory) {
       try {
+        const exception = exceptionForWorker(recovery, runId, callId, threadId);
         const child = await bb.sdk.threads.get({ threadId });
         if (child.id !== threadId || child.projectId !== r.projectId || child.environmentId !== r.environmentId ||
             child.originPluginId !== "workflows" || child.lifecycleOwnerThreadId !== r.owner || child.deletedAt != null)
@@ -745,7 +896,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
           : []);
         if (child.activeBackgroundAgentCount !== 0)
           throw new Error("Background agent count unavailable");
-        if (child.status !== "idle" || child.runtime?.displayStatus !== "idle")
+        if (!settledWorker(child.status, child.runtime?.displayStatus, child.archivedAt, exception))
           throw new Error("worker is not settled (" + child.status + "/" + child.runtime?.displayStatus + ")");
         if (child.queuedMessageCount !== 0 || (await bb.sdk.threads.queue.list({ threadId })).length !== 0)
           throw new Error("queued work or retry");
@@ -755,7 +906,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         });
         if (!Array.isArray(interactions)) throw new Error("interaction status unavailable");
         if (interactions.length) throw new Error("pending or resolving interaction");
-        const events = await checkCommands(threadId);
+        const events = await checkCommands(r, threadId, exception ? history.calls.at(-1) : undefined, exception);
         const archived = typeof child.archivedAt === "number" && child.archivedAt > 0;
         const dispatch = await checkDispatches(bb.sdk, threadId, events, archived);
         singleTurns.set(threadId, dispatch.singleTurn);
@@ -773,8 +924,9 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         await checkBackgroundTasks(threadId);
         if (archived) {
           const current = await bb.sdk.threads.get({ threadId });
-          if (current.archivedAt !== child.archivedAt || current.status !== "idle" ||
-              current.runtime?.displayStatus !== "idle" || current.queuedMessageCount !== 0)
+          if (current.archivedAt !== child.archivedAt ||
+              !settledWorker(current.status, current.runtime?.displayStatus, current.archivedAt, exception) ||
+              current.queuedMessageCount !== 0)
             throw new Error("Worker state changed during dispatch verification");
         }
         const [tail] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
@@ -803,7 +955,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const r = records.owner(owner, id);
     if (r.closed) return report(r);
     if (r.intent) throw new Error("Inspect unresolved archive intent " + r.intent.id + " at " + r.workspace.planningRoot);
-    const h = await releaseProof(r);
+    const [{ history: h }] = await releaseProof(r);
     const last = h.calls.at(-1);
     records.close(r, owner, {
       phase: h.run.phase,
@@ -817,21 +969,34 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     });
     return report(records.get(r.id));
   }
-  async function releaseProof(r: Handoff) {
-    if (!r.workflowId) throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
+  async function checkExceptionHost(r: Handoff, recovery: MissingExitException) {
+    const env = await bb.sdk.environments.get({ environmentId: r.environmentId });
+    if (env.id !== r.environmentId || env.hostId !== r.hostId || recovery.host !== r.hostId ||
+        recovery.owner !== r.owner || env.hostLifecycle !== "active")
+      throw new Error("Missing-exit exception requires the original owner, active BB host and environment.");
+  }
+  async function releaseProof(r: Handoff, recovery = r.missingExitException, boundId = r.workflowId) {
+    if (!boundId) throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
+    if (recovery) await checkExceptionHost(r, recovery);
     const coverage = writerEvidence(r);
     const coverageError = "Prior writer and process coverage cannot be established for " + r.id;
     if (!coverage.complete && (r.writerEvidence || r.predecessor !== null || hasExecutionEvidence(r)))
       throw new Error(coverageError);
-    const { chain, callRuns, childCalls } = await settlementChain(r, r.workflowId);
+    const { chain, callRuns, childCalls } = await settlementChain(r, boundId);
+    if (recovery) {
+      const historical = chain.find(({ history }) => history.run.id === recovery.run)?.history;
+      if (!historical) throw new Error("Missing-exit exception is outside this handoff's stock history.");
+      checkExceptionHistory(r, historical, recovery);
+    }
     const inventories = new Map(chain.map(({ history }) => [history.run.id, new Map<string, string>()]));
-    await workerInventory(r, inventories, callRuns, childCalls).catch(error => {
+    await workerInventory(r, inventories, callRuns, childCalls, recovery).catch(error => {
       throw new Error("Cannot verify workers for handoff " + r.id + ": " + error);
     });
     // Complete stock evidence can establish legacy coverage when no call could have granted clearance.
-    if (!coverage.complete && (callRuns.size || inventories.get(r.workflowId)!.size))
+    if (!coverage.complete && (callRuns.size || inventories.get(boundId)!.size))
       throw new Error(coverageError);
     for (const writer of coverage.grants) {
+      if (boundId !== r.workflowId && writer.run === r.workflowId) continue;
       if (!chain.some(({ history, args }) => history.run.id === writer.run && args.attempt === writer.attempt))
         throw new Error("Missing run " + writer.run + " for authorized writer " + writer.child);
     }
@@ -840,14 +1005,16 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       const inventory = inventories.get(runId)!;
       try {
         checkSettlementHistory(args, history, inventory, chain[index + 1]?.history,
-          coverage.grants.filter(w => w.run === runId), index === 0 ? r : undefined);
+          coverage.grants.filter(w => w.run === runId), index === 0 && boundId === r.workflowId ? r : undefined);
       } catch (error) {
         throw new Error("Cannot verify settlement history for run " + runId + ": " + error);
       }
-      await checkWorkers(r, history, inventory);
+      await checkWorkers(r, history, inventory, recovery);
     }
     await checkProcesses(r);
-    return chain[0].history;
+    for (const inventory of inventories.values())
+      for (const threadId of inventory.keys()) await checkTerminals(threadId);
+    return chain;
   }
   function writerEvidence(r: Handoff) {
     return r.writerEvidence ?? {
@@ -968,11 +1135,51 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         "OpenSpec planning root changed from " + r.workspace.planningRoot + " to " + current.planningRoot,
       );
   }
-  async function resume(owner: string, id: string) {
+  async function recordableMissingExit(r: Handoff,
+    approval: Pick<MissingExitException, "run" | "command" | "riskAcceptance">): Promise<MissingExitException> {
+    if (r.workflowId !== approval.run || r.closed || r.intent || r.outcome || !approval.riskAcceptance.trim() ||
+        approval.riskAcceptance.length > 4000)
+      throw new Error("The owner must name the current failed run and record a bounded risk acceptance.");
+    const history = await stockFor(r).history(approval.run, true);
+    const call = history.calls.at(-1);
+    if (history.run.id !== r.workflowId || !matches(r, history.run) || history.run.status !== "failed" ||
+        call?.phase !== "Verify" || call.status !== "failed" || call.source !== "live" || !call.childThreadId)
+      throw new Error("A missing-exit exception requires a bound failed live Verify call.");
+    const worker = await bb.sdk.threads.get({ threadId: call.childThreadId });
+    if (!worker.archivedAt || worker.status !== "error" || worker.runtime?.displayStatus !== "error")
+      throw new Error("The failed Verify worker must remain archived in error status.");
+    const events = await workerEvents(bb.sdk, worker.id);
+    const witness = missingExitWitness(events, approval.command, r.workspace.checkout);
+    if (!witness || failedCallTurn(events, call)?.outcome.seq !== witness.observations.failedTurnSequence || !r.applied?.full)
+      throw new Error("The requested command has no exact interrupted local execution record in the pinned checkout.");
+    return {
+      ...approval, ...witness, owner: r.owner, acceptedAt: Date.now(), host: r.hostId, attempt: r.args.attempt,
+      call: call.id, worker: worker.id, archiveTime: worker.archivedAt, eventDigest: workerEventDigest(events),
+      recordedExitCode: null, materialEventDigest: evidenceDigest(lifecycleWitnesses(events, true)),
+      limits: "Applies only to this command's missing exit. The observations do not establish termination of the full process family or the end of write activity.",
+      sourceHash: history.run.sourceHash, applyFingerprint: r.applied.full,
+      runError: history.run.error ?? null, callError: call.error ?? null,
+    };
+  }
+  async function resume(owner: string, id: string, verifyOnly = false,
+    approval?: Pick<MissingExitException, "run" | "command" | "riskAcceptance">) {
     const r = records.owner(owner, id);
-    if (!r.workflowId || r.closed || r.intent) return status(owner, id);
+    if (approval && !verifyOnly) throw new Error("A missing-exit exception requires Verify-only resume.");
+    if (approval && r.missingExitException) {
+      const recorded = r.missingExitException;
+      if (recorded.run !== approval.run || recorded.command !== approval.command ||
+          recorded.riskAcceptance !== approval.riskAcceptance)
+        throw new Error("A missing-exit exception already exists. Only the exact request may be replayed.");
+      return report(r);
+    }
+    if (!r.workflowId || r.closed || r.intent) {
+      if (approval) throw new Error("A missing-exit exception requires an open bound handoff before archive.");
+      if (verifyOnly) throw new Error("Verify-only resume requires an open bound handoff without an archive intent.");
+      return status(owner, id);
+    }
     await qualifySubmission(r);
-    const history = await releaseProof(r).catch(async error => {
+    const recovery = approval ? await recordableMissingExit(r, approval) : r.missingExitException;
+    const chain = await releaseProof(r, recovery).catch(async error => {
       const history = await stockFor(r).history(r.workflowId!).catch(() => undefined);
       const call = history?.calls.at(-1);
       const diagnostic = String(error);
@@ -988,19 +1195,36 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         (cause ? "\nProvider cause: " + cause : "") + heldClaims(r));
     });
     if (r.decision && !r.decision.answer) throw new Error("Answer the pending decision " + r.decision.id);
+    const [{ history }] = chain;
     const identity = await host.call("identity", r.workspace, options(r));
     if (identity && !r.admitted && r.proposed !== identity)
       throw new Error("Uncertain proposal ownership at " + r.workspace.changeDir);
-    if (r.started)
+    const answers = ownerAnswers(r);
+    const revision = pendingRevision(r);
+    const rechecks = outstandingRechecks(r, history);
+    let checkpoint: VerifyCheckpoint | undefined;
+    if (verifyOnly || (history.run.status === "failed" && history.run.phase === "Verify" && r.latest?.phase === "Apply")) {
+      try {
+        const candidate = verifyRetryCheckpoint(r, chain);
+        if (r.outcome || r.inspection || revision || !identity || identity !== (r.admitted?.identity ?? r.proposed))
+          throw new Error("Verify-only resume requires the pinned change directory and a reviewed plan.");
+        if (rechecks.Review)
+          throw new Error("Verify-only resume requires an independently cleared Review.");
+        await checkPlanningRoot(r);
+        verifyRetryInputs(r, await host.call("snapshot", r.workspace, options(r)), candidate.fingerprint);
+        checkpoint = candidate;
+      } catch (error) {
+        if (verifyOnly) throw error;
+      }
+    }
+    if (!checkpoint && r.started)
       requireScopeAnswer(r, await host.call("snapshot", r.workspace, options(r)), true);
     await stockFor(r).validate(workflowSource);
     const refreshedSkills = r.skillProvider !== workerSelection.provider
       ? await selections(r.projectId, r.environmentId, r.hostId, r.workspace.checkout, !!r.request.fromExistingPlan)
       : undefined;
-    const answers = ownerAnswers(r);
-    const revision = pendingRevision(r);
-    const rechecks = outstandingRechecks(r, history);
     const next = records.update(r, (v) => {
+      if (recovery) v.missingExitException = recovery;
       v.reservedAt = Date.now();
       v.sourceHash = createHash("sha256").update(workflowSource).digest("hex");
       v.writerEvidence = writerEvidence(v);
@@ -1017,7 +1241,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         ...v.args,
         skills: v.skills,
         attempt: randomUUID(),
-        entry: revision && v.revisedDecision !== revision.id
+        entry: checkpoint ? "verify" : revision && v.revisedDecision !== revision.id
           ? "revise"
           : identity && (v.proposalComplete || v.reviewed || v.admitted)
             ? "review"
@@ -1028,6 +1252,8 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         answers,
         revisionId: revision?.id,
         rechecks,
+        verifyFingerprint: undefined,
+        verifyCheckpoint: checkpoint,
       };
       delete v.verified;
       delete v.assessed;
@@ -1041,6 +1267,8 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const h = await stockFor(r).history(r.workflowId);
     const call = assertLive(r, h, thread, input.phase);
     const index = h.calls.findIndex((c) => c.id === call.id);
+    if (r.args.entry === "verify" && input.phase !== ["Verify", "Archive"][index])
+      throw new Error("The stock call is outside the Verify-only phase sequence.");
     // An Apply result supersedes the predecessor already checked at this call's clearance.
     const retryingApply = input.phase === "Apply" && r.latest?.call === call.id;
     if (index > 0 && input.action === "begin" && !retryingApply) {
@@ -1074,6 +1302,12 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     const { action, phase: stage } = input;
     const r = records.get(input.handoff);
     const call = await live(r, thread, input);
+    if (r.missingExitException &&
+        ((stage === "Verify" && action === "begin" && r.args.entry !== "verify") ||
+          (stage === "Archive" && (action === "begin" || action === "authorize")))) {
+      if (!r.predecessor) throw new Error("Missing bound predecessor for the recorded missing-exit exception.");
+      await releaseProof(r, r.missingExitException, r.predecessor);
+    }
     const opts = options(r);
     const source = r.skills[stage as SkillPhase];
     if (stage in phaseSkills && !source) throw new Error("Missing installed skill selection for " + stage);
@@ -1081,8 +1315,19 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     if (pending && (action === "begin" || action === "opened"))
       throw new Error("Owner decision or independent plan review pending: " + pending.id + ". " + pending.evidence);
     if (action === "begin") {
+      if (stage === "Verify" && r.args.entry === "verify") {
+        if (!r.predecessor) throw new Error("Missing bound predecessor for Verify-only clearance.");
+        const chain = await releaseProof(r, r.missingExitException, r.predecessor);
+        const checkpoint = verifyRetryCheckpoint(r, chain);
+        if (!isDeepStrictEqual(checkpoint, r.args.verifyCheckpoint))
+          throw new Error("Stock predecessor history differs from the reserved Verify checkpoint.");
+        if (pendingRevision(r) || r.args.rechecks?.Review || !(r.admitted?.identity ?? r.proposed))
+          throw new Error("Verify-only clearance requires the pinned change directory and an independently cleared Review.");
+      }
       await checkProcesses(r);
       const before = await host.call("snapshot", r.workspace, opts);
+      if (stage === "Verify" && r.args.entry === "verify")
+        verifyRetryInputs(r, before, r.args.verifyCheckpoint?.fingerprint);
       if (
         stage === "Review" &&
         r.admitted &&
@@ -1273,6 +1518,8 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       );
     }
     const after = await host.call("snapshot", r.workspace, opts);
+    if (stage === "Verify" && r.args.entry === "verify")
+      verifyRetryInputs(r, after, r.args.verifyCheckpoint?.fingerprint);
     if ((stage === "Verify" || stage === "Review") && c.before.full !== after.full)
       throw new Error("The checked inputs changed during " + stage);
     if (stage === "Review" && result.kind !== "blocked") {

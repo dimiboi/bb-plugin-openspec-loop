@@ -287,7 +287,7 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 
 - **GIVEN** complete evidence accounts for the exact bound terminal attempt, all stock resume predecessors, their calls and workers, and proves all their work and processes settled
 - **WHEN** the owner explicitly requests ordinary resume and the other submission checks pass
-- **THEN** the winning reservation can submit once through the existing ordinary resume route and retains the original failed call in its ancestry
+- **THEN** the winning reservation can submit once through the eligible ordinary or direct Verify route and retains the original failed call in its ancestry
 - **AND** the preserved failure remains inspectable when a later clean verification and settled native archive allow the checkout to be released and reused
 
 #### Scenario: Resume uses status for a handoff outside ordinary submission
@@ -631,7 +631,7 @@ After an uncertain closeout Loop SHALL inspect recorded evidence and disk before
 
 ### Requirement: Main-spec proof across host RPC
 
-Loop SHALL digest ordered path, mode and content values with Verify's encoding regardless of object key order across host RPC or persistence. For fresh and recorded intents, confirmation SHALL require native archive proof and verification evidence from a fresh disk observation after the invocation and all potentially writing activity settle. Release SHALL require full settlement, including any reporting operation that overlapped confirmation.
+Loop SHALL digest ordered path, mode and content values with Verify's encoding regardless of object key order across host RPC or persistence. For fresh and recorded intents, confirmation SHALL require native archive proof and verification evidence from a fresh disk observation after the invocation and all potentially writing activity settle. Release SHALL require full settlement, including any reporting operation that overlapped confirmation. Use the shared proof for both.
 
 #### Scenario: Fresh closeout with a populated canonical tree
 
@@ -640,7 +640,7 @@ Loop SHALL digest ordered path, mode and content values with Verify's encoding r
 
 #### Scenario: A predecessor can still change a matching result
 
-- **GIVEN** the native invocation has settled and a diagnostic read appears to match the verified result while a predecessor command is live or of uncertain status
+- **GIVEN** the native invocation has settled and a diagnostic read appears to match the verified result while a predecessor command is live or remains uncertain under the shared settlement proof
 - **WHEN** archive proof is requested
 - **THEN** Loop withholds confirmation, retains the checkout and archive hold, and identifies the earlier execution blocker
 - **WHEN** that command changes a verified file and then settles
@@ -929,12 +929,12 @@ On explicit owner instruction, the owning parent SHALL be able to issue `bb open
 - **AND** an unbound resume remains on the inspection path because predecessor work exists
 
 ### Requirement: Writer settlement before checkout release
-For any bound handoff, Loop SHALL release checkout ownership only after accounting for the exact run, its complete terminal resume ancestry and all prior authorized writers. Normal close, confirmed archive release and explicit inspected resolution SHALL use this rule. Terminal stock status, a superseded attempt and elapsed time alone are insufficient.
+For any bound handoff, Loop SHALL release checkout ownership only after accounting for the exact run, its complete terminal resume ancestry and all prior authorized writers through the shared settlement proof. Normal close, confirmed archive release and explicit inspected resolution SHALL use this rule. Terminal stock status, a superseded attempt and elapsed time alone are insufficient.
 
 Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected resolution.
 
 #### Scenario: A prior command outlives its authorization
-- **WHEN** a current or predecessor worker, including a hidden or replaced worker, still has queued work, a pending or resolving interaction, active background work or a known command that is live or of uncertain status
+- **WHEN** a current or predecessor worker, including a hidden or replaced worker, still has queued work, a pending or resolving interaction, active background work or a known command that is live or remains uncertain under the shared settlement proof
 - **THEN** Loop retains ownership and identifies the relevant run, worker or process on the pinned host
 - **AND** an inspected resolution also retains the archive hold until settlement and exact observation are established
 
@@ -1233,3 +1233,70 @@ The shared proof SHALL require positive stock evidence that host-daemon restart 
 - **THEN** Loop identifies the implicated run, call, and worker and reports the unresolved restart continuation
 - **AND** Loop preserves the handoff, claims, and saved evidence, records no scope decision or attempt reservation, and submits zero stock runs
 - **AND** the checkout remains claimed during release checks
+
+### Requirement: Direct Verify from accepted Apply evidence
+
+Loop SHALL allow an explicit owner resume to start a new independent Verify from a matching accepted Apply checkpoint after a failed live Verify. Loop SHALL require the shared settlement proof and validate the checkpoint at resume and first Verify clearance.
+
+#### Scenario: An interrupted Verify qualifies for direct entry
+
+- **GIVEN** the handoff is pending, exactly bound, and has no archive intent or outcome
+- **AND** the current terminal stock attempt ended in a failed live Verify before Loop accepted a verdict for that call
+- **AND** stock's preceding successful live Apply matches Loop's accepted `done` by attempt, call, worker, exact result, and full snapshot fingerprint
+- **AND** the current full snapshot matches the checkpoint, the workspace and change directory match their pinned identities, and the same owner answers are in force with no outstanding decision, revision, or Review finding
+- **WHEN** the owner requests ordinary resume or resume with `--verify-only` and the full settlement proof passes
+- **THEN** the winning reservation submits one new stock attempt with the bound run as predecessor and a fresh live Verify as its first call
+- **AND** if the current attempt itself started at Verify, Loop can use the same accepted Apply only when the intervening attempts form a proven chain of direct Verify entries for that checkpoint with no intervening accepted Verify or Apply
+
+#### Scenario: The settled handoff is ineligible for direct Verify
+
+- **WHEN** the settlement proof passes but the checkpoint, inputs, identity, answers, or prior Verify disposition do not qualify for direct entry
+- **THEN** ordinary resume follows its existing routing, including independent Review and Apply for an existing implementation where allowed and required owner decision or revision gates
+- **AND** an explicit `--verify-only` request reports the mismatch and preserves the handoff, accepted evidence, and claims with zero new reservations or submissions
+
+#### Scenario: The first Verify requests clearance
+
+- **WHEN** the live child of a bound direct Verify attempt requests its first clearance
+- **THEN** Loop revalidates the exact failed predecessor, stock Apply against Loop's accepted result, the current full snapshot and pinned identity, and the same owner answers
+- **AND** conflicting or missing evidence blocks clearance and Archive, preserves the claims, and starts no other route from the worker call
+
+#### Scenario: Fresh Verify returns a verdict
+
+- **WHEN** direct Verify checks the candidate
+- **THEN** the fresh independent worker receives the outstanding accepted Verify findings and repair evidence
+- **AND** an accepted findings verdict remains outstanding for owner-authorized continuation through the existing repair route, with no Archive on that attempt
+- **AND** only a fresh accepted clean independent verdict on current inputs makes the regular native Archive path eligible
+
+#### Scenario: A later operation checks resume ancestry
+
+- **WHEN** Loop checks settlement for a handoff whose stock ancestry includes a direct Verify entry, including when a later attempt takes the ordinary route
+- **THEN** Loop recognizes the direct Verify entry and validates its call provenance, predecessor, and workers, alongside the supported historical entry modes and stock replay evidence
+- **AND** release still requires settlement of the full ancestry and the applicable closeout proof
+
+### Requirement: Owner acceptance of one missing command exit
+
+Loop SHALL accept an explicit risk acknowledgment from the owning parent only for one exactly identified interrupted local command lacking a recorded exit in an archived failed Verify worker. The recorded decision SHALL apply only to that operation in that handoff's settlement proof.
+
+#### Scenario: An owner explicitly requests the exception
+
+- **GIVEN** the exact failed run, call, archived worker, and interrupted local command are bound to the handoff, pinned host, and failed turn, with independent stock evidence identifying the local execution
+- **AND** the request names the bound failed run and command and supplies the owner's scoped risk acknowledgment
+- **WHEN** the owner requests explicit Verify-only recovery and the exact Apply checkpoint, workspace, owner answers, and all other settlement evidence qualify
+- **THEN** Loop durably records the decision with the exact identities and original stock failure and reserves at most one successor through the normal stock submission path
+- **AND** the durable audit retains the observed facts about the interrupted execution, the owner's exact acceptance for the one missing exit, and explicit limits on what the observations establish, including residual uncertainty about full process-family termination and the end of write activity
+- **AND** Loop preserves the failed run, call and worker lifecycle and absence of an exit code, and reports the recorded decision with the handoff
+- **AND** the archived failure alone provides no proof of settled execution, retries, or other activity
+
+#### Scenario: The recorded exception is consumed
+
+- **WHEN** Loop first clears the direct Verify call or later relies on the record while checking settlement for the same handoff
+- **THEN** Loop revalidates the decision against the exact host, archived worker, failed lifecycle and interrupted operation and accounts for all other workers, dispatches, retries, activities, and processes
+- **AND** at first Verify clearance Loop again requires the exact accepted Apply evidence, full pinned snapshot and unchanged owner answers
+- **AND** later closeout still requires a fresh accepted clean Verify for native Archive, normal archive confirmation, and settlement of the complete ancestry with only the recorded command exception applied
+
+#### Scenario: The owner repeats or conflicts with an exception request
+
+- **WHEN** the owning parent requests status or repeats the exact approved request, including after reload, native archive confirmation, and release of both holds
+- **THEN** Loop reports the same handoff and durable exception audit with zero additional reservations or submissions and preserves the existing incident record
+- **WHEN** a request names broader, stale or conflicting evidence, is submitted by another thread, or relies on an unresolved risk outside the exact command
+- **THEN** Loop refuses the request, retains the claims and accepted evidence, and issues no new exception or submission

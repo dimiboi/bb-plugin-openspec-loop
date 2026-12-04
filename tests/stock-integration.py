@@ -68,6 +68,15 @@ def fixture_package(root, production_source=False, launch_control=False, case=No
     package = root / "plugin"
     shutil.copytree(REPO, package, symlinks=True,
                     ignore=lambda directory, _: {".git", "dist"} if Path(directory) == REPO else set())
+    if case in ("verify-only", "verify-fallback", "missing-exit"):
+        pinned="v"+(package/".node-version").read_text().strip()
+        def node(*args):
+            return subprocess.check_output([NODE,*args],cwd=package,text=True).strip()
+        assert node("--version")==pinned
+        assert node("-p",'require("node:child_process").execFileSync("node",["--version"],{encoding:"utf8"}).trim()')==pinned
+        assert node("-p",'require.resolve("@get-bb/plugin-sdk")').endswith("/dist/index.js")
+        assert node("-e",'const db = new (require("better-sqlite3"))(":memory:"); console.log(db.prepare("SELECT 1 AS ok").get()); db.close()')=="{ ok: 1 }"
+        assert json.loads((APP/"package.json").read_text())["version"]=="0.51.0"
     if production_source:
         # Record the launch prepared inside the plugin worker's process.
         stock=package/"src/stock.ts"
@@ -206,7 +215,8 @@ def run(root, case):
     launch_case=case.startswith("launch-")
     launch_control=case in ("ownership", "retention")
     lifecycle=case in ("fresh", "recovery", "verify-settlement")
-    if launch_control or lifecycle:
+    verify_recovery=case in ("verify-only", "verify-fallback", "missing-exit")
+    if launch_control or lifecycle or verify_recovery:
         env["LOOP_LAUNCH_CONTROL"]=str(root)
     if case=="retention":
         clock=root/"clock.mjs"
@@ -409,7 +419,7 @@ def run(root, case):
             print(json.dumps(dict(case=case, launcher=str(launcher) if launcher else None,
                                   bytes=len(source.encode()), invocations=audit)))
             return
-        package=fixture_package(root,launch_control=launch_control or lifecycle,case=case)
+        package=fixture_package(root,launch_control=launch_control or lifecycle or verify_recovery,case=case)
         bb("plugin","install",str(package),"--yes")
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
@@ -447,6 +457,8 @@ def run(root, case):
         elif case == "verify-settlement":
             (root/"fail-verify").touch()
             (root/"in-turn-apply-repair").touch()
+        elif verify_recovery:
+            (root/"fail-verify").touch()
         else:
             (root/"drop-response").touch()
         if lifecycle:
@@ -545,6 +557,177 @@ def run(root, case):
                 hold=db.execute("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?",
                                 (record["hostId"], str(checkout))).fetchone()
             return record, hold
+
+        if case in ("verify-only", "verify-fallback"):
+            report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
+            failed=calls_for(workflow)[-1]
+            worker=failed["childThreadId"]
+            original_failure=history_for(workflow)[0]
+            assert failed["phase"]=="Verify" and failed["status"]=="failed" and report["checkoutReleased"] is False
+            assert report["providerCause"]=="Fixture Verify provider refused the prompt"
+            accepted=stored()[0]["latest"]
+            assert accepted["phase"]=="Apply" and accepted["result"]==calls_for(workflow)[-2]["result"]
+            until(lambda:bb("thread","show",worker,context=ctx)["thread"]["archivedAt"])
+            args=("openspec-loop","resume",submission["handoff"])
+            saved=stored()
+            blocked=plugin_route(url,ctx,(*args[1:],"--verify-only"),plugin="openspec-loop")
+            assert blocked["exitCode"]==1 and "error/error" in blocked["stdout"],blocked
+            assert stored()==saved and len(fixture_dispatches(root))==1
+            bb("thread","unarchive",worker,context=ctx)
+            bb("thread","tell",worker,"Controlled settlement fixture no-op",context=ctx)
+            bb("thread","wait",worker,"--status","idle","--timeout","30s",context=ctx)
+            bb("thread","archive",worker,context=ctx)
+            assert not bb("openspec-loop","status",submission["handoff"],context=ctx).get("settlement")
+            if case=="verify-fallback":
+                (checkout/"greeting.txt").write_text("Owner edit after Apply\n")
+                blocked=plugin_route(url,ctx,(*args[1:],"--verify-only"),plugin="openspec-loop")
+                assert blocked["exitCode"]==1 and "Checkout differs" in blocked["stdout"],blocked
+                assert stored()==saved and len(fixture_dispatches(root))==1
+                continued=bb(*args,context=ctx)
+                expected=["Review","Apply","Verify","Archive"]
+            else:
+                continued=bb(*args,"--verify-only",context=ctx)
+                expected=["Verify","Archive"]
+            successor=continued["workflowId"]
+            assert successor!=workflow and continued["attempt"]!=accepted["attempt"]
+            completed=until(lambda:parent_event("parent-report",notification=successor,disposition="confirmed-archive"),120)
+            record,hold=stored()
+            assert completed["checkoutReleased"] is True and hold is None and record["closed"]
+            assert not record.get("missingExitException")
+            assert inventory(specs)==record["intent"]["expected"] and record["intent"]["baseline"]==baseline
+            assert not change.exists() and Path(completed["outcome"]["archive"]).is_dir()
+            assert [(call["phase"],call["source"]) for call in calls_for(successor)]==[(phase,"live") for phase in expected]
+            run=history_for(successor)[0]
+            assert run["resumedFromRunId"]==workflow
+            assert run["args"]["prior"]==accepted["result"]
+            assert calls_for(successor)[-2]["result"]["kind"]=="clean"
+            if case=="verify-only":
+                assert run["args"]["verifyCheckpoint"]["fingerprint"]==accepted["fingerprint"]
+            current=calls_for(workflow)[-1]
+            fields=("id","childThreadId","phase","source","status","result","error","finishedAt")
+            assert {key:current[key] for key in fields}=={key:failed[key] for key in fields}
+            current_run=history_for(workflow)[0]
+            fields=("id","phase","status","result","error","sourceHash","args","resumedFromRunId")
+            assert {key:current_run[key] for key in fields}=={key:original_failure[key] for key in fields}
+            assert sum(e["action"]=="native-invocation" for e in events(root))==1
+            assert (checkout/"greeting.txt").read_text()=="Hello\n"
+            assert len(fixture_dispatches(root))==2
+            (root/"pause-propose").touch()
+            try:
+                reused=bb("openspec-loop","start","reuse-checkout","--brief","Use the settled checkout again.",context=ctx)
+                assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
+                (checkout/"fixture-skills/openspec-propose/SKILL.md").unlink()
+            finally:
+                (root/"pause-propose").unlink()
+            until(lambda:parent_event("parent-report",notification=reused["workflowId"]))
+            print(json.dumps(dict(case=case,predecessor=workflow,successor=successor,phases=expected,
+                                  disposition=completed["disposition"],nativeArchives=1,bothHoldsReleased=True,
+                                  checkoutReused=True,originalFailurePreserved=True)))
+            return
+
+        if case=="missing-exit":
+            report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
+            failed=calls_for(workflow)[-1]
+            worker=failed["childThreadId"]
+            assert failed["phase"]=="Verify" and failed["status"]=="failed" and report["checkoutReleased"] is False
+            until(lambda:bb("thread","show",worker,context=ctx)["thread"]["archivedAt"])
+            with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                item=add_foreground_item(db,worker,str(checkout))
+                seq,environment,turn,session,data=db.execute(
+                    "SELECT sequence,environment_id,turn_id,provider_thread_id,data FROM events WHERE id=?",
+                    (item,)).fetchone()
+                command=json.loads(data)["item"]
+                command["status"]="interrupted"
+                # The stock retention policy removes usage snapshots without
+                # renumbering. Simulate one such pruned row in this fixture.
+                for offset, event_type, event_item, scope, turn_id in [
+                    (2,"item/completed",command,"turn",turn),
+                    (3,"item/backgroundTask/completed",dict(type="backgroundTask",id="linked-"+item,
+                        taskType="local_bash",description="Fixture interrupted command",status="interrupted",
+                        taskStatus="stopped",familyId="fixture-exec",parentToolCallId=item,
+                        skipTranscript=False,foreground=True,stoppable=True),"thread",None),
+                ]:
+                    db.execute("""INSERT INTO events
+                        (id,thread_id,environment_id,scope_kind,turn_id,provider_thread_id,sequence,type,item_id,item_kind,data,created_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (item+str(offset),worker,environment,scope,turn_id,session,seq+offset,event_type,event_item["id"],
+                         event_item["type"],json.dumps(dict(providerThreadId=session,item=event_item)),int(time.time()*1000)))
+                db.commit()
+            approval=("I accept the residual risk for the fixture command. Its exit is unrecorded. "
+                      "The known listener was stopped. That observation does not attest descendant termination.")
+            resume_args=("openspec-loop","resume",submission["handoff"],"--verify-only","--failed-run",workflow,
+                         "--accept-missing-exit",item,"--risk-acceptance",approval)
+            def refuse(args, message):
+                result=plugin_route(url,ctx,args[1:],plugin="openspec-loop")
+                assert result["exitCode"]==1 and message in result["stdout"], result
+            refuse(resume_args[:3],"error/error")
+            refuse(resume_args[:4],"error/error")
+            refuse((*resume_args[:5],"unrelated-run",*resume_args[6:]),"current failed run")
+            refuse((*resume_args[:-3],"unrelated-command",*resume_args[-2:]),"no exact interrupted local execution")
+            # A missing dispatch or acceptance differs from a pruned snapshot.
+            with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                fields=("id","thread_id","environment_id","scope_kind","turn_id","provider_thread_id",
+                        "sequence","type","item_id","item_kind","data","created_at")
+                columns=",".join(fields)
+                for event_type,diagnostic in [("turn/input/accepted","Missing accepted request"),
+                                              ("client/turn/requested","Conflicting acceptance")]:
+                    evidence,=db.execute(f"SELECT {columns} FROM events WHERE thread_id=? AND type=?",
+                                         (worker,event_type)).fetchall()
+                    db.execute("DELETE FROM events WHERE id=?",(evidence[0],))
+                    db.commit()
+                    try:
+                        refuse(resume_args,diagnostic)
+                    finally:
+                        placeholders=",".join("?" for _ in fields)
+                        db.execute(f"INSERT INTO events ({columns}) VALUES ({placeholders})",evidence)
+                        db.commit()
+            stock_background_event(root,worker,"late-task","Fixture known writer",task_type="local_bash")
+            refuse(resume_args,"Fixture known writer")
+            stock_background_event(root,worker,"late-task","Fixture known writer",completed=True,task_type="local_bash")
+            conflict=checkout/"unexpected.txt"
+            conflict.write_text("changed after Apply")
+            refuse(resume_args,"Checkout differs")
+            conflict.unlink()
+            assert len(bb("workflows","list",context=ctx))==1 and not stored()[0].get("missingExitException")
+            continued=bb(*resume_args,context=ctx)
+            successor=continued["workflowId"]
+            audit=continued["missingExitException"]
+            assert continued["handoff"]==submission["handoff"] and successor!=workflow
+            initial_replay=bb(*resume_args,context=ctx)
+            assert initial_replay["workflowId"]==successor and initial_replay["missingExitException"]==audit
+            completed=until(lambda:parent_event("parent-report",notification=successor,disposition="confirmed-archive"),120)
+            assert completed["checkoutReleased"] is True
+            assert [(call["phase"],call["source"]) for call in calls_for(successor)]==[("Verify","live"),("Archive","live")]
+            assert history_for(successor)[0]["resumedFromRunId"]==workflow
+            current=calls_for(workflow)[-1]
+            fields=("id","childThreadId","phase","status","result","error","finishedAt")
+            assert {key:current[key] for key in fields}=={key:failed[key] for key in fields}
+            released=stored()
+            bb("plugin","disable","openspec-loop")
+            bb("plugin","enable","openspec-loop")
+            receipt=bb(*resume_args,context=ctx)
+            exception=receipt["missingExitException"]
+            status=bb("openspec-loop","status",submission["handoff"],context=ctx)
+            assert exception==audit==status["missingExitException"]==stored()[0]["missingExitException"]
+            assert receipt["submit"] is False and receipt["attempt"]==continued["attempt"] and stored()==released
+            assert released[0]["closed"] and released[1] is None
+            assert exception["recordedExitCode"] is None and exception["riskAcceptance"]==approval
+            assert exception["run"]==workflow and exception["command"]==item and exception["worker"]==worker
+            assert exception["observations"]["cwd"]==str(checkout) and exception["observations"]["commandLine"]==command["command"]
+            assert exception["observations"]["linkedTask"]=="linked-"+item and "full process family" in exception["limits"]
+            with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                original_completion=json.loads(db.execute("SELECT data FROM events WHERE id=?",(item+"2",)).fetchone()[0])
+                assert original_completion["item"]==command and "exitCode" not in command
+            assert receipt["checkoutReleased"] and len(bb("workflows","list",context=ctx))==2
+            assert len(fixture_dispatches(root))==2
+            assert sum(e["action"]=="native-invocation" for e in events(root))==1
+            assert inventory(specs)==released[0]["intent"]["expected"] and released[0]["intent"]["baseline"]==baseline
+            assert not change.exists() and Path(completed["outcome"]["archive"]).is_dir()
+            print(json.dumps(dict(case=case,predecessor=workflow,successor=successor,checkoutReleased=True,
+                                  missingExitRemains=True,replayed=True,retainedSequenceGap=True,
+                                  missingDispatchHeld=True,missingAcceptanceHeld=True,reload=True,
+                                  bothHoldsReleased=True,originalFailurePreserved=True)))
+            return
 
         if case=="verify-settlement":
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
@@ -748,6 +931,7 @@ def run(root, case):
             print(json.dumps(dict(case="verify-settlement-retention",worker=worker,prunedSequences=sorted(removed),
                                   missingAcceptanceHeldResume=True,missingAcceptanceHeldRelease=True)))
             previous=workflow
+            (checkout/"greeting.txt").write_text("Owner edit after Apply\n")
             resumed=bb("openspec-loop","resume",submission["handoff"],context=ctx)
             workflow=resumed["workflowId"]
             assert workflow!=previous
@@ -1250,14 +1434,14 @@ def retained_worker_events(root, worker):
         return [(seq,kind,json.loads(data),turn) for seq,kind,data,turn in db.execute(
             "SELECT sequence,type,data,turn_id FROM events WHERE thread_id=? ORDER BY sequence",(worker,))]
 
-def add_foreground_item(db, worker):
+def add_foreground_item(db, worker, cwd="/"):
     item_id="unmatched-"+worker
     turn,session,environment=db.execute(
         "SELECT turn_id,provider_thread_id,environment_id FROM events WHERE thread_id=? AND type='turn/completed' ORDER BY sequence DESC LIMIT 1",
         (worker,)).fetchone()
     sequence=db.execute("SELECT MAX(sequence)+1 FROM events WHERE thread_id=?",(worker,)).fetchone()[0]
     data=json.dumps(dict(providerThreadId=session,item=dict(type="commandExecution",id=item_id,
-                    command="printf fixture",status="pending",cwd="/",approvalStatus=None)))
+                    command="printf fixture",status="pending",cwd=cwd,approvalStatus=None)))
     db.execute("""INSERT INTO events
         (id,thread_id,environment_id,scope_kind,turn_id,provider_thread_id,sequence,type,item_id,item_kind,data,created_at)
         VALUES (?,?,?,'turn',?,?,?,'item/started',?,'commandExecution',?,?)""",
@@ -1479,7 +1663,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","verify-settlement"]
+    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","verify-settlement","verify-only","verify-fallback","missing-exit"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "launch-baseline", "launch-standalone",
                                           "launch-desktop", "launch-electron", "launch-windows-shim",

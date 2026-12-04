@@ -92,6 +92,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
             .filter(([, w]) => !environmentId || environmentId === (w.environmentId ?? "environment"))
             .map(([id, w]) => ({ id, lifecycleOwnerThreadId: "parent", environmentId: w.environmentId ?? "environment",
               status: "idle", runtime: { displayStatus: "idle" }, queuedWork: "none", hasPendingInteraction: false,
+              archivedAt: w.archived ? 1 : null,
               activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: hooks.commands?.(id) ?? 0, activeWorkflowCount: 0 },
               ...hooks.listed?.(id) as object }));
           return hooks.page ? hooks.page({ listed, limit, offset }) : listed.slice(offset, offset + limit);

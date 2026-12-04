@@ -9,7 +9,7 @@ const usages = {
   status: "[<handoff-or-run>] [--workflow <run-id>]",
   close: "<handoff-or-run> [--abandon-unbound <attempt>]",
   stop: "<handoff-or-run>",
-  resume: "<handoff-or-run>",
+  resume: "<handoff-or-run> [--verify-only [--failed-run <id> --accept-missing-exit <command-id> --risk-acceptance <text>]]",
   answer: "<handoff> <attempt> <decision> --answer <text>",
   resolve: "<handoff> <intent> --observation <digest>",
   legacy: "",
@@ -32,9 +32,10 @@ export function loopCommand(api: ReturnType<typeof loop>) {
       const owner = ctx.threadId;
       if (!owner) throw new Error("Run this command in a BB project thread.");
       const [command, ...args] = argv;
-      const { positionals, values: v } = parseArgs({
+      const { positionals, values: v, tokens } = parseArgs({
         args,
         allowPositionals: true,
+        tokens: true,
         options: {
           json: { type: "boolean" },
           brief: { type: "string" },
@@ -45,10 +46,21 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           answer: { type: "string" },
           observation: { type: "string" },
           "abandon-unbound": { type: "string" },
+          "verify-only": { type: "boolean" },
+          "failed-run": { type: "string" },
+          "accept-missing-exit": { type: "string" },
+          "risk-acceptance": { type: "string" },
         },
       });
       const [id, attempt, decision] = positionals;
       if (command !== "close" && v["abandon-unbound"] !== undefined) throw new Error(help);
+      if (command !== "resume" && v["verify-only"] !== undefined) throw new Error(help);
+      const [run, item, riskAcceptance] = [v["failed-run"], v["accept-missing-exit"], v["risk-acceptance"]];
+      const approval = run && item && riskAcceptance?.trim() ? { run, command: item, riskAcceptance } : undefined;
+      const approvalTokens = tokens.filter(token => token.kind === "option" &&
+        ["failed-run", "accept-missing-exit", "risk-acceptance"].includes(token.name));
+      if ([run, item, riskAcceptance].some(value => value !== undefined) &&
+          (command !== "resume" || !v["verify-only"] || !approval || approvalTokens.length !== 3)) throw new Error(help);
       let result;
       switch (command) {
         case "start":
@@ -70,9 +82,12 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           result = await api.close(owner, id, v["abandon-unbound"]);
           break;
         case "stop":
+          if (positionals.length !== 1) throw new Error(help);
+          result = await api.stop(owner, id);
+          break;
         case "resume":
           if (positionals.length !== 1) throw new Error(help);
-          result = await api[command](owner, id);
+          result = await api.resume(owner, id, v["verify-only"], approval);
           break;
         case "answer":
           if (positionals.length !== 3 || !v.answer?.trim()) throw new Error(help);

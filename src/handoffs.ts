@@ -25,10 +25,16 @@ export interface OwnerDecision {
 }
 export type Answer = OwnerDecision & { answer: string };
 export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: unknown; repairs: unknown[] } };
+export interface VerifyCheckpoint {
+  fingerprint: string;
+  historyDigest: string;
+}
 export interface Submission {
   handoff: string;
   attempt: string;
-  entry: "propose" | "review" | "reconcile" | "revise";
+  entry: "propose" | "review" | "reconcile" | "revise" | "verify";
+  verifyFingerprint?: string;
+  verifyCheckpoint?: VerifyCheckpoint;
   change: string;
   brief: string;
   workspace: Workspace;
@@ -48,6 +54,39 @@ export interface Writer {
   child: string;
   phase: string;
   processes?: string[];
+}
+export interface MissingExitException {
+  owner: string;
+  acceptedAt: number;
+  riskAcceptance: string;
+  attempt: string;
+  sourceHash: string;
+  recordedExitCode: null;
+  commandSequence: number;
+  execFamily: string;
+  applyFingerprint: string;
+  runError: string | null;
+  callError: string | null;
+  host: string;
+  run: string;
+  call: string;
+  worker: string;
+  command: string;
+  archiveTime: number;
+  eventDigest: string;
+  observations?: {
+    commandLine: string;
+    cwd: string;
+    providerSession: string;
+    turn: string;
+    commandStartSequence: number;
+    interruptedSequence: number;
+    linkedTask: string;
+    taskStopSequence: number;
+    failedTurnSequence: number;
+  };
+  limits?: string;
+  materialEventDigest?: string;
 }
 export interface Record {
   id: string;
@@ -93,6 +132,7 @@ export interface Record {
   started?: boolean;
   applied?: Evidence;
   writerEvidence?: { complete: boolean; grants: Writer[] };
+  missingExitException?: MissingExitException;
   priorWorkers?: { call: string; child: string; phase: string }[];
   latest?: {
     fingerprint: string;
