@@ -11,6 +11,7 @@ import { checkGate, prepareIntent, reconcile, reviewPlan, assessNative } from ".
 import { loop } from "../src/loop.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { stockCli } from "../src/stock.ts";
+import { lifecycleEvents } from "./fixtures/workflow-harness.ts";
 import { openHandoffs } from "../src/handoffs.ts";
 import { mainSpecDigest, readTree, snapshot } from "../src/host-evidence.ts";
 import { command } from "../src/host-workspace.ts";
@@ -157,7 +158,10 @@ function settledLoop(
         queue: { list: async () => [] },
         experimental_backgroundTasks: { list: async () => ({ backgroundTasks: [] }) },
         interactions: { list: async () => [] },
-        events: { list: async () => [] },
+        events: { list: async ({ order }: { order: string }) => {
+          const events = lifecycleEvents(worker.id);
+          return order === "desc" ? events.slice(-1) : events;
+        } },
       },
     },
   } as unknown as BbPluginApi, (() => ({
@@ -167,7 +171,7 @@ function settledLoop(
         run: { id, status: "succeeded", phase: "Archive", originThreadId: r.owner, projectId: r.projectId,
           environmentId: r.environmentId, resumedFromRunId: r.predecessor, sourceHash: r.sourceHash, args: r.args },
         calls: [{ id: "call", source: "live", status: "succeeded", phase: "Archive",
-          childThreadId: worker.id, providerRetryAttempts: 0 }],
+          childThreadId: worker.id, providerRetryAttempts: 0, repairAttempts: 0 }],
       };
     },
   })) as unknown as typeof stockCli);

@@ -2,10 +2,10 @@
 // by stock-integration.py and uses the same bb commands as the packaged skill.
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 const root = process.env.LOOP_FIXTURE_ROOT;
 const configOptions = [{
@@ -20,6 +20,44 @@ const run = (args) =>
 const bb = (...args) => JSON.parse(run([...args, "--json"]));
 const id = randomUUID();
 let checkout;
+let mcpServers = [];
+async function submitInvalidThenValid(value) {
+  const bridge = mcpServers.find(server => server.name === "bb-bridge");
+  if (!bridge) throw Error("Stock ACP tool bridge missing");
+  const child = spawn(bridge.command, bridge.args, {
+    env: { ...process.env, ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const timeout = setTimeout(() => child.kill(), 15_000);
+  const call = async (id, value) => {
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0", id, method: "tools/call", params: { name: "bb_workflow_result", arguments: { value } },
+    }) + "\n");
+    for (let reply = await replies.next(); !reply.done; reply = await replies.next()) {
+      const { id: replyId, result, error } = JSON.parse(reply.value);
+      if (replyId !== id) continue;
+      if (error || !result) throw Error("Stock MCP reply failed: " + JSON.stringify(error));
+      return result;
+    }
+    throw Error("Stock MCP bridge closed");
+  };
+  try {
+    await delay(50);
+    const invalid = await call(1, {});
+    if (!invalid.isError || !JSON.stringify(invalid).includes("2 corrective retries remain"))
+      throw Error("Expected stock in-turn invalid-result rejection: " + JSON.stringify(invalid));
+    const valid = await call(2, value);
+    if (valid.isError || !JSON.stringify(valid).includes("accepted"))
+      throw Error("Expected stock accepted structured result: " + JSON.stringify(valid));
+    log("in-turn-repair-rejected");
+    await delay(50);
+  } finally {
+    clearTimeout(timeout);
+    child.stdin.end();
+    child.kill();
+  }
+}
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
@@ -42,7 +80,7 @@ async function turn(prompt) {
       const skill = bb("skill", "show", own.id).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
-      if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
+      if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the stock reporting instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
@@ -92,9 +130,9 @@ async function turn(prompt) {
     }
     if (status.workflowId !== notification) throw Error("Completion status selected another run.");
     const { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, failedDispatch,
-      runResult, callId, callPhase, callChild, callResult, callError, settlement } = status;
+      runResult, callId, callPhase, callChild, callResult, callError, providerCause, settlement } = status;
     const report = { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, runResult,
-      callId, callPhase, callChild, callResult, callError, settlement,
+      callId, callPhase, callChild, callResult, callError, providerCause, settlement,
       workerReport: failedDispatch ? "No " + runPhase + " worker started" : undefined };
     log("parent-report", { ...report, notification, notice: notice[0] });
     return JSON.stringify(report);
@@ -283,6 +321,7 @@ async function request(line) {
     };
   else if (["session/new", "session/load", "session/resume"].includes(m.method)) {
     checkout = m.params.cwd;
+    mcpServers = m.params.mcpServers ?? [];
     result = {
       sessionId: m.params.sessionId || id,
       models: { currentModelId: "fixture", availableModels: [{ modelId: "fixture", name: "Fixture" }] },
@@ -291,9 +330,33 @@ async function request(line) {
   } else if (m.method === "session/set_config_option") {
     result = { configOptions };
   } else if (m.method === "session/prompt") {
+    if (m.params.prompt.some(part => part.text?.includes("LOOP_FIXTURE_RETRYABLE_ERROR"))) {
+      send({ jsonrpc: "2.0", id: m.id, error: {
+        code: -32603, message: "Fixture retryable provider failure",
+      } });
+      return;
+    }
+    if (existsSync(join(root, "fail-verify")) &&
+        m.params.prompt.some(part => part.text?.includes("\nVerify show-greeting\n"))) {
+      unlinkSync(join(root, "fail-verify"));
+      send({ jsonrpc: "2.0", id: m.id, error: {
+        code: -32603, message: "Fixture Verify provider refused the prompt",
+      } });
+      return;
+    }
     let reply;
     try {
       reply = await turn(m.params.prompt);
+      if (existsSync(join(root, "pause-correction-dispatch")) &&
+          m.params.prompt.some(part => part.text?.includes("\nPropose reuse-checkout\n")))
+        reply = "Unstructured fixture output";
+      const repairFlag = join(root, "in-turn-apply-repair");
+      if (existsSync(repairFlag) && m.params.prompt.some(part => part.text?.includes("\nApply show-greeting\n"))) {
+        unlinkSync(repairFlag);
+        await submitInvalidThenValid(JSON.parse(reply));
+        send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        return;
+      }
     } catch (e) {
       log("error", { message: String(e).slice(0, 2400), stderr: e.stderr?.toString().slice(0, 500) });
       reply = JSON.stringify({
@@ -303,14 +366,32 @@ async function request(line) {
         evidence: String(e).slice(0, 900),
       });
     }
-    send({
+    const update = (update) => send({
       jsonrpc: "2.0",
       method: "session/update",
       params: {
         sessionId: m.params.sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: text(reply) },
+        update,
       },
     });
+    const retentionProbe = join(root, "pause-retention-probe");
+    const probe = m.params.prompt.some(part => part.text?.includes("Controlled settlement fixture no-op")) &&
+      existsSync(retentionProbe);
+    if (probe) {
+      update({ sessionUpdate: "tool_call", toolCallId: "retention-fixture-tool",
+        title: "Check fixture evidence", kind: "other", status: "in_progress" });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "retention-fixture-tool", status: "completed" });
+      update({ sessionUpdate: "agent_message_chunk", content: text(reply.slice(0, 1)) });
+      // The first delta has to reach stock before the next notification can be coalesced.
+      for (let i = 0; i < 300 && existsSync(retentionProbe) && readFileSync(retentionProbe, "utf8") === "first"; i++)
+        await delay(100);
+    }
+    update({ sessionUpdate: "agent_message_chunk", content: text(probe ? reply.slice(1) : reply) });
+    if (probe) {
+      // Let the harness read the delta before the turn becomes eligible for stock pruning.
+      for (let i = 0; i < 300 && existsSync(retentionProbe); i++) await delay(100);
+      if (existsSync(retentionProbe)) throw Error("Retention fixture did not release the turn");
+    }
     result = { stopReason: "end_turn" };
   }
   send({ jsonrpc: "2.0", id: m.id, result });

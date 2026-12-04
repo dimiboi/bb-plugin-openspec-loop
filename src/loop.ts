@@ -16,6 +16,7 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { stockCli, type History } from "./stock.ts";
+import { checkDispatches, checkRepairs, failureCause, workerEvents } from "./worker-settlement.ts";
 import { workerSelection, workflowSource } from "./workflow.ts";
 
 const location = z.string().trim().min(1);
@@ -407,6 +408,21 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       return report(r, String(error));
     }
   }
+  async function attributedFailure(r: Handoff, h: History) {
+    const call = h.calls.at(-1);
+    if (!r.workflowId || h.run.id !== r.workflowId || !matches(r, h.run) || h.run.status !== "failed" ||
+        call?.status !== "failed" || call.runId !== h.run.id || call.phase !== h.run.phase ||
+        call.source !== "live" || !call.childThreadId) return undefined;
+    if (await detectedVersion() !== verifiedInventoryVersion) return undefined;
+    const threadId = call.childThreadId;
+    const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "workflows", threadIds: [threadId] });
+    const [worker] = threads;
+    if (threads.length !== 1 || worker.threadId !== threadId || worker.metadata.workflowWorker !== 1 ||
+        worker.metadata.runId !== h.run.id || worker.metadata.callId !== call.id ||
+        worker.metadata.originThreadId !== r.owner) return undefined;
+    return failureCause(await workerEvents(bb.sdk, threadId), call);
+  }
+
   async function report(r: Handoff, settlement?: string, inspectSettlement = false) {
     const h = r.workflowId ? await stockFor(r).history(r.workflowId).catch(() => undefined) : undefined;
     if (inspectSettlement && !r.closed && h && terminal(h.run.status)) {
@@ -473,6 +489,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       callChild: execution.child,
       callResult: execution.callResult,
       callError: execution.callError,
+      providerCause: h ? await attributedFailure(r, h).catch(() => undefined) : undefined,
       failedDispatch,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }),
       latest: r.latest,
@@ -558,18 +575,6 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         ": " + additional.map(describe).join(", "));
     if (diagnostics.length) throw new Error(diagnostics.join("; "));
   }
-  async function settled(r: Handoff) {
-    if (!r.workflowId) throw new Error("Stock submission is still pending.");
-    const h = await stockFor(r).history(r.workflowId);
-    if (!terminal(h.run.status)) throw new Error("The bound stock workflow must be terminal.");
-    const children = new Set(h.calls.flatMap((c) => (c.childThreadId ? [c.childThreadId] : [])));
-    for (const threadId of children) {
-      const child = await bb.sdk.threads.get({ threadId });
-      if (child.status === "active") throw new Error("Worker still active: " + threadId);
-    }
-    await checkProcesses(r);
-    return h;
-  }
   async function settlementChain(r: Handoff, boundId: string) {
     const stock = stockFor(r);
     const chain: { history: History; args: SettlementArgs }[] = [];
@@ -588,6 +593,9 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       const { run } = history;
       let args: SettlementArgs;
       if (runId === boundId) {
+        if (run.resumedFromRunId !== r.predecessor)
+          throw new Error("Conflicting predecessor for bound run " + boundId + ", bound attempt " + r.args.attempt + ": expected " +
+            (r.predecessor ?? "(none)") + ", found " + (run.resumedFromRunId ?? "(none)"));
         if (run.id !== boundId || !matches(r, run))
           throw new Error("Stock run " + boundId + " does not match bound attempt " + r.args.attempt);
         args = r.args;
@@ -680,42 +688,57 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       }
     }
   }
-  async function checkCommands(threadId: string) {
+  async function checkTerminals(threadId: string) {
+    // BB 0.51.0 returns the unpaginated inventory of live sessions for this thread.
     const { sessions } = await bb.sdk.terminals.list({ scope: { kind: "thread", threadId } });
+    if (!Array.isArray(sessions)) throw new Error("Terminal session inventory unavailable");
     const active = sessions.find(session => session.status !== "exited");
     if (active) throw new Error("Unsettled terminal command " + active.id + " (" + active.status + ")");
-    const pending = new Map<string, string>();
-    let cursor = 0;
-    for (;;) {
-      const events = await bb.sdk.threads.events.list({
-        threadId, afterSeq: String(cursor), limit: "100", order: "asc", types: ["item/started", "item/completed"],
-      });
-      for (const event of events) {
-        if (event.threadId !== threadId || event.seq <= cursor)
-          throw new Error("Conflicting command evidence for " + threadId);
-        cursor = event.seq;
-        if (event.type !== "item/started" && event.type !== "item/completed") continue;
-        const item = event.data.item;
-        if (item.type !== "commandExecution" && item.type !== "toolCall" && item.type !== "fileChange") continue;
-        const key = JSON.stringify([
-          event.data.providerThreadId, event.scope.kind === "turn" ? event.scope.turnId : null, item.type, item.id,
-        ]);
-        // Interruption alone cannot prove the underlying operation stopped.
-        if (event.type === "item/started" || item.status === "pending" ||
-            (item.status === "interrupted" && (item.type !== "commandExecution" || item.exitCode === undefined)))
-          pending.set(key, item.id);
-        else pending.delete(key);
-      }
-      if (events.length < 100) break;
-    }
-    if (pending.size) throw new Error("Unsettled foreground operation: " + [...pending.values()].join(", "));
   }
-  async function checkWorkers(r: Handoff, runId: string, inventory: Map<string, string>) {
+  async function checkCommands(threadId: string) {
+    await checkTerminals(threadId);
+    const pending = new Map<string, string>();
+    const background = new Map<string, string>();
+    const events = await workerEvents(bb.sdk, threadId);
+    for (const event of events) {
+      if (event.type === "item/backgroundTask/completed") {
+        background.delete(event.data.item.id);
+        continue;
+      }
+      if (event.type === "item/backgroundTask/progress" ||
+          (event.type === "item/started" && event.data.item.type === "backgroundTask")) {
+        const item = event.data.item;
+        if (item.type !== "backgroundTask") throw new Error("Conflicting background task progress");
+        const { id, description } = item;
+        background.set(id, id + " (" + (description || "description unavailable") + ")");
+        continue;
+      }
+      if (event.type !== "item/started" && event.type !== "item/completed") continue;
+      const item = event.data.item;
+      if (item.type !== "commandExecution" && item.type !== "toolCall" && item.type !== "fileChange") continue;
+      const key = JSON.stringify([
+        event.data.providerThreadId, event.scope.kind === "turn" ? event.scope.turnId : null, item.type, item.id,
+      ]);
+      // Interruption alone cannot prove the underlying operation stopped.
+      if (event.type === "item/started" || item.status === "pending" ||
+          (item.status === "interrupted" && (item.type !== "commandExecution" || item.exitCode === undefined)))
+        pending.set(key, item.id);
+      else pending.delete(key);
+    }
+    if (background.size) throw new Error("Unsettled background tasks: " + [...background.values()].join(", "));
+    if (pending.size) throw new Error("Unsettled foreground operation: " + [...pending.values()].join(", "));
+    return events;
+  }
+  async function checkWorkers(r: Handoff, history: History, inventory: Map<string, string>) {
+    const runId = history.run.id;
+    const repairs = new Map<string, Set<number>>();
+    const singleTurns = new Map<string, Awaited<ReturnType<typeof checkDispatches>>["singleTurn"]>();
+    let restartBlocker: string | undefined;
     for (const [threadId, callId] of inventory) {
       try {
         const child = await bb.sdk.threads.get({ threadId });
         if (child.id !== threadId || child.projectId !== r.projectId || child.environmentId !== r.environmentId ||
-            child.originPluginId !== "workflows" || child.lifecycleOwnerThreadId !== r.owner)
+            child.originPluginId !== "workflows" || child.lifecycleOwnerThreadId !== r.owner || child.deletedAt != null)
           throw new Error("worker identity differs from stock run");
         await checkBackgroundTasks(threadId, child.activeBackgroundAgentCount > 0
           ? [{ label: "Unsettled background agents, count ", count: child.activeBackgroundAgentCount, matches: isBackgroundAgentTaskType }]
@@ -732,11 +755,48 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         });
         if (!Array.isArray(interactions)) throw new Error("interaction status unavailable");
         if (interactions.length) throw new Error("pending or resolving interaction");
-        await checkCommands(threadId);
+        const events = await checkCommands(threadId);
+        const archived = typeof child.archivedAt === "number" && child.archivedAt > 0;
+        const dispatch = await checkDispatches(bb.sdk, threadId, events, archived);
+        singleTurns.set(threadId, dispatch.singleTurn);
+        if (dispatch.restartUnproven)
+          restartBlocker ??= "Cannot verify run " + runId + " while checking worker " + threadId +
+            " for call " + callId + ": Unresolved host-daemon restart continuation";
+        const ordinals = repairs.get(callId) ?? new Set<number>();
+        for (const ordinal of dispatch.repairOrdinals) {
+          if (ordinals.has(ordinal)) throw new Error("Conflicting corrective send for repair " + ordinal);
+          ordinals.add(ordinal);
+        }
+        repairs.set(callId, ordinals);
+        if ((await bb.sdk.threads.queue.list({ threadId })).length !== 0)
+          throw new Error("queued work or retry appeared during the worker recheck");
+        await checkBackgroundTasks(threadId);
+        if (archived) {
+          const current = await bb.sdk.threads.get({ threadId });
+          if (current.archivedAt !== child.archivedAt || current.status !== "idle" ||
+              current.runtime?.displayStatus !== "idle" || current.queuedMessageCount !== 0)
+            throw new Error("Worker state changed during dispatch verification");
+        }
+        const [tail] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
+        if (!isDeepStrictEqual(tail, events.at(-1)))
+          throw new Error("stock dispatch history changed during the worker recheck");
+        await checkTerminals(threadId);
       } catch (error) {
-        throw new Error("Cannot close run " + runId + " while checking worker " + threadId + " for call " + callId + ": " + error);
+        throw new Error("Cannot verify run " + runId + " while checking worker " + threadId + " for call " + callId + ": " + error);
       }
     }
+    for (const call of history.calls) {
+      if (!call.childThreadId) continue;
+      const callWorkers = [...inventory].filter(([, callId]) => callId === call.id).map(([id]) => id);
+      try {
+        checkRepairs(call, repairs.get(call.id) ?? new Set(),
+          callWorkers.length === 1 ? singleTurns.get(call.childThreadId) : undefined);
+      } catch (error) {
+        throw new Error("Cannot verify run " + runId + " for call " + call.id + " on workers " +
+          callWorkers.join(", ") + ": " + error);
+      }
+    }
+    if (restartBlocker) throw new Error(restartBlocker);
   }
   async function close(owner: string, id: string, abandonAttempt?: string) {
     if (abandonAttempt !== undefined) return report(records.abandon(id, owner, abandonAttempt));
@@ -784,7 +844,7 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       } catch (error) {
         throw new Error("Cannot verify settlement history for run " + runId + ": " + error);
       }
-      await checkWorkers(r, runId, inventory);
+      await checkWorkers(r, history, inventory);
     }
     await checkProcesses(r);
     return chain[0].history;
@@ -810,17 +870,25 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       ...(r.nativePid ? ["pid:" + r.nativePid + " native OpenSpec Archive"] : []),
     ];
     const pids = reports.map((s) => Number(/^pid:(\d+)(?:\s|$)/.exec(s)?.[1]));
+    const describe = (ids: number[]) => reports.flatMap((report, index) => {
+      if (!ids.includes(pids[index])) return [];
+      const writers = writerEvidence(r).grants.filter(writer => writer.processes?.includes(report));
+      return writers.length ? writers.map(writer => report + " in run " + writer.run +
+        " for call " + writer.call + " on worker " + writer.child) : [report];
+    }).join(", ");
     if (pids.some((p) => !Number.isSafeInteger(p) || p < 2))
-      throw new Error("Unparseable process evidence on " + r.hostId + ": " + reports.join(", "));
+      throw new Error("Unparseable process evidence on " + r.hostId + ": " +
+        describe(pids.filter(p => !Number.isSafeInteger(p) || p < 2)));
     for (let offset = 0; offset < pids.length; offset += maxProcessProbe) {
       const batch = pids.slice(offset, offset + maxProcessProbe);
       let live: number[];
       try {
         live = await host.call("processes", batch, options(r));
       } catch (error) {
-        throw new Error("Cannot verify processes " + batch.join(", ") + " on " + r.hostId + ": " + error);
+        throw new Error("Cannot verify processes " + batch.join(", ") + " on " + r.hostId + ": " + error +
+          ". Reported by " + describe(batch));
       }
-      if (live.length) throw new Error("Earlier process requires settlement on " + r.hostId + ": " + live.join(", "));
+      if (live.length) throw new Error("Earlier process requires settlement on " + r.hostId + ": " + describe(live));
     }
   }
   function scopeChange(r: Handoff, current: Evidence) {
@@ -903,9 +971,23 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
   async function resume(owner: string, id: string) {
     const r = records.owner(owner, id);
     if (!r.workflowId || r.closed || r.intent) return status(owner, id);
-    const history = await settled(r);
-    if (r.decision && !r.decision.answer) throw new Error("Answer the pending decision " + r.decision.id);
     await qualifySubmission(r);
+    const history = await releaseProof(r).catch(async error => {
+      const history = await stockFor(r).history(r.workflowId!).catch(() => undefined);
+      const call = history?.calls.at(-1);
+      const diagnostic = String(error);
+      const failedCall = history && matches(r, history.run) && history.run.id === r.workflowId &&
+        history.run.status === "failed" && call?.status === "failed" && call.childThreadId &&
+        diagnostic.includes(call.id) && diagnostic.includes(call.childThreadId);
+      const failure = failedCall ? [
+        typeof history.run.error === "string" ? "\nStock run error: " + history.run.error : "",
+        typeof call.error === "string" ? "\nStock call error: " + call.error : "",
+      ].join("") : "";
+      const cause = failedCall ? await attributedFailure(r, history).catch(() => undefined) : undefined;
+      throw new Error("Cannot resume handoff " + r.id + ": " + diagnostic + failure +
+        (cause ? "\nProvider cause: " + cause : "") + heldClaims(r));
+    });
+    if (r.decision && !r.decision.answer) throw new Error("Answer the pending decision " + r.decision.id);
     const identity = await host.call("identity", r.workspace, options(r));
     if (identity && !r.admitted && r.proposed !== identity)
       throw new Error("Uncertain proposal ownership at " + r.workspace.changeDir);

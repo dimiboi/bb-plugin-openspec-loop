@@ -126,6 +126,52 @@ def fixture_package(root, production_source=False, launch_control=False, case=No
             'import { join } from "node:path";\n'
             'import { setTimeout as delay } from "node:timers/promises";\n'
             'const fixturePath = (name: string) => join(process.env.LOOP_LAUNCH_CONTROL!, name);\n'+source)
+    if case=="verify-settlement":
+        loop=package/"src/loop.ts"
+        source=loop.read_text()
+        anchor="  const records = openHandoffs(bb.storage.database());"
+        assert source.count(anchor)==1
+        task_read="      const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });"
+        assert source.count(task_read)==1
+        source=source.replace(task_read,task_read+'\n'
+            '      const flag = join(process.env.LOOP_LAUNCH_CONTROL, "pause-after-task-read");\n'
+            '      if (existsSync(flag) && readFileSync(flag, "utf8") === threadId) {\n'
+            '        writeFileSync(flag + ".ready", JSON.stringify(backgroundTasks));\n'
+            '        while (existsSync(flag)) await wait(30);\n'
+            '      }')
+        loop.write_text('import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";\n'
+            'import { setTimeout as wait } from "node:timers/promises";\n'
+            'import { join } from "node:path";\n'+source.replace(anchor,anchor+'\n'
+            '  function audit(area, methods) {\n'
+            '    for (const method of methods) {\n'
+            '      const original = area[method].bind(area);\n'
+            '      area[method] = args => {\n'
+            '        appendFileSync(join(process.env.LOOP_LAUNCH_CONTROL, "unexpected-worker-control"), method + "\\n");\n'
+            '        return original(args);\n'
+            '      };\n'
+            '    }\n'
+            '  }\n'
+            '  audit(bb.sdk.threads, ["stop", "archive", "unarchive", "send", "retry"]);\n'
+            '  audit(bb.sdk.threads.experimental_backgroundTasks, ["stop"]);'))
+        server=package/"server.ts"
+        source=server.read_text()
+        anchor="  const api = loop(bb);"
+        assert source.count(anchor)==1
+        server.write_text('import { existsSync, readFileSync, writeFileSync } from "node:fs";\n'
+            'import { join } from "node:path";\n'
+            'import { setTimeout as wait } from "node:timers/promises";\n'+source.replace(anchor,anchor+'\n'
+            '  bb.experimental_hooks.on("message.dispatch", async ({ thread, initiator, originPluginId, input }) => {\n'
+            '    const correcting = originPluginId === "workflows" && input.text.includes("Corrective turn 1 of 2.");\n'
+            '    const retrying = input.text.includes("Please continue.");\n'
+            '    const flag = join(process.env.LOOP_LAUNCH_CONTROL, correcting ? "pause-correction-dispatch" :\n'
+            '      retrying ? "pause-retry-dispatch" : "pause-restart-dispatch");\n'
+            '    if ((correcting || retrying || initiator === "system") && existsSync(flag) &&\n'
+            '        (correcting || readFileSync(flag, "utf8") === thread.id)) {\n'
+            '      writeFileSync(flag + ".ready", thread.id);\n'
+            '      while (existsSync(flag)) await wait(30);\n'
+            '    }\n'
+            '    return { action: "proceed" };\n'
+            '  });'))
     if launch_control:
         stock=package/"src/stock.ts"
         source=stock.read_text()
@@ -159,7 +205,7 @@ def run(root, case):
     env["npm_config_cache"]=str(root/"npm-cache")
     launch_case=case.startswith("launch-")
     launch_control=case in ("ownership", "retention")
-    lifecycle=case in ("fresh", "recovery")
+    lifecycle=case in ("fresh", "recovery", "verify-settlement")
     if launch_control or lifecycle:
         env["LOOP_LAUNCH_CONTROL"]=str(root)
     if case=="retention":
@@ -247,7 +293,11 @@ def run(root, case):
         stack.callback(until, services_closed, 8)
         stack.enter_context(service(server_entry,server_args,server_env,root/"server.log",server_runtime,runtime_args))
         until(listening)
-        stack.enter_context(service("bb-host-daemon.js",["join","--server-url",url,"--host-daemon-port",str(daemon)],env,root/"daemon.log"))
+        daemon_services=stack.enter_context(contextlib.ExitStack())
+        def launch_daemon(log):
+            daemon_services.enter_context(service("bb-host-daemon.js",
+                ["join","--server-url",url,"--host-daemon-port",str(daemon)],env,root/log))
+        launch_daemon("daemon.log")
         def machine():
             value=bb("machine","list")
             return next((m for m in value if m["status"]=="connected"),None)
@@ -394,6 +444,9 @@ def run(root, case):
             (root/"check-assignment-delivery").touch()
         elif case == "content":
             (root/"pause-observe").touch()
+        elif case == "verify-settlement":
+            (root/"fail-verify").touch()
+            (root/"in-turn-apply-repair").touch()
         else:
             (root/"drop-response").touch()
         if lifecycle:
@@ -445,7 +498,7 @@ def run(root, case):
             assert_active_after_receipt(receipt)
             dispatch,=fixture_dispatches(root)
             assert dispatch["args"]==original["args"] and dispatch["script"]==source
-        if case=="fresh":
+        if case in ("fresh", "verify-settlement"):
             (root/"pause-first").unlink()
         predecessor_worker=None
         if case == "recovery":
@@ -492,6 +545,216 @@ def run(root, case):
                 hold=db.execute("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?",
                                 (record["hostId"], str(checkout))).fetchone()
             return record, hold
+
+        if case=="verify-settlement":
+            report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
+            run_row=history_for(workflow)[0]
+            failed=calls_for(workflow)[-1]
+            worker=failed["childThreadId"]
+            def same_failed_call():
+                current=calls_for(run_row["id"])[-1]
+                fields=("id","childThreadId","status","result","error","finishedAt")
+                assert {key:current[key] for key in fields}=={key:failed[key] for key in fields}, {
+                    key:(failed[key],current[key]) for key in failed if failed[key]!=current.get(key)}
+            assert failed["phase"]=="Verify" and failed["status"]=="failed" and failed["result"] is None
+            assert report["stockError"]==run_row["error"] and report["callError"]==failed["error"]
+            assert report["providerCause"]=="Fixture Verify provider refused the prompt",report
+            record,hold=stored()
+            assert hold is None and record["latest"]["phase"]=="Apply" and not record.get("assessed")
+            apply_call=next(call for call in calls_for(workflow) if call["phase"]=="Apply")
+            apply_worker=apply_call["childThreadId"]
+            assert apply_call["repairAttempts"]==1 and apply_call["result"]==record["latest"]["result"]
+            assert any(row["action"]=="in-turn-repair-rejected" and row["thread"]==apply_worker for row in events(root))
+            with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                timestamps=db.execute("""SELECT type,created_at FROM events WHERE thread_id=?
+                    AND type IN ('client/turn/requested','turn/input/accepted','turn/completed')
+                    ORDER BY sequence""",(apply_worker,)).fetchall()
+            assert [kind for kind,_ in timestamps]==["client/turn/requested","turn/input/accepted","turn/completed"],timestamps
+            assert timestamps[1][1]<apply_call["lastActivityAt"]<=apply_call["finishedAt"]<timestamps[2][1],(timestamps,apply_call)
+            def refuse(*details, check_claim=True, command="resume"):
+                try:
+                    bb("openspec-loop",command,submission["handoff"],context=ctx)
+                except RuntimeError as error:
+                    assert all(value in str(error) for value in (workflow,failed["id"],worker,*details)),error
+                else:
+                    raise AssertionError(f"{command} passed with unsettled Verify work")
+                assert stored()==(record,hold) and len(fixture_dispatches(root))==1
+                if check_claim:
+                    assert_checkout_held(bb,ctx)
+            def worker_state():
+                return bb("thread","show",worker,context=ctx)["thread"]
+            original_worker=until(lambda:(value if (value:=worker_state())["archivedAt"] else None))
+            assert (original_worker["status"],original_worker["runtime"]["displayStatus"])==("error","error")
+            refuse("error/error")
+            receipt=bb("thread","stop",worker,context=ctx)
+            assert receipt
+            refuse("error/error")
+            bb("thread","unarchive",worker,context=ctx)
+            def stock_pages():
+                pages=[]
+                after=0
+                while True:
+                    with urlopen(f"{url}/api/v1/threads/{worker}/events?afterSeq={after}&order=asc&limit=5",timeout=10) as response:
+                        page=json.load(response)
+                    assert len(page)<=5,page
+                    for row in page:
+                        assert row["seq"]>after,row
+                        after=row["seq"]
+                        pages.append(row)
+                    if len(page)<5: return pages
+            def live_deltas(count):
+                page=stock_pages()
+                return page if sum(row["type"]=="item/agentMessage/delta" for row in page)>=count else None
+            pause_probe=root/"pause-retention-probe"
+            pause_probe.write_text("first")
+            try:
+                bb("thread","tell",worker,"Controlled settlement fixture no-op",context=ctx)
+                until(lambda:live_deltas(1))
+                pause_probe.write_text("second")
+                before_prune=until(lambda:live_deltas(2))
+            finally:
+                pause_probe.unlink()
+            bb("thread","wait",worker,"--status","idle","--timeout","30s",context=ctx)
+            bb("thread","archive",worker,context=ctx)
+            assert (worker_state()["status"],worker_state()["runtime"]["displayStatus"])==("idle","idle")
+            same_failed_call()
+            removable={row["seq"] for row in before_prune if row["type"]=="item/agentMessage/delta"}
+            def pruned_history():
+                page=stock_pages()
+                removed=removable-{row["seq"] for row in page}
+                return (page,removed) if removed else None
+            after_prune,removed=until(pruned_history,90)
+            assert all(seq<after_prune[-1]["seq"] for seq in removed)
+            before_sequences={row["id"]:row["seq"] for row in before_prune}
+            assert all(row["seq"]==before_sequences[row["id"]] for row in after_prune if row["id"] in before_sequences)
+            witnesses={"client/turn/requested","turn/input/accepted","turn/started","turn/completed",
+                       "item/started","item/completed"}
+            assert all(row in after_prune for row in before_prune if row["type"] in witnesses)
+            operations=[row for row in after_prune if row["type"] in ("item/started","item/completed")
+                        and row["data"]["item"]["type"]=="toolCall"]
+            started,completed=[event for event in operations
+                               if event["data"]["item"]["presentation"]["title"]=="Check fixture evidence"]
+            assert started["type"]=="item/started" and completed["type"]=="item/completed"
+            assert started["scope"]==completed["scope"] and started["data"]["item"]["id"]==completed["data"]["item"]["id"]
+            assert completed["data"]["item"]["status"]=="completed"
+            retained=retained_worker_events(root,worker)
+            spawn,manual=[data for _,kind,data,_ in retained if kind=="client/turn/requested"]
+            assert (spawn["source"],spawn["originPluginId"],spawn["target"]["kind"])==("spawn","workflows","thread-start")
+            assert manual["requestId"]!=spawn["requestId"] and manual.get("originPluginId")!="workflows"
+            for request, outcome in ((spawn,"failed"),(manual,"completed")):
+                (accepted,turn),=[(data,turn) for _,kind,data,turn in retained
+                                  if kind=="turn/input/accepted" and data["clientRequestId"]==request["requestId"]]
+                start,finish=[data for _,kind,data,event_turn in retained if event_turn==turn and kind in ("turn/started","turn/completed")]
+                assert start["providerThreadId"]==accepted["providerThreadId"]==finish["providerThreadId"]
+                assert finish["status"]==outcome
+            retry=bb("provider-retry","explain",worker,context=ctx)["diagnostic"]
+            assert retry["requestId"]==spawn["requestId"] and retry["decision"]["kind"]=="decline"
+            pause=root/"pause-after-task-read"
+            pause.write_text(worker)
+            task_id="late-verify-local-bash"
+            description="Verify background work after the task read"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending=pool.submit(refuse,"Unsettled background tasks",task_id)
+                try:
+                    ready=root/(pause.name+".ready")
+                    until(ready.exists)
+                    assert json.loads(ready.read_text())==[]
+                    stock_background_event(root,worker,task_id,description,task_type="local_bash")
+                    task,=bb("thread","background-tasks","list",worker,context=ctx)["backgroundTasks"]
+                    assert (task["itemId"],task["taskType"])==(task_id,"local_bash")
+                    assert worker_state()["status"]=="idle"
+                finally:
+                    pause.unlink()
+                pending.result()
+            stock_background_event(root,worker,task_id,description,completed=True,task_type="local_bash")
+            # Add activity on an earlier phase worker and on the idle failed worker.
+            older=calls_for(workflow)[0]
+            with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                foreground=add_foreground_item(db,worker)
+                db.commit()
+                try:
+                    refuse("Unsettled foreground operation",foreground)
+                finally:
+                    db.execute("DELETE FROM events WHERE id=?",(foreground,))
+                    db.commit()
+                earlier=add_foreground_item(db,older["childThreadId"])
+                db.commit()
+                try:
+                    try:
+                        bb("openspec-loop","resume",submission["handoff"],context=ctx)
+                    except RuntimeError as error:
+                        assert all(value in str(error) for value in (workflow,older["id"],older["childThreadId"],earlier)),error
+                    else:
+                        raise AssertionError("Resume passed with earlier worker activity")
+                    assert stored()==(record,hold) and len(fixture_dispatches(root))==1
+                    assert_checkout_held(bb,ctx)
+                finally:
+                    db.execute("DELETE FROM events WHERE id=?",(earlier,))
+                    db.commit()
+            # Stock may choose an already idle worker for restart continuation
+            # from a stopped job and its successful latest request.
+            with urlopen(url+"/api/v1/system/config",timeout=10) as response:
+                settings=json.load(response)["generalSettings"]
+            settings["resumeThreadsAfterRestart"]=True
+            request=Request(url+"/api/v1/settings/general",method="PUT",
+                data=json.dumps(settings).encode(),headers={"Content-Type":"application/json"})
+            with urlopen(request,timeout=10) as response:
+                assert json.load(response)["resumeThreadsAfterRestart"] is True
+            bb("thread","unarchive",worker,context=ctx)
+            stock_background_event(root,worker,"owner-stopped-fixture","Prior fixture job",completed=True,owner_stopped=True)
+            pause=root/"pause-restart-dispatch"
+            pause.write_text(worker)
+            try:
+                daemon_services.close()
+                launch_daemon("daemon-restarted.log")
+                until((root/(pause.name+".ready")).exists,45)
+                assert (worker_state()["status"],worker_state()["runtime"]["displayStatus"])==("idle","idle")
+                refuse("Unresolved host-daemon restart continuation",check_claim=False)
+                bb("thread","archive",worker,context=ctx)
+            finally:
+                pause.unlink()
+            def restart_refused():
+                log=root/"instance/logs/server.1.log"
+                if log.exists():
+                    return any(worker in line and "Could not queue a resume" in line and
+                               "archived" in line.lower() for line in log.read_text().splitlines())
+            until(restart_refused)
+            assert [
+                data["requestId"] for _,kind,data,_ in retained_worker_events(root,worker)
+                if kind=="client/turn/requested"
+            ]==[spawn["requestId"],manual["requestId"]]
+            # Omit only the exact acceptance in this control. The positive case below uses stock pruning alone.
+            clean_pages=stock_pages()
+            acceptance,=[row for row in clean_pages if row["type"]=="turn/input/accepted"
+                         and row["data"]["clientRequestId"]==spawn["requestId"]]
+            design=change/"design.md"
+            original_design=design.read_bytes()
+            with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                saved=db.execute("SELECT * FROM events WHERE thread_id=? AND sequence=?",
+                                 (worker,acceptance["seq"])).fetchone()
+                assert saved is not None
+                db.execute("DELETE FROM events WHERE thread_id=? AND sequence=?",(worker,acceptance["seq"]))
+                db.commit()
+                try:
+                    design.write_bytes(original_design+b"\nOwner draft while settlement is pending.\n")
+                    assert stock_pages()==[row for row in clean_pages if row!=acceptance]
+                    refuse("Missing accepted request")
+                    refuse("Missing accepted request",command="close")
+                finally:
+                    design.write_bytes(original_design)
+                    db.execute("INSERT INTO events VALUES ("+",".join("?" for _ in saved)+")",saved)
+                    db.commit()
+            assert stock_pages()==clean_pages
+            print(json.dumps(dict(case="verify-settlement-retention",worker=worker,prunedSequences=sorted(removed),
+                                  missingAcceptanceHeldResume=True,missingAcceptanceHeldRelease=True)))
+            previous=workflow
+            resumed=bb("openspec-loop","resume",submission["handoff"],context=ctx)
+            workflow=resumed["workflowId"]
+            assert workflow!=previous
+            same_failed_call()
+            assert len(fixture_dispatches(root))==2
+            assert history_for(workflow)[0]["resumedFromRunId"]==previous
+            until(lambda:any(e.get("stage")=="Verify" and e.get("runId")==workflow and e["action"]=="cleared" for e in events(root)))
 
         if case=="apply-drift":
             report=until(lambda:parent_event("parent-report",notification=workflow),120)
@@ -727,7 +990,12 @@ def run(root, case):
         assert run_ids()==runs_before_reconcile and live_count()==1
         calls=calls_for(workflow)
         assert [c["phase"] for c in calls]==["Review","Apply","Verify","Archive"]
-        assert len({c["childThreadId"] for c in calls})==4
+        if case=="verify-settlement":
+            same_failed_call()
+            assert calls[-2]["source"]=="live" and calls[-2]["result"]["kind"]=="clean"
+            assert not (root/"unexpected-worker-control").exists()
+        else:
+            assert len({c["childThreadId"] for c in calls})==4
         for phase in ["Apply","Verify"]:
             call=next(c for c in calls if c["phase"]==phase)
             worker=[e for e in events(root) if e.get("thread")==call["childThreadId"]]
@@ -739,23 +1007,23 @@ def run(root, case):
         archive_call=calls[-1]
         assert archive_call["phase"]=="Archive" and archive_call["source"]=="live"
         trace=events(root)
-        worker=[e for e in trace if e.get("thread")==archive_call["childThreadId"] and e["action"]!="waiting"]
-        actions=[e["action"] for e in worker]
+        archive_events=[e for e in trace if e.get("thread")==archive_call["childThreadId"] and e["action"]!="waiting"]
+        actions=[e["action"] for e in archive_events]
         if case=="fresh":
             checked=[(e["stage"], e["thread"]) for e in trace
                      if e["action"]=="assignment-checked" and e["runId"]==workflow]
             assert checked==[(c["phase"], c["childThreadId"]) for c in calls[:-1]], checked
             assert actions==["cleared","early-observe","helper-launch","live-archive","observation"], actions
-            action=worker[0]["nextAction"]
-            assert action["kind"]=="run-helper" and worker[1]["nextAction"]==action
+            action=archive_events[0]["nextAction"]
+            assert action["kind"]=="run-helper" and archive_events[1]["nextAction"]==action
             assert action["handoff"]==submission["handoff"] and action["attempt"]==original["args"]["attempt"]
-            assert "requires a recorded archive intent" in worker[1]["reason"]
-            assert trace.index(worker[1]) < next(i for i,e in enumerate(trace) if e["action"]=="native-invocation")
-            waiting=worker[-1]["outcome"]["workflowResult"]
+            assert "requires a recorded archive intent" in archive_events[1]["reason"]
+            assert trace.index(archive_events[1]) < next(i for i,e in enumerate(trace) if e["action"]=="native-invocation")
+            waiting=archive_events[-1]["outcome"]["workflowResult"]
             assert archive_call["result"]==waiting==report["callResult"] and waiting["kind"]=="awaiting-writer-settlement"
             assert "pending full writer settlement" in waiting["evidence"]
-            assert not any(e["action"]=="result-correction" for e in worker)
-        else:
+            assert not any(e["action"]=="result-correction" for e in archive_events)
+        elif case!="verify-settlement":
             assert actions==["cleared","helper-launch","live-archive"], actions
         if case=="fresh":
             # Supply the model through args so stock resolves it at dispatch.
@@ -778,6 +1046,10 @@ return await agent("Review", args.selection);"""
         print(json.dumps(dict(case=case, disposition="confirmed-archive", archive=result["archive"], checks=result["checks"], live=1, held=False)))
         hold_proposal=root/"pause-propose"
         hold_proposal.touch()
+        if case=="verify-settlement":
+            pause_correction=root/"pause-correction-dispatch"
+            pause_correction.touch()
+            stack.callback(pause_correction.unlink,missing_ok=True)
         try:
             reused=bb("openspec-loop","start","reuse-checkout","--brief","Use the settled checkout again.",context=ctx)
             assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
@@ -789,8 +1061,138 @@ return await agent("Review", args.selection);"""
         assert rejected["phase"]=="Propose" and rejected["result"]["kind"]=="blocked",rejected
         assert "Propose could not open openspec-propose" in rejected["result"]["evidence"]
         assert not (root_spec/"changes/reuse-checkout").exists()
+        if case=="verify-settlement":
+            ready=root/(pause_correction.name+".ready")
+            until(ready.exists)
+            thread=ready.read_text()
+            assert thread==rejected["child"]
+            correction,=calls_for(reused["workflowId"])
+            assert correction["repairAttempts"]==1 and correction["childThreadId"]==thread
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                stop=pool.submit(bb,"workflows","stop",reused["workflowId"],context=ctx)
+                try:
+                    until(lambda:stock_status(bb,ctx,reused["workflowId"])["status"]=="cancelled")
+                    cancelled,=calls_for(reused["workflowId"])
+                    assert cancelled["status"]=="cancelled" and cancelled["repairAttempts"]==1
+                    rows=retained_worker_events(root,thread)
+                    assert [seq for seq,*_ in rows]==list(range(1,len(rows)+1))
+                    spawn_only,=[data for _,kind,data,_ in rows if kind=="client/turn/requested"]
+                    assert spawn_only["source"]=="spawn"
+                    idle=bb("thread","show",thread,context=ctx)["thread"]
+                    assert (idle["status"],idle["runtime"]["displayStatus"])==("idle","idle"),idle
+                    saved=fixture_record(root,reused["handoff"])
+                    before=fixture_dispatches(root)
+                    for action in ("resume","close"):
+                        try:
+                            bb("openspec-loop",action,reused["handoff"],context=ctx)
+                        except RuntimeError as error:
+                            assert all(value in str(error) for value in (reused["workflowId"],cancelled["id"],thread,
+                                "Unresolved corrective send coverage for repair count 1")),error
+                        else:
+                            raise AssertionError(f"{action} passed with a corrective send held before request recording")
+                    assert fixture_record(root,reused["handoff"])==saved and fixture_dispatches(root)==before
+                    assert_checkout_held(bb,ctx)
+                    bb("thread","archive",thread,context=ctx)
+                finally:
+                    pause_correction.unlink()
+                assert stop.result()["stopped"]
         until(lambda:any(e.get("notification")==reused["workflowId"] for e in events(root)))
         bb("thread","wait",rejected["child"],"--status","idle","--timeout","30s",context=ctx)
+        if case=="verify-settlement":
+            # ACP's generic JSON-RPC error carries no retry classification. Add
+            # only that fixture input to the persisted error before stock's
+            # turn.failed listener reads it. Stock still validates the failed
+            # request, schedules the retry, queues it and records its delivery.
+            assert re.fullmatch(r"thr_[a-z0-9]+",thread)
+            with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                db.execute(f"""CREATE TRIGGER classify_fixture_error AFTER INSERT ON events
+                    WHEN NEW.thread_id='{thread}' AND NEW.type='provider/error'
+                    BEGIN
+                      UPDATE events SET data=json_set(data,'$.errorInfo',
+                        json('{{"category":"internal","providerCode":null,"httpStatusCode":503}}'))
+                      WHERE id=NEW.id;
+                    END""")
+            pause_retry=root/"pause-retry-dispatch"
+            pause_retry.write_text(thread)
+            try:
+                bb("thread","unarchive",thread,context=ctx)
+                # Prepare a fixture no-op ahead of the hook lock. Stock's
+                # explicit queue send bypasses hooks while the retry is paused.
+                bb("thread","tell",thread,"Controlled no-op during a pre-recording automatic retry",
+                   "--send-at","10m",context=ctx)
+                noop,=bb("thread","queue","list",thread,context=ctx)
+                bb("thread","tell",thread,"LOOP_FIXTURE_RETRYABLE_ERROR",context=ctx)
+                until((root/(pause_retry.name+".ready")).exists,25)
+                retry_root=[data for _,kind,data,_ in retained_worker_events(root,thread)
+                    if kind=="client/turn/requested"][-1]
+                assert retry_root["input"][0]["text"].endswith("LOOP_FIXTURE_RETRYABLE_ERROR")
+                assert bb("thread","queue","send",thread,noop["id"],context=ctx)["delivery"]=="sent"
+                def completed_noop():
+                    observed=retained_worker_events(root,thread)
+                    for _,kind,data,_ in reversed(observed):
+                        if kind=="turn/completed":
+                            return observed if data["status"]=="completed" else None
+                rows=until(completed_noop,6)
+                assert [seq for seq,*_ in rows]==list(range(1,len(rows)+1))
+                assert not any(kind=="client/turn/requested" and data.get("retryOfRequestId")==retry_root["requestId"]
+                    for _,kind,data,_ in rows)
+                retry_status=plugin_route(url,ctx,["status",thread],plugin="provider-retry")
+                retry_explanation=plugin_route(url,ctx,["explain",thread],plugin="provider-retry")
+                assert json.loads(retry_status["stdout"])["retries"]==[]
+                assert json.loads(retry_explanation["stdout"])["diagnostic"] is None
+                for action in ("resume","close"):
+                    refusal=plugin_route(url,ctx,[action,reused["handoff"]],plugin="openspec-loop")
+                    assert refusal["exitCode"]==1,refusal
+                    assert all(value in refusal["stdout"] for value in (reused["workflowId"],cancelled["id"],thread,
+                        "Unresolved automatic retry for failed request "+retry_root["requestId"])),refusal
+                assert fixture_record(root,reused["handoff"])==saved and fixture_dispatches(root)==before
+            finally:
+                pause_retry.unlink()
+                with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
+                    db.execute("DROP TRIGGER classify_fixture_error")
+            assert_checkout_held(bb,ctx)
+            scheduled=until(lambda:bb("provider-retry","explain",thread,context=ctx)["diagnostic"],25)
+            queued,=bb("provider-retry","status",thread,context=ctx)["retries"]
+            assert scheduled["requestId"]==retry_root["requestId"] and scheduled["decision"]["kind"]=="retry"
+            assert queued["threadId"]==thread
+            bb("provider-retry","retry",thread,context=ctx)
+            bb("thread","wait",thread,"--status","idle","--timeout","30s",context=ctx)
+            rows=retained_worker_events(root,thread)
+            delivered,=[data for _,kind,data,_ in rows if kind=="client/turn/requested" and
+                data.get("retryOfRequestId")==retry_root["requestId"]]
+            assert delivered["retryAttempt"]==2
+            finished_turn,=[turn for _,kind,data,turn in rows if kind=="turn/input/accepted" and
+                data["clientRequestId"]==delivered["requestId"]]
+            assert any(kind=="turn/completed" and turn==finished_turn and data["status"]=="completed"
+                       for _,kind,data,turn in rows)
+            assert bb("provider-retry","status",thread,context=ctx)["retries"]==[]
+            after_retry=bb("openspec-loop","status",reused["handoff"],context=ctx)
+            assert "Unresolved corrective send coverage" in after_retry["settlement"],after_retry
+            assert after_retry["checkoutReleased"] is False
+            assert not (root/"unexpected-worker-control").exists()
+            script='''export const meta = { name: "stock-correction", description: "Inspect stock dispatch provenance" };
+return await agent("Return the fixture reply", {
+  schema: { type: "object", properties: { ready: { type: "boolean" } }, required: ["ready"] }
+});'''
+            probe=stock_launch(url,ctx,script,{})
+            until(lambda:stock_status(bb,ctx,probe)["status"]=="failed",60)
+            correction,=calls_for(probe)
+            assert correction["repairAttempts"]==3 and "after 2 corrective turns" in correction["error"]
+            thread=correction["childThreadId"]
+            rows=retained_worker_events(root,thread)
+            assert [seq for seq,*_ in rows]==list(range(1,len(rows)+1))
+            root_request,*corrective=[data for _,kind,data,_ in rows if kind=="client/turn/requested"]
+            assert root_request["source"]=="spawn"
+            assert len(corrective)==2
+            for ordinal,data in enumerate(corrective,1):
+                assert data["source"]=="tell" and data["originPluginId"]=="workflows"
+                assert f"Corrective turn {ordinal} of 2." in data["input"][0]["text"]
+            print(json.dumps(dict(case="verify-settlement-evidence", predecessor=previous, failedCall=failed["id"],
+                failedRequest=spawn["requestId"], completedNoOp=manual["requestId"], worker=failed["childThreadId"],
+                retryDecision=retry["decision"]["kind"], restartBeforeRequestHeld=True, lateBackgroundHeld=True,
+                archivedRestartRejected=True, correctionBeforeRequestHeld=True, inTurnRepairCall=apply_call["id"],
+                automaticRetryBeforeRequestHeld=True, automaticRetryDelivered=delivered["requestId"],
+                correctionOrdinals=[1,2], checkoutReused=True)))
 
 def fixture_parent(bb, base, project, machine, directory):
     thread=bb("thread","spawn","--project",project,"--environment",str(directory),"--machine",machine,
@@ -814,6 +1216,25 @@ def seed_worker_inventory(root, run, call, worker):
         db.execute("INSERT INTO thread_plugin_metadata VALUES (?, 'workflows', ?)",
                    (retired,json.dumps(dict(workflowWorker=1,runId=run,callId=call,
                         originThreadId=db.execute("SELECT lifecycle_owner_thread_id FROM threads WHERE id=?",(worker,)).fetchone()[0]))))
+        # Preserve positive dispatch and turn evidence for the seeded replacement.
+        original=db.execute("""SELECT id,environment_id,scope_kind,turn_id,provider_thread_id,sequence,
+            type,item_id,item_kind,data,created_at,parent_tool_call_id FROM events WHERE thread_id=?""",(worker,)).fetchall()
+        assert original
+        requests={}
+        for row in original:
+            if row[6]=="client/turn/requested":
+                identifier=json.loads(row[9])["requestId"]
+                requests[identifier]="creq_"+("3" if identifier[5]=="2" else "2")+identifier[6:]
+        def rekey(value):
+            if isinstance(value,dict):
+                return {key:rekey(item) for key,item in value.items()}
+            if isinstance(value,list):
+                return [rekey(item) for item in value]
+            return requests.get(value,value) if isinstance(value,str) else value
+        db.executemany("""INSERT INTO events
+            (id,thread_id,environment_id,scope_kind,turn_id,provider_thread_id,sequence,type,item_id,item_kind,
+             data,created_at,parent_tool_call_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (("retired-"+row[0],retired,*row[1:9],json.dumps(rekey(json.loads(row[9]))),*row[10:]) for row in original))
         now=int(time.time()*1000)
         db.executemany("""INSERT INTO threads
             (id, project_id, environment_id, provider_id, title, status, latest_attention_at, created_at,
@@ -824,19 +1245,42 @@ def seed_worker_inventory(root, run, call, worker):
         db.commit()
     return retired
 
-def stock_background_event(root, worker, item_id, description, completed=False, task_type="local_workflow"):
+def retained_worker_events(root, worker):
+    with contextlib.closing(sqlite3.connect((root/"instance/bb.db").as_uri()+"?mode=ro",uri=True)) as db:
+        return [(seq,kind,json.loads(data),turn) for seq,kind,data,turn in db.execute(
+            "SELECT sequence,type,data,turn_id FROM events WHERE thread_id=? ORDER BY sequence",(worker,))]
+
+def add_foreground_item(db, worker):
+    item_id="unmatched-"+worker
+    turn,session,environment=db.execute(
+        "SELECT turn_id,provider_thread_id,environment_id FROM events WHERE thread_id=? AND type='turn/completed' ORDER BY sequence DESC LIMIT 1",
+        (worker,)).fetchone()
+    sequence=db.execute("SELECT MAX(sequence)+1 FROM events WHERE thread_id=?",(worker,)).fetchone()[0]
+    data=json.dumps(dict(providerThreadId=session,item=dict(type="commandExecution",id=item_id,
+                    command="printf fixture",status="pending",cwd="/",approvalStatus=None)))
+    db.execute("""INSERT INTO events
+        (id,thread_id,environment_id,scope_kind,turn_id,provider_thread_id,sequence,type,item_id,item_kind,data,created_at)
+        VALUES (?,?,?,'turn',?,?,?,'item/started',?,'commandExecution',?,?)""",
+        (item_id,worker,environment,turn,session,sequence,item_id,data,int(time.time()*1000)))
+    return item_id
+
+def stock_background_event(root, worker, item_id, description, completed=False, task_type="local_workflow", owner_stopped=False):
     item=dict(type="backgroundTask",id=item_id,taskType=task_type,description=description,
               status="completed" if completed else "pending",taskStatus="completed" if completed else "running",
               skipTranscript=False,foreground=False,stoppable=True)
+    if owner_stopped:
+        item.update(status="interrupted",taskStatus="stopped",ownerStopped=True)
     with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
         sequence=db.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE thread_id=?", (worker,)).fetchone()[0]
+        turn,session=db.execute("""SELECT turn_id,provider_thread_id FROM events
+            WHERE thread_id=? AND type='turn/started' ORDER BY sequence DESC LIMIT 1""",(worker,)).fetchone()
         db.execute("""INSERT INTO events
             (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, data, created_at)
-            SELECT ?, id, environment_id, ?, ?, 'fixture-session', ?, ?, ?, 'backgroundTask', ?, ? FROM threads WHERE id=?""",
+            SELECT ?, id, environment_id, ?, ?, ?, ?, ?, ?, 'backgroundTask', ?, ? FROM threads WHERE id=?""",
             (item_id+("-completed" if completed else "-started"),
-             "thread" if completed else "turn",None if completed else "fixture-turn",sequence,
+             "thread" if completed else "turn",None if completed else turn,session,sequence,
              "item/backgroundTask/completed" if completed else "item/started",
-             item_id,json.dumps(dict(item=item)),int(time.time()*1000),worker))
+             item_id,json.dumps(dict(item=item,providerThreadId=session)),int(time.time()*1000),worker))
         db.commit()
 
 def assert_checkout_held(bb,context):
@@ -1035,7 +1479,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift"]
+    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","verify-settlement"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "launch-baseline", "launch-standalone",
                                           "launch-desktop", "launch-electron", "launch-windows-shim",

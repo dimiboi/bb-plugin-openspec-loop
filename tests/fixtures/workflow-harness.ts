@@ -67,10 +67,20 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     server: { loopbackBaseUrl: "fixture" },
     sdk: {
       system: { version: async () => ({ currentVersion: hooks.version ? await hooks.version(null) : "0.51.0" }) },
+      plugins: { callRpc: async ({ input }: { input: { threadId: string } }) => hooks.retryDecision?.(input.threadId) ?? null },
       terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
-        ({ sessions: hooks.terminals?.(scope.threadId) ?? [] }) },
+        hooks.terminalInventory ? hooks.terminalInventory(scope.threadId) : { sessions: hooks.terminals?.(scope.threadId) ?? [] } },
       threads: {
-        events: { list: async ({ threadId }: { threadId: string }) => hooks.events?.(threadId) ?? [] },
+        events: { list: async ({ threadId, afterSeq, beforeSeq, limit, order }: {
+          threadId: string; afterSeq?: string; beforeSeq?: string; limit: string; order: "asc" | "desc";
+        }) => {
+          const events = await hooks.lifecycle?.(threadId) as ReturnType<typeof lifecycleEvents> | undefined ??
+            (workers.has(threadId) ? lifecycleEvents(threadId) : []);
+          const extra = (await hooks.events?.(threadId) ?? []) as ReturnType<typeof lifecycleEvents>;
+          const rows = [...events, ...extra.map(event => ({ ...event, seq: event.seq + events.length }))]
+            .filter(event => event.seq > Number(afterSeq ?? 0) && event.seq < Number(beforeSeq ?? Infinity));
+          return (order === "desc" ? rows.reverse() : rows).slice(0, Number(limit));
+        } },
         list: async ({ archived, includeHidden, environmentId, projectId, originPluginId, limit, offset = 0 }: {
           archived?: boolean; includeHidden: boolean; environmentId?: string; projectId: string; originPluginId: string;
           limit: number; offset?: number;
@@ -112,6 +122,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
           projectId: "project",
           providerId: "codex",
           status: "idle",
+          archivedAt: workers.get(threadId)?.archived ? 1 : null,
           ...hooks.thread?.(threadId) as object,
         }),
       },
@@ -187,6 +198,8 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
           type: "call",
           id: "call",
           providerRetryAttempts: 0,
+          repairAttempts: 0,
+          runId: "stock-" + r.args.attempt,
           phase,
           source: "live",
           status: "running",
@@ -207,4 +220,18 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     }
   }
   return { api, reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
+}
+
+export function lifecycleEvents(threadId: string, requestId = "spawn", status = "completed", offset = 0) {
+  const scope = { kind: "turn", turnId: requestId + "-turn" };
+  const providerThreadId = threadId + "-session";
+  return [
+    { type: "client/turn/requested", scope: { kind: "thread" }, data: requestId === "spawn"
+      ? { requestId, source: "spawn", originPluginId: "workflows", target: { kind: "thread-start" }, input: [] }
+      : { requestId, source: "tell", target: { kind: "thread" }, input: [] } },
+    { type: "turn/started", scope, data: { providerThreadId } },
+    { type: "turn/input/accepted", scope, data: { clientRequestId: requestId, providerThreadId } },
+    { type: "turn/completed", scope, data: { providerThreadId, status } },
+  ].map((event, index) => ({ ...event, threadId, seq: index + 1 + offset,
+    createdAt: index + 1 + offset, id: requestId + "-" + index }));
 }
