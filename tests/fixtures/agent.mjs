@@ -139,6 +139,8 @@ async function turn(prompt) {
     log("parent-report", { ...report, notification, notice: notice[0] });
     return JSON.stringify(report);
   }
+  if (existsSync(join(root, "stock-historical-verdict")))
+    return JSON.stringify({ kind: "blocked", evidence: "Settled historical fixture", checks: [], findings: [] });
   const args = JSON.parse(match[1]);
   const stage = message
     .split("\n")

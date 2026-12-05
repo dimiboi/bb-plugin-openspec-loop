@@ -9,10 +9,12 @@ import { openHandoffs, matches, type Rechecks, type Request, type Submission } f
 import { assertLive, checkVerdict, verdict } from "../src/loop.ts";
 import { readHistory, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
+import { phases, type Phase } from "../src/phases.ts";
+import { allPhases, historicalPin } from "../src/worker-preferences.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
 import { loopCommand } from "../src/cli.ts";
 
-import { domainEvidence, harness, lifecycleEvents, request, target, workspace } from "./fixtures/workflow-harness.ts";
+import { fixturePhaseModels, domainEvidence, harness, lifecycleEvents, request, target, workspace } from "./fixtures/workflow-harness.ts";
 
 const clean = { kind: "clean" as const, findings: [], checks: ["full suite"], evidence: "input-hash" };
 const done = { ...clean, kind: "done" as const };
@@ -69,30 +71,36 @@ test("stock model rejection leaves start and resume without a new submission", a
   assert.deepEqual(store.get(bound.id), bound);
 });
 
-test("start resolves skills for Codex from a different parent provider", async (t) => {
-  const { api, store, hooks } = harness(t);
+test("start resolves mixed-provider skills with the existing-plan Propose exemption", async (t) => {
+  const { api, store, hooks, preferences } = harness(t);
+  await preferences.savePreference({ phase: "Apply", selection: historicalPin });
   hooks.thread = () => ({ providerId: "claude-code" });
   const names: string[] = [];
   hooks.nativeSkill = ({ checkout, provider, name }) => {
     assert.equal(checkout, workspace.checkout);
-    assert.equal(provider, "codex");
+    assert.equal(provider, name === "openspec-apply-change" ? "codex" : "claude-code");
     names.push(name);
-    return { name, path: "/codex/" + name, digest: "abc" };
+    return { name, path: "/" + provider + "/" + name, digest: "abc" };
   };
   const started = await api.start("parent", { ...request, fromExistingPlan: true });
   assert.ok(started?.workflowId);
   assert.deepEqual(names, ["openspec-update-change", "openspec-apply-change", "openspec-verify-change"]);
   const record = store.get(started.handoff);
-  assert.equal(record.skillProvider, "codex");
+  assert.equal(record.args.phaseModels?.Verify.provider, "claude-code");
   assert.deepEqual(store.get(started.handoff).args.skills, record.skills);
   assert.equal(record.skills.Propose, undefined);
   assert.equal(record.skills.Apply?.path, "/codex/openspec-apply-change");
 });
 
 test("legacy resume replaces skill selections once the worker provider can resolve them", async (t) => {
-  const { api, store, publish, hooks, bindFixture, workers } = harness(t);
+  const { api, store, publish, hooks, bindFixture, workers, createLegacy } = harness(t);
   const legacySkills = { Apply: { name: "openspec-apply-change", path: "/legacy/apply", digest: "old" } };
-  const { record } = store.create({ ...target, skills: legacySkills }, request);
+  const initial = createLegacy({ ...target, skills: legacySkills }, request).record;
+  const record = store.update(initial, r => {
+    r.sourceHash = "acd670b00ecf953ccd05b728480e82d5e383984aed70f2f4584b3fa277a0cfcd";
+    return r;
+  });
+  hooks.thread = () => ({ providerId: "claude-code" });
   const previous = publish(record.id, "Propose");
   bindFixture(record.id);
   previous.run.status = previous.calls[0].status = "cancelled";
@@ -111,7 +119,7 @@ test("legacy resume replaces skill selections once the worker provider can resol
   const migrated = store.get(record.id);
   assert.notEqual(migrated.args.attempt, bound.args.attempt);
   assert.equal(migrated.predecessor, previous.run.id);
-  assert.equal(migrated.skillProvider, "codex");
+  assert.deepEqual(migrated.args.phaseModels, allPhases(historicalPin));
   assert.equal(migrated.skills.Apply?.path, "/codex/openspec-apply-change");
   assert.deepEqual(store.get(resumed.handoff).args.skills, migrated.skills);
   assert.deepEqual(previous.run.args, bound.args);
@@ -137,6 +145,7 @@ test("owner resume confirms a settled archive intent through status without laun
   const bound = store.get(record.id);
   const intent = { id: "archive-intent", destination: "/archive/feature" } as NonNullable<typeof bound.intent>;
   store.reserve(bound, intent, 4321, store.rootGeneration(bound));
+  hooks.models = () => { throw Error("Archive should not look up its retired model"); };
   hooks.nativeSkill = () => { throw Error("Archive should not resolve phase skills"); };
   stock.validate = async () => { throw Error("Archive recovery should not validate a new run"); };
   hooks.gate = () => { throw Error("Archive recovery should not authorize an invocation"); };
@@ -328,6 +337,9 @@ type WorkerOptions = {
   reasoningLevel: string;
   schema: { properties: { kind: { enum: string[] } } };
 };
+const scriptedPhaseModels = Object.fromEntries(phases.map((phase, index) => [phase,
+  { provider: "provider-" + index, model: "model-" + index, reasoningLevel: "effort-" + index },
+])) as typeof fixturePhaseModels;
 async function trace(entry: string, results: FixtureVerdict[], rechecks?: Rechecks) {
   const calls: { stage: string; prompt: string; title: string; options: WorkerOptions }[] = [];
   // Execute the exact packaged script against canned stock call responses.
@@ -338,7 +350,7 @@ async function trace(entry: string, results: FixtureVerdict[], rechecks?: Rechec
     workflowSource.slice(workflowSource.indexOf("const text =")),
   );
   const outcome = await execute(
-    { entry, change: "return-after-workflow-handoff", workspace, skills: {}, rechecks },
+    { entry, change: "return-after-workflow-handoff", workspace, skills: {}, rechecks, phaseModels: scriptedPhaseModels },
     (prompt: string, opts: WorkerOptions) => {
       calls.push({ stage: opts.phase, prompt, title: opts.title, options: opts });
       assert.ok(results.length, "Unexpected " + opts.phase);
@@ -419,7 +431,7 @@ test("stock stops on an accepted Apply or Repair block before dispatching anothe
   assert.deepEqual(repair.outcome, { kind: "blocked", repair: blocked });
 });
 
-test("the packaged workflow names assignments by action and pins the worker selection", async () => {
+test("the packaged workflow names assignments by action and uses the frozen phase selections", async () => {
   const normal = await trace("propose", [done, clean, done, clean, done]);
   const existing = await trace("review", [finding, done, clean, done, finding, done, clean, done]);
   const resumed = await trace("review", [clean, done, clean, done], { Verify: { verdict: finding, repairs: [] } });
@@ -450,10 +462,10 @@ test("the packaged workflow names assignments by action and pins the worker sele
   assert.deepEqual(inspection.calls.map(({ stage, title }) => [stage, title]), [
     ["Archive", "Inspect: return-after-workflow-handoff"],
   ]);
-  for (const { options } of [...normal.calls, ...existing.calls, ...resumed.calls, ...inspection.calls]) {
-    assert.equal(options.provider, "codex");
-    assert.equal(options.model, "gpt-6.2-sol");
-    assert.equal(options.reasoningLevel, "medium");
+  for (const { stage, prompt, options } of [...normal.calls, ...existing.calls, ...resumed.calls, ...inspection.calls]) {
+    const { provider, model, reasoningLevel } = options;
+    assert.deepEqual({ provider, model, reasoningLevel }, scriptedPhaseModels[stage as Phase]);
+    assert.ok(!prompt.includes("phaseModels"));
   }
 });
 test("only Archive follows nextAction and submits its observation directly to stock", async () => {
@@ -3680,7 +3692,7 @@ test("abandonment refuses saved execution evidence and uncertain resume attempts
 });
 
 test("prepared replay keeps exact options after failed admission and later plan changes", async t => {
-  const { api, hooks, dispatches, store } = harness(t);
+  const { api, hooks, dispatches, store, preferences } = harness(t);
   const input = { ...request, fromExistingPlan: true, checkout: "/alias", store: "selected" };
   const pause = gate();
   const entered = gate();
@@ -3695,6 +3707,8 @@ test("prepared replay keeps exact options after failed admission and later plan 
   const slow = api.start(target.owner, input);
   await entered.wait;
   delete hooks.intake;
+  const override = { provider: "claude-code", model: "fixture", reasoningLevel: "medium" };
+  await preferences.savePreference({ phase: "Verify", selection: override });
   const winner = await api.start(target.owner, input);
   assert.ok(winner?.workflowId);
   pause.open();
@@ -3705,6 +3719,7 @@ test("prepared replay keeps exact options after failed admission and later plan 
     await assert.rejects(api.start(target.owner, { ...input, ...changed }), /owning parent/);
   assert.deepEqual(store.get(winner.handoff).request, input);
   assert.equal(dispatches.length, 1);
+  assert.deepEqual(dispatches[0].phaseModels?.Verify, override);
 });
 
 test("concurrent explicit checkout aliases share the original pending and bound Git worktree receipt", { timeout: 30_000 }, async t => {

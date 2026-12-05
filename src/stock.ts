@@ -214,6 +214,9 @@ const stockCall = z.object({
   lastActivityAt: z.number().nullable().optional(),
   finishedAt: z.number().nullable().optional(),
   replaySource: z.string().nullable().optional(),
+  resolvedProvider: z.string().optional(),
+  resolvedModel: z.string().optional(),
+  resolvedReasoningLevel: z.string().optional(),
   replayedFromCallId: z.string().nullable().optional(),
   error: z.string().nullable().optional(),
   result: z.unknown(),
@@ -244,12 +247,17 @@ export function stockCli(serverUrl: string, projectId: string, threadId: string)
       const { stdout } = await execute(command, argv, { ...options, encoding: "utf8" });
       return stdout;
     } catch (error) {
-      throw new Error(
-        "Stock BB Workflows " +
-          args[0] +
-          " failed. " +
-          ((error as { stderr?: string }).stderr || String(error)).slice(0, 1800),
-      );
+      const { stderr, stdout } = error as { stderr?: string; stdout?: string };
+      let message = stderr || String(error);
+      if (stdout && args[0] === "validate") {
+        try {
+          const failure = JSON.parse(stdout);
+          if (typeof failure?.error?.message === "string") message = failure.error.message;
+        } catch {
+          // Keep the process diagnostic when it did not return a stock JSON envelope.
+        }
+      }
+      throw new Error("Stock BB Workflows " + args[0] + " failed. " + message.slice(0, 1800));
     }
   }
   return {

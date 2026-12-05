@@ -19,7 +19,10 @@ import {
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { stockCli, type History } from "./stock.ts";
 import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleWitnesses, workerEvents } from "./worker-settlement.ts";
-import { workerSelection, workflowSource } from "./workflow.ts";
+import { workflowSource } from "./workflow.ts";
+import { phasePreferences, preferences, type PhasePreferences } from "./phase-preferences.ts";
+import { phases } from "./phases.ts";
+import { allPhases, recoverWorkerPreference, resolveWorkerPreferences } from "./worker-preferences.ts";
 
 const location = z.string().trim().min(1);
 const finding = z.object({ location, evidence: location, expected: location });
@@ -341,7 +344,7 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
   }
 }
 
-export function loop(bb: BbPluginApi, stock = stockCli) {
+export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb.storage.kv)) {
   const records = openHandoffs(bb.storage.database());
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const options = (r: Handoff) => ({ hostId: r.hostId });
@@ -351,31 +354,38 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     environmentId: string,
     hostId: string,
     checkout: string,
-    existing: boolean,
+    phaseModels: PhasePreferences,
+    applicable: readonly string[],
+    previous?: Handoff,
   ) {
-    const { provider } = workerSelection;
     const workspace = { projectId, environmentId };
-    const { skills } = await bb.sdk.skills.list(workspace);
-    const selected: Selections = {};
-    for (const [phase, name] of Object.entries(phaseSkills)) {
-      if (phase === "Propose" && existing) continue;
+    let catalog: ReturnType<typeof bb.sdk.skills.list> | undefined;
+    const selected: Selections = { ...previous?.skills };
+    for (const phase of Object.keys(phaseSkills) as SkillPhase[]) {
+      const { provider } = phaseModels[phase];
+      const previousProvider = previous?.args.phaseModels?.[phase].provider ?? previous?.skillProvider;
+      if (previousProvider === provider && selected[phase]) continue;
+      delete selected[phase];
+      if (!applicable.includes(phase)) continue;
+      const name = phaseSkills[phase];
       const native = await host.call("nativeSkill", { checkout, provider, name }, { hostId });
       if (native) {
-        selected[phase as SkillPhase] = native;
+        selected[phase] = native;
         continue;
       }
+      const { skills } = await (catalog ??= bb.sdk.skills.list(workspace));
       const candidates = skills.filter(
         (s) => s.name === name && (!s.providers.length || s.providers.includes(provider)),
       );
       const skill = candidates[0];
       if (!skill || candidates.length !== 1)
-        throw new Error(phase + " requires one resolvable installed skill named " + name);
+        throw new Error(phase + " (" + provider + ") requires one resolvable installed skill named " + name);
       const { content } = await bb.sdk.skills.getContent({
         ...workspace,
         skillId: skill.id,
         path: "SKILL.md",
       });
-      selected[phase as SkillPhase] = {
+      selected[phase] = {
         name,
         path: skill.filePath,
         skillId: skill.id,
@@ -488,10 +498,13 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     if (replay) return status(owner, replay.id);
     if ("error" in identity) throw new Error(identity.error);
     let skills: Selections;
+    let phaseModels: PhasePreferences;
     try {
       await qualifySubmission();
-      await stock(bb.server.loopbackBaseUrl, parent.projectId, owner).validate(workflowSource);
-      skills = await selections(parent.projectId, env.id, env.hostId, identity.workspace.checkout, !!request.fromExistingPlan);
+      const applicable = request.fromExistingPlan ? phases.slice(1) : phases;
+      phaseModels = await resolveWorkerPreferences(bb.sdk, stock(bb.server.loopbackBaseUrl, parent.projectId, owner),
+        owner, parent.projectId, env.id, applicable, await choices.readPreferences(), "start");
+      skills = await selections(parent.projectId, env.id, env.hostId, identity.workspace.checkout, phaseModels, applicable);
     } catch (error) {
       const winning = records.existing(owner, request, { ...opts, workspace: identity.workspace });
       if (winning) return status(owner, winning.id);
@@ -514,9 +527,9 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
         workspace: target.workspace,
         admitted: target.handoff,
         skills,
-        skillProvider: workerSelection.provider,
       },
       request,
+      phaseModels,
     );
     return created.submit ? launch(created.record) : status(owner, created.record.id);
   }
@@ -1315,10 +1328,14 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
     }
     if (!checkpoint && r.started)
       requireScopeAnswer(r, await host.call("snapshot", r.workspace, options(r)), true);
-    await stockFor(r).validate(workflowSource);
-    const refreshedSkills = r.skillProvider !== workerSelection.provider
-      ? await selections(r.projectId, r.environmentId, r.hostId, r.workspace.checkout, !!r.request.fromExistingPlan)
-      : undefined;
+    const entry = checkpoint ? "verify" : revision && r.revisedDecision !== revision.id
+      ? "revise" : identity && (r.proposalComplete || r.reviewed || r.admitted) ? "review" : "propose";
+    const applicable = entry === "verify" ? phases.slice(4) : entry === "propose" ? phases : phases.slice(1);
+    const saved = r.args.phaseModels === undefined ? undefined : phasePreferences.parse(r.args.phaseModels);
+    const phaseModels = await resolveWorkerPreferences(bb.sdk, stockFor(r), owner, r.projectId, r.environmentId,
+      applicable, saved ?? allPhases(recoverWorkerPreference(chain)), saved ? "frozen" : "legacy");
+    const skills = await selections(r.projectId, r.environmentId, r.hostId, r.workspace.checkout, phaseModels,
+      r.request.fromExistingPlan ? applicable.filter(phase => phase !== "Propose") : applicable, r);
     const next = records.update(r, (v) => {
       if (recovery) v.missingExitException = recovery;
       v.reservedAt = Date.now();
@@ -1329,19 +1346,14 @@ export function loop(bb: BbPluginApi, stock = stockCli) {
       delete v.submissionDiagnostic;
       delete v.clearance;
       delete v.priorWorkers;
-      if (refreshedSkills) {
-        v.skills = refreshedSkills;
-        v.skillProvider = workerSelection.provider;
-      }
+      v.skills = skills;
+      delete v.skillProvider;
       v.args = {
         ...v.args,
-        skills: v.skills,
+        skills,
+        phaseModels,
         attempt: randomUUID(),
-        entry: checkpoint ? "verify" : revision && v.revisedDecision !== revision.id
-          ? "revise"
-          : identity && (v.proposalComplete || v.reviewed || v.admitted)
-            ? "review"
-            : "propose",
+        entry,
         existingProposal: !!v.proposed && !v.proposalComplete,
         prior: v.latest?.result,
         decision: answers.at(-1),

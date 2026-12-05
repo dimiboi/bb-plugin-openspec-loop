@@ -17,7 +17,13 @@ A fresh change begins at Propose. An existing active plan begins at Review after
 
 Start from an active BB project environment at the Git checkout root. Repo-local planning uses that root. To select a registered OpenSpec store, add `--store <id>` and give `--checkout <absolute-checkout>` if the store has no declared implementation repository. Any explicit checkout must resolve to the parent's Git root. Loop checks the writable planning root, implementation checkout and built-in `spec-driven` layout. Skill-backed clearance checks the pinned store before and after the worker opens its selected skill.
 
-Every live [worker](../concepts.md#terms) inherits the parent's effective BB permissions and acts within its phase assignment. Start checks the host's [worker provider and model](../reference/phases.md) and required skills. The parent can use a different model. The manifest floors in the [README](../../README.md#requirements) govern plugin loading. New submissions, including resumes that submit work, require the exact verified stock **BB server 0.51.0**. A refusal identifies the detected version or failed lookup and any retained claims. Existing receipts and outcomes remain available through status.
+Every live [worker](../concepts.md#terms) inherits the parent's effective BB permissions and acts within its phase assignment. Start checks the host's [worker provider and model](../reference/phases.md) and required skills. Each phase inherits the starting thread’s effective choice unless it has an override. The manifest floors in the [README](../../README.md#requirements) govern plugin loading. New submissions, including resumes that submit work, require the exact verified stock **BB server 0.51.0**. A refusal identifies the detected version or failed lookup and any retained claims. Existing receipts and outcomes remain available through status.
+
+## Choose phase models
+
+Open **Settings → Plugins → OpenSpec Loop → Phase models**. Select **Edit** beside a phase, choose a provider, model and reasoning level in the BB picker, then select **Save**. **Cancel** discards your draft. **Clear** restores **Use starting thread** for that phase. Choices apply to new handoffs in all projects on this BB server.
+
+If BB cannot verify an inherited reasoning level for explicit dispatch, Loop lists the affected phases before reserving a run. Retry when BB can verify the selection or choose a supported override for each listed phase.
 
 ## Replay a start or inspect a conflict
 

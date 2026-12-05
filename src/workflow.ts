@@ -1,5 +1,3 @@
-export const workerSelection = { provider: "codex", model: "gpt-6.2-sol", reasoningLevel: "medium" };
-
 // Inline source is bundled with the server. Stock Workflows resolves file selectors
 // against the origin project, which usually does not contain the Loop plugin.
 export const workflowSource = String.raw`export const meta = {
@@ -51,7 +49,7 @@ const directions = {
     "Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
   Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
-const { rechecks: savedRechecks, prior: previousResult, ...assignment } = args;
+const { rechecks: savedRechecks, prior: previousResult, phaseModels, ...assignment } = args;
 const rechecks = { ...savedRechecks };
 async function call(stage, prior) {
   phase(stage);
@@ -75,12 +73,12 @@ async function call(stage, prior) {
       ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe with archiveResult: true. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
       : "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
   ].join("\n");
-  return await agent(prompt, {
+  const selection = phaseModels[stage];
+  const options = {
     phase: stage, title: action + ": " + args.change, schema: stage === "Archive" ? archiveSchema : schema,
-    provider: ${JSON.stringify(workerSelection.provider)},
-    model: ${JSON.stringify(workerSelection.model)},
-    reasoningLevel: ${JSON.stringify(workerSelection.reasoningLevel)}
-  });
+    provider: selection.provider, model: selection.model, reasoningLevel: selection.reasoningLevel
+  };
+  return await agent(prompt, options);
 }
 function valid(result, checker, stage) {
   if (!result || !result.evidence.trim()) return false;

@@ -465,7 +465,7 @@ When creating a worker, Loop SHALL set its title to the assigned one-word action
 
 ### Requirement: Stock workflow execution
 
-Loop SHALL submit to stock BB Workflows in the originating owner and project context. Binding and clearance SHALL require the pinned environment and exact submission identity. Each call SHALL receive phase, change, brief, pinned paths, applicable decisions and prior findings. Workers SHALL use normal plugin context, inherited permissions and explicit Codex `gpt-6.2-sol` with `medium` reasoning. Launch SHALL preserve supported payloads. Discovery SHALL prove retention and listing coverage.
+Loop SHALL submit to stock BB Workflows in the originating owner and project context. Binding and clearance SHALL require the pinned environment and exact submission identity. Each call SHALL receive phase, change, brief, pinned paths, applicable decisions and prior findings. Workers SHALL use normal plugin context, inherited permissions and the handoff’s saved selection for each phase. Launch SHALL preserve supported payloads. Discovery SHALL prove retention and listing coverage.
 
 #### Scenario: Workflows is available
 
@@ -546,24 +546,63 @@ Loop SHALL submit to stock BB Workflows in the originating owner and project con
 
 #### Scenario: A parent uses a different model or provider
 
-- **WHEN** an eligible parent hands off a change using a different provider, model, or reasoning level
-- **THEN** live Propose, Review, Revise, Apply, Verify, and Archive calls all use the pinned Codex selection, including repair and retry calls
+- **WHEN** an eligible parent hands off a change with no phase overrides and stock accepts the full inherited selection explicitly in the pinned environment
+- **THEN** live Propose, Review, Revise, Apply, Verify and Archive calls use the effective provider, model and reasoning level stock BB would inherit from the starting thread in the pinned environment at handoff, including repair and retry calls
 - **AND** the parent keeps its own selection and BB applies the inherited effective permission policy to workers
-- **AND** Loop prepares phase skills from sources available to Codex workers
+- **AND** Loop prepares each required skill from sources available to that phase’s worker provider
+
+#### Scenario: BB normalizes the starting thread’s reasoning level
+
+- **GIVEN** stock BB resolves an omitted selection to the model’s default reasoning level because the starting thread’s requested level is unsupported
+- **AND** stock accepts the resulting full explicit selection in the pinned environment
+- **WHEN** an eligible parent hands off a change with an inherited phase
+- **THEN** Loop freezes the resolved reasoning level for that phase and uses it on dispatch and later attempts
+
+#### Scenario: BB accepts the exact default for known empty reasoning support
+
+- **GIVEN** the selected model has known reasoning discovery and advertises no reasoning levels
+- **WHEN** an inherited phase resolves to the model’s exact default and stock accepts the full explicit selection in the pinned environment
+- **THEN** Loop freezes and dispatches that selection
+
+#### Scenario: An inherited ACP reasoning level can only be used implicitly
+
+- **GIVEN** a new handoff has inherited phases using an ACP model with unknown reasoning discovery and no advertised reasoning levels
+- **WHEN** stock resolves implicit inheritance to the catalog default and rejects the same level in the full explicit selection
+- **THEN** Loop identifies every affected phase and reports that BB could not verify its reasoning level for explicit dispatch
+- **AND** the diagnostic explains how to retry when BB can verify the selection or choose a supported override for each affected phase
+- **AND** Loop creates no reservation or stock submission
 
 #### Scenario: The selected model is unavailable
 
-- **WHEN** the host catalog rejects the pinned provider, model, or reasoning level during workflow validation
-- **THEN** the parent receives the reason and Loop reserves no new submission and dispatches no worker
+- **WHEN** the execution environment rejects an applicable provider, model or reasoning level during start or owner-authorized resume
+- **THEN** the parent receives the affected phase, selection and reason before Loop reserves an attempt or dispatches a worker, and any predecessor remains bound
 - **WHEN** the catalog changes after validation and rejects the selection at dispatch
 - **THEN** stock Workflows records the rejected phase and selection error on the failed run in stock history
 - **AND** stock Workflows creates no call record or worker for the rejected dispatch
 
+#### Scenario: The current inherited permission mode is incompatible on resume
+
+- **GIVEN** a bound handoff has a frozen inherited or legacy-recovered provider for a phase the attempt can dispatch
+- **WHEN** the owner requests resume after changing the parent provider or permission mode and the mode stock would inherit for the new run is unsupported by that worker provider
+- **THEN** Loop reports the phase, selection and incompatible mode before any new reservation or submission and retains the predecessor binding
+
 #### Scenario: An owner resumes a handoff submitted before the change
 
-- **WHEN** an owner explicitly resumes a settled handoff that used inherited worker selection
-- **THEN** if resume dispatches a run, each live call uses the pinned Codex selection and stock preserves the earlier history
-- **AND** Loop prepares the Codex skill selections before reserving an attempt that can run skill-backed phases
+- **WHEN** an owner explicitly resumes a settled handoff created under the Codex pin, resume requires new workers and stock accepts the historical selection explicitly
+- **THEN** the workers continue with Codex `gpt-6.2-sol` and `medium` reasoning, regardless of the owner’s current preferences
+- **WHEN** the predecessor used the older inherited selection
+- **THEN** Loop recovers the effective selection from authoritative evidence for that historical run before dispatch
+- **AND** when the resolved stock call reasoning differs from the stored origin value, Loop uses the verified resolved level
+- **AND** if the effective selection is missing, conflicting or otherwise unprovable, the parent receives the blocker and the handoff retains its predecessor binding with no new reservation or submission
+- **AND** Loop requires stock to accept the same verified full historical selection explicitly in the pinned environment before any new reservation or submission
+- **AND** successful migration preserves stock history and verifies the phase skill selections for the recovered provider before reserving an attempt that can run skill-backed phases
+
+#### Scenario: A verified historical ACP selection can only be used implicitly
+
+- **GIVEN** matched predecessor history verifies the resolved BB worker preference for an ACP model with unknown reasoning discovery and no advertised reasoning levels
+- **WHEN** an owner requests a legacy resume that needs workers and stock rejects the same historical selection when supplied explicitly in the pinned environment
+- **THEN** Loop reports the affected phases, verified selection and stock restriction and retains the predecessor binding
+- **AND** Loop creates no new reservation or stock submission
 
 #### Scenario: An owner resumes a bound handoff with an archive intent
 
@@ -1349,3 +1388,41 @@ For an open, bound handoff before archive with a failed live Verify and no accep
 - **WHEN** the owner inspects a handoff created before this status feature
 - **THEN** the same criteria apply to its retained evidence, with a specific blocker when coverage cannot be established
 - **AND** any existing acceptance continues to appear as its original audit without prompting for a second exception
+
+### Requirement: User-wide phase model preferences
+
+Loop SHALL offer an optional provider, model and reasoning selection for each of Propose, Review, Revise, Apply, Verify and Archive in BB’s OpenSpec Loop settings. Preferences SHALL persist across reloads and apply to new handoffs in all projects on the same BB server. Each phase SHALL default to stock BB’s effective inherited selection from the starting thread, subject to explicit acceptance at admission.
+
+#### Scenario: Set and clear a phase override across projects
+
+- **WHEN** a user opens Loop settings for the first time
+- **THEN** each of the six phases shows “Use starting thread”
+- **WHEN** the user saves a complete Verify selection from BB’s model picker, reloads settings and starts new handoffs in two projects
+- **THEN** both handoffs use the saved Verify selection and each inherits its own starting thread for the other five phases
+- **WHEN** the user clears Verify
+- **THEN** settings show inheritance for Verify and the next handoff uses its own starting selection for that phase
+
+#### Scenario: An invalid edit is rejected
+
+- **WHEN** a settings write names an unknown phase or supplies a partial or malformed selection
+- **THEN** Loop reports the error and retains the previously saved preferences
+
+### Requirement: Handoff model selection across attempts
+
+Loop SHALL freeze each phase’s BB worker preference at handoff only after selected-model lookup and stock acceptance of the full explicit provider, model and reasoning selection in the pinned environment. Live calls SHALL reuse it through rechecks, retries, restarts and owner-authorized resumes. Before reserving an attempt that can dispatch workers, Loop SHALL check the current inherited permission mode against every provider the attempt can dispatch.
+
+#### Scenario: Different providers perform related work
+
+- **GIVEN** Apply and Verify have different effective providers
+- **WHEN** Verify reports findings and Loop dispatches Repair and an independent Verify recheck
+- **THEN** the repair uses Apply’s selection and skill, and the recheck uses Verify’s selection and skill
+- **AND** Revise uses its own selection, any dispatched Inspect uses Archive’s selection, and a retried worker uses the same phase selection as the original call
+- **WHEN** a required skill cannot be resolved for its selected provider at admission
+- **THEN** the owner receives the affected phase, provider and skill before Loop reserves a submission
+
+#### Scenario: Preferences and the parent change during a handoff
+
+- **GIVEN** a handoff has both inherited and overridden phase selections
+- **WHEN** the owner changes the starting thread’s model and edits or clears a saved override after admission
+- **THEN** later calls in that handoff, including after reload and explicit resume, use the original six selections
+- **AND** repeating the original start returns the existing handoff, and a new handoff uses the current selections

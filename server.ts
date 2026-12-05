@@ -2,8 +2,12 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { loopCommand, registration } from "./src/cli.ts";
 import { loop, phaseInput } from "./src/loop.ts";
 
+import { preferences, preferencesContract } from "./src/phase-preferences.ts";
+
 export default function plugin(bb: BbPluginApi) {
-  const api = loop(bb);
+  const choices = preferences(bb.storage.kv);
+  bb.rpc.register(preferencesContract, choices);
+  const api = loop(bb, undefined, choices);
   bb.cli.register({ ...registration, run: loopCommand(api) });
   bb.agents.registerTool({
     name: "openspec_loop_phase",
