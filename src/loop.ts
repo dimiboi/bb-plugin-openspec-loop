@@ -47,11 +47,16 @@ export const phaseInput = z.object({
   unrestricted: z.boolean().optional(),
   source: z.string().optional(),
   digest: z.string().optional(),
-  result: verdict.optional(),
+  result: verdict.extend({ evidence: z.string().regex(/\S/) }).optional(),
   processes: z.array(z.string()).optional(),
   decision: decision.optional(),
   pid: z.number().int().min(2).optional(),
   archiveResult: z.boolean().optional(),
+}).overwrite((input) => {
+  // Workflows may store the worker's original clean Verify report.
+  if (input.result && (input.phase !== "Verify" || input.result.kind !== "clean"))
+    input.result.evidence = input.result.evidence.trim();
+  return input;
 });
 type Input = z.infer<typeof phaseInput>;
 type Verdict = z.infer<typeof verdict>;
@@ -1671,6 +1676,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           ? {
               ...result,
               kind: "findings",
+              evidence: result.evidence.trim(),
               findings: [
                 {
                   location: r.workspace.changeDir + "/tasks.md",
@@ -1691,7 +1697,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if ((await host.call("snapshot", r.workspace, opts)).full !== after.full)
       throw new Error("Inputs changed while recording phase evidence.");
     await live(r, thread, input);
-    const accepted = { ...result, evidence: after.full + " " + result.evidence };
+    const accepted = stage === "Verify" && result.kind === "clean"
+      ? result
+      : { ...result, evidence: after.full + " " + result.evidence };
     records.update(r, (v) => {
       v.latest = {
         fingerprint: after.full,

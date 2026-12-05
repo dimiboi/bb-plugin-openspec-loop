@@ -6,7 +6,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { Worker } from "node:worker_threads";
 import { openHandoffs, matches, type Rechecks, type Request, type Submission } from "../src/handoffs.ts";
-import { assertLive, checkVerdict, verdict } from "../src/loop.ts";
+import { assertLive, checkVerdict, phaseInput, verdict } from "../src/loop.ts";
 import { readHistory, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
 import { phases, type Phase } from "../src/phases.ts";
@@ -1131,8 +1131,8 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
     history.run.phase = stage;
     f.workers.set(thread, { callId, runId: history.run.id });
     const scope = { handoff: id, attempt: r.args.attempt, phase: stage };
-    const phase = (input: Omit<Parameters<typeof f.api.phase>[1], keyof typeof scope>) =>
-      f.api.phase(thread, { ...scope, ...input });
+    const phase = async (input: Omit<Parameters<typeof f.api.phase>[1], keyof typeof scope>) =>
+      f.api.phase(thread, phaseInput.parse({ ...scope, ...input }));
     await phase({ action: "begin", roots: [workspace.checkout] });
     const skill = r.skills[stage as keyof typeof r.skills];
     const opened = () => skill && phase({ action: "opened", source: skill.path, digest: skill.digest });
@@ -1302,6 +1302,63 @@ test("Verify denies clearance when stock-only Apply completion conflicts with Lo
   await assert.rejects(run.begin("Verify"), /Stock result differs from the independently recorded phase evidence/);
   assert.equal(f.store.get(id).clearance?.phase, "Apply");
 });
+
+for (const variant of ["original report", "trailing newline", "changed checks", "changed evidence", "stale checkout"] as const)
+  test("Archive clearance after clean Verify with " + variant, async (t) => {
+    const f = harness(t);
+    f.hooks.prepare = () => ({ id: "intent", verified: domainEvidence });
+    const id = (await f.api.start("parent", { ...request, fromExistingPlan: true }))!.handoff;
+    const run = await phaseRun(f, id);
+    assert.deepEqual(await (await run.begin("Review"))({ ...clean, evidence: "  " + clean.evidence + "\n" }),
+      { ...clean, evidence: domainEvidence.full + " " + clean.evidence });
+    await (await run.begin("Apply"))(done);
+
+    const report = { ...clean, evidence: variant === "original report" ? "All checks passed" : "All checks passed\n" };
+    const { call, phase } = await run.open("Verify");
+    if (variant === "trailing newline") {
+      await assert.rejects(phase({ action: "result", result: { ...report, evidence: " \t\n" } }), /"evidence"/);
+      await assert.rejects(phase({ action: "result", result: { ...report, checks: [" "] } }), /requires a nonblank check/);
+    }
+    const accepted = await phase({ action: "result", result: report });
+    assert.deepEqual(accepted, report);
+    const latest = f.store.get(id).latest;
+    assert.equal(latest?.fingerprint, domainEvidence.full);
+    assert.deepEqual(latest?.result, report);
+    call.status = "succeeded";
+    call.result = report;
+
+    if (variant === "changed checks") {
+      call.result = { ...report, checks: ["different checks"] };
+      await assert.rejects(run.open("Archive"), /Stock result differs from the independently recorded phase evidence/);
+    } else if (variant === "changed evidence") {
+      call.result = { ...report, evidence: report.evidence.trim() };
+      await assert.rejects(run.open("Archive"), /Stock result differs from the independently recorded phase evidence/);
+    } else if (variant === "stale checkout") {
+      f.snapshots.value = { ...domainEvidence, full: "changed checkout" };
+      await assert.rejects(run.open("Archive"), /Fresh clean Verify is required/);
+    } else {
+      await run.open("Archive");
+    }
+  });
+
+for (const [kind, reason] of [["findings", "tracked work is incomplete"], ["blocked", "Could not assess archive"]] as const)
+  test("Native assessment rewrites clean Verify as " + kind + " before Archive", async (t) => {
+    const f = harness(t);
+    f.hooks.prepare = () => { throw new Error(reason); };
+    const id = (await f.api.start("parent", { ...request, fromExistingPlan: true }))!.handoff;
+    const run = await phaseRun(f, id);
+    await (await run.begin("Review"))(clean);
+    await (await run.begin("Apply"))(done);
+
+    const accepted = await (await run.begin("Verify"))({ ...clean, evidence: "  All checks passed\n" });
+    assert.ok(accepted && typeof accepted === "object" && "kind" in accepted && "evidence" in accepted);
+    assert.equal(accepted.kind, kind);
+    const evidence = kind === "findings"
+      ? "All checks passed"
+      : "Native closeout assessment at " + workspace.changeDir + " failed. Error: " + reason;
+    assert.equal(accepted.evidence, domainEvidence.full + " " + evidence);
+    await assert.rejects(run.open("Archive"), /Fresh clean Verify is required/);
+  });
 
 for (const checker of ["Review", "Verify"] as const)
   test(checker + " keeps repair evidence through invalid correction verdicts", async (t) => {
