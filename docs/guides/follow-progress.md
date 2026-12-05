@@ -28,10 +28,13 @@ BB wakes the originating parent with a completion notice. Query Loop status with
 - If `failedDispatch` is set for Archive, show the dispatch error and absence of an Archive worker. Report the preceding clean Verify under Verify.
 - A succeeded stock run can carry a blocked Loop verdict. When history expires after owner close, use saved `ownerClosure` evidence.
 
+During completion handling or continuous monitoring, use the current `settlement` field for any writer blocker. Stock results such as `awaiting-writer-settlement` and recorded IDs in `processes` are historical evidence. If `disposition` is `inspection` and `settlement` is absent, report the reason and the held checkout and spec root for owner inspection, then end automatic settlement polling. If `settlement` identifies a current blocker, report it and check again after that work settles.
+
 See [Status JSON](../reference/status.md) for field presence and [Close out a handoff](close-out.md) for the next action.
 
 ## Spec
 
 - [Parent returns after a bound workflow launch](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-returns-after-a-bound-workflow-launch)
 - [Failure attribution in parent status](../../openspec/specs/openspec-change-loop/spec.md#requirement-failure-attribution-in-parent-status)
+- [Owner-visible closeout disposition](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-visible-closeout-disposition)
 - [Worker thread titles at creation](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-thread-titles-at-creation)

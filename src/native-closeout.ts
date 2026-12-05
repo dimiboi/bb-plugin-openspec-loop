@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
+import { constants } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { parser } from "@lezer/markdown";
+import { workspaceEvidence } from "./evidence-reader.ts";
 import { missingScenarios } from "./retained-scenarios.ts";
 import { parse } from "yaml";
 import {
@@ -304,6 +307,33 @@ export async function reviewPlan(workspace: Workspace, change: string, unstarted
 
 type Proof = Pick<ArchiveIntent, "verified" | "checks" | "expected" | "baseline">;
 
+async function matchesPurposeSpacing(path: string, entry: Inventory[number], expectedContent: string) {
+  const info = await workspaceEvidence.fileInfo(path);
+  if (!info?.isFile() || info.mode !== entry.mode) return false;
+  const capture = new Map<string, Buffer>();
+  const observedContent = await workspaceEvidence.rawFile(path, info, capture);
+  const bytes = capture.get(path);
+  if (observedContent !== entry.content || !bytes) return false;
+  const markdown = bytes.toString("utf8");
+  if (!bytes.equals(Buffer.from(markdown))) return false;
+
+  const headings = [];
+  for (let node = parser.parse(markdown).topNode.firstChild; node; node = node.nextSibling) {
+    if (node.name === "ATXHeading2" && /^##[ \t]+Purpose(?:[ \t]+#+)?[ \t\r]*$/.test(markdown.slice(node.from, node.to))) {
+      headings.push(node);
+    }
+  }
+  const [heading] = headings;
+  if (headings.length !== 1 || heading.nextSibling?.name !== "Paragraph" ||
+      markdown.slice(heading.from, heading.to) !== "## Purpose" ||
+      (heading.from > 0 && markdown[heading.from - 1] !== "\n")) return false;
+  const paragraph = heading.nextSibling.from;
+  const gap = markdown.slice(heading.to, paragraph);
+  if (gap !== "\n" && gap !== "\n\n") return false;
+  // The saved digest proves the rest of the spec byte for byte.
+  return digest(markdown.slice(0, heading.to) + (gap === "\n" ? "\n\n" : "\n") + markdown.slice(paragraph)) === expectedContent;
+}
+
 export async function reconcile(
   intent: Omit<ArchiveIntent, keyof Proof> & Partial<Omit<Proof, "verified">> & { verified?: unknown },
   settled: boolean,
@@ -368,12 +398,19 @@ export async function reconcile(
   if (!Array.isArray(intent.expected)) differences.push("Missing expected inventory for " + change);
   else if (entries) {
     const expected = new Map(intent.expected.map((entry) => [entry.path, entry]));
+    const baselinePaths = Array.isArray(intent.baseline) ? new Set(intent.baseline.map(({ path }) => path)) : undefined;
     for (const entry of entries) {
       const wanted = expected.get(entry.path);
       const path = join(specRoot, entry.path);
       if (!wanted) differences.push(`${path} expected absent, observed ${entry.content}`);
       else {
-        if (wanted.content !== entry.content)
+        if (wanted.content !== entry.content && !(
+          wanted.mode === entry.mode &&
+          (entry.mode & constants.S_IFMT) === constants.S_IFREG &&
+          basename(entry.path) === "spec.md" && dirname(entry.path) !== "." &&
+          baselinePaths?.has(entry.path) === false &&
+          await differencesFor(() => matchesPurposeSpacing(path, entry, wanted.content))
+        ))
           differences.push(`${path} expected content ${wanted.content}, observed ${entry.content}`);
         if (wanted.mode !== entry.mode)
           differences.push(`${path} expected mode ${wanted.mode.toString(8)}, observed ${entry.mode.toString(8)}`);
