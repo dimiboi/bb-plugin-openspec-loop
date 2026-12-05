@@ -33,7 +33,7 @@ The [checkout claim](../concepts.md#terms) is for the physical Git worktree root
 
 Loop reserves once and binds only a verified stock run. If stock's acknowledgement is lost and the available history cannot prove retention coverage, report the same pending reservation and its blocker. A run ID passed with `--workflow` cannot establish a binding. When the run binds, [follow its progress](follow-progress.md).
 
-Stock validation, listing, paginated history and stop use the selected BB CLI with the pinned loopback server, project and parent context. Loop surfaces launch prerequisites and stock failures with the relevant command.
+Stock validation, paginated history and stop use BB's loopback plugin CLI route with the pinned project and parent context, independently of the server's PATH or `BB_CLI`. Loop surfaces stock failures with the relevant command. Discovery requires proof of retention and listing coverage.
 
 ## Spec
 
@@ -44,6 +44,7 @@ Stock validation, listing, paginated history and stop use the selected BB CLI wi
 - [Worktree ownership boundary](../../openspec/specs/openspec-change-loop/spec.md#requirement-worktree-ownership-boundary)
 - [Supported BB runtime](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-bb-runtime)
 - [Worker permissions](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-permissions)
+- [User-wide phase model preferences](../../openspec/specs/openspec-change-loop/spec.md#requirement-user-wide-phase-model-preferences)
+- [Handoff model selection across attempts](../../openspec/specs/openspec-change-loop/spec.md#requirement-handoff-model-selection-across-attempts)
 - [Stock workflow execution](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-workflow-execution)
-- [Server-side stock CLI launch](../../openspec/specs/openspec-change-loop/spec.md#requirement-server-side-stock-cli-launch)
 - [Stock CLI invocation context and errors](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-cli-invocation-context-and-errors)
