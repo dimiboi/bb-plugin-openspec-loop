@@ -1,0 +1,31 @@
+# CLI reference
+
+Read this when you need a command's exact arguments or output format.
+
+Run these commands in a BB project thread. Handoff controls are scoped to the owning parent. A bound stock run ID can stand in for the handoff ID where the usage says `<handoff-or-run>`.
+
+```text
+bb openspec-loop start <change> --brief <text> [--from-existing-plan] [--store <id>] [--checkout <path>] [--json]
+bb openspec-loop status [<handoff-or-run>] [--workflow <run-id>] [--json]
+bb openspec-loop close <handoff-or-run> [--abandon-unbound <attempt>] [--json]
+bb openspec-loop stop <handoff-or-run> [--json]
+bb openspec-loop resume <handoff-or-run> [--verify-only [--failed-run <id> --accept-missing-exit <command-id> --risk-acceptance <text>]] [--json]
+bb openspec-loop answer <handoff> <attempt> <decision> --answer <text> [--json]
+bb openspec-loop resolve <handoff> <intent> --observation <digest> [--json]
+bb openspec-loop legacy [--json]
+bb openspec-loop phase <operation-json> [--json]
+```
+
+| Command | Arguments and constraints |
+| --- | --- |
+| `start` | Give one change name of at most 100 characters, using lowercase ASCII letters or digits grouped with single hyphens. `--brief` must contain non-whitespace text and be at most 16,000 UTF-16 code units. Use `--from-existing-plan` to admit an active plan. `--store` selects a registered store. A store-backed start requires an explicit `--checkout` unless the OpenSpec declaration identifies the implementation checkout. Any explicit checkout must be absolute and resolve to the parent’s Git root. See [Start a handoff](../guides/start.md). |
+| `status` | Give zero or one ID. With no ID, return the newest handoff recorded for the owning parent, including a closed handoff if it is newest, or JSON `null` if that parent has no handoff. `--workflow` is a hint only and cannot establish a binding. See [Status JSON](status.md). |
+| `close` | Give one ID for settled owner closure. `--abandon-unbound` is exclusive to `close` and requires the exact handoff ID and attempt for an initial unbound submission without execution evidence. |
+| `stop` | Give one ID to stop the bound stock run while retaining the handoff. |
+| `resume` | Give one ID. `--verify-only` is exclusive to `resume` and requires an eligible direct Verify. With that flag, the three missing-exit options must each appear exactly once if any is supplied. The failed run and command IDs must be nonempty and the risk rationale must contain non-whitespace text. |
+| `answer` | Give exactly the handoff, attempt and decision IDs and a nonblank `--answer` for the scoped owner decision. |
+| `resolve` | Give the handoff and intent IDs and a nonempty `--observation` digest. Loop checks the matching observation before release. |
+| `legacy` | Takes no positional arguments. Lists unfinished legacy records for the original parent. |
+| `phase` | Internal to Workflows workers, as is the `openspec_loop_phase` tool. Takes one JSON argument validated against the phase input schema. See [Phases and verdicts](phases.md). |
+
+`--help` or calling `bb openspec-loop` without a command prints the usage lines. Successful commands return JSON, pretty-printed by default and compact with `--json`. A failure exits with code 1 and writes the diagnostic to stderr. With `--json` it also writes `{ "error": "diagnostic" }` to stdout.
