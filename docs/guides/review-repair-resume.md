@@ -23,7 +23,7 @@ Stop cancels the bound stock run and retains the handoff and checkout claim. A c
 bb openspec-loop resume <handoff-or-run> --json
 ```
 
-Ordinary owner resume uses the shared [settlement proof](../concepts.md#settlement) before reserving and submitting a successor with the pinned arguments and stock predecessor. If evidence is missing or work is unsettled, the current handoff and claims remain in place. A proven stock rejection caused by a moved parent restores the preceding attempt. An uncertain submission stays pending for inspection.
+Ordinary owner resume uses the shared [settlement proof](../concepts.md#settlement) before reserving and submitting a successor with the pinned arguments and stock predecessor. If evidence is missing or work is unsettled, the current handoff and claims remain in place. A proven stock rejection caused by a moved parent restores the preceding attempt. An uncertain submission stays pending for inspection. Resumes use the original frozen phase choices. If a choice is retired or the current inherited permission mode is incompatible, Loop names the affected phase, selection and reason and keeps the predecessor bound. A legacy handoff needs verified historical choices that stock BB still accepts explicitly. Archive-intent reconciliation uses owner status without model discovery.
 
 After settlement, an eligible failed live Verify can resume directly from accepted Apply. Otherwise normal Review and Apply routing uses the recorded answers, revision gates and outstanding findings from settled history. For an unbound or closed handoff, or one with an archive intent, ordinary resume follows status and inspection.
 

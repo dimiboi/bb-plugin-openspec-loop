@@ -24,6 +24,22 @@ NODE = str(Path(shutil.which("node")).resolve())
 WORKER_PROVIDER = "acp-loop-fixture"
 WORKER_MODEL = "fixture"
 WORKER_REASONING = "medium"
+MIXED_PROVIDER = "acp-loop-mixed"
+UNKNOWN_PROVIDER = "acp-loop-unknown"
+
+def worker_selection(provider=WORKER_PROVIDER):
+    return dict(provider=provider, model=WORKER_MODEL, reasoningLevel=WORKER_REASONING)
+
+def rpc(bb, root, method, value=None, context=None):
+    if value is None:
+        return bb("plugin", "rpc", "call", "openspec-loop", method, context=context)
+    path=root/"rpc-input.json"
+    path.write_text(json.dumps(value))
+    return bb("plugin", "rpc", "call", "openspec-loop", method, "--input-file", str(path), context=context)
+
+def check_execution(call, expected):
+    assert dict(provider=call["resolvedProvider"],model=call["resolvedModel"],
+                reasoningLevel=call["resolvedReasoningLevel"]) == expected,call
 
 def port():
     with socket.socket() as sock:
@@ -87,24 +103,13 @@ def fixture_package(root, production_source=False, launch_control=False, case=No
                          +source.replace(anchor,
                                          '      if (args[0] === "validate") record(launch.command, launch.args, launch.env, launch.args.at(-2));\n'+anchor))
         return package
-    workflow = package / "src/workflow.ts"
-    source = workflow.read_text()
-    production = 'export const workerSelection = { provider: "codex", model: "gpt-6.2-sol", reasoningLevel: "medium" };'
-    assert source.count(production) == 1
-    selection = dict(provider=WORKER_PROVIDER, model=WORKER_MODEL, reasoningLevel=WORKER_REASONING)
-    workflow.write_text(source.replace(production, f"export const workerSelection = {json.dumps(selection)};"))
-    if case=="archive-dispatch":
-        source=workflow.read_text()
-        anchor="  return await agent(prompt, {"
-        assert source.count(anchor)==1
+    if case == "archive-dispatch":
+        workflow = package / "src/workflow.ts"
+        source = workflow.read_text()
+        anchor = "  return await agent(prompt, options);"
+        assert source.count(anchor) == 1
         workflow.write_text(source.replace(anchor,
-            '  const archiveOptions = {\n'
-            '    phase: stage, title: action + ": " + args.change, schema,\n'
-            '    provider: ${JSON.stringify(workerSelection.provider)},\n'
-            '    model: "unavailable-fixture-model",\n'
-            '    reasoningLevel: ${JSON.stringify(workerSelection.reasoningLevel)}\n'
-            '  };\n'
-            '  if (stage === "Archive") return await agent(prompt, archiveOptions);\n'+anchor))
+            '  if (stage === "Archive") options.model = "unavailable-fixture-model";\n' + anchor))
     if case=="recovery":
         loop=package/"src/loop.ts"
         source=loop.read_text()
@@ -164,7 +169,7 @@ def fixture_package(root, production_source=False, launch_control=False, case=No
             '  audit(bb.sdk.threads.experimental_backgroundTasks, ["stop"]);'))
         server=package/"server.ts"
         source=server.read_text()
-        anchor="  const api = loop(bb);"
+        anchor="  const api = loop(bb, undefined, choices);"
         assert source.count(anchor)==1
         server.write_text('import { existsSync, readFileSync, writeFileSync } from "node:fs";\n'
             'import { join } from "node:path";\n'
@@ -214,9 +219,10 @@ def run(root, case):
     env["npm_config_cache"]=str(root/"npm-cache")
     launch_case=case.startswith("launch-")
     launch_control=case in ("ownership", "retention")
+    selection_case=case == "phase-models"
     lifecycle=case in ("fresh", "recovery", "verify-settlement")
     verify_recovery=case in ("verify-only", "verify-fallback", "missing-exit")
-    if launch_control or lifecycle or verify_recovery:
+    if launch_control or lifecycle or verify_recovery or selection_case:
         env["LOOP_LAUNCH_CONTROL"]=str(root)
     if case=="retention":
         clock=root/"clock.mjs"
@@ -323,7 +329,14 @@ def run(root, case):
                "args":[str(REPO/"tests/fixtures/agent.mjs")],"env":{"LOOP_FIXTURE_ROOT":str(root)},
                "nativeReasoning":{"configId":"reasoning","supportedLevels":[WORKER_REASONING],"defaultLevel":WORKER_REASONING},
                "nativeSkillRoots":{"project":["fixture-skills"]}}
-        bb("plugin","config","provider-acp","set","customAgents",json.dumps([agent]))
+        agents=[agent]
+        if selection_case or case=="verify-only":
+            agents.append({**agent,"id":"loop-mixed","displayName":"Loop alternate"})
+        if selection_case:
+            unknown={**agent,"id":"loop-unknown","displayName":"Loop unknown"}
+            del unknown["nativeReasoning"]
+            agents.append(unknown)
+        bb("plugin","config","provider-acp","set","customAgents",json.dumps(agents))
         if launch_case:
             thread=bb("thread","spawn","--project",project_id,"--new-environment","worktree","--machine",m["id"],
                       "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","Ready",context=base)
@@ -392,7 +405,7 @@ def run(root, case):
                 (workspace/"openspec/specs").mkdir()
                 (workspace/"openspec/config.yaml").write_text("schema: spec-driven\n")
                 for name in ["apply-change","verify-change","update-change","propose"]:
-                    skill=workspace/".agents/skills"/("openspec-"+name)/"SKILL.md"
+                    skill=workspace/agent["nativeSkillRoots"]["project"][0]/("openspec-"+name)/"SKILL.md"
                     skill.parent.mkdir(parents=True)
                     skill.write_text(f"---\nname: openspec-{name}\ndescription: Fixture skill.\n---\n")
                 submission=bb("openspec-loop","start","launch-regression","--brief","Validate the full stock source.",
@@ -403,7 +416,12 @@ def run(root, case):
             assert rows and all(not row["nodeOnPath"] for row in rows), audit
             assert rows[0]["path"]==server_env["PATH"] and rows[0]["source"] is None
             validations=[row for row in rows if row["source"] is not None]
-            assert validations and all(row["source"]==source for row in validations)
+            assert validations and validations[0]["source"]==source
+            if case in ("launch-baseline","launch-windows-shim"):
+                assert all(row["source"]==source for row in validations)
+            else:
+                assert len(validations)==2 and "loop-selection-check" in validations[1]["source"]
+                assert all(json.dumps(value) in validations[1]["source"] for value in worker_selection().values())
             if case!="launch-baseline":
                 assert all(row["override"] is None for row in validations)
             if launcher:
@@ -419,7 +437,7 @@ def run(root, case):
             print(json.dumps(dict(case=case, launcher=str(launcher) if launcher else None,
                                   bytes=len(source.encode()), invocations=audit)))
             return
-        package=fixture_package(root,launch_control=launch_control or lifecycle or verify_recovery,case=case)
+        package=fixture_package(root,launch_control=launch_control or lifecycle or verify_recovery or selection_case,case=case)
         bb("plugin","install",str(package),"--yes")
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
@@ -447,7 +465,84 @@ def run(root, case):
             if case=="ownership": ownership_fixture(*args)
             else: retention_fixture(*args)
             return
-        if case.startswith("close-") or case=="apply-drift":
+        if selection_case or case=="verify-only":
+            ready_settings=os.environ.get("LOOP_TEST_SETTINGS_URL") if selection_case else None
+            if ready_settings:
+                bb("settings","general","onboardingCompletedAt",'"2026-01-01T00:00:00.000Z"')
+                Path(ready_settings).write_text(url)
+                until(lambda:rpc(bb,root,"readPreferences",context=base).get("Verify")==worker_selection(MIXED_PROVIDER),300)
+            else:
+                assert rpc(bb,root,"readPreferences",context=base)=={}
+                rpc(bb,root,"savePreference",dict(phase="Verify",selection=worker_selection(MIXED_PROVIDER)),base)
+            assert rpc(bb,root,"readPreferences",context=base)["Verify"]==worker_selection(MIXED_PROVIDER)
+        if selection_case:
+            def history_page(run_id, context):
+                rows=subprocess.check_output([CLI,"workflows","history",run_id,"--limit","10"],
+                                             env={**env,**context},cwd=checkout,text=True)
+                return [json.loads(row) for row in rows.splitlines()]
+            def outcome(*argv, context):
+                return subprocess.run([NODE,CLI,*argv,"--json"],cwd=checkout,env={**env,**context},
+                                      capture_output=True,text=True,timeout=55)
+            unknown=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
+                       "--provider",UNKNOWN_PROVIDER,"--model",WORKER_MODEL,"--prompt","Ready",context=base)
+            unknown_ctx={**base,"BB_THREAD_ID":unknown.get("thread",unknown)["id"]}
+            bb("thread","wait",unknown_ctx["BB_THREAD_ID"],"--status","idle","--timeout","30s",context=unknown_ctx)
+            literal='export const meta = { name: "test-selection", description: "Test a stock selection" };\n'
+            explicit=literal+'return await agent("Ready", '+json.dumps(worker_selection(UNKNOWN_PROVIDER))+');'
+            rejected=outcome("workflows","validate","--script",explicit,context=unknown_ctx)
+            assert rejected.returncode and "Unsupported reasoning level" in (rejected.stdout+rejected.stderr),rejected
+            db_path=root/"instance/plugins/openspec-loop/data.db"
+            def saved_handoffs():
+                with sqlite3.connect(db_path) as db:
+                    return db.execute("SELECT id, body FROM workflow_handoffs ORDER BY id").fetchall()
+            assert saved_handoffs()==[]
+            rejected=outcome("openspec-loop","start","show-greeting","--from-existing-plan","--brief","Check explicit dispatch",context=unknown_ctx)
+            error=rejected.stdout+rejected.stderr
+            assert rejected.returncode and "BB could not verify the reasoning level" in error and "Retry" in error,rejected
+            for phase in ["Propose","Review","Revise","Apply","Archive"]:
+                assert f"supported override for {phase}" in error,error
+            assert "supported override for Verify" not in error
+            assert saved_handoffs()==[] and fixture_dispatches(root)==[]
+            implicit=literal+'return await agent("Ready");'
+            probe=bb("workflows","run","--script",implicit,context=unknown_ctx)["runId"]
+            probe_rows=until(lambda:(rows if (rows:=history_page(probe,unknown_ctx))[0]["status"]=="succeeded" else None),90)
+            check_execution(next(row for row in probe_rows if row["type"]=="call"),worker_selection(UNKNOWN_PROVIDER))
+            # Seed a predecessor from the original inherited source. A valid blocked verdict
+            # settles the historical Review without making any Loop or workspace changes.
+            historical=subprocess.check_output(["git","show","cb5f18e:src/workflow.ts"],cwd=REPO,text=True)
+            historical=historical.split('String.raw`',1)[1].rsplit('`',1)[0]
+            args=dict(handoff="historical",attempt="historical-attempt",entry="review",change="show-greeting",
+                      brief="Fixture historical Review",workspace=dict(checkout=str(checkout),planningRoot=str(checkout),
+                      changeDir=str(change)),skills={})
+            (root/"stock-historical-verdict").touch()
+            legacy=bb("workflows","run","--script",historical,"--args",json.dumps(args),context=unknown_ctx)["runId"]
+            legacy_rows=until(lambda:(rows if (rows:=history_page(legacy,unknown_ctx))[0]["status"]=="succeeded" else None),90)
+            legacy_run=legacy_rows[0]
+            legacy_call=next(row for row in legacy_rows if row["type"]=="call")
+            check_execution(legacy_call,worker_selection(UNKNOWN_PROVIDER))
+            assert legacy_run["sourceHash"]=="d09d3f7421231bf1c55c069a031acb6710933d98d7369b36050f67993e9ac3dd"
+            record=dict(id=args["handoff"],owner=legacy_run["originThreadId"],projectId=project_id,
+                        environmentId=legacy_run["environmentId"],hostId=m["id"],workspace=args["workspace"],
+                        request=dict(change=args["change"],brief=args["brief"],fromExistingPlan=True),
+                        args=args,skills={},sourceHash=legacy_run["sourceHash"], predecessor=None,
+                        admitted=dict(identity="admitted-fixture",plan="historical",mainSpecs="historical"),
+                        writerEvidence=dict(complete=True,grants=[]),workflowId=legacy,reservedAt=legacy_run["createdAt"])
+            with sqlite3.connect(db_path) as db:
+                db.execute("INSERT INTO workflow_handoffs VALUES (?,?)",(record["id"],json.dumps(record)))
+            original=saved_handoffs()
+            rejected=outcome("openspec-loop","resume",record["id"],context=unknown_ctx)
+            error=rejected.stdout+rejected.stderr
+            assert rejected.returncode and "stock BB does not accept the verified historical selection" in error,rejected
+            for phase in ["Review","Revise","Apply","Verify","Archive"]:
+                assert f"{phase} ({UNKNOWN_PROVIDER}/{WORKER_MODEL}/{WORKER_REASONING})" in error,error
+            assert original==saved_handoffs() and fixture_dispatches(root)==[]
+            assert len(bb("workflows","list",context=unknown_ctx))==2
+            with sqlite3.connect(db_path) as db:
+                db.execute("DELETE FROM workflow_handoffs WHERE id=?",(record["id"],))
+            (root/"stock-historical-verdict").unlink()
+            (root/"close-archive").touch()
+            print(json.dumps(dict(case="implicit-only",liveCall=probe,legacyRun=legacy,zeroNewReservations=True)))
+        if selection_case or case.startswith("close-") or case=="apply-drift":
             (root/case).touch()
         elif case == "fresh":
             (root/"early-observe").touch()
@@ -504,7 +599,29 @@ def run(root, case):
         brief=(chr(34)+chr(39))*8000
         assert original["args"]["brief"]==brief and original["sourceHash"]==hashlib.sha256(source.encode()).hexdigest()
         runs=bb("workflows","list",context=ctx)
+        if selection_case:
+            assert {row["id"] for row in runs}=={workflow,probe,legacy},runs
+            assert fixture_dispatches(root)[0]["script"]==source
+            bb("workflows","validate","--script",source,context=ctx)
+            finished=until(lambda:(rows if (rows:=history_for(workflow))[0]["status"]=="succeeded" else None),120)
+            calls=[row for row in finished if row["type"]=="call"]
+            assert [call["phase"] for call in calls]==["Review","Apply","Verify","Archive"]
+            for call in calls:
+                check_execution(call,worker_selection(MIXED_PROVIDER if call["phase"]=="Verify" else WORKER_PROVIDER))
+            second_dir=root/"second-project"
+            second_dir.mkdir()
+            second=bb("project","create","--name","Second Loop project","--root",str(second_dir),"--machine",m["id"])
+            second_id=second.get("project",second)["id"]
+            assert rpc(bb,root,"readPreferences",context={"BB_PROJECT_ID":second_id})=={
+                "Verify":worker_selection(MIXED_PROVIDER)}
+            rpc(bb,root,"savePreference",dict(phase="Verify",selection=None),base)
+            assert rpc(bb,root,"readPreferences",context={"BB_PROJECT_ID":second_id})=={}
+            print(json.dumps(dict(case=case,workflow=workflow,selected={row["phase"]:row["resolvedProvider"] for row in calls})))
+            return
         assert [row["id"] for row in runs]==[workflow], runs
+        if case=="verify-only":
+            assert original["args"]["phaseModels"]["Verify"]==worker_selection(MIXED_PROVIDER)
+            rpc(bb,root,"savePreference",dict(phase="Verify",selection=None),base)
         if lifecycle:
             receipt=until(lambda:parent_event("parent-receipt",command="start",workflowId=workflow))
             assert_active_after_receipt(receipt)
@@ -633,6 +750,10 @@ def run(root, case):
             assert calls_for(successor)[-2]["result"]["kind"]=="clean"
             if case=="verify-only":
                 assert run["args"]["verifyCheckpoint"]["fingerprint"]==accepted["fingerprint"]
+                assert run["args"]["phaseModels"]==original["args"]["phaseModels"]
+                check_execution(failed,worker_selection(MIXED_PROVIDER))
+                check_execution(calls_for(successor)[0],worker_selection(MIXED_PROVIDER))
+                check_execution(calls_for(successor)[1],worker_selection())
             current=calls_for(workflow)[-1]
             fields=("id","childThreadId","phase","source","status","result","error","finishedAt")
             assert {key:current[key] for key in fields}=={key:failed[key] for key in fields}
@@ -1530,7 +1651,8 @@ def fixture_record(root, handoff):
         return json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (handoff,)).fetchone()[0])
 
 def fixture_dispatches(root):
-    return [json.loads(line) for line in (root/"dispatch.jsonl").read_text().splitlines()]
+    path=root/"dispatch.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 def plugin_route(url, ctx, argv, plugin="workflows"):
     request=Request(url+"/api/v1/plugins/"+plugin+"/cli",data=json.dumps({
@@ -1715,7 +1837,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","verify-settlement","verify-only","verify-fallback","missing-exit"]
+    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","verify-settlement","verify-only","verify-fallback","missing-exit"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "launch-baseline", "launch-standalone",
                                           "launch-desktop", "launch-electron", "launch-windows-shim",

@@ -13,7 +13,8 @@
       "icon": "GitPullRequest"
     },
     "server": "./server.ts",
-    "host": "./host.ts"
+    "host": "./host.ts",
+    "app": "./app.tsx"
   },
   "dependencies": {
     "@lezer/markdown": "^1.8.1",
@@ -25,6 +26,7 @@
     "@get-bb/plugin-sdk": "0.6.216",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
+    "@types/react": "^19.3.3",
     "better-sqlite3": "^12.0.0",
     "typescript": "^5.7.0"
   },

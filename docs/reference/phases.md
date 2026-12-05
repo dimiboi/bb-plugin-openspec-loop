@@ -13,7 +13,9 @@ Read this when you need to know what a Workflows worker is assigned or how its r
 
 Fresh changes begin at Propose. An admitted existing plan starts at Review. A clean Review leads to Apply, then Verify, then Archive. Review findings lead to Revise and a new Review. Verify findings in the ordinary loop lead to Apply repair and a new Verify. A direct Verify recovery calls Verify once and advances only on a clean result. Archive reconciliation starts with Archive.
 
-Stock Workflows creates a worker for each live call using provider `codex`, model `gpt-6.2-sol` and reasoning level `medium`. Skill-backed phases open the exact selected installed source after clearance and report its identity before editing. A missing, unreadable or mismatched source blocks the phase.
+Stock Workflows dispatches each live call with its phase’s frozen provider, model and reasoning preference. Repair uses Apply’s preference and skill. Inspect uses Archive’s preference. Loop freezes these choices only when stock BB accepts them explicitly in the pinned environment. If BB cannot verify an inherited reasoning level, retry when BB can verify it or choose a supported override for each affected phase. BB history records the resolved worker preference. Provider-side effort requires evidence from the provider.
+
+Skill-backed phases resolve the exact installed source for their selected provider. The worker opens it after clearance and reports its identity before editing. A missing, unreadable or mismatched source blocks the phase.
 
 ## Results
 

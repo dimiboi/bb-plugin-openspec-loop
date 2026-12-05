@@ -5,6 +5,7 @@ import type { Selections } from "./phase-skills.ts";
 import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys } from "./host-contract.ts";
 import type { History } from "./stock.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
+import type { PhasePreferences } from "./phase-preferences.ts";
 import { workflowSource } from "./workflow.ts";
 
 export interface Request {
@@ -39,6 +40,7 @@ export interface Submission {
   brief: string;
   workspace: Workspace;
   skills: Selections;
+  phaseModels?: PhasePreferences;
   prior?: unknown;
   decision?: Answer;
   answers?: Answer[];
@@ -259,6 +261,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
         "hostId" | "owner" | "projectId" | "environmentId" | "workspace" | "admitted" | "skills" | "skillProvider"
       >,
       request: Request,
+      phaseModels?: PhasePreferences,
     ) => {
       const previous = existing(target.owner, request, target);
       if (previous) return { record: previous, submit: false };
@@ -278,6 +281,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
           brief: request.brief,
           workspace: target.workspace,
           skills: target.skills,
+          phaseModels,
           entry: request.fromExistingPlan ? "review" : "propose",
         },
       };

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import type { TestContext } from "node:test";
 import Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { openHandoffs, type Submission } from "../../src/handoffs.ts";
 import { loop } from "../../src/loop.ts";
 import { stockRun, type History } from "../../src/stock.ts";
-import { workflowSource } from "../../src/workflow.ts";
+import { allPhases, historicalPin } from "../../src/worker-preferences.ts";
+import { preferences } from "../../src/phase-preferences.ts";
+export const fixturePhaseModels = allPhases(historicalPin);
 import type { Evidence } from "../../src/host-contract.ts";
 
 export const workspace = {
@@ -61,16 +62,33 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     },
     stop: async () => ({}),
   };
+  const kv = new Map<string, unknown>();
   const mock = {
     pluginId: "openspec-loop",
-    storage: { database: () => db },
+    storage: { database: () => db, kv: {
+      get: async <T>(key: string) => kv.get(key) as T | undefined,
+      set: async (key: string, value: unknown) => { kv.set(key, value); },
+      delete: async (key: string) => { kv.delete(key); },
+      list: async () => [...kv.keys()],
+    } },
     server: { loopbackBaseUrl: "fixture" },
     sdk: {
       system: { version: async () => ({ currentVersion: hooks.version ? await hooks.version(null) : "0.51.0" }) },
       plugins: { callRpc: async ({ input }: { input: { threadId: string } }) => hooks.retryDecision?.(input.threadId) ?? null },
       terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
         hooks.terminalInventory ? hooks.terminalInventory(scope.threadId) : { sessions: hooks.terminals?.(scope.threadId) ?? [] } },
+      providers: {
+        list: async (input: unknown) => hooks.providers?.(input) ?? ["codex", "claude-code", "acp-unknown"].map(id =>
+          ({ id, available: true, capabilities: { permissionModes: ["workspace-write", "full-access"] } })),
+        models: async (input: { selectedModel: string }) => hooks.models?.(input) ?? ({
+          modelLoadError: null, models: [{ id: input.selectedModel, model: input.selectedModel,
+            reasoningDiscovery: "known", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+          selectedOnlyModels: [],
+        }),
+      },
       threads: {
+        defaultExecutionOptions: async (input: unknown) => hooks.execution?.(input) ??
+          { model: historicalPin.model, reasoningLevel: "medium", permissionMode: "workspace-write" },
         events: { list: async ({ threadId, afterSeq, beforeSeq, limit, order }: {
           threadId: string; afterSeq?: string; beforeSeq?: string; limit: string; order: "asc" | "desc";
         }) => {
@@ -178,7 +196,9 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
   };
   const reload = () => loop(mock as unknown as BbPluginApi, () => stock);
   const api = reload();
-  const store = openHandoffs(db);
+  const durable = openHandoffs(db);
+  const store = { ...durable, create: (record: Parameters<typeof durable.create>[0], input: Parameters<typeof durable.create>[1]) =>
+    durable.create(record, input, fixturePhaseModels) };
   function publish(id: string, phase: string) {
     const r = store.get(id);
     history = {
@@ -189,7 +209,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
         projectId: "project",
         environmentId: "environment",
         args: JSON.parse(JSON.stringify(r.args)),
-        sourceHash: createHash("sha256").update(workflowSource).digest("hex"),
+        sourceHash: r.sourceHash,
         resumedFromRunId: r.predecessor,
         status: "running",
         phase,
@@ -220,7 +240,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       store.submission(row, (r) => { r.workflowId = history!.run.id; });
     }
   }
-  return { api, reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
+  return { api, kv, preferences: preferences(mock.storage.kv), createLegacy: durable.create, reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
 }
 
 export function lifecycleEvents(threadId: string, requestId = "spawn", status = "completed", offset = 0) {
