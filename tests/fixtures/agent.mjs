@@ -82,6 +82,8 @@ async function turn(prompt) {
         throw Error("Parent skill is missing the registered entry point.");
       if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the stock reporting instructions.");
+      if (!["historical stock evidence", "recorded writer identifiers", "end automatic settlement polling"].every(rule => skill.includes(rule)))
+        throw Error("Parent skill is missing the current closeout reporting instructions.");
       if (!["recovery", "--verify-only", "--accept-missing-exit", "--risk-acceptance ''", "missingExitException", "exact replay"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the Verify recovery instructions.");
       log("parent-opened", { source: own.filePath });
@@ -132,9 +134,13 @@ async function turn(prompt) {
     }
     if (status.workflowId !== notification) throw Error("Completion status selected another run.");
     const { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, failedDispatch,
-      runResult, callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery } = status;
+      runResult, callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery, processes } = status;
+    const nextAction = settlement ? "check after settlement" : disposition === "inspection" ? "owner inspection" : undefined;
+    const summary = disposition === "inspection"
+      ? `Inspection required. ${inspectionReason}. Checkout and spec root ${inspection.specRoot} remain held.`
+      : undefined;
     const report = { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, runResult,
-      callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery,
+      callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery, processes, nextAction, summary,
       workerReport: failedDispatch ? "No " + runPhase + " worker started" : undefined };
     log("parent-report", { ...report, notification, notice: notice[0] });
     return JSON.stringify(report);

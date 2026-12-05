@@ -8,7 +8,7 @@ Read this when you need to interpret a Loop report or parse it in an agent or sc
 | --- | --- | --- | --- |
 | `disposition` | Loop's closeout verdict. See below. | Always | No |
 | `checkoutReleased` | Whether this handoff released its checkout claim. | Always | No |
-| `settlement` | Diagnostic from an incomplete writer-settlement check on an open handoff. | When available | No |
+| `settlement` | Current diagnostic from an incomplete writer-settlement check on an open handoff. | When available | No |
 | `inspectionReason` | First recorded difference, suppressed once archive is confirmed. | When available | No |
 | `stockStatus` | Stock run status or a Loop fallback. See below. | Always | No |
 | `handoff` | Stable Loop handoff ID. | Always | No |
@@ -43,7 +43,7 @@ Read this when you need to interpret a Loop report or parse it in an agent or sc
 | `active` | Pinned path of the active change directory, even after it moves. | Always | No |
 | `archive` | Archive destination reserved by the intent. | When an intent exists | No |
 | `lastAction` | Last known action recorded by the archive intent. | When an intent exists | No |
-| `processes` | Reported writer process identifiers, including a recorded native Archive PID while open. | Always, possibly empty | No |
+| `processes` | Recorded writer process identifiers, including the native Archive PID while open. Determining their current state requires separate evidence. | Always, possibly empty | No |
 
 During live reporting, `phase` and `stockResult` fall through when the run value is null or absent. A null last-call value survives the fallback. Without that call value, the key is omitted. `runPhase` and `runResult` preserve explicit run nulls. On owner close, the fields use the saved evidence, which can retain nulls even if stock history becomes unavailable. Ordinary close saves null call IDs and phases when no call exists. Abandonment saves null phase and child with call IDs and phases omitted.
 
@@ -56,6 +56,8 @@ During live reporting, `phase` and `stockResult` fall through when the run value
 | `confirmed-archive` | Loop confirmed the move and main-spec result. Use `checkoutReleased` to see whether writer settlement also allowed release. |
 | `owner-resolved` | The owner accepted the observed archive-intent state and released the claims. |
 | `owner-closed` | The owner closed a settled handoff or explicitly abandoned an eligible initial submission. |
+
+An `awaiting-writer-settlement` value in `callResult` or `runResult` describes stock execution history. For `inspection` with no current `settlement` blocker, report the inspection reason and held resources for owner action and end automatic settlement polling. A current blocker can also accompany `confirmed-archive` while the checkout and archive hold await release.
 
 ## Stock and Loop state values
 

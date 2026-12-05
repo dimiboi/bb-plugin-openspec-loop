@@ -648,7 +648,7 @@ After an uncertain closeout Loop SHALL inspect recorded evidence and disk before
 
 #### Scenario: A partial or conflicting result remains
 
-- **WHEN** only some main-spec changes are present, both active and archive paths exist, a path or digest disagrees, or earlier execution cannot be established
+- **WHEN** only some main-spec changes are present, both active and archive paths exist, a path or digest disagrees outside the allowed Purpose-spacing variation, or earlier execution cannot be established
 - **THEN** Loop reports the change, concrete active, archive and affected spec paths, the last known action and discrepancies for owner inspection
 - **AND** recovery performs zero writes to those paths and zero further Archive invocations
 
@@ -708,9 +708,23 @@ Loop SHALL digest ordered path, mode and content values with Verify's encoding r
 - **WHEN** the required proof exists and the recorded baseline inventory produces a digest different from the verified main-spec digest
 - **THEN** Loop reports a baseline mismatch with the expected Verify digest and the observed digest of the recorded inventory, retains the root hold and issues zero repeat writes
 
+#### Scenario: A newly generated spec has the known Purpose-spacing variation
+
+- **GIVEN** the expected post-archive inventory contains a regular canonical `spec.md` that was absent from the verified baseline
+- **AND** the file has the expected mode and contains a unique top-level `## Purpose` heading immediately followed by its first top-level paragraph, with zero or one empty LF line in between
+- **WHEN** the fresh observation's raw digest differs, but toggling that one empty line in memory gives the exact recorded expected digest
+- **THEN** Loop treats that file as matching for post-archive confirmation after all other archive proof and settlement checks pass
+- **AND** Loop leaves the observed file on disk and uses its raw bytes for observation consistency and release evidence
+
+#### Scenario: An open recorded inspection is rechecked
+
+- **WHEN** owner status rechecks an open archive intent, including an intent recorded before the Purpose-spacing rule, and the fresh settled observation now satisfies all archive proof under that rule
+- **THEN** Loop confirms the archive and releases the checkout and spec-root holds subject to the existing release proof
+- **AND** it makes zero additional native archive invocations and zero writes to the archived artifacts or canonical specs
+
 #### Scenario: A canonical file differs from the expected archive result
 
-- **WHEN** a file's content or mode differs from the expected post-archive inventory, including a mode-only change with identical bytes
+- **WHEN** content differs from the expected post-archive inventory outside the proven Purpose-spacing variation, or a file's mode differs, including a mode-only change with identical bytes
 - **THEN** Loop reports the affected spec path and the differing values, retains the physical root hold and issues zero repeat writes
 
 ### Requirement: Owner-visible closeout disposition
@@ -722,6 +736,13 @@ Loop SHALL lead its status and parent closeout report with the durable closeout 
 - **WHEN** the bound stock run finishes and Loop has an unresolved inspection
 - **THEN** status and the parent report identify inspection and its concrete reason prominently, show the stock run status separately and preserve access to the full discrepancies
 - **AND** status reports the checkout as held and preserves the archive hold
+
+#### Scenario: A historical Archive result still says it is waiting
+
+- **GIVEN** stock records `awaiting-writer-settlement` or Loop still lists a recorded writer process while the current disposition is `inspection` and current status reports no settlement blocker
+- **WHEN** the owning parent reports the outcome or monitors the completed run
+- **THEN** the parent reports the current inspection reason and held resources as requiring owner action, and ends automatic settlement polling for that outcome
+- **AND** the worker result remains available as historical stock evidence, and a recorded process identifier alone supplies no liveness or settlement conclusion
 
 #### Scenario: Archive proof and owner resolution have distinct results
 

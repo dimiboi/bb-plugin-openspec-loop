@@ -13,8 +13,9 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { stockCli } from "../src/stock.ts";
 import { lifecycleEvents } from "./fixtures/workflow-harness.ts";
 import { openHandoffs } from "../src/handoffs.ts";
-import { mainSpecDigest, readTree, snapshot } from "../src/host-evidence.ts";
+import { digest, mainSpecDigest, readTree, snapshot } from "../src/host-evidence.ts";
 import { command } from "../src/host-workspace.ts";
+import { workspaceEvidence } from "../src/evidence-reader.ts";
 // @ts-expect-error The installed worker helper is standalone Node JavaScript.
 import { nativeArchive } from "../skills/openspec-loop/archive.mjs";
 
@@ -22,7 +23,8 @@ const requirement = (name: string) =>
   "### Requirement: " +
   name +
   "\nThe application SHALL show the greeting on request.\n\n#### Scenario: Read greeting\n- **WHEN** requested\n- **THEN** a greeting appears\n";
-async function fixture(t: TestContext, store = false, populated = true) {
+const greetingSpec = join("greeting", "spec.md");
+async function fixture(t: TestContext, store = false, populated = true, existingGreeting = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "loop-fixture-")));
   t.after(() => rm(root, { force: true, recursive: true }));
   const checkout = join(root, "checkout"),
@@ -51,6 +53,10 @@ async function fixture(t: TestContext, store = false, populated = true) {
     );
   }
   if (populated) await writeFile(join(specs, "unchanged.txt"), "keep\n");
+  if (existingGreeting) {
+    await mkdir(join(specs, "greeting"));
+    await writeFile(join(specs, greetingSpec), "# Greeting\n\n## Purpose\nGreet visitors.\n\n## Requirements\n\n" + requirement("Welcome"));
+  }
   const env = { ...process.env, XDG_DATA_HOME: join(root, "registry") };
   if (store)
     await command(
@@ -217,6 +223,205 @@ for (const lost of [false, true])
     assert.deepEqual(reopened.get(f.id).outcome, observed);
     assert.equal(f.count(), 1);
   });
+
+function purposeGap(markdown: string, gap: string) {
+  return markdown.replace(/^## Purpose\n\n?/m, "## Purpose" + gap);
+}
+
+function expectedGreeting(intent: Awaited<ReturnType<typeof prepareIntent>>, markdown: string) {
+  return { ...intent, expected: intent.expected.map((entry) =>
+    entry.path === greetingSpec ? { ...entry, content: digest(markdown) } : entry) };
+}
+
+test("a new canonical spec may differ by one empty LF line after Purpose", async (t) => {
+  const f = await fixture(t);
+  f.launch();
+  const path = join(f.specs, greetingSpec);
+  const native = await readFile(path, "utf8");
+  assert.match(native, /^## Purpose\n\n?\S/m);
+  for (const gap of ["\n", "\n\n"]) {
+    const live = purposeGap(native, gap);
+    const scratch = purposeGap(native, gap === "\n" ? "\n\n" : "\n");
+    const intent = expectedGreeting(f.intent, scratch);
+    await writeFile(path, live);
+    const before = await readTree(f.specs);
+    const observed = await reconcile(intent, true);
+    assert.equal(observed.kind, "success", JSON.stringify(observed));
+    assert.ok(observed.observation);
+    assert.equal(await readFile(path, "utf8"), live);
+    assert.deepEqual(await readTree(f.specs), before);
+  }
+  await writeFile(path, native);
+  const exact = await reconcile(f.intent, true);
+  assert.equal(exact.kind, "success");
+  assert.equal(f.count(), 1);
+});
+
+test("the Purpose gap proof rejects different content, ineligible layouts, modes and paths", async (t) => {
+  const f = await fixture(t);
+  f.launch();
+  const path = join(f.specs, greetingSpec);
+  const native = await readFile(path, "utf8");
+  const single = purposeGap(native, "\n");
+  const double = purposeGap(native, "\n\n");
+  for (const [label, live, scratch] of [
+    ["changed text", single.replace("greeting", "new text"), double],
+    ["literal spacing", single + "\n~~~md\n## Purpose\nLiteral\n~~~\n", single + "\n~~~md\n## Purpose\n\nLiteral\n~~~\n"],
+    ["fenced heading", "~~~md\n" + single + "~~~\n", "~~~md\n" + double + "~~~\n"],
+    ["indented heading", single.replace("## Purpose", " ## Purpose"), double.replace("## Purpose", " ## Purpose")],
+    ["duplicate heading", single + "\n## Purpose ##\nAgain\n", double + "\n## Purpose ##\nAgain\n"],
+    ["no following paragraph", single.replace("## Purpose\n", "## Purpose\n- "), double.replace("## Purpose\n\n", "## Purpose\n\n- ")],
+    ["whitespace-only line", purposeGap(native, "\n \n"), single],
+    ["CRLF gap", purposeGap(native, "\r\n\r\n"), single],
+  ]) {
+    await writeFile(path, live);
+    const observed = await reconcile(expectedGreeting(f.intent, scratch), true);
+    assert.equal(observed.kind, "inspection", label);
+    assert.ok(observed.differences.some((difference) => difference.startsWith(path + " expected content")), label);
+  }
+  const intent = expectedGreeting(f.intent, double);
+  await writeFile(path, single);
+  const mode = intent.expected.find(({ path }) => path === greetingSpec)!.mode;
+  await chmod(path, (mode ^ 0o100) & 0o7777);
+  const wrongMode = await reconcile(intent, true);
+  assert.equal(wrongMode.kind, "inspection");
+  assert.ok(wrongMode.differences.some((difference) => difference.startsWith(path + " expected mode")));
+  await chmod(path, mode & 0o7777);
+  const unexpected = join(f.specs, "unplanned.md");
+  const absent = join(f.specs, "farewell", "spec.md");
+  await rename(absent, unexpected);
+  const wrongPaths = await reconcile(intent, true);
+  assert.equal(wrongPaths.kind, "inspection");
+  assert.ok(wrongPaths.differences.some((difference) => difference.startsWith(unexpected + " expected absent")));
+  assert.ok(wrongPaths.differences.some((difference) => difference.startsWith(absent + " expected ")));
+});
+
+test("the Purpose gap proof excludes specs from the verified baseline", async (t) => {
+  const f = await fixture(t, false, true, true);
+  f.launch();
+  const path = join(f.specs, greetingSpec);
+  const native = await readFile(path, "utf8");
+  assert.match(native, /^## Purpose\n\n?\S/m);
+  assert.equal((await reconcile(f.intent, true)).kind, "success");
+  await writeFile(path, purposeGap(native, native.includes("## Purpose\n\n") ? "\n" : "\n\n"));
+  const observed = await reconcile(f.intent, true);
+  assert.equal(observed.kind, "inspection");
+  assert.ok(observed.differences.some((difference) => difference.startsWith(path + " expected content")));
+});
+
+test("the guarded proof rejects a different capture and the final reread rejects a later write", async (t) => {
+  const f = await fixture(t);
+  f.launch();
+  const path = join(f.specs, greetingSpec);
+  const native = await readFile(path, "utf8");
+  const live = purposeGap(native, "\n");
+  const different = live + "\nChanged during observation.\n";
+  const intent = expectedGreeting(f.intent, purposeGap(native, "\n\n"));
+  const rawFile = workspaceEvidence.rawFile.bind(workspaceEvidence);
+  for (const changedBeforeCapture of [true, false]) {
+    await writeFile(path, changedBeforeCapture ? different : live);
+    let captured = false;
+    const mocked = t.mock.method(workspaceEvidence, "rawFile", async (...args: Parameters<typeof rawFile>) => {
+      if (args[0] !== path || !args[2]) return rawFile(...args);
+      captured = true;
+      if (changedBeforeCapture) {
+        await writeFile(path, live);
+        const info = await workspaceEvidence.fileInfo(path);
+        try {
+          return await rawFile(path, info!, args[2]);
+        } finally {
+          await writeFile(path, different);
+        }
+      }
+      const observed = await rawFile(...args);
+      await writeFile(path, different);
+      return observed;
+    });
+    const observed = await reconcile(intent, true);
+    mocked.mock.restore();
+    assert.ok(captured);
+    assert.equal(observed.kind, "inspection");
+    if (changedBeforeCapture) {
+      assert.ok(observed.observation);
+      assert.ok(observed.differences.some((difference) => difference.startsWith(path + " expected content")));
+    } else {
+      assert.equal(observed.observation, "");
+      assert.ok(observed.differences.some((difference) => difference.includes("Conflicting reads")));
+    }
+  }
+});
+
+test("owner status rechecks a saved formatting inspection and releases both holds after settlement", async (t) => {
+  const f = await fixture(t);
+  f.launch();
+  const path = join(f.specs, greetingSpec);
+  const native = await readFile(path, "utf8");
+  await writeFile(path, purposeGap(native, native.includes("## Purpose\n\n") ? "\n" : "\n\n"));
+  const want = f.intent.expected.find(({ path }) => path === greetingSpec)!;
+  const before = await readTree(f.workspace.planningRoot);
+  const have = await readFile(path);
+  const observed = await reconcile(f.intent, true);
+  assert.equal(observed.kind, "success");
+  const saved = {
+    ...observed,
+    kind: "inspection" as const,
+    differences: [`${path} expected content ${want.content}, observed ${digest(have)}`],
+  };
+  f.records.finish(f.records.get(f.id), saved);
+  f.records.update(f.records.get(f.id), (r) => { r.workflowId = "terminal-workflow"; });
+  f.db.close();
+  const db = new Database(join(f.root, "records.db"));
+  t.after(() => db.close());
+  const records = openHandoffs(db);
+  let busy = true;
+  let probes = 0;
+  let blockRelease = false;
+  const api = settledLoop({ ...f, db, records }, (pids) => {
+    probes++;
+    return busy || (blockRelease && probes === 2) ? pids : [];
+  });
+  const peer = { ...records.get(f.id), owner: "peer" };
+  const request = { change: "peer-change", brief: "Peer handoff" };
+  const assertHeld = () => {
+    assert.equal(records.archiveHold("host", f.workspace.planningRoot)?.handoff, f.id);
+    assert.throws(() => records.create(peer, request), /Checkout .* is claimed/);
+  };
+
+  const blocked = await api.status("parent", f.id);
+  assert.deepEqual(blocked?.inspection, saved);
+  assert.match(blocked?.settlement ?? "", /process requires settlement/i);
+  assert.equal(blocked?.checkoutReleased, false);
+  assertHeld();
+
+  busy = false;
+  records.update(records.get(f.id), (r) => { r.intent!.checks = []; });
+  const incomplete = await api.status("parent", f.id);
+  assert.equal(incomplete?.disposition, "inspection");
+  assert.match(incomplete?.inspectionReason ?? "", /Missing nonblank Verify checks/);
+  assert.equal(incomplete?.checkoutReleased, false);
+  assertHeld();
+
+  records.update(records.get(f.id), (r) => { r.intent!.checks = f.checks; });
+  probes = 0;
+  blockRelease = true;
+  const confirmed = await api.status("parent", f.id);
+  assert.equal(confirmed?.disposition, "confirmed-archive");
+  assert.equal(confirmed?.outcome?.observation, saved.observation);
+  assert.match(confirmed?.settlement ?? "", /process requires settlement/i);
+  assert.equal(confirmed?.checkoutReleased, false);
+  assertHeld();
+
+  blockRelease = false;
+  const released = await api.status("parent", f.id);
+  assert.equal(released?.disposition, "confirmed-archive");
+  assert.equal(released?.checkoutReleased, true);
+  assert.equal(released?.settlement, undefined);
+  assert.deepEqual(await api.status("parent", f.id), released);
+  assert.equal(records.archiveHold("host", f.workspace.planningRoot), undefined);
+  assert.equal(records.create(peer, request).submit, true);
+  assert.deepEqual(await readTree(f.workspace.planningRoot), before);
+  assert.equal(f.count(), 1);
+});
 
 test("the foreground helper preserves exact command streams and nonzero exit codes", {
   skip: process.platform === "win32",
@@ -511,7 +716,6 @@ test("archive destination uses the selected calendar and preserves a date-prefix
 test("reappearance of the active directory during confirmation keeps the archive held", async (t) => {
   const f = await fixture(t);
   f.launch();
-  const { workspaceEvidence } = await import("../src/evidence-reader.ts");
   const read = workspaceEvidence.readDelivery.bind(workspaceEvidence);
   for (const empty of [true, false]) {
     const mocked = t.mock.method(

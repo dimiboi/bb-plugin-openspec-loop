@@ -1167,6 +1167,7 @@ def run(root, case):
             report=until(lambda:next((e for e in events(root) if e["action"]=="parent-report"
                 and e.get("notification")==workflow and command_id in e.get("settlement","")),None))
             diagnostic=report["settlement"]
+            assert report["nextAction"]=="check after settlement",report
             assert all(value in diagnostic for value in (run,call,retired)),diagnostic
             assert "active workflow count 1: task details unavailable (1 missing)" in diagnostic,diagnostic
             assert f"Additional background tasks observed: {command_id} ({command_description})" in diagnostic,diagnostic
@@ -1200,6 +1201,11 @@ def run(root, case):
                 verdict=calls_for(workflow)[-1]["result"]
                 observation=next(e["outcome"] for e in events(root) if e["action"]=="observation")
                 assert verdict==observation["workflowResult"] and verdict["kind"]=="awaiting-writer-settlement"
+                assert report["callResult"]==verdict and "settlement" not in report,report
+                assert any("native OpenSpec Archive" in process for process in report["processes"]),report
+                assert report["summary"].startswith("Inspection required. "+reason),report
+                assert f"Checkout and spec root {specs} remain held." in report["summary"],report
+                assert report["nextAction"]=="owner inspection",report
             def inspect():
                 state=bb("openspec-loop","resume",submission["handoff"],context=ctx)
                 assert not state["submit"]

@@ -3462,9 +3462,25 @@ test("Archive diagnostics cannot confirm across foreground turns or terminal sto
     assert.match((result as { settlement?: string }).settlement ?? "", /pending full writer settlement/);
     assert.deepEqual(store.get(r.id), held);
   }
-  delete hooks.thread;
   assert.equal(diagnostics, 2);
+  const reported = await api.phase("child", { ...observer, archiveResult: true });
+  assert.ok(reported && "workflowResult" in reported);
+  assert.equal(reported.workflowResult?.kind, "awaiting-writer-settlement");
+  h.run.result = h.calls.at(-1)!.result = reported.workflowResult;
   h.run.status = h.calls.at(-1)!.status = "succeeded";
+  hooks.listed = hooks.thread;
+  hooks.processes = () => [];
+  const active = await api.status(r.owner, r.id);
+  assert.equal(active?.disposition, "pending");
+  assert.equal(active?.stockStatus, "succeeded");
+  assert.deepEqual(active?.callResult, reported.workflowResult);
+  assert.equal(active?.checkoutReleased, false);
+  assert.match(active?.settlement ?? "", /Worker child for call call is not settled \(active\/active\)/);
+  assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot)?.handoff, r.id);
+  assert.deepEqual(store.get(r.id), held);
+  assert.deepEqual(observations, [false, false]);
+  delete hooks.listed;
+  delete hooks.thread;
   hooks.terminals = thread => thread === "child" ? [{ id: "live-foreground", status: "running" }] : [];
   assert.match((await api.status(r.owner, r.id))?.settlement ?? "", /live-foreground/);
   assert.deepEqual(store.get(r.id), held);
