@@ -1,0 +1,54 @@
+# Loop concepts
+
+Read this when you want to understand the IDs, claims and state changes shared by the guides.
+
+## Terms
+
+| Term | Meaning |
+| --- | --- |
+| Handoff | Durable Loop record for one named OpenSpec change and agreed brief. Holds the pinned workspace, current attempt, owner decisions and delivery evidence. Its ID stays stable across resumes. |
+| Attempt | One Loop submission reservation. It gets an ID before stock returns a run ID. A successful owner resume creates a successor attempt with a stock predecessor. |
+| Run | The stock BB Workflows execution bound to an attempt after Loop verifies its identity. |
+| Worker | Thread created by stock Workflows for a live phase call. Its clearance is scoped to the pinned assignment and stock identity. |
+| Owner and parent | The owner is the person who directs the change. The parent is the originating BB project thread that owns the handoff and can exercise the controls on the owner's instruction. |
+| Checkout claim | The open handoff's exclusive ownership of the canonical Git worktree root on its BB host and plugin database. |
+| Archive intent and hold | The recorded intent pins the expected native closeout and its destination before the archive invocation. Its hold protects the physical main-spec root, including when separate worktrees share a planning store. |
+| Settlement | Proof that the bound run, its resume ancestry and their writers are accounted for and have stopped work relevant to the handoff. |
+| Disposition | Loop's recorded closeout verdict. See [Status JSON](reference/status.md) for its values and separate stock execution status. |
+
+## Handoff states
+
+```mermaid
+flowchart TD
+    reserved["Pending reservation"] -->|Verified binding| bound["Bound run, checkout held"]
+    reserved -->|Eligible exact abandonment| closed["Owner closed, checkout released"]
+    bound -->|Settled owner close| closed
+    bound -->|Owner resume qualifies| successor["Successor attempt"]
+    successor -->|Verified binding| bound
+    bound -->|Native archive authorized| intent["Archive intent, both claims held"]
+    intent -->|Conflicting observation| inspection["Inspection, both claims held"]
+    intent -->|Matching proof| confirmed["Confirmed archive"]
+    inspection -->|Matching fresh proof| confirmed
+    inspection -->|Settled, owner accepts exact observation| resolved["Owner resolved, both claims released"]
+    confirmed -->|Final settlement| released["Confirmed archive, both claims released"]
+```
+
+A pending or uncertain resume keeps the claim and predecessor evidence. A confirmation can be visible while final settlement is still pending. Read `checkoutReleased` for the release decision.
+
+## Settlement
+
+Ordinary resume, owner close, confirmed archive release and inspected resolution share the settlement proof. Loop checks the exact bound terminal run, its complete stock resume ancestry and every relevant call, worker and write grant. This includes hidden, archived and superseded workers, same-worker retries, unresolved corrective sends and stock restart continuations. Loop checks stock dispatch coverage, worker turns, queues, pending or resolving interactions, background work, terminal sessions, foreground commands and known processes on the pinned host.
+
+Missing, conflicting or incomplete evidence keeps claims held. Diagnostics identify the run, call, worker, task or process as available. An active task that disappears during inspection leaves the observed activity as a blocker for that check. The owning parent can inspect it with `bb thread background-tasks list <worker-id> --json` and recheck when evidence is available. The [recovery guide](guides/review-repair-resume.md#recover-a-failed-verify) describes the one-command missing-exit exception.
+
+### Spec
+
+- [Writer settlement before checkout release](../openspec/specs/openspec-change-loop/spec.md#requirement-writer-settlement-before-checkout-release)
+- [Complete worker discovery for checkout release](../openspec/specs/openspec-change-loop/spec.md#requirement-complete-worker-discovery-for-checkout-release)
+- [Background task identification during settlement](../openspec/specs/openspec-change-loop/spec.md#requirement-background-task-identification-during-settlement)
+- [Worker turn coverage for settlement](../openspec/specs/openspec-change-loop/spec.md#requirement-worker-turn-coverage-for-settlement)
+- [Stock dispatch coverage for settlement](../openspec/specs/openspec-change-loop/spec.md#requirement-stock-dispatch-coverage-for-settlement)
+- [Final terminal-session inventory for settlement](../openspec/specs/openspec-change-loop/spec.md#requirement-final-terminal-session-inventory-for-settlement)
+- [Settlement of unresolved corrective sends](../openspec/specs/openspec-change-loop/spec.md#requirement-settlement-of-unresolved-corrective-sends)
+- [Settlement of automatic same-worker retries](../openspec/specs/openspec-change-loop/spec.md#requirement-settlement-of-automatic-same-worker-retries)
+- [Settlement of stock restart continuations](../openspec/specs/openspec-change-loop/spec.md#requirement-settlement-of-stock-restart-continuations)

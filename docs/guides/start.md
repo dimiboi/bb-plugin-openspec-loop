@@ -1,0 +1,43 @@
+# Start a handoff
+
+Read this when the owner has agreed the scope and acceptance criteria for a named change and wants Loop to deliver it through archive.
+
+## Choose a starting point
+
+From the [owning parent](../concepts.md#terms), use the installed `openspec-loop` skill and pass the agreed brief to `start`. The start command reserves a [handoff](../concepts.md#terms) and submits the workflow through BB's loopback JSON route.
+
+```sh
+bb openspec-loop start add-search --brief 'Add search to the issue list and cover empty results.' --json
+bb openspec-loop start add-search --from-existing-plan --brief 'Deliver the prepared search plan through archive.' --json
+```
+
+A fresh change begins at Propose. An existing active plan begins at Review after intake checks complete, capturable planning artifacts and strictly validates them with the captured config and canonical specs. It requires described, unchecked tasks. Loop checks that the admitted plan and baseline still match before the reviewer reads them. A stale baseline or review requires a fresh check before implementation can start.
+
+## Pin the workspace and qualify the host
+
+Start from an active BB project environment at the Git checkout root. Repo-local planning uses that root. To select a registered OpenSpec store, add `--store <id>` and give `--checkout <absolute-checkout>` if the store has no declared implementation repository. Any explicit checkout must resolve to the parent's Git root. Loop checks the writable planning root, implementation checkout and built-in `spec-driven` layout. Skill-backed clearance checks the pinned store before and after the worker opens its selected skill.
+
+Every live [worker](../concepts.md#terms) inherits the parent's effective BB permissions and acts within its phase assignment. Start checks the host's [worker provider and model](../reference/phases.md) and required skills. The parent can use a different model. The manifest floors in the [README](../../README.md#requirements) govern plugin loading. New submissions, including resumes that submit work, require the exact verified stock **BB server 0.51.0**. A refusal identifies the detected version or failed lookup and any retained claims. Existing receipts and outcomes remain available through status.
+
+## Replay a start or inspect a conflict
+
+An exact duplicate while the handoff is open returns the original reservation or bound run, even after the plan changes. The same owner can use another explicit checkout path when both requests name their checkout, identity lookup proves the same pinned host and complete canonical workspace, and all other request options match. These replays keep the original request and use status even when the version gate blocks new submissions.
+
+The [checkout claim](../concepts.md#terms) is for the physical Git worktree root within one BB host and plugin database. Paths resolving to the same root contend. Separate linked worktrees can run independently subject to parent, active-change, legacy and archive-hold conflicts. A conflict names the resource, handoff and owning parent, with instructions for inspection.
+
+Loop reserves once and binds only a verified stock run. If stock's acknowledgement is lost and the available history cannot prove retention coverage, report the same pending reservation and its blocker. A run ID passed with `--workflow` cannot establish a binding. When the run binds, [follow its progress](follow-progress.md).
+
+Stock validation, listing, paginated history and stop use the selected BB CLI with the pinned loopback server, project and parent context. Loop surfaces launch prerequisites and stock failures with the relevant command.
+
+## Spec
+
+- [Explicit handoff from exploration](../../openspec/specs/openspec-change-loop/spec.md#requirement-explicit-handoff-from-exploration)
+- [Supported planning and implementation locations](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-planning-and-implementation-locations)
+- [Explicit intake of an existing plan](../../openspec/specs/openspec-change-loop/spec.md#requirement-explicit-intake-of-an-existing-plan)
+- [Ownership and review of a handed-off plan](../../openspec/specs/openspec-change-loop/spec.md#requirement-ownership-and-review-of-a-handed-off-plan)
+- [Worktree ownership boundary](../../openspec/specs/openspec-change-loop/spec.md#requirement-worktree-ownership-boundary)
+- [Supported BB runtime](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-bb-runtime)
+- [Worker permissions](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-permissions)
+- [Stock workflow execution](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-workflow-execution)
+- [Server-side stock CLI launch](../../openspec/specs/openspec-change-loop/spec.md#requirement-server-side-stock-cli-launch)
+- [Stock CLI invocation context and errors](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-cli-invocation-context-and-errors)
