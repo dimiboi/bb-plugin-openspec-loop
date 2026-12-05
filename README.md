@@ -16,7 +16,17 @@ bb openspec-loop start add-search --brief 'Add search to the issue list and cove
 bb openspec-loop start add-search --from-existing-plan --brief 'Deliver the prepared search plan through archive.' --json
 ```
 
-Propose (fresh changes) → Review with Revise as needed → Apply → Verify with Apply repair as needed → Archive.
+```mermaid
+flowchart LR
+  accTitle: OpenSpec Loop
+  accDescr: Propose, Review, Apply, Verify, Archive. Review findings go through Revise and back to Review. Verify findings go back to Apply.
+  P[Propose] --> R[Review] -->|Clean| A[Apply] --> V[Verify] -->|Clean| Z[Archive]
+  R -. Findings .-> F[Revise]
+  F --> R
+  V -. Findings .-> A
+```
+
+A fresh change starts at **Propose**. With `--from-existing-plan`, it starts at **Review**.
 
 ## Documentation map
 
