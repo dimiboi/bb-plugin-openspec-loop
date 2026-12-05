@@ -2,7 +2,7 @@
 // by stock-integration.py and uses the same bb commands as the packaged skill.
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -154,6 +154,16 @@ async function turn(prompt) {
   const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
   const phase = (action, more = {}) =>
     bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
+  const proposal = join(root, "node-free-proposal");
+  // Five Review/Revise rounds put the held Review worker on the second stock history page.
+  const reviewRound = stage === "Review" && existsSync(proposal)
+    ? readFileSync(join(root, "events.jsonl"), "utf8").split("\n")
+        .filter(line => line && JSON.parse(line).action === "pagination-finding").length + 1
+    : 0;
+  if (reviewRound === 6) {
+    log("pagination-worker-active", { runId });
+    while (existsSync(proposal)) await delay(50);
+  }
   if (stage === "Propose") {
     while (existsSync(join(root, "pause-propose"))) await delay(50);
   }
@@ -189,7 +199,10 @@ async function turn(prompt) {
   if (clearance.skill) {
     const expected = clearance.skill;
     const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, phase);
-    if (read.blocked) return JSON.stringify(read.blocked);
+    if (read.blocked) {
+      if (existsSync(proposal)) log("error", { message: read.blocked.evidence });
+      return JSON.stringify(read.blocked);
+    }
     const content = read.bytes;
     log("opened", { stage, path: expected.path });
     const instruction = /^Record the evidence word (\S+)\.$/m.exec(content.toString());
@@ -251,6 +264,19 @@ async function turn(prompt) {
     }
     writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
+  }
+  if (stage === "Propose" && existsSync(proposal)) {
+    mkdirSync(args.workspace.changeDir);
+    phase("created");
+    cpSync(proposal, args.workspace.changeDir, { recursive: true });
+  }
+  if (reviewRound > 0) {
+    const result = phase("result", { result: {
+      kind: "findings", evidence: "Pagination fixture review " + reviewRound, checks: [],
+      findings: [{ location: "design.md", evidence: "Fixture round " + reviewRound, expected: "Run the next fixture revision" }],
+    } });
+    log("pagination-finding", { runId });
+    return JSON.stringify(result);
   }
   if (stage === "Archive") {
     if (existsSync(join(root, "close-archive")))
