@@ -8,6 +8,8 @@ Loop checks that tracked tasks are complete because native `--yes` accepts incom
 
 A cleared Archive worker runs the packaged helper for `run-helper` or observes an existing intent for `observe`. A failed helper's exact diagnostic and available exit status stay in the call evidence. After the worker's observation, the [owning parent](../concepts.md#terms) checks status. Once writer settlement allows a fresh disk observation, Loop reports the matching [disposition](../concepts.md#terms).
 
+On macOS and Linux, the worker stages a private copy of the selected standalone executable, verifies it against the official OpenSpec 2.3.0 release digests, and records the archive process PID before launching the copy. If the worker's temporary filesystem forbids execution, set `TMPDIR` to an executable filesystem. The npm-installed CLI uses Node preload authorization, including when a shim forwards the probe. If the helper cannot qualify the executable it finds, use the diagnostic to select a supported installation on the Archive worker's `PATH`.
+
 | What happened | What to report |
 | --- | --- |
 | Native archive completed with matching evidence | `confirmed-archive`. The active path is absent, archived artifacts match Verify and main specs match the expected inventory. Report `outcome.archive`, `outcome.checks` and `outcome.gitStatus`. |
