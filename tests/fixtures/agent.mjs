@@ -61,15 +61,21 @@ async function submitInvalidThenValid(value) {
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
-function receipt(command, { workflowId, stockStatus, phase }) {
-  if (!workflowId || !["queued", "running"].includes(stockStatus))
-    throw Error("Expected a bound active run from " + command);
+const completionFollowUp = "BB will wake this thread when the workflow finishes. I’ll report whether the archive was confirmed and the checkout released, or what’s holding it.";
+function launchReply(command, launch) {
+  const status = launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
+  const { workflowId, stockStatus, phase } = status;
+  if (!workflowId || !["queued", "running"].includes(stockStatus)) {
+    const report = workflowId ? bb("openspec-loop", "status", workflowId) : status;
+    log("parent-launch-outcome", { command, handoff: report.handoff, workflowId, stockStatus: report.stockStatus });
+    return JSON.stringify(report);
+  }
   const preview = `::workflow-preview{run="${workflowId}"}`;
-  const report = `${workflowId} is ${stockStatus} (${phase ?? "phase pending"}). Workflows continues independently.`;
+  const report = `${workflowId} is ${stockStatus} (${phase ?? "phase pending"}). ${completionFollowUp}`;
   log("parent-receipt", { command, workflowId, stockStatus, phase, preview, report });
   return report + "\n\n" + preview;
 }
-async function turn(prompt) {
+async function turn(prompt, update) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
   if (message.includes("Structured result missing or invalid (") && /Corrective turn \d+ of \d+/.test(message))
     log("result-correction");
@@ -80,6 +86,11 @@ async function turn(prompt) {
       const skill = bb("skill", "show", own.id).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
+      if (![completionFollowUp, "End the turn after the receipt by default", "follow it through",
+        "give one current progress report and end the turn", "explicitly asks for ongoing updates in chat",
+        "send the first report as a user-visible assistant message before calling a wait tool",
+        "When a status read shows a phase the owner asked to hear about, your next action is to send that report as a user-visible assistant message"].every(rule => skill.includes(rule)))
+        throw Error("Parent skill is missing the completion follow-up instructions.");
       if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the stock reporting instructions.");
       if (!["historical stock evidence", "recorded writer identifiers", "end automatic settlement polling"].every(rule => skill.includes(rule)))
@@ -110,7 +121,7 @@ async function turn(prompt) {
       const out = submissions.find(v => v.workflowId);
       if (!out) throw Error("Missing acknowledged stock run: " + JSON.stringify(submissions));
       writeFileSync(join(root, "submission.json"), JSON.stringify(out));
-      return receipt("start", out);
+      return launchReply("start", out);
     }
     if (
       !existsSync(join(root, "owner")) ||
@@ -119,7 +130,26 @@ async function turn(prompt) {
       return "ready";
     if (message.includes("LOOP_FIXTURE_RESUME")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
-      return receipt("resume", bb("openspec-loop", "resume", handoff));
+      return launchReply("resume", bb("openspec-loop", "resume", handoff));
+    }
+    const oneOff = message.includes("How’s it going?");
+    if (oneOff || message.includes("Send ongoing updates in chat while the run is active.")) {
+      const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
+      const progress = () => bb("openspec-loop", "status", handoff);
+      const report = ({ workflowId, stockStatus, phase }) => `Workflow ${workflowId} is ${stockStatus} (${phase ?? "phase pending"}).`;
+      let status = progress();
+      if (oneOff) return report(status);
+      let previous;
+      while (["queued", "running"].includes(status.stockStatus)) {
+        const current = report(status);
+        if (current !== previous) {
+          update({ sessionUpdate: "agent_message_chunk", content: text(current + "\n") });
+          previous = current;
+        }
+        await delay(250);
+        status = progress();
+      }
+      return report(status);
     }
     const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
     if (!notice) return "ready";
@@ -380,9 +410,17 @@ async function request(line) {
       } });
       return;
     }
+    const update = (update) => send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: m.params.sessionId,
+        update,
+      },
+    });
     let reply;
     try {
-      reply = await turn(m.params.prompt);
+      reply = await turn(m.params.prompt, update);
       if (existsSync(join(root, "pause-correction-dispatch")) &&
           m.params.prompt.some(part => part.text?.includes("\nPropose reuse-checkout\n")))
         reply = "Unstructured fixture output";
@@ -402,14 +440,6 @@ async function request(line) {
         evidence: String(e).slice(0, 900),
       });
     }
-    const update = (update) => send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: m.params.sessionId,
-        update,
-      },
-    });
     const retentionProbe = join(root, "pause-retention-probe");
     const probe = m.params.prompt.some(part => part.text?.includes("Controlled settlement fixture no-op")) &&
       existsSync(retentionProbe);
