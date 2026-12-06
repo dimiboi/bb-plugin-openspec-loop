@@ -4,11 +4,13 @@ Read this when start or resume has returned and you want to track the run from t
 
 ## Read the launch receipt
 
-For a queued or running [stock run](../concepts.md#terms) with a verified binding, report its ID, stock status and observed phase, or “phase pending”. Show the stock preview if available. End the turn by default and let Workflows continue. For an already-terminal run, report its recorded outcome. For an unproven binding, inspect the same [handoff](../concepts.md#terms) and report the blocker and diagnostic. An existing inspection or rejected resume takes precedence.
+For a queued or running [stock run](../concepts.md#terms) with a verified binding, report its ID, stock status and observed phase, or “phase pending”. Show the stock preview if available. Say that BB will wake this thread when the workflow finishes and that the parent will report archive confirmation and checkout release or the blocker shown by Loop. End the turn after the receipt by default. Requests to “follow it through” or hear the final outcome use the completion notice for follow-up.
+
+For an already-terminal run, report its recorded outcome. For an unproven binding, inspect the same [handoff](../concepts.md#terms) and report the blocker and diagnostic. An existing inspection or rejected resume takes precedence.
 
 ## Check on demand or monitor continuously
 
-Ask the parent for a progress update at any time. For continuous monitoring, explicitly ask the parent to keep observing. Use Loop status for handoff evidence and stock Workflows for execution detail. Stock history is paginated. Redirect a bounded page into thread storage when detailed output is needed.
+The stock preview shows live progress when available. A question such as “how’s it going?” gets one current progress report. For ongoing updates in chat, explicitly ask the parent to send updates while the run is active. The parent posts the current progress and each requested phase in chat before waiting again. A requested phase can be reported while the outcome is still pending. Use Loop status for handoff evidence and stock Workflows for execution detail. Stock history is paginated. Redirect a bounded page into thread storage when detailed output is needed.
 
 ```text
 bb openspec-loop status <handoff-or-run> --json

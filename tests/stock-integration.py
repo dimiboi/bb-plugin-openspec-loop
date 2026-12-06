@@ -481,6 +481,8 @@ def run(root, case):
             assert receipt["stockStatus"] in ("queued","running"),receipt
             phase=receipt.get("phase")
             assert phase in (None,"Review") and (phase or "phase pending") in receipt["report"],receipt
+            assert "BB will wake this thread when the workflow finishes" in receipt["report"],receipt
+            assert "archive was confirmed and the checkout released, or what’s holding it" in receipt["report"],receipt
             assert receipt["preview"]==f'::workflow-preview{{run="{run_id}"}}',receipt
             assert not parent_event("parent-report",notification=run_id)
         original=history_for(workflow)[0]
@@ -515,8 +517,25 @@ def run(root, case):
             assert_active_after_receipt(receipt)
             dispatch,=fixture_dispatches(root)
             assert dispatch["args"]==original["args"] and dispatch["script"]==source
+        if case == "fresh":
+            def progress_count(phase):
+                rows=bb("thread","log",parent,"--limit","250",context=ctx)
+                chat="".join(row["data"]["delta"] for row in rows if row["type"]=="item/agentMessage/delta")
+                return chat.count(f"Workflow {workflow} is running ({phase}).")
+            bb("thread","tell",parent,"How’s it going?",context=ctx)
+            until(lambda:progress_count("Review") == 1)
+            bb("thread","wait",parent,"--status","idle","--timeout","30s",context=ctx)
+            assert history_for(workflow)[0]["status"]=="running"
+            assert progress_count("Review") == 1
+            bb("thread","tell",parent,"Send ongoing updates in chat while the run is active.",context=ctx)
+            until(lambda:progress_count("Review") == 2)
+            assert bb("thread","show",parent,context=ctx)["thread"]["status"]=="active"
         if case in ("fresh", "verify-settlement"):
             (root/"pause-first").unlink()
+        if case == "fresh":
+            until(lambda:progress_count("Archive") == 1)
+            assert history_for(workflow)[0]["status"]=="running"
+            assert bb("thread","show",parent,context=ctx)["thread"]["status"]=="active"
         predecessor_worker=None
         if case == "recovery":
             sibling=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
@@ -1239,6 +1258,11 @@ def run(root, case):
         bb("thread","tell",parent,report["notice"],context=ctx)
         until(lambda:sum(e==report for e in events(root))==2)
         assert run_ids()==runs_before_reconcile and live_count()==1
+        if case=="fresh":
+            terminal=parent_resume_report(bb,ctx,root,submission["handoff"])
+            assert terminal["workflowId"]==workflow and terminal["stockStatus"]=="succeeded",terminal
+            assert terminal["disposition"]=="confirmed-archive" and terminal["checkoutReleased"],terminal
+            assert terminal["outcome"]==result and run_ids()==runs_before_reconcile and live_count()==1
         calls=calls_for(workflow)
         assert [c["phase"] for c in calls]==["Review","Apply","Verify","Archive"]
         if case=="verify-settlement":
@@ -1452,6 +1476,17 @@ def fixture_parent(bb, base, project, machine, directory):
     ctx={**base,"BB_THREAD_ID":owner}
     bb("thread","wait",owner,"--status","idle","--timeout","30s",context=ctx)
     return ctx,bb("thread","show",owner,context=base)["environment"]["id"]
+
+def parent_resume_report(bb, ctx, root, handoff):
+    parent=ctx["BB_THREAD_ID"]
+    bb("thread","wait",parent,"--status","idle","--timeout","30s",context=ctx)
+    bb("thread","tell",parent,"LOOP_FIXTURE_RESUME",context=ctx)
+    until(lambda:any(e.get("thread")==parent and e["action"]=="parent-launch-outcome" and e["handoff"]==handoff
+                     for e in events(root)))
+    bb("thread","wait",parent,"--status","idle","--timeout","30s",context=ctx)
+    output=bb("thread","output",parent,context=ctx)["output"]
+    assert "::workflow-preview" not in output and "BB will wake this thread" not in output,output
+    return json.loads(output)
 
 def seed_worker_inventory(root, run, call, worker):
     # Give the copied predecessor worker the oldest activity. Newer unrelated
@@ -1740,6 +1775,16 @@ def retention_fixture(bb, base, project, machine, checkout, root, url):
     crashed=bb("openspec-loop",*start,context=ctx)
     (root/"drop-before").unlink()
     assert crashed.get("submissionBlocker") and not crashed.get("workflowId")
+    (root/"owner").write_text(ctx["BB_THREAD_ID"])
+    (root/"submission.json").write_text(json.dumps(crashed))
+    try:
+        blocked=parent_resume_report(bb,ctx,root,crashed["handoff"])
+    finally:
+        (root/"owner").unlink()
+        (root/"submission.json").unlink()
+    assert blocked["handoff"]==crashed["handoff"] and not blocked.get("workflowId"),blocked
+    assert blocked["submissionBlocker"]==crashed["submissionBlocker"],blocked
+    assert blocked["submissionDiagnostic"]==crashed["submissionDiagnostic"],blocked
     assert len(bb("workflows","list",context=ctx))==1
     assert bb("openspec-loop",*start,context=ctx)["handoff"]==crashed["handoff"]
     assert len(fixture_dispatches(root))==1
