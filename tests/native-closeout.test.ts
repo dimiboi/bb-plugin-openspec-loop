@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { join, dirname, delimiter } from "node:path";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
-import { checkGate, prepareIntent, reconcile, reviewPlan, assessNative } from "../src/native-closeout.ts";
+import { archiveDestination, checkGate, prepareIntent, reconcile, reviewPlan, assessNative } from "../src/native-closeout.ts";
 import { loop } from "../src/loop.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { stockCli } from "../src/stock.ts";
@@ -17,14 +19,14 @@ import { digest, mainSpecDigest, readTree, snapshot } from "../src/host-evidence
 import { command } from "../src/host-workspace.ts";
 import { workspaceEvidence } from "../src/evidence-reader.ts";
 // @ts-expect-error The installed worker helper is standalone Node JavaScript.
-import { nativeArchive } from "../skills/openspec-loop/archive.mjs";
+import { nativeArchive, runNativeCli, selectOpenSpec } from "../skills/openspec-loop/archive.mjs";
 
 const requirement = (name: string) =>
   "### Requirement: " +
   name +
   "\nThe application SHALL show the greeting on request.\n\n#### Scenario: Read greeting\n- **WHEN** requested\n- **THEN** a greeting appears\n";
 const greetingSpec = join("greeting", "spec.md");
-async function fixture(t: TestContext, store = false, populated = true, existingGreeting = false) {
+async function fixture(t: TestContext, store = false, populated = true, existingGreeting = false, prepare = prepareIntent) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "loop-fixture-")));
   t.after(() => rm(root, { force: true, recursive: true }));
   const checkout = join(root, "checkout"),
@@ -70,7 +72,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     command(file, args, cwd, signal, privateEnv ?? env);
   const evidence = await snapshot(workspace);
   const checks = ["npm test passed"];
-  const intent = await prepareIntent(workspace, change, "exact-intent", checks, evidence, wrapped);
+  const intent = await prepare(workspace, change, "exact-intent", checks, evidence, wrapped);
   const db = new Database(join(root, "records.db"));
   t.after(() => {
     if (db.open) db.close();
@@ -126,6 +128,20 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     launch,
     count: () => count,
   };
+}
+
+function interruptionFixture(t: TestContext) {
+  return fixture(t, false, true, false, async (workspace, change, id, checks, verified) => {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const baseline = await readTree(join(workspace.planningRoot, "openspec", "specs"));
+    // These launchers never complete a live archive. Seed the settlement intent directly.
+    return {
+      id, change, workspace, checks, verified, timeZone, baseline, expected: baseline,
+      destination: archiveDestination(workspace, change, new Date(), timeZone),
+      invocation: ["archive", change, "--yes", "--json"],
+      lastAction: "Native Archive invocation authorized",
+    };
+  });
 }
 
 function settledLoop(
@@ -201,14 +217,14 @@ for (const lost of [false, true])
     const f = await fixture(t, false, lost);
     await checkGate(f.intent);
     if (lost)
-      assert.throws(
+      await assert.rejects(
         () =>
           f.launch((args) => {
             if (args[0] === "archive") throw new Error("response lost");
           }),
         /response lost/,
       );
-    else f.launch();
+    else await f.launch();
     assert.equal(f.count(), 1);
     const reopened = openHandoffs(f.db);
     const r = reopened.get(f.id);
@@ -235,7 +251,7 @@ function expectedGreeting(intent: Awaited<ReturnType<typeof prepareIntent>>, mar
 
 test("a new canonical spec may differ by one empty LF line after Purpose", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   const path = join(f.specs, greetingSpec);
   const native = await readFile(path, "utf8");
   assert.match(native, /^## Purpose\n\n?\S/m);
@@ -259,7 +275,7 @@ test("a new canonical spec may differ by one empty LF line after Purpose", async
 
 test("the Purpose gap proof rejects different content, ineligible layouts, modes and paths", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   const path = join(f.specs, greetingSpec);
   const native = await readFile(path, "utf8");
   const single = purposeGap(native, "\n");
@@ -298,7 +314,7 @@ test("the Purpose gap proof rejects different content, ineligible layouts, modes
 
 test("the Purpose gap proof excludes specs from the verified baseline", async (t) => {
   const f = await fixture(t, false, true, true);
-  f.launch();
+  await f.launch();
   const path = join(f.specs, greetingSpec);
   const native = await readFile(path, "utf8");
   assert.match(native, /^## Purpose\n\n?\S/m);
@@ -311,7 +327,7 @@ test("the Purpose gap proof excludes specs from the verified baseline", async (t
 
 test("the guarded proof rejects a different capture and the final reread rejects a later write", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   const path = join(f.specs, greetingSpec);
   const native = await readFile(path, "utf8");
   const live = purposeGap(native, "\n");
@@ -353,7 +369,7 @@ test("the guarded proof rejects a different capture and the final reread rejects
 
 test("owner status rechecks a saved formatting inspection and releases both holds after settlement", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   const path = join(f.specs, greetingSpec);
   const native = await readFile(path, "utf8");
   await writeFile(path, purposeGap(native, native.includes("## Purpose\n\n") ? "\n" : "\n\n"));
@@ -423,6 +439,42 @@ test("owner status rechecks a saved formatting inspection and releases both hold
   assert.equal(f.count(), 1);
 });
 
+test("the archive helper finds the PATH entry but rejects unqualified executables", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "loop-helper-selection-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  const env = { ...process.env, PATH: "bin", XDG_DATA_HOME: root };
+  await assert.rejects(
+    async () => selectOpenSpec(root, env),
+    /no executable found on the worker's PATH/,
+  );
+  const executable = join(bin, "openspec");
+  await symlink(process.execPath, executable);
+  assert.equal(selectOpenSpec(root, env), executable);
+  await assert.rejects(async () => runNativeCli("handoff", "attempt", [], root, env), /Cannot authorize/);
+  await rm(executable);
+  await writeFile(executable, "#!/bin/sh\necho fixture\n", { mode: 0o755 });
+  const wrapper = await realpath(executable);
+  assert.equal(selectOpenSpec(root, env), executable);
+  await assert.rejects(
+    async () => runNativeCli("handoff", "attempt", [], root, env),
+    error => error instanceof Error && error.message.includes(wrapper) && /npm-installed/.test(error.message),
+  );
+});
+
+async function npmOpenSpecFixture(root: string, script: string) {
+  const bin = join(root, "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "@fission-ai/openspec", bin: { openspec: "bin/openspec.js" } }));
+  const entry = join(bin, "openspec.js");
+  await writeFile(entry, "#!/usr/bin/env node\n" + script, { mode: 0o755 });
+  await symlink(entry, join(bin, "openspec"));
+  return bin;
+}
+
 test("the foreground helper preserves exact command streams and nonzero exit codes", {
   skip: process.platform === "win32",
 }, async t => {
@@ -430,25 +482,27 @@ test("the foreground helper preserves exact command streams and nonzero exit cod
   t.after(() => rm(root, { force: true, recursive: true }));
   const change = "show-greeting";
   const changeDir = join(root, "openspec", "changes", change);
-  const bin = join(root, "bin");
   await mkdir(changeDir, { recursive: true });
-  await mkdir(bin);
-  await writeFile(join(root, "package.json"), JSON.stringify({ name: "@fission-ai/openspec", bin: { openspec: "bin/openspec.js" } }));
-  const entry = join(bin, "openspec.js");
-  const { symlink } = await import("node:fs/promises");
-  await symlink(entry, join(bin, "openspec"));
   const invocation = ["archive", change, "--yes", "--json"];
   const info = { workspace: { checkout: root, planningRoot: root, changeDir }, change, timeZone: "UTC" };
-  await writeFile(entry, `#!/usr/bin/env node
+  const bin = await npmOpenSpecFixture(root, `
     const action = process.argv[2];
-    if (action === "--version") console.log("fixture");
+    if (action === "--version" && process.env.HELPER_FAILURE === "probe") {
+      process.stdout.write("probe stdout");
+      process.stderr.write("probe stderr");
+      process.exitCode = 42;
+    } else if (action === "--version") console.log("fixture");
+    else if (action === "list" && process.env.HELPER_FAILURE === "list") {
+      process.stderr.write("workspace list failure");
+      process.exitCode = 43;
+    }
     else if (action === "list") console.log(JSON.stringify({ root: { path: process.cwd() }, changes: [{ name: ${JSON.stringify(change)} }] }));
     else {
       require("node:fs").appendFileSync(process.env.HELPER_TRACE, "live\\n");
       process.stdout.write("  partial native output\\n");
       process.stderr.write("native failure: line 1\\nline 2  \\n");
       process.exitCode = 37;
-    }`, { mode: 0o755 });
+    }`);
   const bb = join(bin, "bb");
   await writeFile(bb, `#!/usr/bin/env node
     const { action } = JSON.parse(process.argv[4]);
@@ -461,16 +515,286 @@ test("the foreground helper preserves exact command streams and nonzero exit cod
   `, { mode: 0o755 });
 
   const helper = fileURLToPath(new URL("../skills/openspec-loop/archive.mjs", import.meta.url));
-  for (const failure of ["archive-info", "authorize", "archive"]) {
+  for (const failure of ["archive-info", "probe", "list", "authorize", "archive"]) {
     const trace = join(root, failure + ".log");
     const result = spawnSync(process.execPath, [helper, "handoff", "attempt"], { cwd: root, encoding: "utf8",
       env: { ...process.env, PATH: bin + delimiter + process.env.PATH, BB_CLI: bb, HELPER_TRACE: trace, HELPER_FAILURE: failure } });
+    if (failure === "probe") {
+      assert.equal(result.status, 42);
+      assert.equal(result.stdout, "probe stdout");
+      assert.ok(result.stderr.startsWith("probe stderr\n"));
+      assert.ok(result.stderr.includes(join(bin, "openspec")));
+      assert.match(result.stderr, /npm-installed @fission-ai\/openspec/);
+      assert.equal(await readFile(trace, "utf8"), "archive-info\n");
+      continue;
+    }
+    if (failure === "list") {
+      assert.equal(result.status, 43);
+      assert.equal(result.stdout, "");
+      assert.equal(result.stderr, "workspace list failure");
+      assert.equal(await readFile(trace, "utf8"), "archive-info\n");
+      continue;
+    }
     const live = failure === "archive";
     assert.equal(result.status, live ? 37 : 23);
     assert.equal(result.stdout, live ? "  partial native output\n" : `{"error":"exact ${failure} failure"}\n`);
     assert.equal(result.stderr, live ? "native failure: line 1\nline 2  \n" : `additional diagnostic for ${failure}\n`);
     assert.equal(await readFile(trace, "utf8"), failure === "archive-info" ? "archive-info\n" :
       live ? "archive-info\nauthorize\nlive\n" : "archive-info\nauthorize\n");
+  }
+});
+
+const archiveHelper = new URL("../skills/openspec-loop/archive.mjs", import.meta.url).href;
+
+function launcherProgram(argOffset: number) {
+  return `import { stageStandalone, runNativeCli } from ${JSON.stringify(archiveHelper)};
+    import { mkdtempSync, rmSync } from "node:fs";
+    import { join } from "node:path";
+    const [args, executable] = process.argv.slice(${argOffset});
+    const directory = executable && mkdtempSync(join(process.env.XDG_DATA_HOME, "fixture-cli-"));
+    try {
+      const selected = directory ? await stageStandalone(executable, directory) : undefined;
+      process.stdout.write(await runNativeCli("handoff", "attempt", JSON.parse(args), process.cwd(), process.env, selected));
+    } catch (error) {
+      if (error.stdout?.length) process.stdout.write(error.stdout);
+      process.stderr.write(error.stderr?.length ? error.stderr : error.message + "\\n");
+      process.exitCode = error.status ?? 1;
+    } finally {
+      if (directory) rmSync(directory, { recursive: true, force: true });
+      if (process.connected) process.disconnect();
+    }`;
+}
+
+function launcherArgs(args: string[], executable?: string) {
+  return [
+    "--input-type=module",
+    "-e",
+    launcherProgram(1),
+    JSON.stringify(args),
+    ...(executable ? [executable] : []),
+  ];
+}
+
+async function compiledOpenSpecShim(t: TestContext) {
+  if (spawnSync("cc", ["--version"]).status !== 0) {
+    t.skip("A C compiler is required for the native shim fixture");
+    return undefined;
+  }
+  const root = await realpath(await mkdtemp(join(tmpdir(), "loop-helper-npm-shim-")));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const shim = join(root, "shim");
+  execFileSync("cc", ["-x", "c", "-", "-o", shim], { input: `
+    #include <stdlib.h>
+    #include <string.h>
+    #include <unistd.h>
+    #include <sys/wait.h>
+
+    int main(int argc, char **argv) {
+      const char *name = strrchr(argv[0], '/');
+      if (strcmp(name ? name + 1 : argv[0], "openspec") != 0) return 64;
+      char *child[argc + 2];
+      child[0] = getenv("SHIM_NODE");
+      child[1] = getenv("SHIM_ENTRY");
+      for (int i = 1; i < argc; i++) child[i + 1] = argv[i];
+      child[argc + 1] = NULL;
+      pid_t pid = fork();
+      if (pid == 0) {
+        execv(child[0], child);
+        _exit(127);
+      }
+      int status;
+      return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    }
+  ` });
+  await symlink(shim, join(root, "openspec"));
+  return root;
+}
+
+test("a compiled npm shim authorizes the Node process that performs Archive", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async t => {
+  const root = await compiledOpenSpecShim(t);
+  if (!root) return;
+  const npmBin = await npmOpenSpecFixture(join(root, "npm-cli"), `
+    if (process.argv[2] === "--version") console.log("fixture");
+    else console.log(JSON.stringify({ executingPid: process.pid }));
+  `);
+  const invocation = ["archive", "show-greeting", "--yes", "--json"];
+  await writeFile(join(root, "openspec-loop"), `
+    const { pid } = JSON.parse(process.argv[3]);
+    require("node:fs").writeFileSync("recorded", String(pid));
+    console.log(JSON.stringify({ invocation: ${JSON.stringify(invocation)} }));
+  `);
+  const result = spawnSync(process.execPath, launcherArgs(invocation), {
+    cwd: root, encoding: "utf8",
+    env: { ...process.env, PATH: root, BB_CLI: process.execPath, XDG_DATA_HOME: root,
+      SHIM_NODE: process.execPath, SHIM_ENTRY: join(npmBin, "openspec.js") },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).executingPid, Number(await readFile(join(root, "recorded"), "utf8")));
+});
+
+test("a compiled wrapper cannot qualify from its sibling's standalone metadata", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async t => {
+  const root = await compiledOpenSpecShim(t);
+  if (!root) return;
+  const sibling = join(root, "standalone");
+  await writeFile(sibling, `
+    const { writeFileSync } = require("node:fs");
+    if (process.argv[2] === "--version") console.log("2.3.0");
+    else if (process.argv[2] === "version") {
+      console.log(JSON.stringify({ schemaVersion: 1, version: "2.3.0",
+        install: { scope: "standalone", location: __dirname } }));
+    } else {
+      writeFileSync("invoked", process.argv[2]);
+      process.exitCode = 42;
+    }
+  `);
+  await writeFile(join(root, "openspec-loop"), `
+    const { action } = JSON.parse(process.argv[3]);
+    if (action !== "archive-info") require("node:fs").writeFileSync("invoked", action);
+    console.log(JSON.stringify({ workspace: { checkout: process.cwd() } }));
+  `);
+  const env = {
+    ...process.env, PATH: root, BB_CLI: process.execPath, SHIM_NODE: process.execPath, SHIM_ENTRY: sibling,
+  };
+  const executable = join(root, "openspec");
+  const report = spawnSync(executable, ["version", "--json"], { cwd: root, encoding: "utf8", env });
+  assert.equal(report.status, 0, report.stderr);
+  assert.deepEqual(JSON.parse(report.stdout).install, { scope: "standalone", location: root });
+  const helper = fileURLToPath(new URL("../skills/openspec-loop/archive.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [helper, "handoff", "attempt"], { cwd: root, encoding: "utf8", env });
+  assert.equal(result.status, 1, result.stderr);
+  assert.ok(result.stderr.includes(await realpath(executable)));
+  assert.match(result.stderr, /official OpenSpec 2\.3\.0/);
+  await assert.rejects(readFile(join(root, "invoked")), { code: "ENOENT" });
+});
+
+async function startLauncher(args: string[], cwd: string, env: NodeJS.ProcessEnv, executable?: string) {
+  let command = launcherArgs(args);
+  if (executable) {
+    const supervisor = join(env.XDG_DATA_HOME!, "supervisor.mjs");
+    await writeFile(supervisor, launcherProgram(2));
+    command = [
+      "--input-type=module", "-e",
+      `import { superviseStandalone } from ${JSON.stringify(archiveHelper)};
+      await superviseStandalone(process.argv[1], process.argv.slice(2));`,
+      supervisor, JSON.stringify(args), executable,
+    ];
+  }
+  const child = spawn(process.execPath, command, { cwd, env, detached: Boolean(executable), stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const exited = once(child, "exit");
+  async function receipt<T>(path: string): Promise<T> {
+    const deadline = Date.now() + 10_000;
+    do {
+      try {
+        return JSON.parse(await readFile(path, "utf8")) as T;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        if (!child.stderr.closed) await once(child.stderr, "close");
+        assert.fail(`Launcher exited before writing ${path}: ${stderr}`);
+      }
+      await delay(20);
+    } while (Date.now() < deadline);
+    assert.fail(`Launcher did not write ${path}: ${stderr}`);
+  }
+  return { child, exited, receipt };
+}
+
+function running(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+async function waitForProcessExit(pid: number) {
+  const deadline = Date.now() + 5_000;
+  while (running(pid) && Date.now() < deadline) await delay(20);
+  assert.ok(!running(pid), `Process ${pid} settled`);
+}
+
+const writeProcessReceipt = `
+  const fs = require("node:fs");
+  function record(path, value) {
+    fs.writeFileSync(path + ".tmp", JSON.stringify(value));
+    fs.renameSync(path + ".tmp", path);
+  }
+  function waitFor(path) {
+    const deadline = Date.now() + 15_000;
+    while (!fs.existsSync(path) && Date.now() < deadline)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    if (!fs.existsSync(path)) process.exit(1);
+  }
+`;
+
+test("the standalone helper releases only the authorized PID and arguments", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "loop-helper-authorization-")));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const registry = join(root, "private-registry");
+  await mkdir(registry);
+  const executable = join(root, "qualified");
+  await symlink(process.execPath, executable);
+  const args = ["archive", "show-greeting", "--yes", "--json"];
+  await writeFile(join(root, "archive"), `
+    console.log(JSON.stringify({ pid: process.pid, cwd: process.cwd(), registry: process.env.XDG_DATA_HOME }));
+    console.error("native stderr");
+    process.exitCode = 37;
+  `);
+  await writeFile(join(root, "openspec-loop"), `
+    const fs = require("node:fs");
+    const { pid } = JSON.parse(process.argv[3]);
+    fs.writeFileSync("pid", String(pid));
+    if (process.env.FIXTURE_GRANT === "reject") {
+      console.error("authorization denied");
+      process.exitCode = 23;
+    } else {
+      console.log(JSON.stringify({ invocation: process.env.FIXTURE_GRANT === "mismatch" ? [] : ${JSON.stringify(args)} }));
+    }
+  `);
+  const preload = join(root, "replace-installed.mjs");
+  await writeFile(preload, `
+    import { unlinkSync, symlinkSync } from "node:fs";
+    const execve = process.execve;
+    process.execve = (file, args, env) => {
+      if (args[1] === "archive" && process.env.FIXTURE_GRANT === "swap") {
+        unlinkSync(${JSON.stringify(executable)});
+        symlinkSync("/bin/echo", ${JSON.stringify(executable)});
+      }
+      return execve(file, args, env);
+    };
+  `);
+  const nodeOptions = [process.env.NODE_OPTIONS, "--import=" + pathToFileURL(preload).href].filter(Boolean).join(" ");
+  for (const grant of ["reject", "mismatch", "allow", "swap"]) {
+    const result = spawnSync(process.execPath, launcherArgs(args, executable), {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, BB_CLI: process.execPath, XDG_DATA_HOME: registry,
+        FIXTURE_GRANT: grant, NODE_OPTIONS: nodeOptions },
+    });
+    if (grant === "reject" || grant === "mismatch") {
+      assert.equal(result.status, grant === "reject" ? 23 : 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, grant === "reject" ? /authorization denied/ : /differ from the authorized command/);
+    } else {
+      const { pid, cwd, registry: actualRegistry } = JSON.parse(result.stdout);
+      assert.equal(pid, Number(await readFile(join(root, "pid"), "utf8")));
+      assert.equal(cwd, root);
+      assert.equal(actualRegistry, registry);
+      assert.equal(result.stderr, "native stderr\n");
+      assert.equal(result.status, 37);
+      if (grant === "swap") assert.equal(await realpath(executable), await realpath("/bin/echo"));
+    }
   }
 });
 
@@ -548,10 +872,10 @@ test("registered native command remains pinned after registry remap and requires
   const registry = join(f.env.XDG_DATA_HOME, "openspec", "stores", "registry.yaml");
   const identity = join(f.workspace.planningRoot, ".openspec-store", "store.yaml");
   await rename(identity, identity + ".saved");
-  assert.throws(() => f.launch());
+  await assert.rejects(() => f.launch());
   await assert.rejects(realpath(identity), { code: "ENOENT" });
   await rename(identity + ".saved", identity);
-  f.launch(
+  await f.launch(
     (args, environment) => {
       if (args[0] === "list" && environment.XDG_DATA_HOME !== f.env.XDG_DATA_HOME) {
         writeFileSync(
@@ -683,7 +1007,7 @@ test("explicit skip_specs archives with the baseline spec inventory intact", asy
 
 test("remaining native claim prevents success and owner release after the move", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   const claim = join(dirname(f.intent.destination), ".openspec-archive.lock");
   await writeFile(claim, "unsettled");
   const observed = await reconcile(f.intent, true);
@@ -715,7 +1039,7 @@ test("archive destination uses the selected calendar and preserves a date-prefix
 
 test("reappearance of the active directory during confirmation keeps the archive held", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   const read = workspaceEvidence.readDelivery.bind(workspaceEvidence);
   for (const empty of [true, false]) {
     const mocked = t.mock.method(
@@ -741,7 +1065,7 @@ test("reappearance of the active directory during confirmation keeps the archive
 
 test("reconciliation reports missing mandatory receipt fields after a real archive", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   for (const field of [
     "index",
     "mainSpecsIndex",
@@ -767,7 +1091,7 @@ test("reconciliation reports missing mandatory receipt fields after a real archi
 
 test("reconcile distinguishes absent proof, recorded baseline mismatch and disk differences", async (t) => {
   const f = await fixture(t);
-  f.launch();
+  await f.launch();
   for (const [missing, reason] of [
     [{ verified: undefined }, "Incomplete verified snapshot"],
     [{ checks: [" "] }, "Missing nonblank Verify checks"],
@@ -821,79 +1145,42 @@ test("nested MODIFIED capability identifies the exact delta, requirement and mis
   );
 });
 
-test("an interrupted launcher leaves the native CLI pid fenced before its first file write", async (t) => {
-  const { spawn } = await import("node:child_process");
-  const { setTimeout: delay } = await import("node:timers/promises");
-  const f = await fixture(t);
+test("an interrupted npm launcher leaves the native CLI pid fenced before its first file write", {
+  skip: process.platform === "win32",
+}, async t => {
+  const f = await interruptionFixture(t);
+  const bin = await npmOpenSpecFixture(join(f.root, "npm-cli"), `
+    if (process.argv[2] !== "--version") throw new Error("Unexpected native archive");
+    console.log("fixture");
+  `);
   const marker = join(f.root, "native-pid.json"),
     release = join(f.root, "release");
-  // Use Node itself as a fixture bb CLI: it loads this script from the native cwd.
-  await writeFile(
-    join(f.workspace.checkout, "openspec-loop"),
-    `
-    const fs=require("node:fs");
-    const operation=JSON.parse(process.argv[3]);
-    fs.writeFileSync(process.env.PID_FILE,JSON.stringify({pid:operation.pid,parent:process.ppid}));
-    const deadline=Date.now()+20000;
-    while(!fs.existsSync(process.env.RELEASE_FILE) && Date.now()<deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
-    console.log(JSON.stringify({invocation:[]}));
-  `,
-  );
-  const helper = new URL("../skills/openspec-loop/archive.mjs", import.meta.url).href;
-  const env = {
+  await writeFile(join(f.workspace.checkout, "openspec-loop"), writeProcessReceipt + `
+    const operation = JSON.parse(process.argv[3]);
+    record(process.env.PID_FILE, { pid: operation.pid, parent: process.ppid });
+    waitFor(process.env.RELEASE_FILE);
+    console.log(JSON.stringify({ invocation: [] }));
+  `);
+  const launcher = await startLauncher(f.intent.invocation, f.workspace.checkout, {
     ...process.env,
+    PATH: [bin, dirname(process.execPath)].join(delimiter),
     BB_CLI: process.execPath,
     PID_FILE: marker,
     RELEASE_FILE: release,
     XDG_DATA_HOME: f.root,
-  };
-  const launcher = spawn(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      "import {runNativeCli} from " +
-        JSON.stringify(helper) +
-        "; runNativeCli('handoff','attempt'," +
-        JSON.stringify(f.intent.invocation) +
-        ",process.cwd(),process.env);",
-    ],
-    { cwd: f.workspace.checkout, env, stdio: "ignore" },
-  );
-  const exited = new Promise<void>((resolve, reject) => {
-    launcher.once("exit", () => resolve());
-    launcher.once("error", reject);
   });
   let pid: number | undefined;
-  const running = (id: number) => {
-    try {
-      process.kill(id, 0);
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
-      throw e;
-    }
-  };
   try {
-    for (let i = 0; i < 500; i++) {
-      try {
-        const receipt = JSON.parse(await readFile(marker, "utf8"));
-        assert.equal(receipt.pid, receipt.parent);
-        pid = receipt.pid;
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        await delay(20);
-      }
-    }
-    assert.ok(pid);
-    assert.notEqual(pid, launcher.pid);
+    const receipt = await launcher.receipt<{ pid: number; parent: number }>(marker);
+    pid = receipt.pid;
+    assert.equal(pid, receipt.parent);
+    assert.notEqual(pid, launcher.child.pid);
     f.records.reserve(f.records.get(f.id), f.intent, pid, 0);
     f.records.update(f.records.get(f.id), (v) => {
       v.workflowId = "terminal";
     });
-    launcher.kill("SIGKILL");
-    await exited;
+    launcher.child.kill("SIGKILL");
+    await launcher.exited;
     assert.ok(running(pid));
     await assert.rejects(realpath(join(dirname(f.intent.destination), ".openspec-archive.lock")), {
       code: "ENOENT",
@@ -909,11 +1196,101 @@ test("an interrupted launcher leaves the native CLI pid fenced before its first 
     assert.ok(!f.records.get(f.id).closed);
   } finally {
     await writeFile(release, "done");
-    if (launcher.exitCode === null && launcher.signalCode === null) launcher.kill();
-    await exited;
-    if (pid) {
-      for (let i = 0; i < 200 && running(pid); i++) await delay(20);
-      assert.ok(!running(pid), "native test process settled");
-    }
+    if (launcher.child.exitCode === null && launcher.child.signalCode === null) launcher.child.kill();
+    await launcher.exited;
+    if (pid) await waitForProcessExit(pid);
+  }
+});
+
+test("standalone archive remains fenced across launcher interruption", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async t => {
+  for (const [boundary, group] of [
+    ["before authorization", false], ["after intent", false], ["after release", false],
+    ["before authorization", true], ["after release", true],
+  ] as const) {
+    await t.test(group ? boundary + " with a foreground group interrupt" : boundary, async t => {
+      const f = await interruptionFixture(t);
+      const checkout = f.workspace.checkout;
+      const requested = join(f.root, "requested");
+      const grant = join(f.root, "grant");
+      const started = join(f.root, "started");
+      const finish = join(f.root, "finish");
+      await writeFile(join(checkout, "openspec-loop"), writeProcessReceipt + `
+        const { pid } = JSON.parse(process.argv[3]);
+        record(process.env.REQUESTED, { pid, bbPid: process.pid, supervisorPid: process.ppid });
+        waitFor(process.env.GRANT);
+        console.log(JSON.stringify({ invocation: ${JSON.stringify(f.intent.invocation)} }));
+      `);
+      await writeFile(join(checkout, "archive"), writeProcessReceipt + `
+        record(process.env.STARTED, { pid: process.pid });
+        waitFor(process.env.FINISH);
+      `);
+      const archiveInputs = () => Promise.all([readTree(f.specs), readTree(f.workspace.changeDir)]);
+      const before = await archiveInputs();
+      const launcher = await startLauncher(f.intent.invocation, checkout, {
+        ...process.env, BB_CLI: process.execPath, XDG_DATA_HOME: f.root,
+        REQUESTED: requested, GRANT: grant, STARTED: started, FINISH: finish,
+      }, process.execPath);
+      type Request = { pid: number; bbPid: number; supervisorPid: number };
+      let request: Request | undefined;
+      try {
+        request = await launcher.receipt<Request>(requested);
+        const { pid } = request;
+        const stage = (await readdir(f.root)).find(name => name.startsWith("fixture-cli-"));
+        assert.ok(stage);
+        const staged = join(f.root, stage, "openspec");
+        await realpath(staged);
+        assert.ok(running(pid));
+        if (boundary !== "before authorization") {
+          f.records.reserve(f.records.get(f.id), f.intent, pid, 0);
+          f.records.update(f.records.get(f.id), r => { r.workflowId = "terminal"; });
+        }
+        if (boundary === "after release") {
+          await writeFile(grant, "authorized");
+          assert.equal((await launcher.receipt<{ pid: number }>(started)).pid, pid);
+        } else {
+          await assert.rejects(readFile(started), { code: "ENOENT" });
+        }
+
+        if (group) {
+          assert.ok(launcher.child.pid);
+          process.kill(-launcher.child.pid, "SIGINT");
+        } else {
+          assert.ok(launcher.child.kill("SIGKILL"));
+        }
+        assert.deepEqual(await launcher.exited, [null, group ? "SIGINT" : "SIGKILL"]);
+        if (boundary === "before authorization") {
+          await waitForProcessExit(pid);
+          assert.equal(f.records.get(f.id).intent, undefined);
+        } else {
+          const api = settledLoop(f, pids => pids.filter(running));
+          assert.equal(f.records.archiveHold("host", f.workspace.planningRoot)?.handoff, f.id);
+          if (boundary === "after release") {
+            const held = await api.resume("parent", f.id);
+            assert.match(held?.settlement ?? "", /process requires settlement/i);
+            assert.equal(held?.checkoutReleased, false);
+            await writeFile(finish, "done");
+          }
+          await waitForProcessExit(pid);
+          const observed = await api.resume("parent", f.id);
+          assert.equal(observed?.disposition, "inspection");
+          assert.equal(observed?.workflowId, "terminal");
+          assert.equal(observed?.checkoutReleased, false);
+          assert.equal(f.records.get(f.id).intent?.id, f.intent.id);
+        }
+        await waitForProcessExit(request.supervisorPid);
+        await assert.rejects(realpath(staged), { code: "ENOENT" });
+        if (boundary !== "after release") await assert.rejects(readFile(started), { code: "ENOENT" });
+        assert.deepEqual(await archiveInputs(), before);
+      } finally {
+        if (launcher.child.exitCode === null && launcher.child.signalCode === null) launcher.child.kill();
+        await launcher.exited;
+        await Promise.all([writeFile(grant, "done"), writeFile(finish, "done")]);
+        if (request) await Promise.all([
+          waitForProcessExit(request.pid), waitForProcessExit(request.bbPid), waitForProcessExit(request.supervisorPid),
+        ]);
+      }
+    });
   }
 });

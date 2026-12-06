@@ -1101,7 +1101,8 @@ def run(root, case):
         def run_ids():
             return {row["id"] for row in bb("workflows","list",context=ctx)}
         runs_before_reconcile=run_ids()
-        assert live_count()==1
+        native,=(e for e in events(root) if e["action"]=="native-invocation")
+        assert native["pid"]==record["nativePid"],(native,record)
         assert hold==(submission["handoff"],intent["id"]) and not record.get("outcome")
         if case == "fresh":
             pending=bb("openspec-loop","resume",submission["handoff"],context=ctx)
@@ -1318,7 +1319,8 @@ return await agent("Review", args.selection);"""
             assert page["type"]=="page" and page["totalCalls"]==0
             threads=bb("thread","list","--project",project_id,"--include-hidden","--include-archived",context=ctx)
             assert all(thread["title"]!="Rejected fixture worker" for thread in threads)
-        print(json.dumps(dict(case=case, disposition="confirmed-archive", archive=result["archive"], checks=result["checks"], live=1, held=False)))
+        print(json.dumps(dict(case=case, disposition="confirmed-archive", archive=result["archive"], checks=result["checks"],
+                              live=1, held=False, archiveDistribution=native["distribution"], nativePid=native["pid"])))
         hold_proposal=root/"pause-propose"
         hold_proposal.touch()
         if case=="verify-settlement":
