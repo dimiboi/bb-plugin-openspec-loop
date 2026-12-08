@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
   experimental_ProviderModelPicker as ProviderModelPicker,
@@ -6,118 +6,204 @@ import {
   useSdk,
   type ExperimentalProviderModelPickerValue,
 } from "@get-bb/plugin-sdk/app";
-import type { preferencesContract, PhasePreferences, WorkerPreference } from "./src/phase-preferences.ts";
+import {
+  SETTINGS_INLINE_SELECT_CLASS,
+  SettingsList,
+  SettingsListItem,
+  SettingsListMessage,
+} from "./components/ui/settings-section";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
+import type { preferencesContract, PreferenceSettings, SavedPreference } from "./src/phase-preferences.ts";
+import { createPickGuard } from "./src/pick-guard.ts";
 import { phases, type Phase } from "./src/phases.ts";
+
+type Row = SavedPreference | { error: string } | undefined;
+type Project = { id: string; name: string };
+type Pending = { saved: SavedPreference; replacement: SavedPreference };
+
+const ALL = "all";
+const empty: PreferenceSettings = { all: {}, projects: {} };
+const describe = (value: SavedPreference) =>
+  [value.provider, value.model, value.reasoningLevel, value.serviceTier].filter(Boolean).join(" · ");
+const sameChoice = (a: SavedPreference, b: SavedPreference) =>
+  a.provider === b.provider && a.model === b.model && a.reasoningLevel === b.reasoningLevel;
+const sameRecord = (a: SavedPreference, b: SavedPreference) => sameChoice(a, b) && a.serviceTier === b.serviceTier;
+const isSaved = (row: Row): row is SavedPreference => row !== undefined && !("error" in row);
+const toValue = (value: SavedPreference): ExperimentalProviderModelPickerValue =>
+  ({ providerId: value.provider, model: value.model, reasoningLevel: value.reasoningLevel, serviceTier: value.serviceTier });
+const toSaved = (value: ExperimentalProviderModelPickerValue): SavedPreference => ({
+  provider: value.providerId, model: value.model, reasoningLevel: value.reasoningLevel,
+  ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}),
+});
 
 function PhaseSettings() {
   const rpc = useRpc<typeof preferencesContract>();
   const sdk = useSdk();
   const initialRpc = useRef(rpc);
-  const [saved, setSaved] = useState<Partial<PhasePreferences>>({});
+  const [settings, setSettings] = useState(empty);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [scope, setScope] = useState(ALL);
   const [loading, setLoading] = useState(true);
   const [readError, setReadError] = useState<string>();
-  const [editing, setEditing] = useState<Phase>();
-  const [draft, setDraft] = useState<ExperimentalProviderModelPickerValue>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [pending, setPending] = useState<Record<string, Pending>>({});
+  // The picker also calls onChange on its own when BB replaces an out-of-date value, which must not be saved unasked.
+  const armed = useRef(createPickGuard());
+  const busyRef = useRef(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const reload = useCallback(async () => {
+    try {
+      setSettings(await initialRpc.current.call("readSettings"));
+      setReadError(undefined);
+    } catch (error) {
+      setReadError(String(error));
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
-    void initialRpc.current.call("readPreferences").then(value => {
-      if (active) setSaved(value);
-    }).catch(error => {
-      if (active) setReadError(String(error));
-    }).finally(() => {
-      if (active) setLoading(false);
-    });
+    void Promise.all([reload(), sdk.projects.list({ includePersonal: true }).then(list => {
+      if (active) setProjects(list.map(project => ({ id: project.id, name: project.name })));
+    }).catch(error => { if (active) setReadError(String(error)); })])
+      .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, []);
+  }, [reload, sdk]);
 
-  async function edit(phase: Phase, selection?: WorkerPreference | null) {
+  const projectId = scope === ALL ? null : scope;
+  const own = (projectId === null ? settings.all : settings.projects[projectId] ?? {}) as Partial<Record<Phase, Row>>;
+  const effective = (phase: Phase): { row: Row; inherited: boolean } =>
+    own[phase] !== undefined || projectId === null ? { row: own[phase], inherited: false }
+      : { row: settings.all[phase] as Row, inherited: isSaved(settings.all[phase] as Row) };
+
+  async function save(rowKey: string, targets: Phase[], selection: SavedPreference | null) {
     setError(undefined);
+    busyRef.current = true;
     setBusy(true);
     try {
-      if (selection) {
-        setDraft({ providerId: selection.provider, model: selection.model, reasoningLevel: selection.reasoningLevel });
-      } else {
-        const providers = await sdk.providers.list();
-        let initial: ExperimentalProviderModelPickerValue | undefined;
-        for (const provider of providers.filter(provider => provider.available)) {
-          const catalog = await sdk.providers.models({ providerId: provider.id });
-          const model = catalog.models.find(model => model.isDefault) ?? catalog.models[0];
-          if (model) {
-            initial = { providerId: provider.id, model: model.model, reasoningLevel: model.defaultReasoningEffort };
-            break;
-          }
+      await rpc.call("savePreferences", { projectId, phases: targets, selection });
+      setPending(previous => Object.fromEntries(Object.entries(previous).filter(([key]) =>
+        !targets.some(phase => key === `${scope}|${phase}`))));
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      await reload();
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function choose(rowKey: string, targets: Phase[]) {
+    setError(undefined);
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const providers = await sdk.providers.list();
+      let initial: SavedPreference | undefined;
+      for (const provider of providers.filter(provider => provider.available)) {
+        const catalog = await sdk.providers.models({ providerId: provider.id });
+        const model = catalog.models.find(model => model.isDefault) ?? catalog.models[0];
+        if (model) {
+          initial = { provider: provider.id, model: model.model, reasoningLevel: model.defaultReasoningEffort };
+          break;
         }
-        if (!initial) throw new Error("BB found no available models. Retry when a provider is available.");
-        setDraft(initial);
       }
-      setEditing(phase);
+      if (!initial) throw new Error("BB found no available models. Retry when a provider is available.");
+      await rpc.call("savePreferences", { projectId, phases: targets, selection: initial });
     } catch (error) {
       setError(String(error));
     } finally {
+      await reload();
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
-  async function save(phase: Phase, selection: WorkerPreference | null) {
-    setError(undefined);
-    setBusy(true);
-    try {
-      const updated = await rpc.call("savePreference", { phase, selection });
-      setSaved(previous => ({ ...previous, [phase]: updated ?? undefined }));
-      setEditing(undefined);
-      try {
-        setSaved(await rpc.call("readPreferences"));
-        setReadError(undefined);
-      } catch (error) {
-        setReadError(String(error));
-      }
-    } catch (error) {
-      setError(String(error));
-    } finally {
-      setBusy(false);
-    }
+  function picker(rowKey: string, targets: Phase[], saved: SavedPreference, inherited: boolean) {
+    const key = `${scope}|${rowKey}`;
+    return <div
+      className={inherited ? "opacity-60" : undefined}
+      onPointerDownCapture={() => armed.current.arm(key)}
+      onKeyDownCapture={() => armed.current.arm(key)}
+    >
+      <ProviderModelPicker value={toValue(saved)} disabled={busy} onChange={value => {
+        const selection = toSaved(value);
+        if (armed.current.consume(key)) return void save(rowKey, targets, selection);
+        // Unarmed: BB replaced the value on its own, or echoed a pick that is still being saved. An inherited
+        // or All phases value is not this row's to change; a differing replacement of this row's own saved
+        // value waits for the user to pick.
+        if (busyRef.current || inherited || targets.length > 1) return;
+        const rows = (projectId === null ? settingsRef.current.all : settingsRef.current.projects[projectId] ?? {}) as Partial<Record<Phase, Row>>;
+        const current = rows[targets[0]];
+        if (!isSaved(current) || sameRecord(current, selection)) return;
+        setPending(previous => {
+          // The picker re-emits on every render while the value differs, so an unchanged warning must not re-render.
+          const known = previous[key];
+          if (known && sameRecord(known.saved, current) && sameRecord(known.replacement, selection)) return previous;
+          return { ...previous, [key]: { saved: current, replacement: selection } };
+        });
+      }} />
+    </div>;
   }
 
-  return <div className="space-y-3">
-    {loading && <p role="status">Loading phase choices…</p>}
-    {(error || readError) && <p role="alert">{error ?? String(readError)}</p>}
-    <ul className="divide-y rounded-md border">
-      {phases.map(phase => {
-        const selection = saved[phase];
-        return <li key={phase} className="flex flex-wrap items-center justify-between gap-3 p-3">
-          <div>
-            <div className="font-medium">{phase}</div>
-            <div className="text-sm break-all">
-              {selection ? `${selection.provider} · ${selection.model} · ${selection.reasoningLevel}`
-                : readError && selection === undefined ? "Saved choice unavailable" : "Use starting thread"}
-            </div>
-          </div>
-          {editing === phase && draft ? <div className="flex flex-wrap items-center gap-2">
-            <ProviderModelPicker value={draft} onChange={setDraft} disabled={busy} />
-            <button type="button" disabled={busy} onClick={() => void save(phase, {
-              provider: draft.providerId, model: draft.model, reasoningLevel: draft.reasoningLevel,
-            })}>Save</button>
-            <button type="button" disabled={busy} onClick={() => setEditing(undefined)}>Cancel</button>
-          </div> : <div className="flex items-center gap-2">
-            <button type="button" aria-label={`Edit ${phase}`} disabled={busy || !!editing || loading}
-              onClick={() => void edit(phase, selection)}>Edit</button>
-            {(selection || readError) && <button type="button" aria-label={`Clear ${phase}`}
-              disabled={busy || !!editing} onClick={() => void save(phase, null)}>Clear</button>}
-          </div>}
-        </li>;
+  function control(rowKey: string, targets: Phase[], row: Row, inherited: boolean, differs = false) {
+    const clear = (isSaved(row) && !inherited) || (row && "error" in row) || differs;
+    return <>
+      {isSaved(row) ? picker(rowKey, targets, row, inherited)
+        : <>
+          {!(row && "error" in row) && <span className="text-sm text-subtle-foreground">Starting thread</span>}
+          {!(row && "error" in row) && <button type="button" disabled={busy || loading}
+            onClick={() => void choose(rowKey, targets)}>Choose</button>}
+        </>}
+      {clear && <button type="button" aria-label={`Clear ${rowKey}`} disabled={busy}
+        onClick={() => void save(rowKey, targets, null)}>x</button>}
+    </>;
+  }
+
+  const effectives = phases.map(phase => effective(phase));
+  const first = effectives[0].row;
+  const allSame = isSaved(first) && effectives.every(({ row }) => isSaved(row) && sameRecord(row, first));
+  const representative = allSame ? first : isSaved(first) ? first : undefined;
+  const overrideCount = (id: string) => Object.keys(settings.projects[id] ?? {}).length;
+  const known = new Set(projects.map(project => project.id));
+  const scopes = [...projects, ...Object.keys(settings.projects).filter(id => !known.has(id)).map(id => ({ id, name: id }))];
+
+  return <SettingsList dividers={false}>
+    {loading && <SettingsListMessage>Loading phase choices…</SettingsListMessage>}
+    {(error || readError) && <SettingsListMessage tone="error">{error ?? readError}</SettingsListMessage>}
+    <SettingsListItem title="Scope" control={<Select value={scope} onValueChange={setScope}>
+      <SelectTrigger className={SETTINGS_INLINE_SELECT_CLASS} aria-label="Scope"><SelectValue /></SelectTrigger>
+      <SelectContent align="end">
+        <SelectItem value={ALL}>All projects</SelectItem>
+        {scopes.map(project => <SelectItem key={project.id} value={project.id}>
+          {project.name}{overrideCount(project.id) ? ` (${overrideCount(project.id)})` : ""}
+        </SelectItem>)}
+      </SelectContent>
+    </Select>} />
+    <SettingsListItem title="All phases" meta={[allSame || !effectives.some(({ row }) => row) ? null : "Phases differ"]}
+      control={control("All phases", [...phases], representative, effectives.every(({ inherited }) => inherited),
+        !allSame && effectives.some(({ row, inherited }) => isSaved(row) && !inherited))}>
+      {phases.map((phase, index) => {
+        const { row, inherited } = effectives[index];
+        const warning = pending[`${scope}|${phase}`];
+        return <SettingsListItem key={phase} title={phase}
+          meta={[inherited ? "from All projects" : null]}
+          error={row && "error" in row ? row.error : warning
+            ? `Saved ${describe(warning.saved)} is no longer available. BB would use ${describe(warning.replacement)}. Pick a model to replace it.`
+            : undefined}
+          control={control(phase, [phase], row, inherited)} />;
       })}
-    </ul>
-  </div>;
+    </SettingsListItem>
+  </SettingsList>;
 }
 
 export default definePluginApp(app => {
   app.slots.settingsSection({
     id: "phase-models",
     title: "Phase models",
-    description: "Choices apply to new handoffs in all projects on this BB server. Loop uses provider, model and reasoning level.",
+    description: "Choices apply to new handoffs, per project or for all projects on this BB server. Loop uses provider, model and reasoning level. A speed tier is saved and shown but not yet used by Loop workers.",
     component: PhaseSettings,
   });
 });

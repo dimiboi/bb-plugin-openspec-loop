@@ -349,7 +349,7 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
   }
 }
 
-export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb.storage.kv)) {
+export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb.storage.kv, bb.sdk)) {
   const records = openHandoffs(bb.storage.database());
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const options = (r: Handoff) => ({ hostId: r.hostId });
@@ -508,7 +508,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       await qualifySubmission();
       const applicable = request.fromExistingPlan ? phases.slice(1) : phases;
       phaseModels = await resolveWorkerPreferences(bb.sdk, stock(bb.server.loopbackBaseUrl, parent.projectId, owner),
-        owner, parent.projectId, env.id, applicable, await choices.readPreferences(), "start");
+        owner, parent.projectId, env.id, applicable, await choices.resolvedPreferences(parent.projectId), "start");
       skills = await selections(parent.projectId, env.id, env.hostId, identity.workspace.checkout, phaseModels, applicable);
     } catch (error) {
       const winning = records.existing(owner, request, { ...opts, workspace: identity.workspace });

@@ -353,16 +353,18 @@ def run(root, case):
             if case=="ownership": ownership_fixture(*args)
             else: retention_fixture(*args)
             return
+        def save_preference(context, project_id, phase, selection):
+            return rpc(bb,root,"savePreferences",dict(projectId=project_id,phases=[phase],selection=selection),context)
         if selection_case or case=="verify-only":
             ready_settings=os.environ.get("LOOP_TEST_SETTINGS_URL") if selection_case else None
             if ready_settings:
                 bb("settings","general","onboardingCompletedAt",'"2026-01-01T00:00:00.000Z"')
                 Path(ready_settings).write_text(url)
-                until(lambda:rpc(bb,root,"readPreferences",context=base).get("Verify")==worker_selection(MIXED_PROVIDER),300)
+                until(lambda:rpc(bb,root,"readSettings",context=base)["all"].get("Verify")==worker_selection(MIXED_PROVIDER),300)
             else:
-                assert rpc(bb,root,"readPreferences",context=base)=={}
-                rpc(bb,root,"savePreference",dict(phase="Verify",selection=worker_selection(MIXED_PROVIDER)),base)
-            assert rpc(bb,root,"readPreferences",context=base)["Verify"]==worker_selection(MIXED_PROVIDER)
+                assert rpc(bb,root,"readSettings",context=base)=={"all":{},"projects":{}}
+                save_preference(base,None,"Verify",worker_selection(MIXED_PROVIDER))
+            assert rpc(bb,root,"readSettings",context=base)["all"]["Verify"]==worker_selection(MIXED_PROVIDER)
         if selection_case:
             def history_page(run_id, context):
                 rows=subprocess.check_output([CLI,"workflows","history",run_id,"--limit","10"],
@@ -502,16 +504,26 @@ def run(root, case):
             second_dir.mkdir()
             second=bb("project","create","--name","Second Loop project","--root",str(second_dir),"--machine",m["id"])
             second_id=second.get("project",second)["id"]
-            assert rpc(bb,root,"readPreferences",context={"BB_PROJECT_ID":second_id})=={
-                "Verify":worker_selection(MIXED_PROVIDER)}
-            rpc(bb,root,"savePreference",dict(phase="Verify",selection=None),base)
-            assert rpc(bb,root,"readPreferences",context={"BB_PROJECT_ID":second_id})=={}
+            second_ctx={"BB_PROJECT_ID":second_id}
+            override=worker_selection(UNKNOWN_PROVIDER)
+            assert rpc(bb,root,"readSettings",context=second_ctx)=={"all":{"Verify":worker_selection(MIXED_PROVIDER)},"projects":{}}
+            # A project override is saved for the second project only; All projects is unchanged.
+            save_preference(second_ctx,second_id,"Verify",override)
+            settings=rpc(bb,root,"readSettings",context=second_ctx)
+            assert settings=={"all":{"Verify":worker_selection(MIXED_PROVIDER)},"projects":{second_id:{"Verify":override}}},settings
+            # The server accepts every project the Scope list offers, personal projects included.
+            personal=next(row for row in bb("project","list","--include-personal") if row["kind"]=="personal")
+            save_preference(base,personal["id"],"Verify",override)
+            settings=rpc(bb,root,"readSettings",context=base)
+            assert settings["projects"]=={second_id:{"Verify":override},personal["id"]:{"Verify":override}},settings
+            for scope in (second_id,personal["id"],None): save_preference(base,scope,"Verify",None)
+            assert rpc(bb,root,"readSettings",context=base)=={"all":{},"projects":{}}
             print(json.dumps(dict(case=case,workflow=workflow,selected={row["phase"]:row["resolvedProvider"] for row in calls})))
             return
         assert [row["id"] for row in runs]==[workflow], runs
         if case=="verify-only":
             assert original["args"]["phaseModels"]["Verify"]==worker_selection(MIXED_PROVIDER)
-            rpc(bb,root,"savePreference",dict(phase="Verify",selection=None),base)
+            save_preference(base,None,"Verify",None)
         if lifecycle:
             receipt=until(lambda:parent_event("parent-receipt",command="start",workflowId=workflow))
             assert_active_after_receipt(receipt)

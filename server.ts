@@ -5,8 +5,8 @@ import { loop, phaseInput } from "./src/loop.ts";
 import { preferences, preferencesContract } from "./src/phase-preferences.ts";
 
 export default function plugin(bb: BbPluginApi) {
-  const choices = preferences(bb.storage.kv);
-  bb.rpc.register(preferencesContract, choices);
+  const choices = preferences(bb.storage.kv, bb.sdk);
+  bb.rpc.register(preferencesContract, { readSettings: choices.readSettings, savePreferences: choices.savePreferences });
   const api = loop(bb, undefined, choices);
   bb.cli.register({ ...registration, run: loopCommand(api) });
   bb.agents.registerTool({

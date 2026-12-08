@@ -77,6 +77,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       plugins: { callRpc: async ({ input }: { input: { threadId: string } }) => hooks.retryDecision?.(input.threadId) ?? null },
       terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
         hooks.terminalInventory ? hooks.terminalInventory(scope.threadId) : { sessions: hooks.terminals?.(scope.threadId) ?? [] } },
+      projects: { list: async () => hooks.projects?.(null) ?? ["proj_one", "proj_two"].map(id => ({ id, kind: "standard" })) },
       providers: {
         list: async (input: unknown) => hooks.providers?.(input) ?? ["codex", "claude-code", "acp-unknown"].map(id =>
           ({ id, available: true, capabilities: { permissionModes: ["workspace-write", "full-access"] } })),
@@ -240,7 +241,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       store.submission(row, (r) => { r.workflowId = history!.run.id; });
     }
   }
-  return { api, kv, preferences: preferences(mock.storage.kv), createLegacy: durable.create, reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
+  return { api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), createLegacy: durable.create, reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
 }
 
 export function lifecycleEvents(threadId: string, requestId = "spawn", status = "completed", offset = 0) {

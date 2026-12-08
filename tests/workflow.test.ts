@@ -73,7 +73,7 @@ test("stock model rejection leaves start and resume without a new submission", a
 
 test("start resolves mixed-provider skills with the existing-plan Propose exemption", async (t) => {
   const { api, store, hooks, preferences } = harness(t);
-  await preferences.savePreference({ phase: "Apply", selection: historicalPin });
+  await preferences.savePreferences({ projectId: null, phases: ["Apply"], selection: historicalPin });
   hooks.thread = () => ({ providerId: "claude-code" });
   const names: string[] = [];
   hooks.nativeSkill = ({ checkout, provider, name }) => {
@@ -3781,7 +3781,7 @@ test("prepared replay keeps exact options after failed admission and later plan 
   await entered.wait;
   delete hooks.intake;
   const override = { provider: "claude-code", model: "fixture", reasoningLevel: "medium" };
-  await preferences.savePreference({ phase: "Verify", selection: override });
+  await preferences.savePreferences({ projectId: null, phases: ["Verify"], selection: override });
   const winner = await api.start(target.owner, input);
   assert.ok(winner?.workflowId);
   pause.open();

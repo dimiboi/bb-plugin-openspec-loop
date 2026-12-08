@@ -19,7 +19,8 @@
   "dependencies": {
     "@lezer/markdown": "^1.8.1",
     "yaml": "^2.9.1",
-    "zod": "^4.6.5"
+    "zod": "^4.6.5",
+    "@radix-ui/react-slot": "^1.5.0"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.216",
@@ -27,7 +28,11 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.3.3",
     "better-sqlite3": "^12.0.0",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "@radix-ui/react-select": "^2.4.1",
+    "@types/react-dom": "^19.0.0",
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.7.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

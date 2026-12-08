@@ -21,7 +21,9 @@ Every live [worker](../concepts.md#terms) inherits the parent's effective BB per
 
 ## Choose phase models
 
-Open **Settings → Plugins → OpenSpec Loop → Phase models**. Select **Edit** beside a phase, choose a provider, model and reasoning level in the BB picker, then select **Save**. **Cancel** discards your draft. **Clear** restores **Use starting thread** for that phase. Choices apply to new handoffs in all projects on this BB server.
+Open **Settings → Plugins → OpenSpec Loop → Phase models**. Pick a **Scope**: **All projects** or one project. The **All phases** row sets all six phases at once, and each phase row below it sets one. Choose a provider, model and reasoning level in the BB picker, and the choice saves as soon as you pick. **Choose** saves BB's default for a row that still uses **Starting thread**, and **x** clears a row. In a project, a row without its own choice shows the **All projects** choice dimmed. A project's choice wins over **All projects**, which wins over the starting thread's choice.
+
+If a saved model is no longer available, its row shows a warning naming the saved and replacement choices. Nothing is rewritten until you pick one. A saved speed tier is kept and shown, but Loop workers do not use it yet.
 
 If BB cannot verify an inherited reasoning level for explicit dispatch, Loop lists the affected phases before reserving a run. Retry when BB can verify the selection or choose a supported override for each listed phase.
 
@@ -44,7 +46,7 @@ Stock validation, paginated history and stop use BB's loopback plugin CLI route 
 - [Worktree ownership boundary](../../openspec/specs/openspec-change-loop/spec.md#requirement-worktree-ownership-boundary)
 - [Supported BB runtime](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-bb-runtime)
 - [Worker permissions](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-permissions)
-- [User-wide phase model preferences](../../openspec/specs/openspec-change-loop/spec.md#requirement-user-wide-phase-model-preferences)
+- [Per-project phase model preferences](../../openspec/specs/openspec-change-loop/spec.md#requirement-per-project-phase-model-preferences)
 - [Handoff model selection across attempts](../../openspec/specs/openspec-change-loop/spec.md#requirement-handoff-model-selection-across-attempts)
 - [Stock workflow execution](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-workflow-execution)
 - [Stock CLI invocation context and errors](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-cli-invocation-context-and-errors)

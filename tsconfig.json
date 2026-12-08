@@ -16,6 +16,8 @@
     "*.ts",
     "*.tsx",
     "src",
-    "tests"
+    "tests",
+    "components",
+    "lib"
   ]
 }
