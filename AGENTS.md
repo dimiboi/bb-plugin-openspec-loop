@@ -17,3 +17,14 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 - Use the [canonical OpenSpec spec](openspec/specs/openspec-change-loop/spec.md) for requirements and scenarios. Update the affected requirement and operator docs when changing behavior.
 - Use the Node version pinned in [`.node-version`](.node-version) for tests and child processes. Run `npm ci` if dependencies are missing.
 - Start with a focused check. For broader checks, use the [verification checklist](CONTRIBUTING.md#verification) and record results on the final candidate. For docs-only changes, run `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`.
+
+## Keep the repository public
+
+This repository is public. Specs, docs, code, tests, commit messages and branch names must stand on their own for an outside reader.
+
+- **No pointers to private context.** Don't cite commit hashes, BB thread, environment, project or workflow-run IDs, or local files such as patches and receipts. Describe the revision or evidence instead, for example "the original release" or "a real project run". Commit hashes change whenever history is rewritten.
+- **No names from outside this repository.** Don't name the owner's other projects, employers, clients or colleagues.
+- **No personal data.** Use the `dimiboi` GitHub noreply identity for commits. Leave out real names, personal or corporate emails, home-directory paths, machine names and OS build strings. Write "macOS", not a Darwin version.
+- **Placeholders in tests.** Use `fixture@example.invalid`, `example.com` and `thr_fixture_*` IDs.
+- **Don't push BB worktree branches named after an environment ID.** Push only `main` or a branch with a descriptive name.
+- **Before committing, scan the staged diff:** `git diff --cached | grep -nE '\bthr_[a-z0-9]{10}\b|\b(env|wfr)_[a-z0-9-]{8,}|/Users/|\b[0-9a-f]{7,40}\b'`. Remove anything that isn't a placeholder.
