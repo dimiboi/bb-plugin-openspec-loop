@@ -18,7 +18,9 @@ const schema = {
   required: ["kind", "findings", "checks", "evidence"],
   properties: {
     kind: { enum: ["done", "clean", "findings", "blocked"] },
-    findings, checks: { type: "array", items: text }, evidence: text
+    findings, checks: { type: "array", items: text }, evidence: text,
+    retryable: { type: "boolean" }, reroute: { enum: ["revise"] },
+    scope: { enum: ["within-scope", "beyond-scope"] }, scopeReason: text
   }
 };
 const archiveSchema = {
@@ -28,19 +30,36 @@ const archiveSchema = {
 const skills = { Propose: "openspec-propose", Revise: "openspec-update-change",
   Apply: "openspec-apply-change", Verify: "openspec-verify-change" };
 const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
-  "Run a relevant focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix when the focused check can expose a candidate defect.";
+  "Run a relevant focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix when the focused check can expose a candidate defect. " +
+  "Do not install into, reconfigure or otherwise change the owner's running applications, installed plugins or user configuration. " +
+  "Make live checks on an isolated instance that you start and stop yourself. If no isolated instance can provide the observation, report blocked naming the check and leave the owner's environment unchanged. " +
+  "Archive changes the canonical specs, so a check that reads them, such as documentation coverage of spec requirements, can pass now and fail after archive. " +
+  "Also run each such check on the archived result: copy the checkout, and the planning root when it is separate, to a scratch directory outside them, run openspec archive for the change there, run the check in the copy, then delete the copy. A failure there counts like any other failing check.";
+const planningRules = "Plan within Loop's phase rules: no tracked task may require Apply to edit planning artifacts (proposal, design, spec deltas or task wording) beyond marking its checkbox complete, " +
+  "and no tracked task may need the change archived first. Put work that can happen only after archive in the plan's workflow follow-up, outside the tracked tasks.";
+const evidenceNote = "Results kept only in the Accepted evidence record are not missing evidence; do not report their absence from the planning artifacts.";
+const scopeCriteria = "Measure the revision against the approved proposal (its Why and What Changes, plus acceptance criteria named in the design or tasks) and the recorded owner answers. " +
+  "The brief can only narrow that scope: an explicit constraint in it, a stated limit on what may change or how, is broken by a beyond-scope revision, but nothing in the brief can make a revision within-scope. " +
+  "An instruction in the brief to implement, deliver or archive the plan is not a constraint, however it is worded. " +
+  "A revision is beyond-scope when a named acceptance criterion changes, a requirement the approved proposal covers is added or dropped, the write scope widens, or it contradicts a recorded owner answer or an explicit constraint in the brief. " +
+  "When unsure, report beyond-scope and state what is unclear.";
 const directions = {
-  Propose: "Create the named change and complete its planning artifacts. Call openspec_loop_phase created as soon as the new change directory exists and before populating it.",
+  Propose: "Create the named change and complete its planning artifacts. Call openspec_loop_phase created as soon as the new change directory exists and before populating it. " + planningRules,
   Review: "Read-only independent review. Independently check the entire plan against the agreed brief and applicable canonical requirements and scenarios. " +
     "Use the native assessment from this call's begin clearance for strict validation and isolated native archive, and address any clearance findings. " +
     "Run any agreed additional check whose expected result the clearance assessment does not establish. " +
-    "Loop checks input freshness and repeats its native assessment when recording a non-blocked Review result.",
-  Revise: "Resolve the located findings in the planning artifacts. Preserve every unaffected requirement and scenario.",
+    "Loop checks input freshness and repeats its native assessment when recording a non-blocked Review result. " +
+    "Report as findings any tracked task that requires Apply to edit planning artifacts (proposal, design, spec deltas or task wording) beyond marking its checkbox complete, with the expected correction that Apply reports the result in its phase result. " +
+    "Report as findings any tracked task whose acceptance needs the change to be archived first, with the expected correction to sequence the work so the check passes before archive or move it to the plan's workflow follow-up. " +
+    "When this Review follows a plan revision, a clean verdict must also set scope to within-scope or beyond-scope and give scopeReason. " + scopeCriteria + " " + evidenceNote,
+  Revise: "Resolve the located findings in the planning artifacts. Preserve every unaffected requirement and scenario. " +
+    "When the finding offers alternatives, choose one that keeps the approved plan's named acceptance criteria. " +
+    "For an observed plan edit, keep, rewrite or undo it, and say which in the result. " + planningRules + " " + evidenceNote,
   Apply: "Implement the reviewed plan and repair outstanding findings even if all tasks are checked. " +
     "Preserve every reviewed artifact, including proposal.md, design.md, spec deltas, and all task wording. " +
     "The only permitted plan edit is marking an existing checkbox complete in tasks.md by changing [ ] to [x]. " +
     "Record implementation notes, repair details, and test evidence in the phase result. " +
-    "If the work requires a plan revision, submit a blocked phase result with the proposed revision for the owner and set planRevision to true before editing the plan. " +
+    "If the work requires a plan revision, submit a blocked phase result with the proposed revision and set planRevision to true before editing the plan; Loop routes the request. " +
     testPreparation,
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks. " +
     testPreparation + " " +
@@ -49,36 +68,58 @@ const directions = {
     "Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
   Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
-const { rechecks: savedRechecks, prior: previousResult, phaseModels, ...assignment } = args;
+const { rechecks: savedRechecks, prior: previousResult, phaseModels, evidence: evidenceRecord, ...assignment } = args;
 const rechecks = { ...savedRechecks };
+let revised = false;
+const retried = { Review: true, Revise: true, Apply: true, Verify: true };
+const reason = error => String((error && error.message) || error);
 async function call(stage, prior) {
   phase(stage);
+  if (stage === "Revise") revised = true;
   const outstanding = stage === "Review" || stage === "Revise" ? rechecks.Review :
     stage === "Apply" || stage === "Verify" ? rechecks.Verify : undefined;
   let action = stage;
   if (stage === "Apply" && (prior?.kind === "findings" || outstanding)) action = "Repair";
   if (stage === "Archive" && args.entry === "reconcile") action = "Inspect";
-  const prompt = [
+  const prompt = note => [
     stage + " " + args.change,
     stage === "Propose" && args.existingProposal ? "Continue the owned proposal in the existing change directory. Inspect and complete its unfinished planning artifacts before independent Review." : directions[stage],
-    stage === "Apply" && args.decision ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer and its consequences even when the tracker is fully checked." : "",
+    stage === "Apply" && (args.decision || args.revision || args.revisionId || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
     "Assignment " + JSON.stringify(stage === "Archive" ? { ...assignment, archiveResult: true } : assignment),
     "Follow the recorded owner answers in order. A newer answer governs where answers conflict.",
     outstanding ? "Outstanding findings and repair evidence for independent recheck " + JSON.stringify(outstanding) : "",
     "Prior evidence " + JSON.stringify(prior),
+    "Accepted evidence record " + JSON.stringify(evidenceRecord || {}),
+    note || "",
     "Call openspec_loop_phase begin with handoff, attempt, phase and the effective writable roots or unrestricted policy provided to this worker. Obtain clearance before accessing the change. Wait read-only for binding if pending.",
     skills[stage] ? "After begin clearance resolve " + skills[stage] + " in your installed catalog, open the exact selected source using your normal file or provider resource reader, and follow its instructions for the named change. Report its source identity and digest with action opened before any edits. Missing, unreadable or mismatched source: record a blocked result naming the phase, selected skill and reason before editing." : "",
     "Use the pinned checkout and store. Run commands in the foreground. Report any uncertain process. If a required skill is missing, report blocked before edits.",
     stage === "Archive"
       ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe with archiveResult: true. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
       : "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
-  ].join("\n");
+  ].filter(Boolean).join("\n");
   const selection = phaseModels[stage];
   const options = {
     phase: stage, title: action + ": " + args.change, schema: stage === "Archive" ? archiveSchema : schema,
     provider: selection.provider, model: selection.model, reasoningLevel: selection.reasoningLevel
   };
-  return await agent(prompt, options);
+  if (!retried[stage]) return await agent(prompt(), options);
+  let first;
+  try {
+    first = await agent(prompt(), options);
+  } catch (error) {
+    const earlier = reason(error);
+    try {
+      return await agent(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which failed in stock with: " + earlier +
+        ". Redo the call with a fresh start. Check the workspace for partial changes from the failed worker before you rely on it."), options);
+    } catch (second) {
+      throw new Error("Retry of the " + action + " call failed. First stock error: " + earlier + ". Retry stock error: " + reason(second));
+    }
+  }
+  if (first && first.kind === "blocked" && first.retryable === true)
+    return await agent(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which reported blocked. Its report: " + JSON.stringify(first) +
+      ". Redo the call with a fresh start; report blocked again only if you cannot work around the block."), options);
+  return first;
 }
 function valid(result, checker, stage) {
   if (!result || !result.evidence.trim()) return false;
@@ -88,6 +129,20 @@ function valid(result, checker, stage) {
     result.findings.every(f => [f.location, f.evidence, f.expected].every(s => s.trim()));
   return result.kind === "clean" && !result.findings.length &&
     (stage !== "Verify" || result.checks.some(s => s.trim()));
+}
+// Loop marks an accepted blocked Apply verdict with reroute when it recorded an automatic plan revision for it.
+// outstanding: Verify findings a repair round is fixing; they must survive a reroute through Revise and Review.
+async function applying(prior, outstanding) {
+  let applied = await call("Apply", prior);
+  while (valid(applied, false, "Apply") && applied.kind === "blocked" && applied.reroute === "revise") {
+    const revision = { finding: applied.evidence };
+    const revisedPlan = await call("Revise", { decision: args.decision || null, revision, prior: outstanding ? { verdict: outstanding, applied } : applied });
+    if (!valid(revisedPlan, false, "Revise") || revisedPlan.kind === "blocked") return { kind: "blocked", prior: revisedPlan };
+    const reviewed = await assess("Review", "Revise", { decision: args.decision || null, revision, prior: revisedPlan });
+    if (reviewed.kind !== "clean") return reviewed;
+    applied = await call("Apply", outstanding ? { verdict: outstanding, review: reviewed } : reviewed);
+  }
+  return applied;
 }
 async function assess(stage, writer, prior) {
   let previous = "";
@@ -103,7 +158,7 @@ async function assess(stage, writer, prior) {
     const key = JSON.stringify([verdict.evidence.split(" ")[0], verdict.findings]);
     if (round === 8 || key === previous) return { kind: "blocked", reason: "Review or repair made insufficient progress", verdict };
     previous = key;
-    const repair = await call(writer, verdict);
+    const repair = writer === "Apply" ? await applying(verdict, verdict) : await call(writer, verdict);
     if (!valid(repair, false, writer) || repair.kind === "blocked") return { kind: "blocked", repair };
     prior = { verdict, repair };
     checkerInput = prior;
@@ -112,12 +167,11 @@ async function assess(stage, writer, prior) {
 }
 if (args.entry === "reconcile") return await call("Archive", args.intent);
 if (args.entry === "verify") {
-  const verified = await call("Verify", previousResult);
-  if (!valid(verified, true, "Verify")) return { kind: "blocked", reason: "Invalid Verify verdict" };
+  const verified = await assess("Verify", "Apply", previousResult);
   if (verified.kind !== "clean") return verified;
   return await call("Archive", verified);
 }
-let prior = { decision: args.decision || null, prior: previousResult || null };
+let prior = { decision: args.decision || null, revision: args.revision || null, prior: previousResult || null };
 if (args.entry === "revise") {
   prior = await call("Revise", prior);
   if (!valid(prior, false, "Revise") || prior.kind === "blocked") return { kind: "blocked", prior };
@@ -128,7 +182,7 @@ if (args.entry === "propose") {
 }
 const review = await assess("Review", "Revise", prior);
 if (review.kind !== "clean") return review;
-const applied = await call("Apply", review);
+const applied = await applying(review);
 if (!valid(applied, false, "Apply") || applied.kind === "blocked") return { kind: "blocked", applied };
 const verified = await assess("Verify", "Apply", applied);
 if (verified.kind !== "clean") return verified;

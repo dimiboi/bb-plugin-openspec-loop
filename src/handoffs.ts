@@ -23,12 +23,32 @@ export interface OwnerDecision {
   consequence: string;
   planRevision: boolean;
   answer?: string;
+  // Loop pre-answered this plan revision. It is progress, not an owner answer.
+  automatic?: boolean;
 }
 export type Answer = OwnerDecision & { answer: string };
 export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: unknown; repairs: unknown[] } };
 export interface VerifyCheckpoint {
   fingerprint: string;
   historyDigest: string;
+}
+export interface EvidenceEntry {
+  attempt: string;
+  call: string;
+  result: unknown;
+  meaning?: string;
+  full: string;
+}
+export type EvidenceRecord = { [phase: string]: EvidenceEntry };
+export interface AutomaticStep {
+  kind: "failed-call-retry" | "blocked-retry" | "verify-repair" | "plan-revision";
+  reason: string;
+  run: string;
+  call: string;
+  worker: string;
+  at: number;
+  // The clean Review verdict that cleared a plan revision.
+  verdict?: string;
 }
 export interface Submission {
   handoff: string;
@@ -45,7 +65,10 @@ export interface Submission {
   decision?: Answer;
   answers?: Answer[];
   revisionId?: string;
+  // The pending automatic revision's finding, apart from the owner answers.
+  revision?: { id: string; finding: Pick<OwnerDecision, "question" | "evidence" | "consequence"> };
   rechecks?: Rechecks;
+  evidence?: EvidenceRecord;
   intent?: string;
   existingProposal?: boolean;
 }
@@ -143,7 +166,13 @@ export interface Record {
     child: string;
     call: string;
     attempt: string;
+    // When Loop accepted the verdict, and the first block's requested decision for a retryable block.
+    at?: number;
+    requested?: Omit<OwnerDecision, "id" | "answer">;
   };
+  evidence?: EvidenceRecord;
+  automatic?: AutomaticStep[];
+  autoRevisions?: number;
   clearance?: {
     child: string;
     phase: string;

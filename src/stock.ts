@@ -10,6 +10,7 @@ export const stockRun = z.object({
   replaySafetyVersion: z.number().nullable().optional(),
   result: z.unknown().optional(),
   error: z.string().nullable().optional(),
+  finishedAt: z.number().nullable().optional(),
   args: z.unknown(),
   resumedFromRunId: z.string().nullable(),
   status: z.string(),

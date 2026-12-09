@@ -242,7 +242,8 @@ async function turn(prompt, update) {
     const content = read.bytes;
     log("opened", { stage, path: expected.path });
     const instruction = /^Record the evidence word (\S+)\.$/m.exec(content.toString());
-    if (!instruction || message.includes(instruction[1]))
+    // The accepted evidence record can carry an earlier worker's word, so check the instruction sentence.
+    if (!instruction || message.includes(instruction[0]))
       throw Error("Expected an instruction only in the installed skill.");
     evidence = instruction[1];
   }
@@ -283,7 +284,10 @@ async function turn(prompt, update) {
       }));
     }
     const file = join(args.workspace.changeDir, "tasks.md");
-    if (existsSync(join(root, "apply-drift"))) {
+    // apply-drift drifts the plan once and then implements normally. apply-drift-limit drifts on every Apply.
+    const drifted = readFileSync(join(root, "events.jsonl"), "utf8").split("\n")
+      .filter(line => line && JSON.parse(line).action === "apply-drift").length;
+    if (existsSync(join(root, "apply-drift-limit")) || (existsSync(join(root, "apply-drift")) && !drifted)) {
       const reviewed = readFileSync(file);
       const result = { kind: "done", evidence, checks: [], findings: [] };
       writeFileSync(file, "- [ ] Implement a different greeting\n");
@@ -371,6 +375,8 @@ async function turn(prompt, update) {
     checks: stage === "Verify" ? ["Read greeting.txt and checked the completed tracker"] : [],
     findings: [],
     evidence,
+    // A Review of a revised plan must classify the revision. A first Review accepts the fields too.
+    ...(stage === "Review" && { scope: "within-scope", scopeReason: "The fixture revision keeps the approved proposal" }),
   };
   return JSON.stringify(phase("result", { result }));
 }
@@ -404,7 +410,11 @@ async function request(line) {
     }
     if (existsSync(join(root, "fail-verify")) &&
         m.params.prompt.some(part => part.text?.includes("\nVerify show-greeting\n"))) {
-      unlinkSync(join(root, "fail-verify"));
+      // The flag holds the number of refusals left: Loop retries a failed Verify call once, so a failed Verify
+      // disposition is two refused calls.
+      const refusals = Number(readFileSync(join(root, "fail-verify"), "utf8").trim() || "1");
+      if (refusals > 1) writeFileSync(join(root, "fail-verify"), String(refusals - 1));
+      else unlinkSync(join(root, "fail-verify"));
       send({ jsonrpc: "2.0", id: m.id, error: {
         code: -32603, message: "Fixture Verify provider refused the prompt",
       } });

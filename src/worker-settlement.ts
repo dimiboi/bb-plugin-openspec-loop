@@ -16,6 +16,19 @@ type Turn = {
   errors: Map<string, number>;
   stockErrors: Map<string, number>;
 };
+// A started turn with no terminal outcome is still finishing, which differs from conflicting evidence.
+export class Settling extends Error {
+  detail?: { call?: string; worker?: string };
+  constructor(message: string, detail?: { call?: string; worker?: string }) {
+    super(message);
+    this.name = "Settling";
+    this.detail = detail;
+  }
+}
+export function settlingCause(error: unknown): Settling | undefined {
+  for (let current = error, depth = 0; current instanceof Error && depth < 8; current = current.cause, depth++)
+    if (current instanceof Settling) return current;
+}
 type Lifecycle = { event: Request; rejected?: number; turn?: Turn };
 
 const lifecycleTypes = [
@@ -141,6 +154,9 @@ export function workerLifecycle(events: Event[]) {
     }
   }
   for (const [id, turn] of turns) {
+    // Still finishing, whether or not the provider session is recorded yet.
+    if (turn.start && !turn.outcome)
+      throw new Settling("Missing start, provider session or terminal outcome for turn " + id);
     if (!turn.start || !turn.session || !turn.outcome)
       throw new Error("Missing start, provider session or terminal outcome for turn " + id);
     if (!turn.accepted)

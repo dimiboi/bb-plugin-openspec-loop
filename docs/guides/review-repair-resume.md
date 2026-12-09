@@ -6,6 +6,16 @@ Read this when a review returns findings, a worker needs an owner decision, or a
 
 Independent Review checks the complete plan and canonical baseline. Planning findings go to Revise and a new reviewer. Apply implements the reviewed work, then independent Verify checks the implementation and acceptance criteria. Verify findings go to an Apply repair and a fresh independent Verify in the ordinary loop. Repair and recheck carry forward the findings and evidence. Changed inputs require fresh checks. Repeated findings on the same inputs or the eight-round limit bring the evidence back to the [owner and parent](../concepts.md#terms). See [Phases and verdicts](../reference/phases.md) for worker assignments and skills.
 
+Review also reports plan defects that Loop's phase rules would hit later: a task that requires Apply to edit planning artifacts beyond its checkbox, and a tracked task whose acceptance needs the change archived first. Every worker receives the [accepted evidence record](../reference/phases.md#accepted-evidence), so checks that passed survive Review, Revise and resume.
+
+## Automatic recovery
+
+Loop retries routine hiccups itself before bringing them to the owner. A failed call, and a first Apply, Repair or Verify block that needs no decision, each get one fresh worker once the earlier worker is proven settled. Direct Verify findings go to repair and a fresh Verify. Each step is listed as `automaticSteps` in [status](../reference/status.md#automatic-steps). Treat them as progress. A second failure or block reaches the owner with both reports, and a decision requested by the first block is not lost. A worker still finishing its turn after the run ends shows as `settling` for up to 10 minutes.
+
+A plan revision is routine too. When Apply reports blocked with a proposed revision, or the planning content or relevant main specs differ from the reviewed plan, Loop records an automatic `plan-revision` step and routes the change through Revise and a fresh independent Review, then Apply revisits the completed tasks and Verify checks the result. Loop allows two automatic revisions per handoff. A direct Verify attempt stops on such a block because it has no Revise or Review call. Status then gives an ordinary `resume` as the recovery action. Run it, with no decision to answer.
+
+Review classifies each revised plan as `within-scope` or `beyond-scope` with a reason, measured against the approved proposal and the recorded owner answers. The brief only narrows the scope through an explicit constraint. A beyond-scope automatic revision becomes an owner decision that quotes Review's reason. Answer it, and resume enters at Revise with your answer. See [Plan revisions and scope](../reference/phases.md#plan-revisions-and-scope).
+
 ## Answer a decision or stop a run
 
 When a worker needs new authority or different acceptance criteria, the parent presents the question, evidence and consequence. Answer the exact pending [handoff and attempt](../concepts.md#terms) and decision in the owning parent. For BB-native questions and permission approvals, use the original interaction. The Loop answer records a scoped decision. For an Apply decision, a fresh owner-authorized bound attempt carries the answer after settlement. Material plan changes require Revise to record completion for that decision and independent Review to clear it.
@@ -39,7 +49,7 @@ Request status for an open, bound handoff with a failed live Verify and no accep
 bb openspec-loop resume <handoff> --verify-only --json
 ```
 
-Use `--verify-only` to require direct Verify. Ineligibility leaves the handoff, evidence and claims in place without submitting. A clean independent Verify proceeds to native archive. Findings from direct Verify carry forward for a later owner-authorized repair.
+Use `--verify-only` to require direct Verify. Ineligibility leaves the handoff, evidence and claims in place without submitting. A clean independent Verify proceeds to native archive. Findings from direct Verify go to Apply repair and an independent re-Verify in the same attempt, within the ordinary round and progress limits. A failed Verify and its automatic retry count as one failed Verify for direct entry.
 
 ### Accept one missing command exit
 

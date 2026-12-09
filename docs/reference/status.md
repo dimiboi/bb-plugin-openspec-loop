@@ -9,6 +9,8 @@ Read this when you need to interpret a Loop report or parse it in an agent or sc
 | `disposition` | Loop's closeout verdict. See below. | Always | No |
 | `checkoutReleased` | Whether this handoff released its checkout claim. | Always | No |
 | `settlement` | Current diagnostic from an incomplete writer-settlement check on an open handoff. | When available | No |
+| `settling` | `{ run, call, worker, since }` while a worker is still finishing the turn in which it reported. Shown in place of `settlement` for up to 10 minutes after the run ended. See below. | When settling | No |
+| `automaticSteps` | Retries and re-routes Loop made on its own. See below. | Always, possibly empty | No |
 | `inspectionReason` | First recorded difference, suppressed once archive is confirmed. | When available | No |
 | `stockStatus` | Stock run status or a Loop fallback. See below. | Always | No |
 | `handoff` | Stable Loop handoff ID. | Always | No |
@@ -47,6 +49,23 @@ Read this when you need to interpret a Loop report or parse it in an agent or sc
 
 During live reporting, `phase` and `stockResult` fall through when the run value is null or absent. A null last-call value survives the fallback. Without that call value, the key is omitted. `runPhase` and `runResult` preserve explicit run nulls. On owner close, the fields use the saved evidence, which can retain nulls even if stock history becomes unavailable. Ordinary close saves null call IDs and phases when no call exists. Abandonment saves null phase and child with call IDs and phases omitted.
 
+## Settling
+
+A run can end before its reporting worker's turn does. A worker whose turn has started with no terminal outcome, or whose thread is still active with no background task, appears as `settling` for 10 minutes after the run's `finishedAt`. It is progress: Loop continues reconciliation once the worker settles and the owner has nothing to do. After 10 minutes, or at once when the worker's lifecycle evidence conflicts (for example two terminal outcomes for one turn), status reports the existing `settlement` blocker with its run, call, worker and task details.
+
+## Automatic steps
+
+`automaticSteps` lists each retry or re-route Loop made without asking the owner, as `{ kind, reason, run, call, worker, at }`.
+
+| `kind` | Meaning |
+| --- | --- |
+| `failed-call-retry` | A fresh worker took over after a Review, Revise, Apply, Repair or Verify call failed in stock. |
+| `blocked-retry` | A fresh worker took over after a first Apply, Repair or Verify block that had no pending decision, drift or plan revision. |
+| `verify-repair` | Direct Verify findings were routed to Apply repair and an independent re-Verify. |
+| `plan-revision` | A plan revision, proposed by Apply or Repair or found as drift in the planning content or main specs, was routed through Revise and a fresh independent Review with no owner decision. Its `reason` is the finding. At most two per handoff. |
+
+Each call gets one retry. A second failure or block reaches the owner. Report these steps as progress and do not ask the owner to act on them. A plan revision past the limit, or one that Review rules beyond-scope, is a `decision` instead, and the beyond-scope decision quotes Review's reason. An automatic revision is not reported as `decision` and needs no answer.
+
 ## Disposition
 
 | Value | Meaning |
@@ -78,5 +97,11 @@ With stock history, `stockStatus` passes through the run's status string unchang
 | `verify-only` | Direct Verify qualifies. Includes the exact command, accepted Apply result and checkpoint. |
 | `missing-exit` | One missing exit is the sole qualifying settlement gap. Includes the witness, instructions and a command template requiring an explicit owner rationale. |
 | `blocked` | The assessment found a blocker. Includes the diagnostic and available writer details. |
+| `resume` | An attempt stopped on an automatic plan revision that it could not route itself, such as a direct Verify attempt. Includes the exact ordinary `resume` command. No decision is waiting. The resume enters at Revise, then Review, Apply and Verify. |
 
 See [Review, repair and resume](../guides/review-repair-resume.md) for what to do with the advice.
+
+## Spec
+
+- [Settling reported as progress](../../openspec/specs/openspec-change-loop/spec.md#requirement-settling-reported-as-progress)
+- [Automatic recovery steps in status](../../openspec/specs/openspec-change-loop/spec.md#requirement-automatic-recovery-steps-in-status)

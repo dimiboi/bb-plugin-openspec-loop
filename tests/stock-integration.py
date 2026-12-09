@@ -112,7 +112,7 @@ def fixture_package(root, launch_control=False, case=None):
     if case == "archive-dispatch":
         workflow = package / "src/workflow.ts"
         source = workflow.read_text()
-        anchor = "  return await agent(prompt, options);"
+        anchor = "  if (!retried[stage]) return await agent(prompt(), options);"
         assert source.count(anchor) == 1
         workflow.write_text(source.replace(anchor,
             '  if (stage === "Archive") options.model = "unavailable-fixture-model";\n' + anchor))
@@ -432,7 +432,7 @@ def run(root, case):
             (root/"stock-historical-verdict").unlink()
             (root/"close-archive").touch()
             print(json.dumps(dict(case="implicit-only",liveCall=probe,legacyRun=legacy,zeroNewReservations=True)))
-        if selection_case or case.startswith("close-") or case=="apply-drift":
+        if selection_case or case.startswith("close-") or case in ("apply-drift","apply-drift-limit"):
             (root/case).touch()
         elif case == "fresh":
             (root/"early-observe").touch()
@@ -440,10 +440,11 @@ def run(root, case):
         elif case == "content":
             (root/"pause-observe").touch()
         elif case == "verify-settlement":
-            (root/"fail-verify").touch()
+            # Loop retries a failed Verify call once, so the failed Verify disposition is two refused calls.
+            (root/"fail-verify").write_text("2")
             (root/"in-turn-apply-repair").touch()
         elif verify_recovery:
-            (root/"fail-verify").touch()
+            (root/"fail-verify").write_text("2")
         else:
             (root/"drop-response").touch()
         if lifecycle:
@@ -586,6 +587,18 @@ def run(root, case):
             until(lambda:parent_event("parent-unmatched",notification=previous))
             (root/"pause-first").unlink()
 
+        def settle_earlier_failure(run_id):
+            # The retry's refusal is the failed Verify the cases inspect. Settle the first refused worker so
+            # the retry's worker is the only unsettled one.
+            earlier=calls_for(run_id)[-2]
+            assert earlier["phase"]=="Verify" and earlier["status"]=="failed", earlier
+            first=earlier["childThreadId"]
+            until(lambda:bb("thread","show",first,context=ctx)["thread"]["archivedAt"])
+            bb("thread","unarchive",first,context=ctx)
+            bb("thread","tell",first,"Controlled settlement fixture no-op",context=ctx)
+            bb("thread","wait",first,"--status","idle","--timeout","30s",context=ctx)
+            bb("thread","archive",first,context=ctx)
+
         def stored():
             database=root/"instance/plugins/openspec-loop/data.db"
             with contextlib.closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True)) as db:
@@ -614,13 +627,14 @@ def run(root, case):
 
         if case in ("verify-only", "verify-fallback"):
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
+            settle_earlier_failure(workflow)
             failed=calls_for(workflow)[-1]
             worker=failed["childThreadId"]
             original_failure=history_for(workflow)[0]
             assert failed["phase"]=="Verify" and failed["status"]=="failed" and report["checkoutReleased"] is False
             assert report["providerCause"]=="Fixture Verify provider refused the prompt"
             accepted=stored()[0]["latest"]
-            assert accepted["phase"]=="Apply" and accepted["result"]==calls_for(workflow)[-2]["result"]
+            assert accepted["phase"]=="Apply" and accepted["result"]==calls_for(workflow)[-3]["result"]
             until(lambda:bb("thread","show",worker,context=ctx)["thread"]["archivedAt"])
             args=("openspec-loop","resume",submission["handoff"])
             saved=stored()
@@ -697,6 +711,7 @@ def run(root, case):
 
         if case=="missing-exit":
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
+            settle_earlier_failure(workflow)
             failed=calls_for(workflow)[-1]
             worker=failed["childThreadId"]
             assert failed["phase"]=="Verify" and failed["status"]=="failed" and report["checkoutReleased"] is False
@@ -823,6 +838,7 @@ def run(root, case):
 
         if case=="verify-settlement":
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
+            settle_earlier_failure(workflow)
             run_row=history_for(workflow)[0]
             failed=calls_for(workflow)[-1]
             worker=failed["childThreadId"]
@@ -1032,21 +1048,34 @@ def run(root, case):
             assert history_for(workflow)[0]["resumedFromRunId"]==previous
             until(lambda:any(e.get("stage")=="Verify" and e.get("runId")==workflow and e["action"]=="cleared" for e in events(root)))
 
-        if case=="apply-drift":
+        if case in ("apply-drift","apply-drift-limit"):
+            limit=case=="apply-drift-limit"
             report=until(lambda:parent_event("parent-report",notification=workflow),120)
             calls=calls_for(workflow)
-            assert [call["phase"] for call in calls]==["Review","Apply"],calls
-            drift,restored=[event["verdict"] for event in events(root)
-                            if event.get("runId")==workflow and event["action"] in ("apply-drift","apply-restored")]
-            assert drift["kind"]==restored["kind"]=="blocked"
-            assert calls[-1]["status"]=="succeeded" and calls[-1]["result"]==restored,calls[-1]
-            assert report["runResult"]=={"kind":"blocked","applied":restored},report
+            phases=[call["phase"] for call in calls]
             record,_=stored()
-            assert "applied" not in record and record["latest"]["result"]==restored
-            assert restored["evidence"]==record["reviewed"]["full"]+" "+record["decision"]["evidence"]
-            assert drift["evidence"].split(" ",1)[1]==record["decision"]["evidence"]
-            assert (change/"tasks.md").read_bytes()==b"- [ ] Create greeting.txt\n"
-            print(json.dumps(dict(case=case, phases=[call["phase"] for call in calls], result=restored["kind"])))
+            drifts=[event["verdict"] for event in events(root)
+                    if event.get("runId")==workflow and event["action"] in ("apply-drift","apply-restored")]
+            assert all(v["kind"]=="blocked" and v["reroute"]=="revise" for v in drifts[:2]),drifts
+            decision=record["decision"]
+            if limit:
+                # Past two automatic revisions the plan change is an owner decision that lists the earlier ones.
+                assert phases==["Review","Apply","Revise","Review","Apply","Revise","Review","Apply"],phases
+                assert record["autoRevisions"]==2 and decision["planRevision"] is True,record
+                assert "answer" not in decision and "automatic" not in decision,decision
+                assert "Earlier automatic revisions" in decision["evidence"],decision
+                assert "reroute" not in drifts[-1] and drifts[-1]["kind"]=="blocked",drifts[-1]
+                assert report["runResult"]["kind"]=="blocked",report
+                assert (change/"tasks.md").read_bytes()==b"- [ ] Create greeting.txt\n"
+            else:
+                # The drift is one automatic revision: Revise, a fresh Review, Apply again and Verify in the same run.
+                assert phases==["Review","Apply","Revise","Review","Apply","Verify","Archive"],phases
+                assert record["autoRevisions"]==1 and decision["automatic"] is True and decision["answer"],record
+                assert record["reviewedDecision"]==decision["id"]==record["revisedDecision"],record
+                status=bb("openspec-loop","status",submission["handoff"],context=ctx)
+                assert not status.get("decision") and [step["kind"] for step in status["automaticSteps"]]==["plan-revision"],status
+                assert record["latest"]["phase"]=="Verify" and record["latest"]["result"]["kind"]=="clean",record["latest"]
+            print(json.dumps(dict(case=case, phases=phases, autoRevisions=record["autoRevisions"])))
             return
 
         if case.startswith("close-"):
@@ -1854,7 +1883,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","verify-settlement","verify-only","verify-fallback","missing-exit"]
+    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "node-free-path"])
     selected=parser.parse_args().case

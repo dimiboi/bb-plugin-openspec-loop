@@ -130,7 +130,7 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 
 #### Scenario: The plan changes after implementation starts
 - **WHEN** a requirement, design decision, or task meaning changes after Apply starts, even if the affected tasks are already checked
-- **THEN** the loop returns material scope changes to the owner and reopens plan review
+- **THEN** the loop reopens plan review through Revise and a fresh independent Review, and brings the change to the owner only when Review finds it beyond-scope or the automatic revision limit is reached
 - **AND** the implementer revisits the affected completed tasks under the revised and independently cleared plan before the verifier checks the result
 
 #### Scenario: Verify submits an invalid clean verdict
@@ -165,7 +165,13 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 - **WHEN** Verify finds the current candidate eligible for final validation
 - **THEN** the verifier runs all agreed final checks on that candidate and records their results before reporting clean
 
+#### Scenario: A check depends on the canonical specs that archive changes
+- **WHEN** Apply, Repair or Verify runs a check whose result depends on the canonical specs, such as documentation coverage of spec requirements
+- **THEN** its assignment directs the worker to also run that check on a scratch copy where the change is archived, outside the pinned checkout and planning root
+- **AND** a failure there is reported like any other failing check, so the candidate does not pass checks that fail once the change is archived
+
 ### Requirement: Decisions in the change thread
+
 The loop SHALL resolve routine handoffs within the approved scope and bring decisions requiring new authority or a change in acceptance criteria to the parent. The outstanding decision SHALL survive interruption. An outstanding Apply decision SHALL retain its ID and original evidence and block Apply until a fresh owner-authorized bound attempt receives the answer. Material changes SHALL also require Revise and independent Review.
 
 #### Scenario: Worker needs fresh authorization
@@ -208,8 +214,10 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **AND** for a material answer, accepted Revise work and an independent clean Review for the decision are required before Apply can proceed
 
 #### Scenario: Stock Workflows receives the accepted Apply block
-- **WHEN** an Apply or Repair worker forwards Loop's accepted blocked verdict verbatim as its stock result
+- **WHEN** an Apply or Repair worker forwards Loop's accepted blocked verdict verbatim as its stock result and that verdict is not retryable (Loop forced it from a pending Apply decision or drift, it requests a plan revision that Loop recorded as an owner decision, or it is the block of a retry call)
 - **THEN** the workflow stops at that call and dispatches no subsequent Verify for that attempt
+- **AND** a plan-revision block that Loop recorded as an automatic revision does not stop the workflow in an attempt that can run Revise and Review: the workflow reroutes through Revise, independent Review, Apply and Verify in the same attempt, and only a revision past the automatic limit or ruled beyond-scope stops it
+- **AND** a first retryable block instead proceeds to the one fresh retry of that step and dispatches no Verify before it
 
 #### Scenario: Stock completion conflicts with the accepted Apply block
 - **WHEN** a stock-only completion disagrees with Loop's accepted blocked verdict and a Verify worker requests clearance
@@ -218,6 +226,18 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 #### Scenario: Apply retries a transient block
 - **WHEN** Apply reports a transient block that records no owner decision and the blocker clears
 - **THEN** Apply can retry and complete under the normal clearance and result checks
+
+#### Scenario: An automatic revision is not an outstanding Apply decision
+An automatic plan revision is pre-answered by Loop, so it is not an outstanding owner decision.
+- **GIVEN** Loop recorded an automatic plan revision during the current attempt
+- **WHEN** Revise and a fresh independent Review have handled that revision's ID and Review cleared it
+- **THEN** Apply's begin and opened clearance, and Apply's retryability, treat that decision as resolved even though its ID is not among the attempt's recorded owner answers
+- **AND** before that Review, Apply stays blocked on the unreviewed revision
+
+#### Scenario: The rerouted Revise and Review are cleared
+- **GIVEN** Loop recorded an automatic plan revision during the current attempt
+- **WHEN** the rerouted Revise or Review requests begin or opened clearance
+- **THEN** Loop compares the call against the handoff's current automatic revision ID, not the attempt's `revisionId`, and grants clearance
 
 ### Requirement: Run control and recovery
 The owner SHALL be able to inspect, stop, and explicitly resume their run through the trusted BB CLI in the parent thread. The parent skill SHALL invoke mutating controls on the owner's instruction. Loop SHALL use stock BB Workflows for execution, status, stop, history, retries, completion notification and terminal-run resume. Recovery SHALL preserve decisions and verify current inputs before relying on cached results. Ordinary resume SHALL prove full settlement before mutating or submitting.
@@ -330,7 +350,7 @@ After clearance, each live skill-backed worker SHALL resolve and open the select
 
 ### Requirement: Verification findings across repair rounds
 
-The loop SHALL carry each round’s actionable findings to the implementation repair call and then to a fresh verifier for an independent check of the repaired checkout. An in-scope repair SHALL record its evidence in the worker result. Every Apply or Repair prompt SHALL direct the worker to preserve reviewed artifacts except for checking off existing tasks, record notes and checks in its result, and seek an owner decision before revising the plan.
+The loop SHALL carry each round’s actionable findings to the implementation repair call and then to a fresh verifier for an independent check of the repaired checkout. An in-scope repair SHALL record its evidence in the worker result. Every Apply or Repair prompt SHALL direct the worker to preserve reviewed artifacts except for checking off existing tasks, record notes and checks in its result, and request a plan revision through a blocked result before editing the plan.
 
 #### Scenario: All tracked tasks are complete when Verify finds defects
 
@@ -347,25 +367,25 @@ The loop SHALL carry each round’s actionable findings to the implementation re
 #### Scenario: A repair needs a new acceptance criterion
 
 - **WHEN** addressing a finding would change an approved acceptance criterion
-- **THEN** the implementer reports the required decision before editing the plan and the coordinator obtains the owner's decision and independent review of any revised plan
+- **THEN** the implementer reports a blocked result requesting the plan revision before editing the plan, and the coordinator routes it to the owner because a changed acceptance criterion is beyond-scope, then obtains independent review of the revised plan
 
 #### Scenario: An implementer receives the reviewed plan
 
 - **WHEN** Loop issues the initial Apply assignment
 - **THEN** the prompt identifies marking an existing checkbox complete as the sole permitted edit to the reviewed artifacts, including the proposal, design, spec deltas and tasks
 - **AND** it directs the worker to put implementation notes, repair details and test evidence in the phase result
-- **AND** it directs the worker to report a blocked result with the proposed revision for the owner before editing if the work requires a plan change
+- **AND** it directs the worker to report a blocked result with the proposed revision before editing if the work requires a plan change, for Loop to route
 
 #### Scenario: A repair worker receives findings after all tasks are checked
 
 - **WHEN** Verify returns findings on a fully checked plan
-- **THEN** the repair assignment delivers those findings with the same editing, reporting and owner-decision instructions as initial Apply
+- **THEN** the repair assignment delivers those findings with the same editing, reporting and plan-revision instructions as initial Apply
 - **AND** it directs the worker to repair in-scope defects even when every task is already complete
 
 #### Scenario: A resumed repair receives outstanding findings
 
 - **WHEN** a resumed workflow assigns Apply outstanding Verify findings from an earlier attempt
-- **THEN** its repair prompt delivers the outstanding findings with the same editing, reporting and owner-decision instructions as initial Apply
+- **THEN** its repair prompt delivers the outstanding findings with the same editing, reporting and plan-revision instructions as initial Apply
 
 ### Requirement: Explicit intake of an existing plan
 
@@ -1341,12 +1361,28 @@ Loop SHALL allow an explicit owner resume to start a new independent Verify from
 - **WHEN** the live child of a bound direct Verify attempt requests its first clearance
 - **THEN** Loop revalidates the exact failed predecessor, stock Apply against Loop's accepted result, the current full snapshot and pinned identity, and the same owner answers
 - **AND** conflicting or missing evidence blocks clearance and Archive, preserves the claims, and starts no other route from the worker call
+- **AND** checkpoint revalidation applies only to that first clearance; later calls in the attempt (a Verify retry, a repair Apply, a re-Verify, Archive) get the ordinary predecessor checks
+
+#### Scenario: A failed Verify retry keeps direct entry
+
+- **GIVEN** an attempt ran Apply, then a live Verify that failed, then that Verify's automatic retry, which also failed
+- **WHEN** Loop evaluates direct Verify eligibility and status builds the recovery action
+- **THEN** the attempt still qualifies from the same accepted Apply, status offers the `--verify-only` action, and resume submits a direct Verify
+- **AND** a direct Verify attempt whose Verify failed and was retried can itself be followed by another direct Verify from that Apply
+
+#### Scenario: A direct Verify repairs in the same attempt
+
+- **WHEN** a direct Verify attempt accepts findings and takes the repair route
+- **THEN** the attempt resolves the Apply skill and phase-model selections the repair needs, and Loop clears the repair Apply and the re-Verify as the phase sequence Verify, Apply, Verify and then Archive, including a Verify retry
+- **AND** Loop's resume-ancestry and settlement checks accept such a run, including after a reload
 
 #### Scenario: Fresh Verify returns a verdict
 
 - **WHEN** direct Verify checks the candidate
 - **THEN** the fresh independent worker receives the outstanding accepted Verify findings and repair evidence
-- **AND** an accepted findings verdict remains outstanding for owner-authorized continuation through the existing repair route, with no Archive on that attempt
+- **AND** an accepted findings verdict takes the existing repair route in the same attempt: a repair call receives the findings and a fresh independent Verify checks the repaired candidate, under the existing round and progress limits
+- **AND** the attempt stops for the owner when those limits are reached, when a repair or Verify block is not retryable (Loop forced it from a pending Apply decision or drift, it requests a plan revision, or it is the block of a retry call), or when a call's automatic retry fails or is denied clearance, with no Archive on that attempt
+- **AND** a repair block that requests a plan revision stops a direct Verify attempt, which has no Revise or Review calls, even when Loop recorded it as an automatic revision; Loop records no owner decision, and the next ordinary resume routes the revision through entry `revise` with no owner decision, then Review, Apply and Verify
 - **AND** only a fresh accepted clean independent verdict on current inputs makes the regular native Archive path eligible
 
 #### Scenario: A later operation checks resume ancestry
@@ -1516,3 +1552,214 @@ Loop SHALL freeze each phase’s BB worker preference at handoff only after sele
 - **WHEN** the owner changes the starting thread’s model and edits or clears a saved override after admission
 - **THEN** later calls in that handoff, including after reload and explicit resume, use the original six selections
 - **AND** repeating the original start returns the existing handoff, and a new handoff uses the current selections
+
+### Requirement: Automatic retry of a failed worker call
+When a live Review, Revise, Apply, Repair or Verify call fails or the provider refuses it, Loop SHALL start one fresh worker for the same step in the same attempt, once the failed worker is proven settled. The limit is one retry per workflow call, that is per step per round. A failure of the retry call SHALL stop the attempt for the owner. Propose, Archive and reconcile Inspect calls SHALL NOT be retried automatically.
+
+#### Scenario: A worker call fails
+- **WHEN** a live Review, Revise, Apply, Repair or Verify call ends failed, including a provider refusal, and Loop proves the failed worker settled
+- **THEN** a fresh worker receives the same assignment, the same prior evidence and the failure's stock error
+- **AND** Loop records the automatic retry in status
+
+#### Scenario: The failed worker is still settling
+- **WHEN** the retry worker requests clearance while the failed worker is not yet proven settled and less than 10 minutes have passed since the failed call ended in stock
+- **THEN** clearance is pending, the retry worker waits read-only and requests clearance again, and no write starts until settlement is proven
+
+#### Scenario: The failed worker cannot be proven settled
+- **WHEN** the failed worker's settlement is not proven 10 minutes after the failed call ended in stock
+- **THEN** clearance is denied, no fresh worker starts and the attempt stops with the settlement blocker and the failure
+
+#### Scenario: Propose, Archive and Inspect are not retried
+- **WHEN** a Propose, Archive or reconcile Inspect call fails
+- **THEN** Loop starts no automatic retry and the failure follows its existing route
+
+#### Scenario: The retry fails too
+- **WHEN** the fresh worker's call also fails
+- **THEN** the attempt stops for the owner with both stock errors and any attributed provider causes
+- **AND** Loop starts no further automatic retry for that call
+
+### Requirement: One fresh retry before a block reaches the owner
+When Apply, Repair or Verify reports blocked and Loop has no pending decision, drift or requested plan revision, Loop SHALL give that call one fresh worker before recording an owner decision, identifying a retry only from stock history. If the retry blocks, Loop SHALL record the retry's requested decision, else the first block's. If the retry fails in stock, Loop SHALL record the first block's requested decision, if any. Both reports, or the first report and the stock error, are evidence.
+
+#### Scenario: A worker cannot complete a check
+- **WHEN** Apply, Repair or Verify reports a blocked result that stock history shows is not a retry, with no pending decision, no drift and no plan revision
+- **THEN** Loop records no owner decision for it and a fresh worker receives the same assignment with the blocked report as prior evidence, once the earlier worker is proven settled under the same clearance rules as a failed call, with the 10-minute window starting when Loop accepted the blocked verdict rather than when the call ended in stock
+- **AND** Loop records the automatic retry in status
+
+#### Scenario: A retry worker misstates what it retries
+- **GIVEN** a call is a retry by stock history
+- **WHEN** its worker omits or changes the retried-call value and then reports blocked
+- **THEN** Loop still treats it as a retry, records the owner decision with both reports, and starts no further retry
+
+#### Scenario: A later round blocks after an earlier retry
+- **GIVEN** an earlier step in the attempt was retried
+- **WHEN** a later Repair or Verify call in another round reports its first block without a plan revision
+- **THEN** that call also receives one fresh retry
+
+#### Scenario: A pending decision forces the block
+- **GIVEN** an Apply decision is already pending on the handoff, or drift is detected
+- **WHEN** Loop forces the call's verdict to blocked from that decision
+- **THEN** the block is not retryable, Loop dispatches no retry, and the existing decision route applies
+
+#### Scenario: The fresh worker blocks too
+- **WHEN** the fresh worker for that step also reports blocked
+- **THEN** Loop records the retry's requested decision, else the first block's requested decision, with both reports as evidence, and the attempt stops as it does today
+
+#### Scenario: Only the first block asked a question
+- **GIVEN** the first block requested an owner decision and the retry blocks without one
+- **THEN** the first block's decision reaches the owner with both reports as evidence
+
+#### Scenario: The retry of a block fails
+- **GIVEN** the first block requested an owner decision and Loop marked it retryable
+- **WHEN** the retry call fails in stock with no accepted result, for example from a crash, a refusal or an invalid result after stock's corrective retries
+- **THEN** Loop records the first block's requested decision with the first block's report and the retry's stock error as evidence
+- **AND** owner status reports that decision for the stopped attempt and Loop starts no further automatic retry
+
+#### Scenario: The retry of a block that asked no question fails
+- **GIVEN** the first block requested no owner decision and Loop marked it retryable
+- **WHEN** the retry call fails in stock
+- **THEN** Loop records no decision and the attempt stops for the owner with the first block's report and the retry's stock error, as a failed retry does today
+
+#### Scenario: Neither block asked a question
+- **WHEN** both blocks request no decision
+- **THEN** Loop records no decision and the attempt stops as a transient block does today
+
+#### Scenario: The block requests a plan revision
+- **WHEN** a blocked result sets plan revision
+- **THEN** no fresh retry starts and the existing decision route applies
+
+### Requirement: Isolated live checks
+Apply, Repair and Verify assignments SHALL direct workers not to install into, reconfigure or otherwise change the owner's running applications, installed plugins or user configuration. Workers SHALL make live checks on isolated instances they start and stop themselves, or report blocked naming the check.
+
+#### Scenario: A task needs a live check
+- **WHEN** a worker needs to observe behavior in a running application
+- **THEN** its assignment directs it to an isolated instance it starts and stops itself
+- **AND** if no isolated instance can provide the observation, the worker reports blocked naming the check and leaves the owner's environment unchanged
+
+### Requirement: Accepted evidence across steps and attempts
+Loop SHALL keep the latest accepted result of each phase across all attempts of a handoff and give that record to every later worker call, including calls in the same attempt that follow an accepted result, alongside the immediate prior evidence. Each entry SHALL identify its phase, attempt and whether the inputs it was accepted on still match the current inputs.
+
+#### Scenario: A later attempt follows an Apply block
+- **GIVEN** an earlier attempt's accepted Apply result records checks that passed
+- **WHEN** a later attempt runs Review, Revise, Apply or Verify
+- **THEN** each call receives that result with its phase, attempt and input match
+- **AND** the call does not treat the absence of that evidence from planning artifacts as missing evidence
+
+#### Scenario: A later call in the same attempt follows an accepted result
+- **GIVEN** Apply result was accepted earlier in the current attempt
+- **WHEN** a Repair, Verify or retry call in that attempt requests clearance
+- **THEN** the call receives that Apply result in the evidence record with its input match
+
+#### Scenario: Loop restarts between attempts
+- **WHEN** Loop reloads a pending handoff
+- **THEN** the evidence record is intact and the next attempt receives it
+
+### Requirement: Review checks the plan against phase rules
+Review SHALL report as findings any tracked task that requires Apply to edit planning artifacts beyond marking its checkbox, and any tracked task whose acceptance needs the change to be archived first. Propose and Revise assignments SHALL direct writers to plan within these rules.
+
+#### Scenario: A task asks Apply to record results in a planning artifact
+- **WHEN** a tracked task directs Apply to write its results into the proposal, design, spec deltas or task wording
+- **THEN** Review reports a finding with the task's location and the expected correction: Apply reports the result in its phase result
+
+#### Scenario: A tracked check passes only after archive
+- **WHEN** a tracked task requires a check that can pass only once archive has updated the main specs
+- **THEN** Review reports a finding with the expected correction: sequence the work so the check passes before archive, or move the check to the plan's workflow follow-up
+
+### Requirement: Settling reported as progress
+After a stock run ends, Loop SHALL report a worker whose reporting turn or thread has not yet settled as `settling` in status, not as a blocker, for up to 10 minutes after the run ended. Settling SHALL become a settlement blocker when that window passes or the worker's lifecycle evidence conflicts.
+
+#### Scenario: The run ends before the reporting turn
+- **WHEN** stock reports the run terminal while its reporting worker's turn has started without a terminal outcome, or the worker thread is still active with no background task
+- **THEN** status reports `settling` with the run, call and worker, and no settlement blocker
+- **AND** Loop continues reconciliation once the worker settles, with no owner action
+- **AND** the parent reports settling as progress without asking the owner to act
+
+#### Scenario: Settling exceeds the window
+- **WHEN** the worker has not settled 10 minutes after the run ended
+- **THEN** status reports the settlement blocker with its existing run, call, worker and task details
+
+#### Scenario: Lifecycle evidence conflicts
+- **WHEN** the worker's lifecycle evidence conflicts, such as two terminal outcomes for one turn
+- **THEN** status reports the settlement blocker immediately
+
+### Requirement: Automatic recovery steps in status
+Loop SHALL record each automatic retry and re-route with its kind, reason, run, call, worker and time, and show the record in status. The parent SHALL report these steps as progress and SHALL NOT ask the owner to act on them.
+
+#### Scenario: Loop retried a worker on its own
+- **WHEN** Loop started a fresh worker after a failed call or a first block, or routed direct Verify findings to repair
+- **THEN** status lists the step with its kind, reason, run, call, worker and time
+- **AND** the parent's next report mentions it as progress, with no owner question
+
+### Requirement: Automatic plan revision within the approved scope
+When the planning content or relevant main specs differ from the reviewed plan, or Apply reports blocked with a proposed plan revision, Loop SHALL route the change to Revise and a fresh independent Review without recording an owner decision, whoever made the change. Loop SHALL allow at most two automatic plan revisions per handoff.
+
+#### Scenario: Apply proposes a plan revision
+- **WHEN** Apply or Repair reports blocked with plan revision and a proposed revision, and the handoff has an automatic revision left
+- **THEN** Loop records no owner decision and Revise receives the proposed revision as a finding with the approved plan, the brief and recorded owner answers
+- **AND** a fresh independent Review checks the revised plan before Apply continues
+- **AND** Loop records the automatic revision in status
+
+#### Scenario: The plan changes outside Review
+- **WHEN** a clearance or resume observes planning content, other than checkbox state, or relevant main specs that differ from the reviewed plan, whether a Loop worker, the owner or another thread changed them
+- **THEN** Revise receives the observed difference as a finding, on resume as well as in an attempt, and keeps, rewrites or undoes the change
+- **AND** a fresh independent Review checks the result before any Apply or Verify proceeds
+
+#### Scenario: A proposed revision offers alternatives
+- **WHEN** the revision finding offers more than one way to resolve the plan
+- **THEN** Revise chooses an alternative that keeps the acceptance criteria named in the approved plan, when one exists
+
+#### Scenario: The automatic revision limit is reached
+- **WHEN** a plan revision is needed after the handoff has used two automatic revisions
+- **THEN** Loop records an owner decision as today, listing the earlier automatic revisions with their findings and Review verdicts
+
+#### Scenario: Apply proposes a plan revision in a direct Verify attempt
+- **WHEN** a Repair call in a direct Verify attempt reports blocked with a plan revision and the handoff has an automatic revision left
+- **THEN** Loop records the automatic revision and the attempt stops with no owner decision, since that attempt has no Revise or Review call
+- **AND** status gives an ordinary resume as the recovery action, and the parent reports the stop as needing only that resume, with no decision to answer
+- **AND** the next ordinary resume selects entry `revise` for that revision, with the recorded proposed revision delivered to Revise as its finding, followed by independent Review, Apply and Verify
+
+#### Scenario: Automatic decisions are not owner answers
+- **WHEN** Loop records an automatic revision
+- **THEN** workers do not receive it in their owner answers, and direct Verify's owner-answer comparisons ignore it
+- **AND** Loop still delivers the revision's finding to Revise through a field separate from the owner answers
+- **AND** a rerouted attempt whose final Verify fails live still qualifies for direct Verify
+
+#### Scenario: A within-scope revision is cleared
+- **WHEN** Review clears the revised plan as within-scope
+- **THEN** the implementer revisits the affected completed tasks under the revised plan before Verify checks the result
+- **AND** Apply receives that instruction whether the attempt began with or without an owner answer, in the same attempt as the revision or after resume
+
+### Requirement: Review classifies plan revisions against the approved scope
+Review of a plan revised after an earlier Review SHALL classify the revision as within-scope or beyond-scope, with a reason. Scope SHALL be the approved proposal's Why and What Changes, the acceptance criteria named in its design or tasks, and the recorded owner answers, narrowed by any explicit constraint in the brief. Loop SHALL treat a beyond-scope revision that was made automatically as an owner decision that quotes Review's reason.
+
+#### Scenario: The revision stays within scope
+- **WHEN** Review clears a revised plan and the revision keeps the approved proposal's Why and What Changes, its named acceptance criteria and its write scope, and contradicts no recorded owner answer or explicit constraint in the brief
+- **THEN** its verdict reports the revision as within-scope, with a reason
+- **AND** Apply can proceed under the existing clearance rules
+
+#### Scenario: The revision goes beyond scope
+- **WHEN** the revision changes a named acceptance criterion, adds or drops a requirement the approved proposal covers, widens what workers may change beyond the change's scope, or contradicts a recorded owner answer
+- **THEN** Review reports the revision as beyond-scope, with a reason
+- **AND** for an automatic revision, Loop records an owner decision under a new ID quoting the reason and the proposed revision, and Apply waits for the answer and a fresh independent Review
+- **AND** after the owner answers an automatic revision's decision, resume selects entry `revise` so Revise receives the answer before that Review
+
+#### Scenario: The revision breaks an explicit constraint in the brief
+- **WHEN** the brief states an explicit constraint, such as leaving the CLI unchanged, and the revision would break it, even though the approved proposal does not mention the constraint
+- **THEN** Review reports the revision as beyond-scope and quotes the constraint, since an explicit constraint is a stated limit on what may change or how
+
+#### Scenario: The brief only instructs delivery of the plan
+- **WHEN** the brief only instructs delivery of the plan, such as implementing the change as written and carrying it through archive
+- **THEN** the brief imposes no constraint, however the instruction is worded, and Review judges the revision against the approved proposal and recorded owner answers alone
+
+#### Scenario: Review rules an owner-answered revision beyond scope
+- **WHEN** Review clears a plan revised after an owner-answered revision decision and reports it beyond-scope
+- **THEN** Loop treats the recorded owner answer as the authority, records the revision as reviewed and raises no new decision
+- **AND** the verdict's reason is retained in the evidence
+
+#### Scenario: Review cannot tell
+- **WHEN** the approved plan, the recorded owner answers and the brief's explicit constraints do not settle whether the revision is within scope
+- **THEN** Review reports the revision as beyond-scope and states what is unclear
+
+#### Scenario: A Review after a revision omits the classification
+- **WHEN** a Review verdict for a revised plan reports clean without a scope classification
+- **THEN** Loop treats the verdict as invalid and the reviewer can correct it before Apply becomes eligible
