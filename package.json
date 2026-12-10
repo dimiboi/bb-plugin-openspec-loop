@@ -38,5 +38,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts",
     "test:stock": "python3 tests/stock-integration.py"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true
   }
 }

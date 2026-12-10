@@ -28,6 +28,8 @@ node -e 'const db = new (require("better-sqlite3"))(":memory:"); console.log(db.
 
 The child check should print the pinned version, the SDK should resolve to its `dist` entry, and the in-memory SQLite query should print `{ ok: 1 }`.
 
+New BB worktrees run [`.bb-env-setup.sh`](.bb-env-setup.sh), which installs the pinned Node through fnm when available, runs `npm ci` and the SQLite check. Agents working there still need the pinned Node first on their own `PATH`.
+
 ## Verification
 
 Run the relevant regression, direct reproduction or targeted stock case before the expensive stock matrix when it can expose a candidate defect. Run the docs test directly with the same Node options as [`npm test`](package.json).
