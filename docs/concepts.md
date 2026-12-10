@@ -6,7 +6,7 @@ Read this when you want to understand the IDs, claims and state changes shared b
 
 | Term | Meaning |
 | --- | --- |
-| Handoff | Durable Loop record for one named OpenSpec change and agreed brief. Holds the pinned workspace, current attempt, owner decisions and delivery evidence. Its ID stays stable across resumes. |
+| Handoff | Durable Loop record for one named OpenSpec change. Holds the pinned workspace, current attempt, owner decisions and delivery evidence. Its ID stays stable across resumes. |
 | Attempt | One Loop submission reservation. It gets an ID before stock returns a run ID. A successful owner resume creates a successor attempt with a stock predecessor. |
 | Run | The stock BB Workflows execution bound to an attempt after Loop verifies its identity. |
 | Worker | Thread created by stock Workflows for a live phase call. Its clearance is scoped to the pinned assignment and stock identity. |

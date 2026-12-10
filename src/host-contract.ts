@@ -27,13 +27,11 @@ export function sameWorkspace(a: Workspace, b: Workspace) {
 
 export const preflightInput = z.object({
   cwd: z.string(),
-  change: changeName,
+  change: changeName.optional(),
   store: z.string().optional(),
   checkout: z.string().optional(),
   provider: z.string().optional(),
   available: z.array(z.string()).optional(),
-  fromExistingPlan: z.boolean().optional(),
-  allowExisting: z.boolean().optional(),
 });
 export type PreflightInput = z.infer<typeof preflightInput>;
 export const maxProcessProbe = 30;
@@ -88,7 +86,7 @@ export const hostContract = defineRpcContract({
   intake: {
     input: preflightInput.extend({ identify: z.boolean() }),
     output: z.union([
-      z.object({ workspace, handoff: handoff.optional() }),
+      z.object({ workspace, change: changeName.optional(), handoff: handoff.optional() }),
       z.object({ error: z.string(), keys: claimKeys }),
     ]),
   },

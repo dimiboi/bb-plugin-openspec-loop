@@ -217,15 +217,15 @@ def fixture_package(root, launch_control=False, case=None):
             +ack))
     return package
 
-def write_greeting_plan(change):
-    (change/"specs"/"greeting").mkdir(parents=True)
+def write_greeting_plan(change, name="Greeting", capability="greeting"):
+    (change/"specs"/capability).mkdir(parents=True)
     for file,contents in {".openspec.yaml":"schema: spec-driven","proposal.md":"## Why\nPeople need greetings.\n\n## What Changes\nGreet the user.",
          "design.md":"## Decisions\nUse greeting.txt.","tasks.md":"- [ ] Create greeting.txt",
-         "specs/greeting/spec.md":"## ADDED Requirements\n\n### Requirement: Greeting\nThe application SHALL greet users.\n\n#### Scenario: Read greeting\n- **WHEN** read\n- **THEN** it says Hello"}.items():
+         "specs/"+capability+"/spec.md":"## ADDED Requirements\n\n### Requirement: "+name+"\nThe application SHALL greet users.\n\n#### Scenario: Read greeting\n- **WHEN** read\n- **THEN** it says Hello"}.items():
         (change/file).write_text(contents+"\n")
 
 def write_worker_skills(workspace):
-    for name in ["apply-change","verify-change","update-change","propose"]:
+    for name in ["apply-change","verify-change","update-change"]:
         path=workspace/"fixture-skills"/("openspec-"+name)/"SKILL.md"
         path.parent.mkdir(parents=True)
         path.write_text("---\nname: openspec-"+name+"\ndescription: Fixture skill.\n---\nRecord the evidence word fixture-"+name+".\n")
@@ -386,10 +386,10 @@ def run(root, case):
                 with sqlite3.connect(db_path) as db:
                     return db.execute("SELECT id, body FROM workflow_handoffs ORDER BY id").fetchall()
             assert saved_handoffs()==[]
-            rejected=outcome("openspec-loop","start","show-greeting","--from-existing-plan","--brief","Check explicit dispatch",context=unknown_ctx)
+            rejected=outcome("openspec-loop","start","show-greeting",context=unknown_ctx)
             error=rejected.stdout+rejected.stderr
             assert rejected.returncode and "BB could not verify the reasoning level" in error and "Retry" in error,rejected
-            for phase in ["Propose","Review","Revise","Apply","Archive"]:
+            for phase in ["Review","Revise","Apply","Archive"]:
                 assert f"supported override for {phase}" in error,error
             assert "supported override for Verify" not in error
             assert saved_handoffs()==[] and fixture_dispatches(root)==[]
@@ -489,8 +489,7 @@ def run(root, case):
             assert receipt["preview"]==f'::workflow-preview{{run="{run_id}"}}',receipt
             assert not parent_event("parent-report",notification=run_id)
         original=history_for(workflow)[0]
-        brief=(chr(34)+chr(39))*8000
-        assert original["args"]["brief"]==brief and original["sourceHash"]==hashlib.sha256(source.encode()).hexdigest()
+        assert "brief" not in original["args"] and original["sourceHash"]==hashlib.sha256(source.encode()).hexdigest()
         runs=bb("workflows","list",context=ctx)
         if selection_case:
             assert {row["id"] for row in runs}=={workflow,probe,legacy},runs
@@ -579,7 +578,7 @@ def run(root, case):
             assert workflow!=previous
             assert_active_after_receipt(receipt)
             resumed=history_for(workflow)[0]
-            assert resumed["resumedFromRunId"]==previous and resumed["args"]["brief"]==brief
+            assert resumed["resumedFromRunId"]==previous and "brief" not in resumed["args"]
             assert resumed["args"]["attempt"]!=original["args"]["attempt"]
             _,resume=fixture_dispatches(root)
             assert resume["predecessor"]==previous and resume["args"]==resumed["args"] and resume["script"]==source
@@ -696,13 +695,9 @@ def run(root, case):
             assert sum(e["action"]=="native-invocation" for e in events(root))==1
             assert (checkout/"greeting.txt").read_text()=="Hello\n"
             assert len(fixture_dispatches(root))==2
-            (root/"pause-propose").touch()
-            try:
-                reused=bb("openspec-loop","start","reuse-checkout","--brief","Use the settled checkout again.",context=ctx)
-                assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
-                (checkout/"fixture-skills/openspec-propose/SKILL.md").unlink()
-            finally:
-                (root/"pause-propose").unlink()
+            write_greeting_plan(root_spec/"changes"/"reuse-checkout","Reuse greeting","reuse")
+            reused=bb("openspec-loop","start","reuse-checkout",context=ctx)
+            assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
             until(lambda:parent_event("parent-report",notification=reused["workflowId"]))
             print(json.dumps(dict(case=case,predecessor=workflow,successor=successor,phases=expected,
                                   disposition=completed["disposition"],nativeArchives=1,bothHoldsReleased=True,
@@ -1090,6 +1085,7 @@ def run(root, case):
             else:
                 assert record["decision"]["question"]=="Which authentication method?"
                 assert "answer" not in record["decision"] and (checkout/"partial.txt").exists()
+            write_greeting_plan(root_spec/"changes"/"next-change","Next greeting","next")
             before=inventory(checkout)
             key=workflow if phase=="Archive" else submission["handoff"]
             status=bb("openspec-loop","close",key,context=ctx)
@@ -1101,7 +1097,7 @@ def run(root, case):
                 assert status["callResult"]==dict(kind="blocked", evidence="Stopped before authorization", checks=[], findings=[])
             assert stored()[0]=={**record,"closed":True,"ownerClosure":status["ownerClosure"]} and stored()[1] is None
             assert inventory(checkout)==before
-            new=bb("openspec-loop","start","next-change","--brief","Move on.",context=ctx)
+            new=bb("openspec-loop","start","next-change",context=ctx)
             assert new["workflowId"] and new["handoff"]!=submission["handoff"]
             for command in ["status","close","resume"]:
                 for key in [workflow,submission["handoff"]]:
@@ -1362,23 +1358,19 @@ return await agent("Review", args.selection);"""
             assert all(thread["title"]!="Rejected fixture worker" for thread in threads)
         print(json.dumps(dict(case=case, disposition="confirmed-archive", archive=result["archive"], checks=result["checks"],
                               live=1, held=False, archiveDistribution=native["distribution"], nativePid=native["pid"])))
-        hold_proposal=root/"pause-propose"
-        hold_proposal.touch()
+        write_greeting_plan(root_spec/"changes"/"reuse-checkout","Reuse greeting","reuse")
+        (root/"block-reuse").touch()
         if case=="verify-settlement":
             pause_correction=root/"pause-correction-dispatch"
             pause_correction.touch()
             stack.callback(pause_correction.unlink,missing_ok=True)
-        try:
-            reused=bb("openspec-loop","start","reuse-checkout","--brief","Use the settled checkout again.",context=ctx)
-            assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
-            (checkout/"fixture-skills/openspec-propose/SKILL.md").unlink()
-        finally: hold_proposal.unlink()
+        reused=bb("openspec-loop","start","reuse-checkout",context=ctx)
+        assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
         def missing_skill():
             return bb("openspec-loop","status",reused["handoff"],context=ctx).get("latest")
         rejected=until(missing_skill)
-        assert rejected["phase"]=="Propose" and rejected["result"]["kind"]=="blocked",rejected
-        assert "Propose could not open openspec-propose" in rejected["result"]["evidence"]
-        assert not (root_spec/"changes/reuse-checkout").exists()
+        assert rejected["phase"]=="Review" and rejected["result"]["kind"]=="blocked",rejected
+        assert "Reuse fixture blocked Review" in rejected["result"]["evidence"]
         if case=="verify-settlement":
             ready=root/(pause_correction.name+".ready")
             until(ready.exists)
@@ -1613,7 +1605,7 @@ def stock_background_event(root, worker, item_id, description, completed=False, 
         db.commit()
 
 def assert_checkout_held(bb,context):
-    try: bb("openspec-loop","start","other-change","--brief","Check the held checkout.",context=context)
+    try: bb("openspec-loop","start","other-change",context=context)
     except RuntimeError as error: assert "owning parent" in str(error),error
     else: raise AssertionError("Unsettled checkout was released")
 
@@ -1648,12 +1640,13 @@ def node_free_fixture(bb, base, project, machine, root, workspace, case, env):
     (workspace/"openspec/specs").mkdir()
     (workspace/"openspec/config.yaml").write_text("schema: spec-driven\n")
     write_worker_skills(workspace)
-    write_greeting_plan(root/"node-free-proposal")
+    (root/"node-free-proposal").mkdir()
+    write_greeting_plan(workspace/"openspec/changes/show-greeting")
     source=subprocess.check_output([NODE,"--input-type=module","-e",
         'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'],
         cwd=package,text=True)
     ctx,_=fixture_parent(bb,base,project,machine,workspace)
-    submission=bb("openspec-loop","start","show-greeting","--brief","Verify stock route pagination.",context=ctx)
+    submission=bb("openspec-loop","start","show-greeting",context=ctx)
     run_id=submission["workflowId"]
     assert run_id and not submission["submit"], submission
     def route_audit():
@@ -1738,7 +1731,7 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
 
     alias=root/"checkout-alias"
     alias.symlink_to(checkout, target_is_directory=True)
-    start=["start","show-greeting","--from-existing-plan","--brief","Move during stock creation.","--checkout",str(checkout)]
+    start=["start","show-greeting","--checkout",str(checkout)]
     alias_start=[*start[:-1],str(alias)]
     denied=paused_action(start)
     assert not denied.get("workflowId") and original in denied["submissionDiagnostic"] and moved in denied["submissionDiagnostic"], denied
@@ -1813,7 +1806,7 @@ def retention_fixture(bb, base, project, machine, checkout, root, url):
     old=stock_launch(url,ctx,filler,{})
     until(lambda:stock_status(bb,ctx,old)["status"]=="succeeded")
     bb("plugin","config","workflows","set","retentionDays","1")
-    start=["start","show-greeting","--from-existing-plan","--brief","Retain an uncertain launch."]
+    start=["start","show-greeting"]
     (root/"drop-before").touch()
     crashed=bb("openspec-loop",*start,context=ctx)
     (root/"drop-before").unlink()

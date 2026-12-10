@@ -1,6 +1,6 @@
 # OpenSpec Loop
 
-OpenSpec Loop takes an agreed OpenSpec change from a fresh brief or an existing plan through independent plan review, implementation, independent verification and native OpenSpec archive. The `start` command submits to stock BB Workflows, which runs the phase workers and reports completion to the originating thread. Loop records the handoff, owner decisions and delivery evidence.
+OpenSpec Loop takes an agreed OpenSpec change from an existing plan through independent plan review, implementation, independent verification and native OpenSpec archive. The `start` command submits to stock BB Workflows, which runs the phase workers and reports completion to the originating thread. Loop records the handoff, owner decisions and delivery evidence.
 
 ## Requirements
 
@@ -9,24 +9,24 @@ OpenSpec Loop takes an agreed OpenSpec change from a fresh brief or an existing 
 
 ## Start from the parent thread
 
-Ask the parent to run the named change through archive. The installed `openspec-loop` skill uses the command with the agreed brief.
+Ask the parent to run the named change through archive. Write the plan first. The installed `openspec-loop` skill runs the command, and the change name is optional when exactly one change is active.
 
 ```sh
-bb openspec-loop start add-search --brief 'Add search to the issue list and cover empty results.' --json
-bb openspec-loop start add-search --from-existing-plan --brief 'Deliver the prepared search plan through archive.' --json
+bb openspec-loop start add-search --json
+bb openspec-loop start --json
 ```
 
 ```mermaid
 flowchart LR
   accTitle: OpenSpec Loop
-  accDescr: Propose, Review, Apply, Verify, Archive. Review findings go through Revise and back to Review. Verify findings go back to Apply.
-  P[Propose] --> R[Review] -->|Clean| A[Apply] --> V[Verify] -->|Clean| Z[Archive]
+  accDescr: Review, Apply, Verify, Archive. Review findings go through Revise and back to Review. Verify findings go back to Apply.
+  R[Review] -->|Clean| A[Apply] --> V[Verify] -->|Clean| Z[Archive]
   R -. Findings .-> F[Revise]
   F --> R
   V -. Findings .-> A
 ```
 
-A fresh change starts at **Propose**. With `--from-existing-plan`, it starts at **Review**.
+An admitted plan starts at **Review**.
 
 ## Documentation map
 

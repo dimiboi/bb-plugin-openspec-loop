@@ -5,7 +5,7 @@ Read this when you need a command's exact arguments or output format.
 Run these commands in a BB project thread. Handoff controls are scoped to the owning parent. A bound stock run ID can stand in for the handoff ID where the usage says `<handoff-or-run>`.
 
 ```text
-bb openspec-loop start <change> --brief <text> [--from-existing-plan] [--store <id>] [--checkout <path>] [--json]
+bb openspec-loop start [<change>] [--store <id>] [--checkout <path>] [--json]
 bb openspec-loop status [<handoff-or-run>] [--workflow <run-id>] [--json]
 bb openspec-loop close <handoff-or-run> [--abandon-unbound <attempt>] [--json]
 bb openspec-loop stop <handoff-or-run> [--json]
@@ -18,7 +18,7 @@ bb openspec-loop phase <operation-json> [--json]
 
 | Command | Arguments and constraints |
 | --- | --- |
-| `start` | Give one change name of at most 100 characters, using lowercase ASCII letters or digits grouped with single hyphens. `--brief` must contain non-whitespace text and be at most 16,000 UTF-16 code units. Use `--from-existing-plan` to admit an active plan. `--store` selects a registered store. A store-backed start requires an explicit `--checkout` unless the OpenSpec declaration identifies the implementation checkout. Any explicit checkout must be absolute and resolve to the parent’s Git root. See [Start a handoff](../guides/start.md). |
+| `start` | Give at most one change name of at most 100 characters, using lowercase ASCII letters or digits grouped with single hyphens. With no name, Loop uses the only active change in the resolved root. With none it refuses with `No active change. Write the plan in the parent first.`, and with several it refuses with `Several active changes: <names>. Name one.` The plan must already exist and pass admission. A missing change directory reports `No active plan at <dir>. Write the plan in the parent first.` `--store` selects a registered store. A store-backed start requires an explicit `--checkout` unless the OpenSpec declaration identifies the implementation checkout. Any explicit checkout must be absolute and resolve to the parent’s Git root. See [Start a handoff](../guides/start.md). |
 | `status` | Give zero or one ID. With no ID, return the newest handoff recorded for the owning parent, including a closed handoff if it is newest, or JSON `null` if that parent has no handoff. `--workflow` is a hint only and cannot establish a binding. See [Status JSON](status.md). |
 | `close` | Give one ID for settled owner closure. `--abandon-unbound` is exclusive to `close` and requires the exact handoff ID and attempt for an initial unbound submission without execution evidence. |
 | `stop` | Give one ID to stop the bound stock run while retaining the handoff. |

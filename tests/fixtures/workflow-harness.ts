@@ -21,9 +21,10 @@ export const target = {
   projectId: "project",
   environmentId: "environment",
   workspace,
+  admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs" },
   skills: {},
 };
-export const request = { change: "feature", brief: "Original brief" };
+export const request = { change: "feature" };
 export const domainEvidence = {
   full: "input-hash",
   meaning: "plan",
@@ -173,16 +174,15 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
             case "snapshot":
               return snapshots.value;
             case "intake": {
-              const intake = input as { identify: boolean; fromExistingPlan?: boolean };
+              const intake = input as { identify: boolean; change?: string };
               return {
                 workspace: hooks.preflight ? await hooks.preflight(input) : workspace,
-                ...(!intake.identify && intake.fromExistingPlan && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs" } }),
+                change: intake.change ?? hooks.intakeChange?.(input) ?? "feature",
+                ...(!intake.identify && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs" } }),
               };
             }
             case "identity":
-              return history?.run.args && (history.run.args as { entry: string }).entry === "propose"
-                ? null
-                : "admitted";
+              return "admitted";
             case "review":
             case "processes":
               return [];

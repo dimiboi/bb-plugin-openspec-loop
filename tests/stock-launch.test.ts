@@ -74,7 +74,10 @@ test("reports the command when the stock request times out", async t => {
 
 test("the loopback POST accepts only the complete exact stock resume rejection", async t => {
   const script = workflowSource;
-  const args = { brief: "\"'".repeat(8000), prior: { evidence: '"'.repeat(35000) }, attempt: "attempt" };
+  const args = {
+    answers: [{ answer: "\"'".repeat(8000) }], prior: { evidence: '"'.repeat(35000) },
+    evidence: { Review: { result: "\"'".repeat(8000) } }, attempt: "attempt",
+  };
   const predecessor = "wfr_predecessor";
   const previousMessage = "Cannot resume workflow run " + predecessor + " from a different environment or workspace";
   const message = "bb workflows failed: " + previousMessage;

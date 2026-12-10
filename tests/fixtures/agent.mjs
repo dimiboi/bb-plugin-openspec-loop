@@ -2,7 +2,7 @@
 // by stock-integration.py and uses the same bb commands as the packaged skill.
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -99,23 +99,16 @@ async function turn(prompt, update) {
         throw Error("Parent skill is missing the Verify recovery instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
-      const prepare = () =>
+      // One named and one bare start: the bare form resolves the only active change and must replay the named one.
+      const prepare = (...name) =>
         new Promise((resolve, reject) =>
           execFile(
             process.env.BB_CLI || "bb",
-            [
-              "openspec-loop",
-              "start",
-              "show-greeting",
-              "--from-existing-plan",
-              "--brief",
-              "\"'".repeat(8000),
-              "--json",
-            ],
+            ["openspec-loop", "start", ...name, "--json"],
             (e, stdout, stderr) => (e ? reject(Error(stderr || e.message)) : resolve(JSON.parse(stdout))),
           ),
         );
-      const submissions = await Promise.all([prepare(), prepare()]);
+      const submissions = await Promise.all([prepare("show-greeting"), prepare()]);
       if (submissions[0].handoff !== submissions[1].handoff || submissions.some(v => v.submit))
         throw Error("Concurrent submissions lost exclusivity.");
       const out = submissions.find(v => v.workflowId);
@@ -181,7 +174,7 @@ async function turn(prompt, update) {
   const stage = message
     .split("\n")
     .find((line) =>
-      ["Propose", "Apply", "Review", "Revise", "Verify", "Archive"].some(
+      ["Apply", "Review", "Revise", "Verify", "Archive"].some(
         (stage) => line === stage + " " + args.change,
       ),
     )
@@ -193,15 +186,12 @@ async function turn(prompt, update) {
   const proposal = join(root, "node-free-proposal");
   // Five Review/Revise rounds put the held Review worker on the second stock history page.
   const reviewRound = stage === "Review" && existsSync(proposal)
-    ? readFileSync(join(root, "events.jsonl"), "utf8").split("\n")
+    ? (existsSync(join(root, "events.jsonl")) ? readFileSync(join(root, "events.jsonl"), "utf8") : "").split("\n")
         .filter(line => line && JSON.parse(line).action === "pagination-finding").length + 1
     : 0;
   if (reviewRound === 6) {
     log("pagination-worker-active", { runId });
     while (existsSync(proposal)) await delay(50);
-  }
-  if (stage === "Propose") {
-    while (existsSync(join(root, "pause-propose"))) await delay(50);
   }
   let clearance;
   for (let i = 0; i < 45; i++) {
@@ -231,6 +221,9 @@ async function turn(prompt, update) {
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
     while (existsSync(join(root, "pause-first"))) await delay(250);
   }
+  if (stage === "Review" && args.change === "reuse-checkout" && existsSync(join(root, "block-reuse")))
+    return JSON.stringify(phase("result", { result: {
+      kind: "blocked", evidence: "Reuse fixture blocked Review", checks: [], findings: [] } }));
   let evidence = stage + " complete";
   if (clearance.skill) {
     const expected = clearance.skill;
@@ -255,7 +248,7 @@ async function turn(prompt, update) {
     ];
     const expected = {
       Review: [
-        "Independently check the entire plan against the agreed brief",
+        "Independently check the entire plan against the applicable canonical requirements and scenarios",
         "begin clearance for strict validation and isolated native archive",
         "Run any agreed additional check",
         "repeats its native assessment when recording a non-blocked Review result",
@@ -304,11 +297,6 @@ async function turn(prompt, update) {
     }
     writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
-  }
-  if (stage === "Propose" && existsSync(proposal)) {
-    mkdirSync(args.workspace.changeDir);
-    phase("created");
-    cpSync(proposal, args.workspace.changeDir, { recursive: true });
   }
   if (reviewRound > 0) {
     const result = phase("result", { result: {
@@ -432,7 +420,7 @@ async function request(line) {
     try {
       reply = await turn(m.params.prompt, update);
       if (existsSync(join(root, "pause-correction-dispatch")) &&
-          m.params.prompt.some(part => part.text?.includes("\nPropose reuse-checkout\n")))
+          m.params.prompt.some(part => part.text?.includes("\nReview reuse-checkout\n")))
         reply = "Unstructured fixture output";
       const repairFlag = join(root, "in-turn-apply-repair");
       if (existsSync(repairFlag) && m.params.prompt.some(part => part.text?.includes("\nApply show-greeting\n"))) {

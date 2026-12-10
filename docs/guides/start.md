@@ -4,14 +4,14 @@ Read this when the owner has agreed the scope and acceptance criteria for a name
 
 ## Choose a starting point
 
-From the [owning parent](../concepts.md#terms), use the installed `openspec-loop` skill and pass the agreed brief to `start`. The start command reserves a [handoff](../concepts.md#terms) and submits the workflow through BB's loopback JSON route.
+From the [owning parent](../concepts.md#terms), use the installed `openspec-loop` skill and run `start` once the plan is on disk. The start command reserves a [handoff](../concepts.md#terms) and submits the workflow through BB's loopback JSON route.
 
 ```sh
-bb openspec-loop start add-search --brief 'Add search to the issue list and cover empty results.' --json
-bb openspec-loop start add-search --from-existing-plan --brief 'Deliver the prepared search plan through archive.' --json
+bb openspec-loop start add-search --json
+bb openspec-loop start --json
 ```
 
-A fresh change begins at Propose. An existing active plan begins at Review after intake checks complete, capturable planning artifacts and strictly validates them with the captured config and canonical specs. It requires described, unchecked tasks. Loop checks that the admitted plan and baseline still match before the reviewer reads them. A stale baseline or review requires a fresh check before implementation can start.
+Loop never writes the plan. Write it in the parent first, with any owner constraints in the plan itself, because workers see only the plan and recorded owner answers. Name the change, or omit the name when exactly one change is active. With no active change, `start` refuses with `No active change. Write the plan in the parent first.` With several, it refuses with `Several active changes: <names>. Name one.` An active plan begins at Review after intake checks complete, capturable planning artifacts and strictly validates them with the captured config and canonical specs. It requires described, unchecked tasks. Loop checks that the admitted plan and baseline still match before the reviewer reads them. A stale baseline or review requires a fresh check before implementation can start.
 
 ## Pin the workspace and qualify the host
 
@@ -21,7 +21,7 @@ Every live [worker](../concepts.md#terms) inherits the parent's effective BB per
 
 ## Choose phase models
 
-Open **Settings → Plugins → OpenSpec Loop → Phase models**. Pick a **Scope**: **All projects** or one project. The **All phases** row sets all six phases at once, and each phase row below it sets one. Choose a provider, model and reasoning level in the BB picker, and the choice saves as soon as you pick. **Choose** saves BB's default for a row that still uses **Starting thread**, and **x** clears a row. In a project, a row without its own choice shows the **All projects** choice dimmed. A project's choice wins over **All projects**, which wins over the starting thread's choice.
+Open **Settings → Plugins → OpenSpec Loop → Phase models**. Pick a **Scope**: **All projects** or one project. The **All phases** row sets all five phases at once, and each phase row below it sets one. Choose a provider, model and reasoning level in the BB picker, and the choice saves as soon as you pick. **Choose** saves BB's default for a row that still uses **Starting thread**, and **x** clears a row. In a project, a row without its own choice shows the **All projects** choice dimmed. A project's choice wins over **All projects**, which wins over the starting thread's choice.
 
 If a saved model is no longer available, its row shows a warning naming the saved and replacement choices. Nothing is rewritten until you pick one. A saved speed tier is kept and shown, but Loop workers do not use it yet.
 

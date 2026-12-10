@@ -44,10 +44,10 @@ const decision = z.object({
   planRevision: z.boolean(),
 });
 export const phaseInput = z.object({
-  action: z.enum(["begin", "opened", "created", "result", "observe", "archive-info", "authorize"]),
+  action: z.enum(["begin", "opened", "result", "observe", "archive-info", "authorize"]),
   handoff: z.string(),
   attempt: z.string(),
-  phase: z.enum(["Propose", "Review", "Revise", "Apply", "Verify", "Archive"]),
+  phase: z.enum(phases),
   roots: z.array(z.string()).optional(),
   unrestricted: z.boolean().optional(),
   source: z.string().optional(),
@@ -507,7 +507,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     });
     return report(current);
   }
-  async function identifyStart(owner: string, request: Request) {
+  async function identifyStart(owner: string, request: Partial<Request>) {
     const parent = await bb.sdk.threads.get({ threadId: owner });
     if (
       parent.originPluginId === "workflows" ||
@@ -526,23 +526,32 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     )
       throw new Error("Parent environment is unavailable.");
     const input = {
-      cwd: env.path, change: request.change, checkout: request.checkout,
-      store: request.store, fromExistingPlan: request.fromExistingPlan,
+      cwd: env.path, change: request.change, checkout: request.checkout, store: request.store,
     };
     const opts = { hostId: env.hostId };
     const identity = await host.call("intake", { ...input, identify: true }, opts);
     return { parent, env, input, opts, identity };
   }
-  async function start(owner: string, request: Request) {
-    const existing = records.existing(owner, request);
-    if (existing) return status(owner, existing.id);
-    const identified = await identifyStart(owner, request).catch(error => {
-      const winning = records.existing(owner, request, {});
+  async function start(owner: string, named: Partial<Request>) {
+    // A bare start has no change to replay until the host resolves the only active one.
+    if (named.change) {
+      const existing = records.existing(owner, named as Request);
+      if (existing) return status(owner, existing.id);
+    }
+    const identified = await identifyStart(owner, named).catch(error => {
+      const winning = named.change ? records.existing(owner, named as Request, {}) : undefined;
       if (winning) return { winning };
       throw error;
     });
     if ("winning" in identified) return status(owner, identified.winning.id);
     const { parent, env, input, opts, identity } = identified;
+    if ("error" in identity && !named.change) throw new Error(identity.error);
+    const request: Request = { ...named, change: named.change ?? (identity as { change: string }).change };
+    input.change = request.change;
+    if (!named.change) {
+      const early = records.existing(owner, request);
+      if (early) return status(owner, early.id);
+    }
     const replay = records.existing(owner, request, "error" in identity
       ? { ...opts, keys: identity.keys }
       : { ...opts, workspace: identity.workspace });
@@ -552,7 +561,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     let phaseModels: PhasePreferences;
     try {
       await qualifySubmission();
-      const applicable = request.fromExistingPlan ? phases.slice(1) : phases;
+      const applicable = phases;
       phaseModels = await resolveWorkerPreferences(bb.sdk, stock(bb.server.loopbackBaseUrl, parent.projectId, owner),
         owner, parent.projectId, env.id, applicable, await choices.resolvedPreferences(parent.projectId), "start");
       skills = await selections(parent.projectId, env.id, env.hostId, identity.workspace.checkout, phaseModels, applicable);
@@ -567,7 +576,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (winning) return status(owner, winning.id);
       throw new Error(target.error);
     }
-    if (request.fromExistingPlan && !target.handoff)
+    if (!target.handoff)
       throw new Error("Missing admission evidence for " + target.workspace.changeDir);
     const created = records.create(
       {
@@ -1292,7 +1301,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         checkout: r.workspace.checkout,
         change: r.request.change,
         store: r.request.store,
-        allowExisting: true,
       },
       options(r),
     );
@@ -1461,14 +1469,19 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const answers = ownerAnswers(r);
     const revision = pendingRevision(r);
     const entry = checkpoint ? "verify" : revision && r.revisedDecision !== revision.id
-      ? "revise" : identity && (r.proposalComplete || r.reviewed || r.admitted) ? "review" : "propose";
+      ? "revise" : identity && (r.proposalComplete || r.reviewed || r.admitted) ? "review" : undefined;
+    if (!entry) throw new Error("Cannot resume handoff " + r.id + ": This handoff began before Loop stopped writing plans and its plan was never finished. " +
+      "Close it with bb openspec-loop close " + r.id + " and start again once the plan exists.");
     // A direct Verify can send findings to repair, so it needs the Apply skill and model too.
-    const applicable = entry === "verify" ? phases.slice(3) : entry === "propose" ? phases : phases.slice(1);
-    const saved = r.args.phaseModels === undefined ? undefined : phasePreferences.parse(r.args.phaseModels);
+    const applicable = entry === "verify" ? phases.slice(2) : phases;
+    // Records written before the Propose phase was removed may freeze a selection for it.
+    const frozen = r.args.phaseModels === undefined ? undefined : { ...r.args.phaseModels } as { Propose?: unknown };
+    delete frozen?.Propose;
+    const saved = frozen === undefined ? undefined : phasePreferences.parse(frozen);
     const phaseModels = await resolveWorkerPreferences(bb.sdk, stockFor(r), owner, r.projectId, r.environmentId,
       applicable, saved ?? allPhases(recoverWorkerPreference(chain)), saved ? "frozen" : "legacy");
     const skills = await selections(r.projectId, r.environmentId, r.hostId, r.workspace.checkout, phaseModels,
-      r.request.fromExistingPlan ? applicable.filter(phase => phase !== "Propose") : applicable, r);
+      applicable, r);
     const next = records.update(r, (v) => {
       if (recovery) v.missingExitException = recovery;
       v.reservedAt = Date.now();
@@ -1490,7 +1503,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         phaseModels,
         attempt: randomUUID(),
         entry,
-        existingProposal: !!v.proposed && !v.proposalComplete,
         prior: v.latest?.result,
         decision: answers.at(-1),
         answers,
@@ -1644,11 +1656,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       ) {
         throw new Error("The pinned change directory changed at " + r.workspace.changeDir);
       }
-      if (stage === "Propose") {
-        const identity = await host.call("identity", r.workspace, opts);
-        if (identity && identity !== r.proposed)
-          throw new Error("Uncertain proposal ownership at " + r.workspace.changeDir);
-      }
       if (stage === "Apply") {
         if (
           !r.reviewed ||
@@ -1735,15 +1742,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     if (source && !c.opened && !(action === "result" && input.result?.kind === "blocked"))
       throw new Error("Open the selected installed skill before phase work.");
-    if (action === "created" && stage === "Propose") {
-      const identity = await host.call("identity", r.workspace, opts);
-      if (!identity || (r.proposed && r.proposed !== identity))
-        throw new Error("Uncertain proposal identity at " + r.workspace.changeDir);
-      records.update(r, (v) => {
-        v.proposed = identity;
-      });
-      return { accepted: true };
-    }
     if (stage === "Archive") {
       if (action === "observe" && r.intent) {
         if (input.archiveResult) {
@@ -1789,15 +1787,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (action !== "result" || !input.result) throw new Error("Unexpected phase operation.");
     let result = input.result;
     checkVerdict(stage, result);
-    if (
-      stage === "Propose" &&
-      result.kind === "done" &&
-      (!r.proposed || (await host.call("identity", r.workspace, opts)) !== r.proposed)
-    ) {
-      throw new Error(
-        "Record the created proposal at " + r.workspace.changeDir + " before completing Propose.",
-      );
-    }
     const after = await host.call("snapshot", r.workspace, opts);
     if (stage === "Verify" && r.args.entry === "verify" && index === 0)
       verifyRetryInputs(r, after, r.args.verifyCheckpoint?.fingerprint);
@@ -1853,7 +1842,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       result = { ...result, evidence: result.evidence + "\nPlan revision requested: " + requestedDecision!.question +
         " Evidence: " + requestedDecision!.evidence + " Consequence: " + requestedDecision!.consequence };
     if (
-      ["Propose", "Revise"].includes(stage) &&
+      stage === "Revise" &&
       (after.implementation !== c.before.implementation || after.mainSpecs !== c.before.mainSpecs)
     )
       throw new Error("Planning changed the implementation or canonical specs.");
@@ -1939,7 +1928,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         if (stage === "Apply" && requestedDecision.planRevision) recordRevision(v, requestedDecision, { call: call.id, worker: thread });
         else v.decision = { ...requestedDecision, id: randomUUID() };
       }
-      if (stage === "Propose" && result.kind === "done") v.proposalComplete = true;
       if (stage === "Revise" && result.kind === "done" && revisionId)
         v.revisedDecision = revisionId;
       if (stage === "Review" && result.kind === "clean") {

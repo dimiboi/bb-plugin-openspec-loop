@@ -1,5 +1,4 @@
 export const phaseSkills = {
-  Propose: "openspec-propose",
   Revise: "openspec-update-change",
   Apply: "openspec-apply-change",
   Verify: "openspec-verify-change",

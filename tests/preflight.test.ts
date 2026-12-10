@@ -65,7 +65,8 @@ test("host preflight resolves the checkout and registered store without writing 
   assert.equal(local.planningRoot, checkout);
   assert.equal(await confirmWritable(local, [checkout], false), true);
   await mkdir(local.changeDir);
-  await assert.rejects(resolveWorkspace({ cwd: checkout, change }, undefined, run), /without a loop claim/);
+  // A plan already on disk is the expected state: resolution succeeds.
+  assert.equal((await resolveWorkspace({ cwd: checkout, change }, undefined, run)).changeDir, local.changeDir);
   await rm(local.changeDir, { recursive: true });
   await writeFile(join(checkout, "openspec", "config.yaml"), "schema: custom\n");
   await assert.rejects(resolveWorkspace({ cwd: checkout, change }, undefined, run), /schema custom/);
@@ -118,7 +119,7 @@ test("claim identity collapses a symlink and distinguishes a linked Git worktree
   const identify = (cwd: string) => resolveWorkspace({ cwd, change }, undefined, command, undefined, true);
   assert.deepEqual(await identify(alias), primary);
   assert.equal((await identify(linked)).checkout, linked);
-  await assert.rejects(resolveWorkspace({ cwd: alias, change }), /without a loop claim/);
+  assert.deepEqual(await resolveWorkspace({ cwd: alias, change }), primary);
 });
 
 test("Git checkout roots preserve filename whitespace and still reject a mismatched root", async (t) => {
@@ -234,7 +235,7 @@ test("preflight rejects active gitlinks with an overlapping managed path before 
       if (path === "openspec/specs") await commit(checkout);
       const statusArgs = ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"];
       const before = await command("git", statusArgs, checkout);
-      await assertOverlap({ cwd: checkout, change: "wanted", allowExisting: true }, join(checkout, path), join(checkout, affected));
+      await assertOverlap({ cwd: checkout, change: "wanted" }, join(checkout, path), join(checkout, affected));
       assert.equal(await command("git", statusArgs, checkout), before);
     });
   }
@@ -278,7 +279,7 @@ test("store preflight checks the repository that actually contains the managed p
   await gitlink(checkout, source, "openspec/specs");
   const register = async (store: string, root: string) => {
     await command("openspec", ["store", "register", root, "--id", store, "--yes", "--json"], temp);
-    return { cwd: checkout, checkout, change: "wanted", store, allowExisting: true };
+    return { cwd: checkout, checkout, change: "wanted", store };
   };
 
   const gitStore = join(temp, "git-store");
@@ -328,13 +329,13 @@ test("existing plan admission requires active, complete, unchecked work on the c
   const source = "- [ ] Create greeting.txt\n";
   const spec = join(cwd, "openspec", "specs", "greeting");
   const deltaDir = join(changeDir, "specs", "greeting");
-  await assert.rejects(admitPlan(input), /No active plan/);
-  await assert.rejects(resolveWorkspace(input), /openspec-propose/);
+  await assert.rejects(admitPlan(input), /No active plan at .*\. Write the plan in the parent first\./);
+  // Intake needs only the phase skills Loop dispatches, and no Propose skill.
+  assert.equal((await resolveWorkspace(input)).changeDir, changeDir);
   await mkdir(changeDir);
   await writeFile(join(changeDir, "proposal.md"), "## Why\nOffer a greeting.\n\n## What Changes\nAdd a greeting file.\n");
   await writeFile(join(changeDir, "design.md"), "## Decisions\nUse a plain text file.\n");
   await writeFile(tasks, source);
-  await assert.rejects(resolveWorkspace(input), /without a loop claim/);
   await assert.rejects(admitPlan(input), /incomplete or incompatible/);
   await writeFile(meta, "schema: spec-driven\nskip_specs: true\n");
   const { workspace, handoff } = await admitPlan(input);
@@ -442,4 +443,33 @@ test("existing plan admission requires active, complete, unchecked work on the c
   await mkdir(join(cwd, "openspec", "changes", "archive"));
   await rename(changeDir, join(cwd, "openspec", "changes", "archive", "2026-11-27-" + change));
   await assert.rejects(admitPlan(input), /No active plan/);
+});
+
+test("an omitted change resolves to the only active change and otherwise refuses", async (t) => {
+  const temp = await tempFixture(t);
+  const cwd = join(temp, "code");
+  await createRepo(cwd, true);
+  const input = { cwd };
+  await assert.rejects(resolveWorkspace(input), /^Error: No active change\. Write the plan in the parent first\.$/);
+  const write = (root: string, name: string) => mkdir(join(root, "openspec", "changes", name), { recursive: true })
+    .then(() => writeFile(join(root, "openspec", "changes", name, ".openspec.yaml"), "schema: spec-driven\n"));
+  await write(cwd, "first-change");
+  assert.equal((await resolveWorkspace(input)).changeDir, join(cwd, "openspec", "changes", "first-change"));
+  await write(cwd, "second-change");
+  await assert.rejects(resolveWorkspace(input), /Several active changes: first-change, second-change\. Name one\./);
+  assert.equal((await resolveWorkspace({ ...input, change: "second-change" })).changeDir,
+    join(cwd, "openspec", "changes", "second-change"));
+
+  const store = join(temp, "store");
+  await addPlanningRoot(store);
+  await write(store, "stored-change");
+  const implementation = join(temp, "implementation");
+  await createRepo(implementation);
+  await command("openspec", ["store", "register", store, "--id", "fixture", "--yes", "--json"], implementation);
+  const stored = { cwd: implementation, checkout: implementation, store: "fixture" };
+  assert.equal((await resolveWorkspace(stored, undefined, undefined, undefined, true)).changeDir,
+    join(store, "openspec", "changes", "stored-change"));
+  await write(store, "other-change");
+  await assert.rejects(resolveWorkspace(stored, undefined, undefined, undefined, true),
+    /Several active changes: other-change, stored-change\. Name one\./);
 });

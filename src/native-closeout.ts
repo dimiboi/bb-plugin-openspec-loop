@@ -113,26 +113,28 @@ export async function admitPlan(
   run: Command = command,
   onKeys?: Parameters<typeof resolveWorkspace>[3],
 ) {
-  const selection = { ...input, fromExistingPlan: true };
-  const workspace = await resolveWorkspace(selection, signal, run, onKeys);
+  const workspace = await resolveWorkspace(input, signal, run, onKeys);
+  const change = basename(workspace.changeDir);
   const identity = await directoryIdentity(workspace);
-  if (!identity) throw new Error(`No active plan at ${workspace.changeDir}.`);
+  if (!identity) throw new Error(`No active plan at ${workspace.changeDir}. Write the plan in the parent first.`);
   const inputs = await capturePlanningInputs(workspace);
-  await withPlanCopy(input.change, inputs, async (copy) => {
+  await withPlanCopy(change, inputs, async (copy) => {
     try {
-      await planStatus(copy, input.change, "unstarted", signal, run);
+      await planStatus(copy, change, "unstarted", signal, run);
     } catch (error) {
       if (error instanceof Error)
         throw new Error(error.message.replaceAll(copy.changeDir, workspace.changeDir), { cause: error });
       throw error;
     }
   });
-  const pinned = await resolveWorkspace({ ...selection, provider: undefined }, signal, run, onKeys);
+  const pinned = await resolveWorkspace({ ...input, change, provider: undefined }, signal, run, onKeys);
+  const pinnedIdentity = await directoryIdentity(pinned);
+  if (!pinnedIdentity) throw new Error(`No active plan at ${pinned.changeDir}. Write the plan in the parent first.`);
   if (!sameWorkspace(workspace, pinned))
     throw new Error("The selected OpenSpec workspace changed during admission.");
   const current = await capturePlanningInputs(pinned, false);
   if (
-    (await directoryIdentity(pinned)) !== identity ||
+    pinnedIdentity !== identity ||
     current.planDigest !== inputs.planDigest ||
     current.baselineDigest !== inputs.baselineDigest
   )

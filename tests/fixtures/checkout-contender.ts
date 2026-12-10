@@ -37,7 +37,7 @@ fixture.hooks.intake = async ({ identify, ...input }) => {
     assert.notEqual(Atomics.wait(signals, 1, 0, 15000), "timed-out", "winner must insert before contender enters");
     armed = true;
   }
-  return { workspace };
+  return { workspace, ...(!identify && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs" } }) };
 };
 
 try {

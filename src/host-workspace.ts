@@ -158,9 +158,8 @@ export async function directoryIdentity({ changeDir }: Workspace) {
   return JSON.stringify([info.dev, info.ino, info.birthtimeMs]);
 }
 
-async function confirmWorkflows(checkout: string, provider: string, available: string[], fromExistingPlan?: boolean) {
+async function confirmWorkflows(checkout: string, provider: string, available: string[]) {
   for (const [phase, name] of Object.entries(phaseSkills)) {
-    if (fromExistingPlan && phase === "Propose") continue;
     if (name && !available.includes(name) && !await nativeSkillOrigin(checkout, provider, name)) {
       throw new Error(`The ${phase} phase requires the unavailable ${name} skill for provider ${provider}.`);
     }
@@ -189,12 +188,24 @@ export async function resolveWorkspace(
   const open = async (args: string[], store = input.store) => JSON.parse(await run("openspec", scoped(args, store), checkout, signal));
   const listing = z.object({
     root: z.object({ path: z.string(), source: z.string(), store_id: z.string().optional() }).nullable(),
+    changes: z.array(z.object({ name: z.string() })).default([]),
   }).parse(await open(["list", "--json"]));
   if (!listing.root || listing.root.source === "implicit") throw new Error("No usable OpenSpec root. Select a registered store or use an OpenSpec checkout.");
   const planningRoot = await realpath(listing.root.path);
   const store = listing.root.store_id;
   const specRoot = join(planningRoot, "openspec");
-  const changeDir = join(specRoot, "changes", input.change);
+  let change = input.change;
+  if (!change) {
+    // openspec lists changes by recency. Sort so the refusal reads the same every time.
+    const names = listing.changes.map(({ name }) => name).sort();
+    if (names.length !== 1) {
+      throw new Error(names.length
+        ? `Several active changes: ${names.join(", ")}. Name one.`
+        : "No active change. Write the plan in the parent first.");
+    }
+    change = names[0];
+  }
+  const changeDir = join(specRoot, "changes", change);
   const workspace: Workspace = { checkout, planningRoot, changeDir, store };
   onKeys?.({ checkout, planningRoot, changeDir });
   if (identify) return workspace;
@@ -206,7 +217,7 @@ export async function resolveWorkspace(
     throw new Error(`OpenSpec resolved ${planningRoot}, which differs from the parent checkout.`);
   }
 
-  await assertManagedPathsOutsideGitlinks(workspace, input.change, signal);
+  await assertManagedPathsOutsideGitlinks(workspace, change, signal);
   for (const folder of [specRoot, join(specRoot, "changes"), join(specRoot, "specs")]) {
     if (!(await stat(folder)).isDirectory() || await realpath(folder) !== folder) {
       throw new Error(`OpenSpec requires a directory within the pinned planning root at ${folder}.`);
@@ -223,9 +234,7 @@ export async function resolveWorkspace(
   if (!selected || selected.source !== "package" || selected.artifacts.join(",") !== "proposal,specs,design,tasks") {
     throw new Error("The loop requires the built-in spec-driven artifact layout.");
   }
-  if (input.fromExistingPlan && !await directoryIdentity(workspace)) throw new Error(`No active plan at ${changeDir}.`);
-  if (!input.fromExistingPlan && !input.allowExisting && await exists(changeDir)) throw new Error(`Active change ${input.change} already exists at ${changeDir} without a loop claim.`);
-  if (input.provider) await confirmWorkflows(checkout, input.provider, input.available ?? [], input.fromExistingPlan);
+  if (input.provider) await confirmWorkflows(checkout, input.provider, input.available ?? []);
   return workspace;
 }
 

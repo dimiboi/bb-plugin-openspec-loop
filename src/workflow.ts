@@ -4,8 +4,7 @@ export const workflowSource = String.raw`export const meta = {
   name: "openspec-change-loop",
   description: "Take an agreed OpenSpec change through independent checks and native archive",
   phases: [
-    { title: "Propose" }, { title: "Review" }, { title: "Revise" },
-    { title: "Apply" }, { title: "Verify" }, { title: "Archive" }
+    { title: "Review" }, { title: "Revise" }, { title: "Apply" }, { title: "Verify" }, { title: "Archive" }
   ]
 };
 const text = { type: "string", minLength: 1 };
@@ -27,7 +26,7 @@ const archiveSchema = {
   ...schema,
   properties: { ...schema.properties, kind: { enum: ["awaiting-writer-settlement", "blocked"] } }
 };
-const skills = { Propose: "openspec-propose", Revise: "openspec-update-change",
+const skills = { Revise: "openspec-update-change",
   Apply: "openspec-apply-change", Verify: "openspec-verify-change" };
 const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
   "Run a relevant focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix when the focused check can expose a candidate defect. " +
@@ -39,13 +38,11 @@ const planningRules = "Plan within Loop's phase rules: no tracked task may requi
   "and no tracked task may need the change archived first. Put work that can happen only after archive in the plan's workflow follow-up, outside the tracked tasks.";
 const evidenceNote = "Results kept only in the Accepted evidence record are not missing evidence; do not report their absence from the planning artifacts.";
 const scopeCriteria = "Measure the revision against the approved proposal (its Why and What Changes, plus acceptance criteria named in the design or tasks) and the recorded owner answers. " +
-  "The brief can only narrow that scope: an explicit constraint in it, a stated limit on what may change or how, is broken by a beyond-scope revision, but nothing in the brief can make a revision within-scope. " +
-  "An instruction in the brief to implement, deliver or archive the plan is not a constraint, however it is worded. " +
-  "A revision is beyond-scope when a named acceptance criterion changes, a requirement the approved proposal covers is added or dropped, the write scope widens, or it contradicts a recorded owner answer or an explicit constraint in the brief. " +
+  "Owner constraints count only where the approved plan or a recorded owner answer states them. " +
+  "A revision is beyond-scope when a named acceptance criterion changes, a requirement the approved proposal covers is added or dropped, the write scope widens, or it contradicts a recorded owner answer. " +
   "When unsure, report beyond-scope and state what is unclear.";
 const directions = {
-  Propose: "Create the named change and complete its planning artifacts. Call openspec_loop_phase created as soon as the new change directory exists and before populating it. " + planningRules,
-  Review: "Read-only independent review. Independently check the entire plan against the agreed brief and applicable canonical requirements and scenarios. " +
+  Review: "Read-only independent review. Independently check the entire plan against the applicable canonical requirements and scenarios and for consistency among the proposal, design, spec deltas and tasks. " +
     "Use the native assessment from this call's begin clearance for strict validation and isolated native archive, and address any clearance findings. " +
     "Run any agreed additional check whose expected result the clearance assessment does not establish. " +
     "Loop checks input freshness and repeats its native assessment when recording a non-blocked Review result. " +
@@ -83,7 +80,7 @@ async function call(stage, prior) {
   if (stage === "Archive" && args.entry === "reconcile") action = "Inspect";
   const prompt = note => [
     stage + " " + args.change,
-    stage === "Propose" && args.existingProposal ? "Continue the owned proposal in the existing change directory. Inspect and complete its unfinished planning artifacts before independent Review." : directions[stage],
+    directions[stage],
     stage === "Apply" && (args.decision || args.revision || args.revisionId || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
     "Assignment " + JSON.stringify(stage === "Archive" ? { ...assignment, archiveResult: true } : assignment),
     "Follow the recorded owner answers in order. A newer answer governs where answers conflict.",
@@ -175,10 +172,6 @@ let prior = { decision: args.decision || null, revision: args.revision || null, 
 if (args.entry === "revise") {
   prior = await call("Revise", prior);
   if (!valid(prior, false, "Revise") || prior.kind === "blocked") return { kind: "blocked", prior };
-}
-if (args.entry === "propose") {
-  prior = await call("Propose", prior);
-  if (!valid(prior, false, "Propose") || prior.kind === "blocked") return { kind: "blocked", prior };
 }
 const review = await assess("Review", "Revise", prior);
 if (review.kind !== "clean") return review;

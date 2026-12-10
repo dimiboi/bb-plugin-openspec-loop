@@ -5,7 +5,7 @@ import { changeName } from "./host-contract.ts";
 import { phaseInput, type loop } from "./loop.ts";
 
 const usages = {
-  start: "<change> --brief <text> [--from-existing-plan] [--store <id>] [--checkout <path>]",
+  start: "[<change>] [--store <id>] [--checkout <path>]",
   status: "[<handoff-or-run>] [--workflow <run-id>]",
   close: "<handoff-or-run> [--abandon-unbound <attempt>]",
   stop: "<handoff-or-run>",
@@ -38,10 +38,8 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         tokens: true,
         options: {
           json: { type: "boolean" },
-          brief: { type: "string" },
           store: { type: "string" },
           checkout: { type: "string" },
-          "from-existing-plan": { type: "boolean" },
           workflow: { type: "string" },
           answer: { type: "string" },
           observation: { type: "string" },
@@ -64,13 +62,11 @@ export function loopCommand(api: ReturnType<typeof loop>) {
       let result;
       switch (command) {
         case "start":
-          if (positionals.length !== 1 || !v.brief?.trim() || v.brief.length > 16000) throw new Error(help);
+          if (positionals.length > 1) throw new Error(help);
           result = await api.start(owner, {
-            change: changeName.parse(id),
-            brief: v.brief,
+            ...(id !== undefined && { change: changeName.parse(id) }),
             store: v.store,
             checkout: v.checkout,
-            fromExistingPlan: v["from-existing-plan"],
           });
           break;
         case "status":

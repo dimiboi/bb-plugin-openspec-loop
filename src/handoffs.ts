@@ -10,11 +10,11 @@ import { workflowSource } from "./workflow.ts";
 
 export interface Request {
   change: string;
-  brief: string;
   checkout?: string;
   store?: string;
-  fromExistingPlan?: boolean;
 }
+// Records written before Loop stopped taking a brief still carry these fields.
+export type StoredRequest = Request & { brief?: string; fromExistingPlan?: boolean };
 export type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
@@ -57,7 +57,8 @@ export interface Submission {
   verifyFingerprint?: string;
   verifyCheckpoint?: VerifyCheckpoint;
   change: string;
-  brief: string;
+  // Legacy records only.
+  brief?: string;
   workspace: Workspace;
   skills: Selections;
   phaseModels?: PhasePreferences;
@@ -120,7 +121,7 @@ export interface Record {
   environmentId: string;
   hostId: string;
   workspace: Workspace;
-  request: Request;
+  request: StoredRequest;
   skills: Selections;
   skillProvider?: string;
   args: Submission;
@@ -239,12 +240,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       .filter((r) => r.state !== "completed");
   }
   function sameOptions(a: Request, b: Request) {
-    return (
-      a.change === b.change &&
-      a.brief === b.brief &&
-      a.store === b.store &&
-      !!a.fromExistingPlan === !!b.fromExistingPlan
-    );
+    return a.change === b.change && a.store === b.store;
   }
   function existing(owner: string, request: Request, identity?:
     { hostId: string; workspace: Workspace } | { hostId?: string; keys?: ClaimKeys }) {
@@ -307,11 +303,10 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
           handoff: id,
           attempt: randomUUID(),
           change: request.change,
-          brief: request.brief,
           workspace: target.workspace,
           skills: target.skills,
           phaseModels,
-          entry: request.fromExistingPlan ? "review" : "propose",
+          entry: "review",
         },
       };
       save(r);

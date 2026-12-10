@@ -50,18 +50,22 @@ test("legacy keys read as All projects, invalid rows do not fail others, and sco
   kv.set("phase-worker:project:proj_one:Verify", { model: "broken" });
   kv.set("phase-worker:project:proj_two:Apply", acp);
   kv.set("unrelated", 1);
+  // Choices saved for the removed Propose phase are ignored.
+  kv.set("phase-worker:Propose", historicalPin);
+  kv.set("phase-worker:project:proj_two:Propose", acp);
   const settings = await preferences.readSettings();
   assert.deepEqual(settings.all, { Apply: historicalPin });
+  assert.equal("Propose" in (await preferences.resolvedPreferences("proj_two")), false);
   assert.deepEqual(settings.projects.proj_two, { Apply: acp });
   assert.deepEqual(settings.projects.proj_one.Review, { ...acp, serviceTier: "fast" });
   assert.match((settings.projects.proj_one.Verify as { error: string }).error, /Invalid saved OpenSpec Loop choice for Verify/);
   // An All phases write and clear touches only its own scope.
   await save(preferences, all, acp, "proj_one");
-  assert.equal([...kv.keys()].filter(name => name.startsWith("phase-worker:project:proj_one:")).length, 6);
+  assert.equal([...kv.keys()].filter(name => name.startsWith("phase-worker:project:proj_one:") && !name.endsWith(":Propose")).length, 5);
   assert.deepEqual(kv.get("phase-worker:Apply"), historicalPin);
   assert.deepEqual(kv.get("phase-worker:project:proj_two:Apply"), acp);
   await save(preferences, all, null, "proj_one");
-  assert.deepEqual([...kv.keys()].sort(), ["phase-worker:Apply", "phase-worker:project:proj_two:Apply", "unrelated"]);
+  assert.deepEqual([...kv.keys()].sort(), ["phase-worker:Apply", "phase-worker:Propose", "phase-worker:project:proj_two:Apply", "phase-worker:project:proj_two:Propose", "unrelated"]);
   await save(preferences, all, { ...acp, serviceTier: "fast" });
   assert.deepEqual(kv.get("phase-worker:Review"), { ...acp, serviceTier: "fast" });
 });
@@ -111,7 +115,7 @@ test("selected-only known-empty defaults normalize at start and remain frozen on
   const started = (await api.start("parent", request))!;
   for (const selection of Object.values(dispatches[0].phaseModels!)) assert.deepEqual(selection, acp);
   assert.match(validated[1], /"provider":"acp-unknown","model":"fixture","reasoningLevel":"medium"/);
-  const predecessor = publish(started.handoff, "Propose");
+  const predecessor = publish(started.handoff, "Review");
   predecessor.run.status = predecessor.calls[0].status = "cancelled";
   await save(preferences, ["Apply"], historicalPin);
   hooks.thread = () => ({ providerId: "codex" });
@@ -137,7 +141,7 @@ test("legacy verified implicit-only selection keeps the predecessor bound before
   const { api, createLegacy, store, bindFixture, publish, dispatches, hooks, workers } = harness(t);
   const { record } = createLegacy(target, request);
   store.update(record, row => { row.sourceHash = inheritedSource; });
-  const history = publish(record.id, "Propose");
+  const history = publish(record.id, "Review");
   bindFixture(record.id);
   history.run.status = history.calls[0].status = "cancelled";
   Object.assign(history.run, { originReasoningLevel: "high" });

@@ -34,7 +34,7 @@ See proposal.md for motivation. The current start path:
 
 `resolveWorkspace` already parses `openspec list --json` before it derives `changeDir`. When `input.change` is absent, it reads `changes[].name`:
 - With exactly one name, it uses that name.
-- Otherwise it throws `No active change` or `Several active changes: a, b. Name one.`
+- Otherwise it throws `No active change. Write the plan in the parent first.` or `Several active changes: a, b. Name one.`
 
 The identify result returns the resolved name alongside the workspace. `preflightInput.change` becomes optional for `intake` only. `preflight` and the resume paths always pass the recorded name.
 

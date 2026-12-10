@@ -86,7 +86,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     workspace,
     skills: {},
   };
-  const { record } = records.create(target, { change, brief: "Greet" });
+  const { record } = records.create(target, { change });
   records.update(record, (r) => {
     r.clearance = { before: evidence, phase: "Archive", call: "call", child: "child" };
   });
@@ -397,7 +397,7 @@ test("owner status rechecks a saved formatting inspection and releases both hold
     return busy || (blockRelease && probes === 2) ? pids : [];
   });
   const peer = { ...records.get(f.id), owner: "peer" };
-  const request = { change: "peer-change", brief: "Peer handoff" };
+  const request = { change: "peer-change" };
   const assertHeld = () => {
     assert.equal(records.archiveHold("host", f.workspace.planningRoot)?.handoff, f.id);
     assert.throws(() => records.create(peer, request), /Checkout .* is claimed/);
@@ -824,7 +824,7 @@ test("partial multi-spec write holds the physical root across reload and peer in
     },
     skills: {},
   };
-  const peer = f.records.create(peerTarget, { change: "peer-change", brief: "Peer handoff" }).record;
+  const peer = f.records.create(peerTarget, { change: "peer-change" }).record;
   f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
   // Stop after the first complete native capability write, before the next file or the move.
   const copy = join(f.root, "reference");

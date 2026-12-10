@@ -1,4 +1,5 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+import { basename } from "node:path";
 import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
 import { snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
@@ -12,8 +13,10 @@ export default experimental_defineHostEntry({
       let keys: ClaimKeys = {};
       const onKeys = (resolved: ClaimKeys) => { keys = resolved; };
       try {
-        if (!input.identify && input.fromExistingPlan) return await admitPlan(input, signal, undefined, onKeys);
-        return { workspace: await resolveWorkspace(input, signal, undefined, onKeys, input.identify) };
+        const result = input.identify
+          ? { workspace: await resolveWorkspace(input, signal, undefined, onKeys, true) }
+          : await admitPlan(input, signal, undefined, onKeys);
+        return { ...result, change: basename(result.workspace.changeDir) };
       } catch (error) {
         return { error: error instanceof Error ? error.message : String(error), keys };
       }

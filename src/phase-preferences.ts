@@ -35,7 +35,7 @@ function parseKey(storageKey: string): { projectId: string | null; phase: Phase 
 const saveInput = z.strictObject({
   projectId: z.string().min(1).nullable(),
   phases: z.array(phase).refine(list => new Set(list).size === list.length && (list.length === 1 || list.length === phases.length),
-    "phases must be one phase or all six"),
+    "phases must be one phase or all five"),
   selection: savedPreference.nullable(),
 });
 
