@@ -88,7 +88,7 @@ async function call(stage, prior) {
     "Prior evidence " + JSON.stringify(prior),
     "Accepted evidence record " + JSON.stringify(evidenceRecord || {}),
     note || "",
-    "Call openspec_loop_phase begin with handoff, attempt, phase and the effective writable roots or unrestricted policy provided to this worker. Obtain clearance before accessing the change. Wait read-only for binding if pending.",
+    "Call openspec_loop_phase begin with handoff, attempt and phase, your working folder, which is the pinned checkout, and every additional writable folder you were given, such as a registered store's folder, as roots. Pass unrestricted: true only when your permission policy has no folder limit. Obtain clearance before accessing the change. Wait read-only for binding if pending.",
     skills[stage] ? "After begin clearance resolve " + skills[stage] + " in your installed catalog, open the exact selected source using your normal file or provider resource reader, and follow its instructions for the named change. Report its source identity and digest with action opened before any edits. Missing, unreadable or mismatched source: record a blocked result naming the phase, selected skill and reason before editing." : "",
     "Use the pinned checkout and store. Run commands in the foreground. Report any uncertain process. If a required skill is missing, report blocked before edits.",
     stage === "Archive"

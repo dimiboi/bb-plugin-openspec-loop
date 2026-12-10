@@ -15,9 +15,11 @@ Loop never writes the plan. Write it in the parent first, with any owner constra
 
 ## Pin the workspace and qualify the host
 
-Start from an active BB project environment at the Git checkout root. Repo-local planning uses that root. To select a registered OpenSpec store, add `--store <id>` and give `--checkout <absolute-checkout>` if the store has no declared implementation repository. Any explicit checkout must resolve to the parent's Git root. Loop checks the writable planning root, implementation checkout and built-in `spec-driven` layout. Skill-backed clearance checks the pinned store before and after the worker opens its selected skill.
+Start from an active BB project environment at the Git checkout root. Repo-local planning uses that root. To select a registered OpenSpec store, add `--store <id>` and give `--checkout <absolute-checkout>` if the store has no declared implementation repository. Any explicit checkout must resolve to the parent's Git root. Loop checks the writable planning root, implementation checkout and built-in `spec-driven` layout. Editing workers report their working folder, which is the checkout, and any extra writable folders such as a store's; clearance names a root they miss. Skill-backed clearance checks the pinned store before and after the worker opens its selected skill.
 
 Every live [worker](../concepts.md#terms) inherits the parent's effective BB permissions and acts within its phase assignment. Start checks the host's [worker provider and model](../reference/phases.md) and required skills. Each phase inherits the starting thread’s effective choice unless it has an override. The manifest floors in the [README](../../README.md#requirements) govern plugin loading. New submissions, including resumes that submit work, require the exact verified stock **BB server 0.51.0**. A refusal identifies the detected version or failed lookup and any retained claims. Existing receipts and outcomes remain available through status.
+
+Loop supports only the standalone OpenSpec binary from the official installer, version 2.3.0 or newer, on macOS and Linux. Before any reservation, submission or resume change, Loop resolves the first `openspec` on the BB host's PATH and checks that it is a binary, not a script such as an npm-installed command, and that its `--version` is at least 2.3.0. A missing, script or older `openspec` is refused with its path and version and the installer command `curl -fsSL https://openspec.dev/cli/install.sh | sh`. A refused start or resume creates no reservation, run or scope decision and leaves a saved handoff and its claims unchanged. BB keeps the PATH it started with, so restart BB when the installer's folder was not on PATH at startup.
 
 ## Choose phase models
 
@@ -45,6 +47,7 @@ Stock validation, paginated history and stop use BB's loopback plugin CLI route 
 - [Ownership and review of a handed-off plan](../../openspec/specs/openspec-change-loop/spec.md#requirement-ownership-and-review-of-a-handed-off-plan)
 - [Worktree ownership boundary](../../openspec/specs/openspec-change-loop/spec.md#requirement-worktree-ownership-boundary)
 - [Supported BB runtime](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-bb-runtime)
+- [Supported OpenSpec CLI](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-openspec-cli)
 - [Worker permissions](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-permissions)
 - [Per-project phase model preferences](../../openspec/specs/openspec-change-loop/spec.md#requirement-per-project-phase-model-preferences)
 - [Handoff model selection across attempts](../../openspec/specs/openspec-change-loop/spec.md#requirement-handoff-model-selection-across-attempts)

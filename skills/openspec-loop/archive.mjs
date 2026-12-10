@@ -5,11 +5,11 @@ import { execFile, execFileSync, fork, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
-  accessSync, chmodSync, constants, copyFileSync, createReadStream, mkdirSync, mkdtempSync,
-  readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+  chmodSync, constants, copyFileSync, createReadStream, mkdirSync, mkdtempSync,
+  readFileSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -64,8 +64,7 @@ export async function nativeArchive(info, archive, runOpenSpec = invoke, env = p
   }
 }
 function invoke(args, cwd, env, executable = "openspec") {
-  const windows = process.platform === "win32";
-  return execFileSync(windows ? "cmd.exe" : executable, windows ? ["/d", "/c", "openspec", ...args] : args, {
+  return execFileSync(executable, args, {
     cwd,
     env,
     encoding: "utf8",
@@ -131,38 +130,31 @@ async function launcherRelease() {
   });
 }
 
-function unsupportedExecutable(executable) {
+const installer = "curl -fsSL https://openspec.dev/cli/install.sh | sh";
+const minimum = [2, 3, 0];
+
+function unsupportedExecutable(executable, found) {
   return new Error(
-    `Cannot authorize OpenSpec Archive with ${executable}. Put the npm-installed @fission-ai/openspec CLI first on the worker's PATH, or use an official OpenSpec 2.3.0 standalone executable on macOS or Linux.`,
+    `Cannot authorize OpenSpec Archive with ${executable}${found ? ": " + found : ""}. Loop supports only the standalone OpenSpec binary, version ${minimum.join(".")} or newer. Install it with \`${installer}\`.`,
   );
 }
 
-function probeVersion(cwd, env, executable, hint = unsupportedExecutable(executable).message) {
+// The staged copy must be a binary, not a script, at or above the version floor.
+function qualifyCopy(cwd, env, copy, source) {
+  if (readFileSync(copy).subarray(0, 2).toString() === "#!")
+    throw unsupportedExecutable(source, "it is a script, such as an npm-installed command");
+  let output;
   try {
-    return invoke(["--version"], cwd, env, executable);
-  } catch (error) {
-    if (error.status == null && !error.signal) throw new Error(hint, { cause: error });
-    const stderr = error.stderr ?? "";
-    error.stderr = stderr + (stderr && !stderr.endsWith("\n") ? "\n" : "") + hint + "\n";
-    throw error;
+    output = invoke(["--version"], cwd, { ...env, OPENSPEC_TELEMETRY: "0", DO_NOT_TRACK: "1" }, copy);
+  } catch {
+    throw unsupportedExecutable(source, "its version was unreadable");
   }
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(output);
+  if (!match) throw unsupportedExecutable(source, "its version was unreadable");
+  const found = match.slice(1).map(Number);
+  const i = found.findIndex((part, j) => part !== minimum[j]);
+  if (i >= 0 && found[i] < minimum[i]) throw unsupportedExecutable(source, `it reports version ${match[0]}`);
 }
-
-// SHA-256 of the extracted executables from the official v2.3.0 release.
-// Verify the tarballs against https://github.com/Fission-AI/OpenSpec/releases/tag/v2.3.0
-// before hashing their extracted executables.
-const standaloneDigests = {
-  "darwin-arm64": ["f59d3200d4ef7fc27c64d47b457c53e04f6d5e74e50a0e4958928ea725e72115"],
-  "darwin-x64": ["29890c20f735039eae59e784711b89673d2704b2153498fed11a63c5d267d078"],
-  "linux-arm64": [
-    "c5be8eb75e334c84bbd260476994a5afcd87efaa6a0036b81ca3a3049ddd6b3f",
-    "ac11059ee1a0a02fb72f2bd5e5432e471ebcc57c19470f482fe273cdd0a94ac1",
-  ],
-  "linux-x64": [
-    "4293cebe178a24a21f9de88ec349fa695e33ec619fbb8f16a3dd0cee92ace5cf",
-    "09e3fe29ac72d045c6f36ab203849918056d415f6e9d648556e28af3540ae1be",
-  ],
-};
 
 export async function executableDigest(executable) {
   const hash = createHash("sha256");
@@ -191,7 +183,7 @@ const waitForRelease = `
 
 async function runStandalone(handoff, attempt, args, cwd, env, { executable, digest }) {
   if (typeof process.execve !== "function")
-    throw new Error(`Cannot authorize OpenSpec Archive with ${executable}. Use a Node runtime with POSIX process replacement support, such as Node 24, or select the npm-installed OpenSpec CLI.`);
+    throw new Error(`Cannot authorize OpenSpec Archive with ${executable}. Use a Node runtime with POSIX process replacement support, such as Node 24.`);
 
   if (process.send && !process.connected) throw new Error("Standalone Archive launcher exited before release.");
   const authority = new AbortController();
@@ -229,55 +221,7 @@ async function runStandalone(handoff, attempt, args, cwd, env, { executable, dig
   return Buffer.concat(stdout);
 }
 
-export function selectOpenSpec(cwd, env) {
-  if (process.platform === "win32") return "openspec";
-  for (const dir of (env.PATH ?? "/usr/bin:/bin").split(delimiter)) {
-    const candidate = resolve(cwd, dir, "openspec");
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (!statSync(candidate).isFile()) continue;
-    } catch (error) {
-      if (!["EACCES", "ENOENT", "ENOTDIR"].includes(error.code)) throw error;
-      continue;
-    }
-    return candidate;
-  }
-  throw unsupportedExecutable("openspec (no executable found on the worker's PATH)");
-}
-
-// Discover the executable selected by the worker (including npm's Windows
-// shim) using a read-only invocation. Only the installed package's actual bin
-// records its entry point. The live Node process obtains clearance itself.
-function probeNpm(cwd, env, candidate) {
-  const directory = mkdtempSync(join(tmpdir(), "openspec-loop-probe-"));
-  const probe = join(directory, "native-cli.json");
-  const quietEnv = { ...env, OPENSPEC_TELEMETRY: "0", DO_NOT_TRACK: "1" };
-  try {
-    probeVersion(cwd, {
-      ...quietEnv,
-      OPENSPEC_LOOP_PROBE: probe,
-      NODE_OPTIONS: [env.NODE_OPTIONS, "--import=" + import.meta.url].filter(Boolean).join(" "),
-    }, candidate);
-    let receipt;
-    try {
-      receipt = JSON.parse(readFileSync(probe, "utf8"));
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-    if (receipt) {
-      const { node, entry } = receipt;
-      if (![node, entry].every(path => typeof path === "string" && isAbsolute(path)))
-        throw unsupportedExecutable(candidate);
-      return { executable: candidate, node, entry };
-    }
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
-
-async function withStagedOpenSpec(cwd, env, candidate, run) {
-  const allowed = standaloneDigests[process.platform + "-" + process.arch];
-  if (!allowed) throw unsupportedExecutable(candidate);
+export async function withStagedOpenSpec(cwd, env, candidate, run) {
   const directory = mkdtempSync(join(tmpdir(), "openspec-loop-cli-"));
   try {
     let source, staged;
@@ -285,75 +229,36 @@ async function withStagedOpenSpec(cwd, env, candidate, run) {
       source = realpathSync(candidate);
       staged = await stageStandalone(source, directory);
     } catch (error) {
-      throw new Error(unsupportedExecutable(candidate).message, { cause: error });
+      throw new Error(unsupportedExecutable(candidate, "it is missing or unreadable").message, { cause: error });
     }
-    if (!allowed.includes(staged.digest)) throw unsupportedExecutable(source);
-    probeVersion(cwd, { ...env, OPENSPEC_TELEMETRY: "0", DO_NOT_TRACK: "1" }, staged.executable,
-      `Cannot run verified standalone OpenSpec ${source} from ${directory}. Set the worker's temporary directory to an executable filesystem or use npm-installed OpenSpec.`);
+    qualifyCopy(cwd, env, staged.executable, source);
     return await run(staged);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-export async function runNativeCli(handoff, attempt, args, cwd, env, selected) {
-  const launch = qualified => {
-    if (qualified.digest) return runStandalone(handoff, attempt, args, cwd, env, qualified);
-    return execFileSync(qualified.node, ["--import", import.meta.url, qualified.entry, ...args], {
-      cwd,
-      env: { ...env, OPENSPEC_LOOP_NATIVE: JSON.stringify({ handoff, attempt }) },
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  };
-  if (selected) return launch(selected);
-  const candidate = selectOpenSpec(cwd, env);
-  const npm = probeNpm(cwd, env, candidate);
-  return npm ? launch(npm) : withStagedOpenSpec(cwd, env, candidate, launch);
+export function runNativeCli(handoff, attempt, args, cwd, env, selected) {
+  return runStandalone(handoff, attempt, args, cwd, env, selected);
 }
-if (process.env.OPENSPEC_LOOP_PROBE) {
-  const entry = process.argv[1] && realpathSync(process.argv[1]);
-  if (entry && basename(entry) === "openspec.js") {
-    const root = dirname(dirname(entry));
-    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-    if (pkg.name === "@fission-ai/openspec" && resolve(root, pkg.bin.openspec) === entry)
-      writeFileSync(process.env.OPENSPEC_LOOP_PROBE, JSON.stringify({ node: process.execPath, entry }), {
-        flag: "wx",
-      });
-  }
-} else {
-  const native = process.env.OPENSPEC_LOOP_NATIVE;
-  // Node reports the main module by its real path, so /tmp or /var aliases on macOS must resolve first.
-  // An importer's argv[1] need not be a file.
-  let main = false;
+
+let main = false;
+// Node reports the main module by its real path, so /tmp or /var aliases on macOS must resolve first.
+// An importer's argv[1] need not be a file.
+try {
+  main = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+} catch {}
+if (main) {
   try {
-    main = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
-  } catch {}
-  try {
-    if (native) {
-      const { handoff, attempt } = JSON.parse(native);
-      delete process.env.OPENSPEC_LOOP_NATIVE;
-      checkInvocation(phase(handoff, attempt, "authorize"), process.argv.slice(2));
-    } else if (main) {
-      const [handoff, attempt] = process.argv.slice(2);
+    const [handoff, attempt] = process.argv.slice(2);
+    if (!process.send) await superviseStandalone(fileURLToPath(import.meta.url), [handoff, attempt]);
+    else {
       const info = phase(handoff, attempt, "archive-info");
-      const { checkout } = info.workspace;
-      const candidate = selectOpenSpec(checkout, process.env);
-      const archive = selected => nativeArchive(
+      process.stdout.write(await withStagedOpenSpec(info.workspace.checkout, process.env, info.openspec, selected => nativeArchive(
         info,
         (args, cwd, env) => runNativeCli(handoff, attempt, args, cwd, env, selected),
         (args, cwd, env) => invoke(args, cwd, env, selected.executable),
-      );
-      if (process.send) {
-        process.stdout.write(await withStagedOpenSpec(checkout, process.env, candidate, archive));
-      } else {
-        const npm = probeNpm(checkout, process.env, candidate);
-        if (npm) process.stdout.write(await archive(npm));
-        else {
-          if (!standaloneDigests[process.platform + "-" + process.arch]) throw unsupportedExecutable(candidate);
-          await superviseStandalone(fileURLToPath(import.meta.url), [handoff, attempt]);
-        }
-      }
+      )));
     }
   } catch (error) {
     if (error.status == null && !error.signal) throw error;
@@ -364,9 +269,7 @@ if (process.env.OPENSPEC_LOOP_PROBE) {
     else if (!error.stdout?.length && !error.stderr?.length)
       writeFileSync(2, error.message + "\n");
     process.exitCode = error.status ?? 1;
-    // The preloaded authorization must stop the native entry point on failure.
-    if (native) process.exit(process.exitCode);
   } finally {
-    if (main && process.connected) process.disconnect();
+    if (process.connected) process.disconnect();
   }
 }

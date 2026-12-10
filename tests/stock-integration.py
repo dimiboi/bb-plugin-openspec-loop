@@ -236,7 +236,6 @@ def run(root, case):
     env = {k:v for k,v in os.environ.items() if not k.startswith("BB_")}
     env.update(BB_DATA_DIR=str(root/"instance"), BB_SERVER_URL=url, BB_SERVER_PORT=str(server),
                BB_HOST_DAEMON_PORT=str(daemon), BB_CLI=str(CLI), OPENSPEC_TELEMETRY="0", DO_NOT_TRACK="1")
-    env["npm_config_cache"]=str(root/"npm-cache")
     node_free=case=="node-free-path"
     launch_control=case in ("ownership", "retention")
     selection_case=case == "phase-models"

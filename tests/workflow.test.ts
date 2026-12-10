@@ -469,6 +469,7 @@ test("the packaged workflow names assignments by action and uses the frozen phas
     const { provider, model, reasoningLevel } = options;
     assert.deepEqual({ provider, model, reasoningLevel }, scriptedPhaseModels[stage as Phase]);
     assert.ok(!prompt.includes("phaseModels"));
+    assert.match(prompt, /your working folder, which is the pinned checkout, and every additional writable folder you were given, such as a registered store's folder, as roots\. Pass unrestricted: true only when your permission policy has no folder limit\./);
   }
 });
 test("only Archive follows nextAction and submits its observation directly to stock", async () => {
@@ -709,6 +710,11 @@ test("Archive clearance selects the persisted action and early observation prese
   snapshots.value = { ...domainEvidence, full: "changed" };
   await assert.rejects(api.phase("child", observe), /Fresh clean Verify/);
   snapshots.value = domainEvidence;
+
+  hooks.openspec = () => ({ path: "/host/bin/openspec" });
+  const info = await api.phase("child", { ...scope, action: "archive-info" });
+  assert.equal((info as { openspec?: string }).openspec, "/host/bin/openspec", "the helper receives the host's resolution");
+  delete hooks.openspec;
 
   hooks.gate = () => true;
   await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
@@ -4009,6 +4015,35 @@ test("the submission gate refuses fresh starts and submitting resumes before adm
   assert.ok(resumed?.workflowId);
   assert.notEqual(resumed.attempt, r.args.attempt);
   assert.equal(dispatches.length, 1);
+});
+
+test("an unsupported host OpenSpec refuses fresh starts and resumes before any mutation", async t => {
+  const { api, dispatches, hooks, r, store, reads } = closeFixture(t, "Review");
+  store.update(r, row => { row.started = true; row.reviewed = domainEvidence; });
+  const saved = store.get(r.id);
+  const claims = JSON.stringify(store.rows());
+  const call = loopCommand(api);
+  const ctx = { threadId: r.owner } as Parameters<typeof call>[1];
+  const guidance = "Cannot use openspec at /host/bin/openspec: it reports version 2.2.9. Install it with `curl -fsSL https://openspec.dev/cli/install.sh | sh`.";
+  hooks.openspec = () => { throw new Error(guidance); };
+  hooks.intake = ({ identify }) => {
+    assert.equal(identify, true, "Refusal must precede admission");
+    return { workspace: { checkout: "/linked", planningRoot: "/linked", changeDir: "/linked/next" } };
+  };
+  for (const [argv, caller] of [[["start", "next", "--json"], { ...ctx, threadId: "sibling" }], [["resume", r.id, "--json"], ctx]] as const) {
+    reads.length = 0;
+    const response = await call([...argv], caller);
+    assert.equal(response.exitCode, 1);
+    assert.match(response.stderr!, /install\.sh/);
+    assert.match(response.stderr!, /2\.2\.9/);
+    assert.deepEqual(store.rows(), [saved]);
+    assert.equal(JSON.stringify(store.rows()), claims, "the saved handoff and its claims are byte-identical");
+    assert.equal(dispatches.length, 0);
+    assert.ok(!reads.some(method => ["identity", "snapshot", "review", "prepare"].includes(method)), reads.join());
+  }
+  delete hooks.openspec;
+  const resumed = await api.resume(r.owner, r.id);
+  assert.ok(resumed?.workflowId, "a supported CLI proceeds");
 });
 
 test("a closed handoff retains the saved receipt and closure on version-blocked status and resume", async t => {

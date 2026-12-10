@@ -1,6 +1,6 @@
 import { workspaceEvidence } from "../src/evidence-reader.ts";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { cp, mkdir, readFile, mkdtemp, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import type { ClaimKeys, PreflightInput } from "../src/host-contract.ts";
 import { admitPlan } from "../src/native-closeout.ts";
 import { planStatus, snapshot } from "../src/host-evidence.ts";
-import { type Command, command, confirmWritable, nativeSkillOrigin, resolveWorkspace } from "../src/host-workspace.ts";
+import { type Command, command, confirmWritable, nativeSkillOrigin, resolveOpenSpec, resolveWorkspace } from "../src/host-workspace.ts";
 
 async function tempFixture(t: TestContext) {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "bb-openspec-preflight-")));
@@ -88,7 +88,16 @@ test("host preflight resolves the checkout and registered store without writing 
   const stored = await resolveWorkspace({ cwd: implementation, change, store: "one", checkout: implementation }, undefined, run);
   assert.equal(stored.planningRoot, store);
   assert.equal(stored.store, "one");
-  await assert.rejects(confirmWritable(stored, [implementation], false), /writable scope/);
+  await assert.rejects(confirmWritable(stored, [implementation], false), (error: Error) => {
+    assert.match(error.message, /writable scope does not include .*store-one/);
+    assert.ok(error.message.includes(`Reported roots: ${implementation}.`));
+    return true;
+  });
+  await assert.rejects(confirmWritable(stored, [], false), (error: Error) => {
+    assert.match(error.message, /writable scope does not include .*code/);
+    assert.match(error.message, /Reported roots: none\./);
+    return true;
+  });
   assert.equal(await confirmWritable(stored, [implementation, store], false), true);
 
   const declaration = join(temp, "declared");
@@ -472,4 +481,57 @@ test("an omitted change resolves to the only active change and otherwise refuses
   await write(store, "other-change");
   await assert.rejects(resolveWorkspace(stored, undefined, undefined, undefined, true),
     /Several active changes: other-change, stored-change\. Name one\./);
+});
+
+const installer = "curl -fsSL https://openspec.dev/cli/install.sh | sh";
+
+test("a missing openspec on the host's PATH is replaced by installer guidance", async (t) => {
+  const bin = join(await tempFixture(t), "empty-bin");
+  await mkdir(bin);
+  const guidance = (error: Error) => {
+    assert.ok(error.message.includes(bin), error.message);
+    assert.ok(error.message.includes(installer), error.message);
+    assert.match(error.message, /2\.3\.0/);
+    assert.match(error.message, /restart BB/);
+    assert.doesNotMatch(error.message, /ENOENT|failed\./);
+    return true;
+  };
+  await assert.rejects(command("openspec", ["list"], bin, undefined, { PATH: bin }), guidance);
+  await assert.rejects(resolveOpenSpec({ PATH: bin }), guidance);
+});
+
+test("the host resolves only a standalone OpenSpec binary at 2.3.0 or newer", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async (t) => {
+  const temp = await tempFixture(t);
+  const compiler = spawnSync("cc", ["--version"]).status === 0;
+  const refused = async (dir: string, ...found: RegExp[]) => {
+    await assert.rejects(resolveOpenSpec({ PATH: dir }), (error: Error) => {
+      assert.ok(error.message.includes(join(dir, "openspec")) || error.message.includes(dir), error.message);
+      assert.ok(error.message.includes(installer), error.message);
+      assert.match(error.message, /2\.3\.0/);
+      for (const pattern of found) assert.match(error.message, pattern);
+      return true;
+    });
+  };
+  const script = join(temp, "script");
+  await mkdir(script);
+  await writeFile(join(script, "openspec"), "#!/bin/sh\necho 2.3.0\n", { mode: 0o755 });
+  await refused(script, /script/);
+  if (!compiler) return t.skip("A C compiler is required for the compiled OpenSpec fixtures");
+  for (const [name, version, found] of [
+    ["below", "2.2.9", /version 2\.2\.9/], ["unreadable", "fixture", /unreadable/],
+  ] as const) {
+    const dir = join(temp, name);
+    await mkdir(dir);
+    execFileSync("cc", ["-x", "c", "-", "-o", join(dir, "openspec")],
+      { input: `#include <stdio.h>\nint main(void){puts(${JSON.stringify(version)});return 0;}` });
+    await refused(dir, found);
+  }
+  const supported = join(temp, "supported");
+  await mkdir(supported);
+  execFileSync("cc", ["-x", "c", "-", "-o", join(supported, "openspec")],
+    { input: '#include <stdio.h>\nint main(void){puts("2.10.0");return 0;}' });
+  assert.deepEqual(await resolveOpenSpec({ PATH: supported }),
+    { path: await realpath(join(supported, "openspec")), version: "2.10.0" });
 });

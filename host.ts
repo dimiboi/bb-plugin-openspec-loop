@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
 import { snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
-import { confirmWritable, directoryIdentity, nativeSkill, resolveWorkspace } from "./src/host-workspace.ts";
+import { confirmWritable, directoryIdentity, nativeSkill, resolveOpenSpec, resolveWorkspace } from "./src/host-workspace.ts";
 
 export default experimental_defineHostEntry({
   contract: hostContract,
@@ -21,6 +21,7 @@ export default experimental_defineHostEntry({
         return { error: error instanceof Error ? error.message : String(error), keys };
       }
     },
+    openspec: async () => ({ path: (await resolveOpenSpec()).path }),
     snapshot: (workspace, { signal }) => snapshot(workspace, undefined, signal),
     nativeSkill: ({ checkout, provider, name }) => nativeSkill(checkout, provider, name),
     identity: directoryIdentity,

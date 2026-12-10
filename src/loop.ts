@@ -561,6 +561,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     let phaseModels: PhasePreferences;
     try {
       await qualifySubmission();
+      await host.call("openspec", {}, opts);
       const applicable = phases;
       phaseModels = await resolveWorkerPreferences(bb.sdk, stock(bb.server.loopbackBaseUrl, parent.projectId, owner),
         owner, parent.projectId, env.id, applicable, await choices.resolvedPreferences(parent.projectId), "start");
@@ -1435,6 +1436,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (verifyOnly) throw new Error("Verify-only resume requires an open bound handoff without an archive intent.");
       return status(owner, id);
     }
+    await host.call("openspec", {}, options(r));
     r = await recordFailedRetry(r);
     await qualifySubmission(r);
     const recovery = approval ? await recordableMissingExit(r, approval) : r.missingExitException;
@@ -1771,6 +1773,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
       if (action === "archive-info")
         return {
+          openspec: (await host.call("openspec", {}, opts)).path,
           workspace: r.workspace,
           change: r.request.change,
           destination: r.assessed.destination,

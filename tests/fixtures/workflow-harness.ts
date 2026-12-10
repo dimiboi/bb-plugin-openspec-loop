@@ -181,6 +181,8 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
                 ...(!intake.identify && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs" } }),
               };
             }
+            case "openspec":
+              return { path: "/fixture/openspec" };
             case "identity":
               return "admitted";
             case "review":

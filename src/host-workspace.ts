@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, lstat, realpath, stat, readFile } from "node:fs/promises";
+import { access, lstat, open, realpath, stat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
@@ -18,10 +18,7 @@ export type Command = (file: "git" | "openspec", args: string[], cwd: string, si
 
 export const command: Command = async (file, args, cwd, signal, env = process.env) => {
   try {
-    // On Windows npm exposes openspec.cmd. Only identifiers and fixed flags go
-    // through cmd.exe. Other arguments retain the native executable path.
-    const cmd = process.platform === "win32" && file === "openspec" && args.every(arg => /^[a-z0-9_-]+$/i.test(arg));
-    const { stdout } = await exec(cmd ? "cmd.exe" : file, cmd ? ["/d", "/c", "openspec", ...args] : args, {
+    const { stdout } = await exec(file, args, {
       cwd,
       signal,
       timeout: 25_000,
@@ -30,7 +27,8 @@ export const command: Command = async (file, args, cwd, signal, env = process.en
     });
     return stdout;
   } catch (error) {
-    const failure = error as { stdout?: string; stderr?: string; message?: string };
+    const failure = error as { stdout?: string; stderr?: string; message?: string; code?: string };
+    if (file === "openspec" && failure.code === "ENOENT") throw new Error(missingGuidance(env.PATH));
     const issue = z.object({ message: z.string(), fix: z.string().optional() });
     const diagnostic = z.object({
       status: z.array(issue).optional(),
@@ -51,6 +49,56 @@ export const command: Command = async (file, args, cwd, signal, env = process.en
     throw new Error(`${file} ${args[0]} failed. ${(failure.stderr?.trim() || failure.message || String(error)).slice(0, 1700)}`);
   }
 };
+
+export const installerCommand = "curl -fsSL https://openspec.dev/cli/install.sh | sh";
+export const minimumOpenSpec = [2, 3, 0];
+const minimumText = minimumOpenSpec.join(".");
+
+export function missingGuidance(path = "") {
+  return `No openspec found on the BB host's PATH (searched: ${path || "empty PATH"}). Loop supports only the standalone OpenSpec ${minimumText} or newer. ` +
+    `Install it with \`${installerCommand}\`. If the installer's folder was not on PATH when BB started, restart BB.`;
+}
+
+function unsupportedGuidance(path: string, found: string) {
+  return `Cannot use openspec at ${path}: ${found}. Loop supports only the standalone OpenSpec binary, version ${minimumText} or newer. ` +
+    `Install it with \`${installerCommand}\`.`;
+}
+
+// Resolve the first executable `openspec` on the host's PATH and require a standalone binary at the minimum version.
+export async function resolveOpenSpec(env: NodeJS.ProcessEnv = process.env): Promise<{ path: string; version: string }> {
+  let path: string | undefined;
+  for (const dir of (env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, "openspec");
+    try {
+      await access(candidate, constants.X_OK);
+      if (!(await stat(candidate)).isFile()) continue;
+      path = await realpath(candidate);
+      break;
+    } catch (error) {
+      if (!["EACCES", "ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
+  }
+  if (!path) throw new Error(missingGuidance(env.PATH));
+  const head = Buffer.alloc(2);
+  const file = await open(path);
+  try {
+    await file.read(head, 0, 2, 0);
+  } finally {
+    await file.close();
+  }
+  if (head.toString() === "#!") throw new Error(unsupportedGuidance(path, "it is a script, such as an npm-installed command"));
+  let output = "";
+  try {
+    output = (await exec(path, ["--version"], { timeout: 10_000, env: { ...env, OPENSPEC_TELEMETRY: "0", DO_NOT_TRACK: "1", NO_COLOR: "1" } })).stdout;
+  } catch {}
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(output);
+  if (!match) throw new Error(unsupportedGuidance(path, "its version was unreadable"));
+  const found = match.slice(1).map(Number);
+  const i = found.findIndex((part, j) => part !== minimumOpenSpec[j]);
+  if (i >= 0 && found[i] < minimumOpenSpec[i]) throw new Error(unsupportedGuidance(path, `it reports version ${match[0]}`));
+  return { path, version: match[0] };
+}
 
 export async function exists(path: string): Promise<boolean> {
   try {
@@ -246,7 +294,8 @@ export async function confirmWritable(workspace: Workspace, roots: string[], unr
   for (const path of [workspace.checkout, workspace.planningRoot]) {
     if (await realpath(path) !== path) throw new Error(`The pinned path changed: ${path}`);
     if (!unrestricted && !canonicalRoots.some((root) => root && inside(root, path))) {
-      throw new Error(`The worker's effective writable scope does not include ${path}.`);
+      const reported = roots.length ? roots.join(", ") : "none";
+      throw new Error(`The worker's effective writable scope does not include ${path}. Reported roots: ${reported}. Report your working folder, which is the pinned checkout, plus any additional writable folder that contains ${path}, or unrestricted only when your permission policy has no folder limit.`);
     }
     await access(path, constants.R_OK | constants.W_OK | constants.X_OK);
   }

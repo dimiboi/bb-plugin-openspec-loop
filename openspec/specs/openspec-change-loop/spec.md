@@ -77,6 +77,17 @@ The loop SHALL operate on a pinned implementation checkout and a writable OpenSp
 - **WHEN** the declared implementation repository differs from the pinned checkout, a required root is outside the worker's writable scope, or the schema does not support the expected task or delta layout
 - **THEN** the loop reports the blocker before making workspace edits
 
+#### Scenario: A worker reports its writable scope
+- **WHEN** a Revise, Apply or Archive assignment directs the worker to request begin clearance
+- **THEN** the assignment tells the worker to report its working folder in the pinned environment, which is the pinned checkout, and every additional writable folder it was given, such as a registered store's folder
+- **AND** it tells the worker to report an unrestricted policy only when its permission policy has no folder limit
+
+#### Scenario: A reported writable scope misses a required root
+- **WHEN** a worker requests begin clearance and its reported scope covers neither the pinned checkout nor the planning root, or misses one of them
+- **THEN** clearance is refused before any workspace edit
+- **AND** the refusal names the first missing root and the folders the worker reported, and says to report the working folder and any additional writable folder that contains the missing root
+- **AND** the worker can request clearance again in the same call with a corrected scope
+
 ### Requirement: Worker permissions
 The loop SHALL use BB's inherited effective permission policy and give each assignment only the work authorized for that phase. It SHALL reject a checker verdict when the check changes its recorded inputs.
 
@@ -665,7 +676,7 @@ Loop SHALL submit to stock BB Workflows in the originating owner and project con
 
 ### Requirement: Native verified archive
 
-Loop SHALL authorize native OpenSpec to merge deltas and archive the named change in one live command only after all tracked tasks are complete and independent Verify has cleared current inputs. Before invocation it SHALL record the verification checks, verified inputs, expected archive path and expected main-spec result. Loop SHALL support standalone OpenSpec on macOS and Linux and npm-installed OpenSpec through the existing supported paths.
+Loop SHALL authorize native OpenSpec to merge deltas and archive the named change in one live command only after all tracked tasks are complete and independent Verify has cleared current inputs. Before invocation it SHALL record the verification checks, verified inputs, expected archive path and expected main-spec result. Loop SHALL run the standalone OpenSpec binary resolved by the BB host from a private copy whose digest it records before the authorized process runs it.
 
 #### Scenario: Successful native closeout
 
@@ -691,9 +702,15 @@ Loop SHALL authorize native OpenSpec to merge deltas and archive the named chang
 
 #### Scenario: Archive uses a standalone executable
 
-- **WHEN** the Archive worker selects a supported standalone OpenSpec executable on macOS or Linux and all native archive gates pass
-- **THEN** Loop records the archive intent, planning-root hold and PID of the process that will run OpenSpec before it can modify specs or move the change
-- **AND** the recorded process runs the exact authorized command once, with the same closeout and checkout-release proof as the npm installation
+- **WHEN** the Archive worker runs on macOS or Linux and all native archive gates pass
+- **THEN** the helper uses the OpenSpec binary path the BB host resolved, regardless of the worker's own PATH
+- **AND** Loop records the archive intent, planning-root hold and PID of the process that will run OpenSpec before it can modify specs or move the change
+- **AND** the recorded process runs the exact authorized command once from the private copy whose digest was recorded
+
+#### Scenario: A newer OpenSpec release is installed
+
+- **WHEN** the host-resolved binary reports a version newer than 2.3.0
+- **THEN** Archive qualifies it without a plugin update
 
 #### Scenario: The standalone launcher is interrupted before release
 
@@ -709,8 +726,8 @@ Loop SHALL authorize native OpenSpec to merge deltas and archive the named chang
 
 #### Scenario: The selected CLI cannot be launched safely
 
-- **WHEN** the Archive worker cannot select a supported authorization path for the discovered CLI and platform
-- **THEN** Loop withholds the live archive command and reports the executable or resolution failure and the available supported setup
+- **WHEN** the host-resolved OpenSpec is missing, is a script, reports an unsupported version, changes before the authorized process runs it, or its private copy cannot run
+- **THEN** Loop withholds the live archive command and reports the executable or resolution failure with the official installer command
 
 ### Requirement: Interrupted native archive
 
@@ -1801,3 +1818,30 @@ Review of a plan revised after an earlier Review SHALL classify the revision as 
 #### Scenario: A Review after a revision omits the classification
 - **WHEN** a Review verdict for a revised plan reports clean without a scope classification
 - **THEN** Loop treats the verdict as invalid and the reviewer can correct it before Apply becomes eligible
+
+### Requirement: Supported OpenSpec CLI
+
+Loop SHALL support only the standalone OpenSpec binary from the official installer on macOS and Linux, at version 2.3.0 or newer. Before any reservation, submission or resume mutation, Loop SHALL check that the `openspec` on the BB host's PATH is a binary, not a script, with a supported version. A refused start or resume SHALL create zero reservations, submissions, scope decisions or changes to the saved handoff and its claims.
+
+#### Scenario: The host resolves a supported binary
+
+- **WHEN** a fresh start or an owner resume on the submission path finds a standalone OpenSpec binary reporting 2.3.0 or newer on the BB host's PATH
+- **THEN** Loop proceeds through its existing checks
+
+#### Scenario: OpenSpec is missing from the host's PATH
+
+- **WHEN** a fresh start or an owner resume on the submission path finds no `openspec` on the BB host's PATH
+- **THEN** the check runs before any resume scope decision or other resume mutation, and Loop creates zero reservations, submissions, scope decisions or changes to the saved handoff and its claims
+- **AND** the error names the PATH it searched, gives the official installer command `curl -fsSL https://openspec.dev/cli/install.sh | sh`, and says to restart BB when the installer's folder was not on PATH when BB started
+
+#### Scenario: The resolved OpenSpec is not a supported binary
+
+- **WHEN** the resolved `openspec` is a script, such as an npm-installed command, or reports a version below 2.3.0 or one Loop cannot read
+- **THEN** the check runs before any resume scope decision or other resume mutation, and Loop creates zero reservations, submissions, scope decisions or changes to the saved handoff and its claims
+- **AND** the error names the resolved path and the version it found, states the 2.3.0 minimum and gives the official installer command
+
+#### Scenario: OpenSpec disappears during a run
+
+- **WHEN** a host OpenSpec command for an open handoff cannot find `openspec`
+- **THEN** the command fails with the same installer guidance instead of a bare spawn error
+- **AND** the handoff stays held and resumable under the existing recovery rules

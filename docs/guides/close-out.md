@@ -8,7 +8,7 @@ Loop checks that tracked tasks are complete because native `--yes` accepts incom
 
 A cleared Archive worker runs the packaged helper for `run-helper` or observes an existing intent for `observe`. A failed helper's exact diagnostic and available exit status stay in the call evidence. After the worker's observation, the [owning parent](../concepts.md#terms) checks status. Once writer settlement allows a fresh disk observation, Loop reports the matching [disposition](../concepts.md#terms).
 
-On macOS and Linux, the worker stages a private copy of the selected standalone executable, verifies it against the official OpenSpec 2.3.0 release digests, and records the archive process PID before launching the copy. If the worker's temporary filesystem forbids execution, set `TMPDIR` to an executable filesystem. The npm-installed CLI uses Node preload authorization, including when a shim forwards the probe. If the helper cannot qualify the executable it finds, use the diagnostic to select a supported installation on the Archive worker's `PATH`.
+On macOS and Linux, the worker uses the `openspec` that the BB host resolved at start, not a search of its own PATH. It stages a private copy, checks the copy is a binary and reports OpenSpec 2.3.0 or newer, records the archive process PID and the copy's digest, and launches the copy only if the digest is unchanged. A newer release qualifies without a plugin update. If the worker's temporary filesystem forbids execution, set `TMPDIR` to an executable filesystem. Every refusal names the path and gives the official installer command `curl -fsSL https://openspec.dev/cli/install.sh | sh`.
 
 | What happened | What to report |
 | --- | --- |

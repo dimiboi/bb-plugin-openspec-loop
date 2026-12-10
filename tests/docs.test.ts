@@ -93,6 +93,16 @@ function documentationLinkErrors(read = readDoc) {
     },
   });
 
+  // A requirement a pending change adds is documented before archive moves it into the canonical spec.
+  for (const delta of globSync("openspec/changes/*/specs/openspec-change-loop/spec.md", { cwd: root })) {
+    for (const [, title] of readDoc(delta).matchAll(/^### (Requirement: .+?)\s*$/gm)) {
+      const slug = title.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, "").replaceAll(" ", "-");
+      if (headings.has(slug)) continue;
+      headings.add(slug);
+      requirements.set(slug, title);
+    }
+  }
+
   const docs = new Set(globSync("docs/**/*.md", { cwd: root }));
   const errors: string[] = [];
   for (const file of ["README.md", "CONTRIBUTING.md", "PLUGIN_OVERVIEW.md", ...docs]) {

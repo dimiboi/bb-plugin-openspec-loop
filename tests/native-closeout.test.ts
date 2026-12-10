@@ -19,7 +19,7 @@ import { digest, mainSpecDigest, readTree, snapshot } from "../src/host-evidence
 import { command } from "../src/host-workspace.ts";
 import { workspaceEvidence } from "../src/evidence-reader.ts";
 // @ts-expect-error The installed worker helper is standalone Node JavaScript.
-import { nativeArchive, runNativeCli, selectOpenSpec } from "../skills/openspec-loop/archive.mjs";
+import { nativeArchive, runNativeCli, withStagedOpenSpec } from "../skills/openspec-loop/archive.mjs";
 
 const requirement = (name: string) =>
   "### Requirement: " +
@@ -439,41 +439,56 @@ test("owner status rechecks a saved formatting inspection and releases both hold
   assert.equal(f.count(), 1);
 });
 
-test("the archive helper finds the PATH entry but rejects unqualified executables", {
+const installerCommand = "curl -fsSL https://openspec.dev/cli/install.sh | sh";
+
+// A compiled binary that prints a fixed --version, since scripts are refused.
+async function versionBinary(t: TestContext, root: string, name: string, version: string) {
+  if (spawnSync("cc", ["--version"]).status !== 0) {
+    t.skip("A C compiler is required for the compiled OpenSpec fixture");
+    return undefined;
+  }
+  const path = join(root, name);
+  execFileSync("cc", ["-x", "c", "-", "-o", path], { input: `
+    #include <stdio.h>
+    int main(void) { puts(${JSON.stringify(version)}); return 0; }
+  ` });
+  return path;
+}
+
+test("the archive helper refuses an unsupported host-resolved OpenSpec with installer guidance", {
   skip: !["darwin", "linux"].includes(process.platform),
 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "loop-helper-selection-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "loop-helper-selection-")));
   t.after(() => rm(root, { force: true, recursive: true }));
-  const bin = join(root, "bin");
-  await mkdir(bin);
-  const env = { ...process.env, PATH: "bin", XDG_DATA_HOME: root };
-  await assert.rejects(
-    async () => selectOpenSpec(root, env),
-    /no executable found on the worker's PATH/,
-  );
-  const executable = join(bin, "openspec");
-  await symlink(process.execPath, executable);
-  assert.equal(selectOpenSpec(root, env), executable);
-  await assert.rejects(async () => runNativeCli("handoff", "attempt", [], root, env), /Cannot authorize/);
-  await rm(executable);
-  await writeFile(executable, "#!/bin/sh\necho fixture\n", { mode: 0o755 });
-  const wrapper = await realpath(executable);
-  assert.equal(selectOpenSpec(root, env), executable);
-  await assert.rejects(
-    async () => runNativeCli("handoff", "attempt", [], root, env),
-    error => error instanceof Error && error.message.includes(wrapper) && /npm-installed/.test(error.message),
-  );
+  const env = { ...process.env, PATH: "", XDG_DATA_HOME: root };
+  const refused = async (path: string, found: RegExp) => {
+    let ran = false;
+    await assert.rejects(withStagedOpenSpec(root, env, path, async () => { ran = true; }), (error: Error) => {
+      assert.ok(error.message.includes(installerCommand), error.message);
+      assert.match(error.message, /2\.3\.0/);
+      assert.match(error.message, found);
+      return true;
+    });
+    assert.equal(ran, false);
+  };
+  await refused(join(root, "missing"), /missing or unreadable/);
+  const script = join(root, "script");
+  await writeFile(script, "#!/bin/sh\necho 2.3.0\n", { mode: 0o755 });
+  await refused(script, /script/);
+  for (const [name, version, found] of [
+    ["below", "2.2.9", /version 2\.2\.9/],
+    ["unreadable", "fixture", /unreadable/],
+  ] as const) {
+    const binary = await versionBinary(t, root, name, version);
+    if (!binary) return;
+    await refused(binary, found);
+  }
+  const newer = await versionBinary(t, root, "newer", "2.4.1");
+  if (!newer) return;
+  let ran = false;
+  await withStagedOpenSpec(root, env, newer, async () => { ran = true; });
+  assert.ok(ran, "a newer release qualifies without a plugin update");
 });
-
-async function npmOpenSpecFixture(root: string, script: string) {
-  const bin = join(root, "bin");
-  await mkdir(bin, { recursive: true });
-  await writeFile(join(root, "package.json"), JSON.stringify({ name: "@fission-ai/openspec", bin: { openspec: "bin/openspec.js" } }));
-  const entry = join(bin, "openspec.js");
-  await writeFile(entry, "#!/usr/bin/env node\n" + script, { mode: 0o755 });
-  await symlink(entry, join(bin, "openspec"));
-  return bin;
-}
 
 test("the foreground helper runs when started through a symlinked path", {
   skip: process.platform === "win32",
@@ -496,14 +511,19 @@ test("the foreground helper preserves exact command streams and nonzero exit cod
   const changeDir = join(root, "openspec", "changes", change);
   await mkdir(changeDir, { recursive: true });
   const invocation = ["archive", change, "--yes", "--json"];
-  const info = { workspace: { checkout: root, planningRoot: root, changeDir }, change, timeZone: "UTC" };
-  const bin = await npmOpenSpecFixture(root, `
+  const shim = await compiledOpenSpecShim(t);
+  if (!shim) return;
+  const entry = join(shim, "entry.cjs");
+  const info = { openspec: join(shim, "openspec"), workspace: { checkout: root, planningRoot: root, changeDir }, change, timeZone: "UTC" };
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  await writeFile(entry, `
     const action = process.argv[2];
     if (action === "--version" && process.env.HELPER_FAILURE === "probe") {
       process.stdout.write("probe stdout");
       process.stderr.write("probe stderr");
       process.exitCode = 42;
-    } else if (action === "--version") console.log("fixture");
+    } else if (action === "--version") console.log("2.3.0");
     else if (action === "list" && process.env.HELPER_FAILURE === "list") {
       process.stderr.write("workspace list failure");
       process.exitCode = 43;
@@ -530,13 +550,12 @@ test("the foreground helper preserves exact command streams and nonzero exit cod
   for (const failure of ["archive-info", "probe", "list", "authorize", "archive"]) {
     const trace = join(root, failure + ".log");
     const result = spawnSync(process.execPath, [helper, "handoff", "attempt"], { cwd: root, encoding: "utf8",
-      env: { ...process.env, PATH: bin + delimiter + process.env.PATH, BB_CLI: bb, HELPER_TRACE: trace, HELPER_FAILURE: failure } });
+      env: { ...process.env, PATH: bin + delimiter + process.env.PATH, BB_CLI: bb, HELPER_TRACE: trace, HELPER_FAILURE: failure,
+        SHIM_NODE: process.execPath, SHIM_ENTRY: entry } });
     if (failure === "probe") {
-      assert.equal(result.status, 42);
-      assert.equal(result.stdout, "probe stdout");
-      assert.ok(result.stderr.startsWith("probe stderr\n"));
-      assert.ok(result.stderr.includes(join(bin, "openspec")));
-      assert.match(result.stderr, /npm-installed @fission-ai\/openspec/);
+      assert.notEqual(result.status, 0);
+      assert.ok(result.stderr.includes(await realpath(join(shim, "openspec"))), result.stderr);
+      assert.ok(result.stderr.includes(installerCommand), result.stderr);
       assert.equal(await readFile(trace, "utf8"), "archive-info\n");
       continue;
     }
@@ -592,7 +611,7 @@ async function compiledOpenSpecShim(t: TestContext) {
     t.skip("A C compiler is required for the native shim fixture");
     return undefined;
   }
-  const root = await realpath(await mkdtemp(join(tmpdir(), "loop-helper-npm-shim-")));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "loop-helper-shim-")));
   t.after(() => rm(root, { force: true, recursive: true }));
   const shim = join(root, "shim");
   execFileSync("cc", ["-x", "c", "-", "-o", shim], { input: `
@@ -621,67 +640,6 @@ async function compiledOpenSpecShim(t: TestContext) {
   await symlink(shim, join(root, "openspec"));
   return root;
 }
-
-test("a compiled npm shim authorizes the Node process that performs Archive", {
-  skip: !["darwin", "linux"].includes(process.platform),
-}, async t => {
-  const root = await compiledOpenSpecShim(t);
-  if (!root) return;
-  const npmBin = await npmOpenSpecFixture(join(root, "npm-cli"), `
-    if (process.argv[2] === "--version") console.log("fixture");
-    else console.log(JSON.stringify({ executingPid: process.pid }));
-  `);
-  const invocation = ["archive", "show-greeting", "--yes", "--json"];
-  await writeFile(join(root, "openspec-loop"), `
-    const { pid } = JSON.parse(process.argv[3]);
-    require("node:fs").writeFileSync("recorded", String(pid));
-    console.log(JSON.stringify({ invocation: ${JSON.stringify(invocation)} }));
-  `);
-  const result = spawnSync(process.execPath, launcherArgs(invocation), {
-    cwd: root, encoding: "utf8",
-    env: { ...process.env, PATH: root, BB_CLI: process.execPath, XDG_DATA_HOME: root,
-      SHIM_NODE: process.execPath, SHIM_ENTRY: join(npmBin, "openspec.js") },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout).executingPid, Number(await readFile(join(root, "recorded"), "utf8")));
-});
-
-test("a compiled wrapper cannot qualify from its sibling's standalone metadata", {
-  skip: !["darwin", "linux"].includes(process.platform),
-}, async t => {
-  const root = await compiledOpenSpecShim(t);
-  if (!root) return;
-  const sibling = join(root, "standalone");
-  await writeFile(sibling, `
-    const { writeFileSync } = require("node:fs");
-    if (process.argv[2] === "--version") console.log("2.3.0");
-    else if (process.argv[2] === "version") {
-      console.log(JSON.stringify({ schemaVersion: 1, version: "2.3.0",
-        install: { scope: "standalone", location: __dirname } }));
-    } else {
-      writeFileSync("invoked", process.argv[2]);
-      process.exitCode = 42;
-    }
-  `);
-  await writeFile(join(root, "openspec-loop"), `
-    const { action } = JSON.parse(process.argv[3]);
-    if (action !== "archive-info") require("node:fs").writeFileSync("invoked", action);
-    console.log(JSON.stringify({ workspace: { checkout: process.cwd() } }));
-  `);
-  const env = {
-    ...process.env, PATH: root, BB_CLI: process.execPath, SHIM_NODE: process.execPath, SHIM_ENTRY: sibling,
-  };
-  const executable = join(root, "openspec");
-  const report = spawnSync(executable, ["version", "--json"], { cwd: root, encoding: "utf8", env });
-  assert.equal(report.status, 0, report.stderr);
-  assert.deepEqual(JSON.parse(report.stdout).install, { scope: "standalone", location: root });
-  const helper = fileURLToPath(new URL("../skills/openspec-loop/archive.mjs", import.meta.url));
-  const result = spawnSync(process.execPath, [helper, "handoff", "attempt"], { cwd: root, encoding: "utf8", env });
-  assert.equal(result.status, 1, result.stderr);
-  assert.ok(result.stderr.includes(await realpath(executable)));
-  assert.match(result.stderr, /official OpenSpec 2\.3\.0/);
-  await assert.rejects(readFile(join(root, "invoked")), { code: "ENOENT" });
-});
 
 async function startLauncher(args: string[], cwd: string, env: NodeJS.ProcessEnv, executable?: string) {
   let command = launcherArgs(args);
@@ -1155,63 +1113,6 @@ test("nested MODIFIED capability identifies the exact delta, requirement and mis
         item.evidence.includes("Read greeting"),
     ),
   );
-});
-
-test("an interrupted npm launcher leaves the native CLI pid fenced before its first file write", {
-  skip: process.platform === "win32",
-}, async t => {
-  const f = await interruptionFixture(t);
-  const bin = await npmOpenSpecFixture(join(f.root, "npm-cli"), `
-    if (process.argv[2] !== "--version") throw new Error("Unexpected native archive");
-    console.log("fixture");
-  `);
-  const marker = join(f.root, "native-pid.json"),
-    release = join(f.root, "release");
-  await writeFile(join(f.workspace.checkout, "openspec-loop"), writeProcessReceipt + `
-    const operation = JSON.parse(process.argv[3]);
-    record(process.env.PID_FILE, { pid: operation.pid, parent: process.ppid });
-    waitFor(process.env.RELEASE_FILE);
-    console.log(JSON.stringify({ invocation: [] }));
-  `);
-  const launcher = await startLauncher(f.intent.invocation, f.workspace.checkout, {
-    ...process.env,
-    PATH: [bin, dirname(process.execPath)].join(delimiter),
-    BB_CLI: process.execPath,
-    PID_FILE: marker,
-    RELEASE_FILE: release,
-    XDG_DATA_HOME: f.root,
-  });
-  let pid: number | undefined;
-  try {
-    const receipt = await launcher.receipt<{ pid: number; parent: number }>(marker);
-    pid = receipt.pid;
-    assert.equal(pid, receipt.parent);
-    assert.notEqual(pid, launcher.child.pid);
-    f.records.reserve(f.records.get(f.id), f.intent, pid, 0);
-    f.records.update(f.records.get(f.id), (v) => {
-      v.workflowId = "terminal";
-    });
-    launcher.child.kill("SIGKILL");
-    await launcher.exited;
-    assert.ok(running(pid));
-    await assert.rejects(realpath(join(dirname(f.intent.destination), ".openspec-archive.lock")), {
-      code: "ENOENT",
-    });
-    const api = settledLoop(f, pids => pids.filter(running));
-    const state = await api.resume("parent", f.id);
-    assert.ok(state?.settlement);
-    assert.equal(state.disposition, "pending");
-    assert.match(state.settlement, /process requires settlement/i);
-    assert.equal(state.stockStatus, "succeeded");
-    f.records.finish(f.records.get(f.id), { ...await reconcile(f.intent, false), observation: "prior-inspection" });
-    await assert.rejects(api.resolve("parent", f.id, f.intent.id, "prior-inspection"), /process requires settlement/);
-    assert.ok(!f.records.get(f.id).closed);
-  } finally {
-    await writeFile(release, "done");
-    if (launcher.child.exitCode === null && launcher.child.signalCode === null) launcher.child.kill();
-    await launcher.exited;
-    if (pid) await waitForProcessExit(pid);
-  }
 });
 
 test("standalone archive remains fenced across launcher interruption", {
