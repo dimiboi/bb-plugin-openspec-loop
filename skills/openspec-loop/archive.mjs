@@ -323,7 +323,12 @@ if (process.env.OPENSPEC_LOOP_PROBE) {
   }
 } else {
   const native = process.env.OPENSPEC_LOOP_NATIVE;
-  const main = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+  // Node reports the main module by its real path, so /tmp or /var aliases on macOS must resolve first.
+  // An importer's argv[1] need not be a file.
+  let main = false;
+  try {
+    main = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {}
   try {
     if (native) {
       const { handoff, attempt } = JSON.parse(native);

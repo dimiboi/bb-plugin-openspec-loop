@@ -475,6 +475,18 @@ async function npmOpenSpecFixture(root: string, script: string) {
   return bin;
 }
 
+test("the foreground helper runs when started through a symlinked path", {
+  skip: process.platform === "win32",
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "loop-helper-alias-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const alias = join(root, "archive.mjs");
+  await symlink(fileURLToPath(new URL("../skills/openspec-loop/archive.mjs", import.meta.url)), alias);
+  const result = spawnSync(process.execPath, [alias, "handoff", "attempt"], { cwd: root, encoding: "utf8",
+    env: { ...process.env, BB_CLI: "false" } });
+  assert.equal(result.status, 1, "a silent exit 0 means the helper skipped its entry point");
+});
+
 test("the foreground helper preserves exact command streams and nonzero exit codes", {
   skip: process.platform === "win32",
 }, async t => {
