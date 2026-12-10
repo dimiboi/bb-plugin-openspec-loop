@@ -12,6 +12,7 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 ## Make and verify changes
 
 - Prefer a BB-managed worktree. Check the target branch and base before editing.
+- To ship work from a worktree branch, merge it into `main` in the checkout that has `main`, then push `main`. Never push a worktree branch, or a commit rebuilt from it, straight to `origin/main`.
 - Reproduce the failure and trace it to the code that owns the decision. Check its callers, fix the root cause there, and verify the regression and the normal success path.
 - Reuse existing code and fixtures. When changing handoff state, check how existing records and retries behave.
 - Use the [canonical OpenSpec spec](openspec/specs/openspec-change-loop/spec.md) for requirements and scenarios. Update the affected requirement and operator docs when changing behavior.
