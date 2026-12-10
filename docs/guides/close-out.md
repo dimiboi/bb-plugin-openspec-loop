@@ -52,10 +52,6 @@ Loop records `owner-closed` with submission outcome unknown. A delayed launch ca
 
 Report `owner-closed` with the original change and attempt, last phase, blocked result or error, and any unanswered decision. Show `stockStatus` separately. For a failure between phases, read `ownerClosure.phase` and `ownerClosure.stockError` for the failed dispatch, and `callPhase`, `child` and `callResult` in the closure record for the last worker. The original handoff and bound run IDs retain the evidence after a new start. Repeated close and ordinary closed resume read status with `submit: false`.
 
-## Inspect a legacy record
-
-Run `bb openspec-loop legacy --json` in the original parent to list unfinished coordinator records. Start names the resource and owning parent when a legacy record conflicts. Inspect the active path, last phase, checkout, archive and main specs with the owner, and use the version that owns the evidence to complete or resolve the legacy run.
-
 ## Spec
 
 - [Native verified archive](../../openspec/specs/openspec-change-loop/spec.md#requirement-native-verified-archive)

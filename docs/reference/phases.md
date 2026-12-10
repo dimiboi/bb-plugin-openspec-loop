@@ -54,7 +54,7 @@ A phase verdict contains `kind`, `findings`, `checks` and `evidence`. Review als
 | `findings` | An independent checker identified one or more actionable issues. |
 | `blocked` | The worker cannot proceed and reports the reason. |
 
-The current Archive assignment uses the same fields with kinds `awaiting-writer-settlement` and `blocked`. The worker passes back Loop's observation verdict. If the helper fails, it reports the diagnostic and available exit code or signal in a blocked result, or returns the exact stock execution error. The owning parent checks Loop status for closeout.
+The Archive assignment uses the same fields with kinds `awaiting-writer-settlement` and `blocked`. The worker passes back Loop's observation verdict. If the helper fails, it reports the diagnostic and available exit code or signal in a blocked result, or returns the exact stock execution error. The owning parent checks Loop status for closeout.
 
 Review and Verify each have an eight-round limit in the ordinary loop. Invalid checker verdicts consume rounds. Repeated findings on the same inputs can stop the loop early. See [workflow source](../../src/workflow.ts) and [phase skills](../../src/phase-skills.ts) for the assignment contracts.
 

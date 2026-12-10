@@ -396,41 +396,9 @@ def run(root, case):
             probe=bb("workflows","run","--script",implicit,context=unknown_ctx)["runId"]
             probe_rows=until(lambda:(rows if (rows:=history_page(probe,unknown_ctx))[0]["status"]=="succeeded" else None),90)
             check_execution(next(row for row in probe_rows if row["type"]=="call"),worker_selection(UNKNOWN_PROVIDER))
-            # Seed a predecessor from the original inherited source. A valid blocked verdict
-            # settles the historical Review without making any Loop or workspace changes.
-            historical=subprocess.check_output(["git","show","cb5f18e:src/workflow.ts"],cwd=REPO,text=True)
-            historical=historical.split('String.raw`',1)[1].rsplit('`',1)[0]
-            args=dict(handoff="historical",attempt="historical-attempt",entry="review",change="show-greeting",
-                      brief="Fixture historical Review",workspace=dict(checkout=str(checkout),planningRoot=str(checkout),
-                      changeDir=str(change)),skills={})
-            (root/"stock-historical-verdict").touch()
-            legacy=bb("workflows","run","--script",historical,"--args",json.dumps(args),context=unknown_ctx)["runId"]
-            legacy_rows=until(lambda:(rows if (rows:=history_page(legacy,unknown_ctx))[0]["status"]=="succeeded" else None),90)
-            legacy_run=legacy_rows[0]
-            legacy_call=next(row for row in legacy_rows if row["type"]=="call")
-            check_execution(legacy_call,worker_selection(UNKNOWN_PROVIDER))
-            assert legacy_run["sourceHash"]=="d09d3f7421231bf1c55c069a031acb6710933d98d7369b36050f67993e9ac3dd"
-            record=dict(id=args["handoff"],owner=legacy_run["originThreadId"],projectId=project_id,
-                        environmentId=legacy_run["environmentId"],hostId=m["id"],workspace=args["workspace"],
-                        request=dict(change=args["change"],brief=args["brief"],fromExistingPlan=True),
-                        args=args,skills={},sourceHash=legacy_run["sourceHash"], predecessor=None,
-                        admitted=dict(identity="admitted-fixture",plan="historical",mainSpecs="historical"),
-                        writerEvidence=dict(complete=True,grants=[]),workflowId=legacy,reservedAt=legacy_run["createdAt"])
-            with sqlite3.connect(db_path) as db:
-                db.execute("INSERT INTO workflow_handoffs VALUES (?,?)",(record["id"],json.dumps(record)))
-            original=saved_handoffs()
-            rejected=outcome("openspec-loop","resume",record["id"],context=unknown_ctx)
-            error=rejected.stdout+rejected.stderr
-            assert rejected.returncode and "stock BB does not accept the verified historical selection" in error,rejected
-            for phase in ["Review","Revise","Apply","Verify","Archive"]:
-                assert f"{phase} ({UNKNOWN_PROVIDER}/{WORKER_MODEL}/{WORKER_REASONING})" in error,error
-            assert original==saved_handoffs() and fixture_dispatches(root)==[]
-            assert len(bb("workflows","list",context=unknown_ctx))==2
-            with sqlite3.connect(db_path) as db:
-                db.execute("DELETE FROM workflow_handoffs WHERE id=?",(record["id"],))
-            (root/"stock-historical-verdict").unlink()
+            assert len(bb("workflows","list",context=unknown_ctx))==1
             (root/"close-archive").touch()
-            print(json.dumps(dict(case="implicit-only",liveCall=probe,legacyRun=legacy,zeroNewReservations=True)))
+            print(json.dumps(dict(case="implicit-only",liveCall=probe,zeroNewReservations=True)))
         if selection_case or case.startswith("close-") or case in ("apply-drift","apply-drift-limit"):
             (root/case).touch()
         elif case == "fresh":
@@ -491,7 +459,7 @@ def run(root, case):
         assert "brief" not in original["args"] and original["sourceHash"]==hashlib.sha256(source.encode()).hexdigest()
         runs=bb("workflows","list",context=ctx)
         if selection_case:
-            assert {row["id"] for row in runs}=={workflow,probe,legacy},runs
+            assert {row["id"] for row in runs}=={workflow,probe},runs
             assert fixture_dispatches(root)[0]["script"]==source
             bb("workflows","validate","--script",source,context=ctx)
             finished=until(lambda:(rows if (rows:=history_for(workflow))[0]["status"]=="succeeded" else None),120)
@@ -987,6 +955,10 @@ def run(root, case):
                 assert json.load(response)["resumeThreadsAfterRestart"] is True
             bb("thread","unarchive",worker,context=ctx)
             stock_background_event(root,worker,"owner-stopped-fixture","Prior fixture job",completed=True,owner_stopped=True)
+            # Loop refuses any unarchived worker a restart could resume, so check it while the host is up.
+            refuse("Unresolved host-daemon restart continuation")
+            # Stock holds the host reconnect until the paused dispatch decides, and abandons it after
+            # 10 seconds. Only archive inside the pause, so the server rechecks the worker on release.
             pause=root/"pause-restart-dispatch"
             pause.write_text(worker)
             try:
@@ -994,10 +966,10 @@ def run(root, case):
                 launch_daemon("daemon-restarted.log")
                 until((root/(pause.name+".ready")).exists,45)
                 assert (worker_state()["status"],worker_state()["runtime"]["displayStatus"])==("idle","idle")
-                refuse("Unresolved host-daemon restart continuation",check_claim=False)
                 bb("thread","archive",worker,context=ctx)
             finally:
                 pause.unlink()
+            until(machine)
             def restart_refused():
                 log=root/"instance/logs/server.1.log"
                 if log.exists():

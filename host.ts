@@ -29,7 +29,7 @@ export default experimental_defineHostEntry({
     prepare: ({ workspace, change, id, checks, verified }) =>
       prepareIntent(workspace, change, id, checks, verified),
     gate: (intent) => checkGate(intent),
-    observe: ({ intent, settled }) => reconcile(intent, settled),
+    observe: ({ intent }) => reconcile(intent),
     writable: ({ workspace, roots, unrestricted }) => confirmWritable(workspace, roots, unrestricted),
     processes: (pids) =>
       pids.filter((pid) => {

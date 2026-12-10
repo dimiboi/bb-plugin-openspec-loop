@@ -82,7 +82,7 @@ async function call(stage, prior) {
     stage + " " + args.change,
     directions[stage],
     stage === "Apply" && (args.decision || args.revision || args.revisionId || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
-    "Assignment " + JSON.stringify(stage === "Archive" ? { ...assignment, archiveResult: true } : assignment),
+    "Assignment " + JSON.stringify(assignment),
     "Follow the recorded owner answers in order. A newer answer governs where answers conflict.",
     outstanding ? "Outstanding findings and repair evidence for independent recheck " + JSON.stringify(outstanding) : "",
     "Prior evidence " + JSON.stringify(prior),
@@ -92,7 +92,7 @@ async function call(stage, prior) {
     skills[stage] ? "After begin clearance resolve " + skills[stage] + " in your installed catalog, open the exact selected source using your normal file or provider resource reader, and follow its instructions for the named change. Report its source identity and digest with action opened before any edits. Missing, unreadable or mismatched source: record a blocked result naming the phase, selected skill and reason before editing." : "",
     "Use the pinned checkout and store. Run commands in the foreground. Report any uncertain process. If a required skill is missing, report blocked before edits.",
     stage === "Archive"
-      ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe with archiveResult: true. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
+      ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
       : "Call openspec_loop_phase result and return its accepted verdict verbatim via bb_workflow_result. On owner scope decisions include the question, evidence, consequence and planRevision in the Loop result."
   ].filter(Boolean).join("\n");
   const selection = phaseModels[stage];

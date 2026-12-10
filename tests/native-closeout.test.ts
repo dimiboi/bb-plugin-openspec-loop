@@ -13,7 +13,7 @@ import { archiveDestination, checkGate, prepareIntent, reconcile, reviewPlan, as
 import { loop } from "../src/loop.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { stockCli } from "../src/stock.ts";
-import { lifecycleEvents } from "./fixtures/workflow-harness.ts";
+import { fixturePhaseModels, lifecycleEvents } from "./fixtures/workflow-harness.ts";
 import { openHandoffs } from "../src/handoffs.ts";
 import { digest, mainSpecDigest, readTree, snapshot } from "../src/host-evidence.ts";
 import { command } from "../src/host-workspace.ts";
@@ -84,9 +84,10 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     environmentId: "env",
     hostId: "host",
     workspace,
+    admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs" },
     skills: {},
   };
-  const { record } = records.create(target, { change });
+  const { record } = records.create(target, { change }, fixturePhaseModels);
   records.update(record, (r) => {
     r.clearance = { before: evidence, phase: "Archive", call: "call", child: "child" };
   });
@@ -162,9 +163,9 @@ function settledLoop(
     storage: { database: () => f.db },
     server: { loopbackBaseUrl: "fixture" },
     hosts: { experimental_client: () => ({
-      call: (method: string, input: { intent: typeof f.intent; settled: boolean }) => {
+      call: (method: string, input: { intent: typeof f.intent; }) => {
         if (method === "processes") return processes(input as unknown as number[]);
-        if (method === "observe") return reconcile(input.intent, input.settled);
+        if (method === "observe") return reconcile(input.intent);
         throw Error(method);
       },
     }) },
@@ -228,7 +229,7 @@ for (const lost of [false, true])
     assert.equal(f.count(), 1);
     const reopened = openHandoffs(f.db);
     const r = reopened.get(f.id);
-    const observed = await reconcile(r.intent!, true);
+    const observed = await reconcile(r.intent!);
     assert.equal(observed.kind, "success", JSON.stringify(observed));
     assert.deepEqual(observed.checks, f.checks);
     assert.ok(observed.gitStatus.length);
@@ -261,14 +262,14 @@ test("a new canonical spec may differ by one empty LF line after Purpose", async
     const intent = expectedGreeting(f.intent, scratch);
     await writeFile(path, live);
     const before = await readTree(f.specs);
-    const observed = await reconcile(intent, true);
+    const observed = await reconcile(intent);
     assert.equal(observed.kind, "success", JSON.stringify(observed));
     assert.ok(observed.observation);
     assert.equal(await readFile(path, "utf8"), live);
     assert.deepEqual(await readTree(f.specs), before);
   }
   await writeFile(path, native);
-  const exact = await reconcile(f.intent, true);
+  const exact = await reconcile(f.intent);
   assert.equal(exact.kind, "success");
   assert.equal(f.count(), 1);
 });
@@ -291,7 +292,7 @@ test("the Purpose gap proof rejects different content, ineligible layouts, modes
     ["CRLF gap", purposeGap(native, "\r\n\r\n"), single],
   ]) {
     await writeFile(path, live);
-    const observed = await reconcile(expectedGreeting(f.intent, scratch), true);
+    const observed = await reconcile(expectedGreeting(f.intent, scratch));
     assert.equal(observed.kind, "inspection", label);
     assert.ok(observed.differences.some((difference) => difference.startsWith(path + " expected content")), label);
   }
@@ -299,14 +300,14 @@ test("the Purpose gap proof rejects different content, ineligible layouts, modes
   await writeFile(path, single);
   const mode = intent.expected.find(({ path }) => path === greetingSpec)!.mode;
   await chmod(path, (mode ^ 0o100) & 0o7777);
-  const wrongMode = await reconcile(intent, true);
+  const wrongMode = await reconcile(intent);
   assert.equal(wrongMode.kind, "inspection");
   assert.ok(wrongMode.differences.some((difference) => difference.startsWith(path + " expected mode")));
   await chmod(path, mode & 0o7777);
   const unexpected = join(f.specs, "unplanned.md");
   const absent = join(f.specs, "farewell", "spec.md");
   await rename(absent, unexpected);
-  const wrongPaths = await reconcile(intent, true);
+  const wrongPaths = await reconcile(intent);
   assert.equal(wrongPaths.kind, "inspection");
   assert.ok(wrongPaths.differences.some((difference) => difference.startsWith(unexpected + " expected absent")));
   assert.ok(wrongPaths.differences.some((difference) => difference.startsWith(absent + " expected ")));
@@ -318,9 +319,9 @@ test("the Purpose gap proof excludes specs from the verified baseline", async (t
   const path = join(f.specs, greetingSpec);
   const native = await readFile(path, "utf8");
   assert.match(native, /^## Purpose\n\n?\S/m);
-  assert.equal((await reconcile(f.intent, true)).kind, "success");
+  assert.equal((await reconcile(f.intent)).kind, "success");
   await writeFile(path, purposeGap(native, native.includes("## Purpose\n\n") ? "\n" : "\n\n"));
-  const observed = await reconcile(f.intent, true);
+  const observed = await reconcile(f.intent);
   assert.equal(observed.kind, "inspection");
   assert.ok(observed.differences.some((difference) => difference.startsWith(path + " expected content")));
 });
@@ -353,7 +354,7 @@ test("the guarded proof rejects a different capture and the final reread rejects
       await writeFile(path, different);
       return observed;
     });
-    const observed = await reconcile(intent, true);
+    const observed = await reconcile(intent);
     mocked.mock.restore();
     assert.ok(captured);
     assert.equal(observed.kind, "inspection");
@@ -376,7 +377,7 @@ test("owner status rechecks a saved formatting inspection and releases both hold
   const want = f.intent.expected.find(({ path }) => path === greetingSpec)!;
   const before = await readTree(f.workspace.planningRoot);
   const have = await readFile(path);
-  const observed = await reconcile(f.intent, true);
+  const observed = await reconcile(f.intent);
   assert.equal(observed.kind, "success");
   const saved = {
     ...observed,
@@ -400,7 +401,7 @@ test("owner status rechecks a saved formatting inspection and releases both hold
   const request = { change: "peer-change" };
   const assertHeld = () => {
     assert.equal(records.archiveHold("host", f.workspace.planningRoot)?.handoff, f.id);
-    assert.throws(() => records.create(peer, request), /Checkout .* is claimed/);
+    assert.throws(() => records.create(peer, request, fixturePhaseModels), /Checkout .* is claimed/);
   };
 
   const blocked = await api.status("parent", f.id);
@@ -434,7 +435,7 @@ test("owner status rechecks a saved formatting inspection and releases both hold
   assert.equal(released?.settlement, undefined);
   assert.deepEqual(await api.status("parent", f.id), released);
   assert.equal(records.archiveHold("host", f.workspace.planningRoot), undefined);
-  assert.equal(records.create(peer, request).submit, true);
+  assert.equal(records.create(peer, request, fixturePhaseModels).submit, true);
   assert.deepEqual(await readTree(f.workspace.planningRoot), before);
   assert.equal(f.count(), 1);
 });
@@ -780,9 +781,10 @@ test("partial multi-spec write holds the physical root across reload and peer in
       checkout: join(f.root, "peer"),
       changeDir: join(dirname(f.workspace.changeDir), "peer-change"),
     },
+    admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs" },
     skills: {},
   };
-  const peer = f.records.create(peerTarget, { change: "peer-change" }).record;
+  const peer = f.records.create(peerTarget, { change: "peer-change" }, fixturePhaseModels).record;
   f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
   // Stop after the first complete native capability write, before the next file or the move.
   const copy = join(f.root, "reference");
@@ -797,7 +799,7 @@ test("partial multi-spec write holds the physical root across reload and peer in
   t.after(() => freshDb.close());
   const reopened = openHandoffs(freshDb);
   const r = reopened.get(f.id);
-  const inspection = await reconcile(r.intent!, true);
+  const inspection = await reconcile(r.intent!);
   assert.equal(inspection.kind, "inspection");
   assert.ok(inspection.differences.some((d) => d.includes(join(f.specs, "farewell", "spec.md"))));
   assert.equal(inspection.change, f.change);
@@ -869,7 +871,7 @@ test("registered native command remains pinned after registry remap and requires
   );
   assert.equal(f.count(), 1);
   assert.deepEqual(await readTree(other), before);
-  assert.equal((await reconcile(f.intent, true)).kind, "success");
+  assert.equal((await reconcile(f.intent)).kind, "success");
 });
 
 test("independent Review locates omitted scenarios and repeats the complete native assessment", async (t) => {
@@ -928,11 +930,11 @@ test("contradictory paths and missing verified evidence remain in place until ex
   await mkdir(dirname(f.intent.destination));
   await cp(f.workspace.changeDir, f.intent.destination, { recursive: true });
   const initial = await readTree(f.workspace.planningRoot);
-  const r = await reconcile(f.intent, true);
+  const r = await reconcile(f.intent);
   assert.equal(r.kind, "inspection");
   assert.ok(r.observation);
   assert.equal(r.archive, f.intent.destination);
-  const missing = await reconcile({ ...f.intent, checks: [] }, true);
+  const missing = await reconcile({ ...f.intent, checks: [] });
   assert.ok(missing.differences.some((s) => s.includes("Missing nonblank Verify checks")));
   assert.deepEqual(await readTree(f.workspace.planningRoot), initial);
   f.records.finish(f.records.get(f.id), r);
@@ -980,7 +982,7 @@ test("remaining native claim prevents success and owner release after the move",
   await f.launch();
   const claim = join(dirname(f.intent.destination), ".openspec-archive.lock");
   await writeFile(claim, "unsettled");
-  const observed = await reconcile(f.intent, true);
+  const observed = await reconcile(f.intent);
   assert.equal(observed.kind, "inspection");
   assert.equal(observed.observation, "");
   assert.ok(observed.differences.some((d) => d.includes(claim)));
@@ -1021,7 +1023,7 @@ test("reappearance of the active directory during confirmation keeps the archive
         return read(...args);
       },
     );
-    const observed = await reconcile(f.intent, true);
+    const observed = await reconcile(f.intent);
     mocked.mock.restore();
     assert.equal(observed.kind, "inspection");
     assert.equal(observed.observation, "");
@@ -1048,7 +1050,7 @@ test("reconciliation reports missing mandatory receipt fields after a real archi
   ] as const) {
     const incomplete = { ...f.intent.verified };
     Reflect.deleteProperty(incomplete, field);
-    const observed = await reconcile({ ...f.intent, verified: incomplete }, true);
+    const observed = await reconcile({ ...f.intent, verified: incomplete });
     assert.equal(observed.kind, "inspection", field);
     assert.ok(
       observed.differences.some((d) => d.includes(field) && d.includes(f.intent.destination)),
@@ -1068,13 +1070,13 @@ test("reconcile distinguishes absent proof, recorded baseline mismatch and disk 
     [{ baseline: undefined }, "Missing baseline inventory"],
     [{ expected: undefined }, "Missing expected inventory"],
   ] satisfies [Partial<typeof f.intent>, string][]) {
-    const observed = await reconcile({ ...f.intent, ...missing }, true);
+    const observed = await reconcile({ ...f.intent, ...missing });
     assert.equal(observed.kind, "inspection");
     assert.ok(observed.differences.some((difference) => difference.includes(reason)));
     assert.ok(observed.differences.every((difference) => !difference.includes("Baseline mismatch")));
   }
   const baseline = f.intent.baseline.map((entry) => ({ ...entry, content: "altered" }));
-  const mismatch = await reconcile({ ...f.intent, baseline }, true);
+  const mismatch = await reconcile({ ...f.intent, baseline });
   assert.deepEqual(mismatch.differences, [
     `Baseline mismatch for ${f.specs}: expected Verify digest ${f.evidence.mainSpecs}, observed recorded-baseline digest ${mainSpecDigest(baseline)}`,
   ]);
@@ -1082,13 +1084,13 @@ test("reconcile distinguishes absent proof, recorded baseline mismatch and disk 
   const file = join(f.specs, wanted.path);
   await writeFile(file, "different bytes");
   const content = (await readTree(f.specs)).find((entry) => entry.path === wanted.path)!.content;
-  assert.deepEqual((await reconcile(f.intent, true)).differences, [
+  assert.deepEqual((await reconcile(f.intent)).differences, [
     `${file} expected content ${wanted.content}, observed ${content}`,
   ]);
   await writeFile(file, "keep\n");
   const mode = wanted.mode ^ 0o100;
   await chmod(file, mode & 0o7777);
-  assert.deepEqual((await reconcile(f.intent, true)).differences, [
+  assert.deepEqual((await reconcile(f.intent)).differences, [
     `${file} expected mode ${wanted.mode.toString(8)}, observed ${mode.toString(8)}`,
   ]);
 });

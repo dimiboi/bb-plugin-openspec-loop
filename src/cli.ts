@@ -12,7 +12,6 @@ const usages = {
   resume: "<handoff-or-run> [--verify-only [--failed-run <id> --accept-missing-exit <command-id> --risk-acceptance <text>]]",
   answer: "<handoff> <attempt> <decision> --answer <text>",
   resolve: "<handoff> <intent> --observation <digest>",
-  legacy: "",
   phase: "<operation-json>",
 };
 export const registration = {
@@ -92,19 +91,6 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         case "resolve":
           if (positionals.length !== 2 || !v.observation) throw new Error(help);
           result = await api.resolve(owner, id, attempt, v.observation);
-          break;
-        case "legacy":
-          if (positionals.length) throw new Error(help);
-          result = api
-            .legacy()
-            .filter((r) => r.parentId === owner)
-            .map((r) => ({
-              id: r.id,
-              change: r.request.change,
-              workspace: r.workspace,
-              state: r.state,
-              lastAction: r.phase,
-            }));
           break;
         case "phase":
           if (positionals.length !== 1) throw new Error(help);

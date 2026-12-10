@@ -13,8 +13,6 @@ export interface Request {
   checkout?: string;
   store?: string;
 }
-// Records written before Loop stopped taking a brief still carry these fields.
-export type StoredRequest = Request & { brief?: string; fromExistingPlan?: boolean };
 export type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
@@ -53,15 +51,12 @@ export interface AutomaticStep {
 export interface Submission {
   handoff: string;
   attempt: string;
-  entry: "propose" | "review" | "reconcile" | "revise" | "verify";
-  verifyFingerprint?: string;
+  entry: "review" | "reconcile" | "revise" | "verify";
   verifyCheckpoint?: VerifyCheckpoint;
   change: string;
-  // Legacy records only.
-  brief?: string;
   workspace: Workspace;
   skills: Selections;
-  phaseModels?: PhasePreferences;
+  phaseModels: PhasePreferences;
   prior?: unknown;
   decision?: Answer;
   answers?: Answer[];
@@ -71,7 +66,6 @@ export interface Submission {
   rechecks?: Rechecks;
   evidence?: EvidenceRecord;
   intent?: string;
-  existingProposal?: boolean;
 }
 export interface Writer {
   run: string;
@@ -100,7 +94,7 @@ export interface MissingExitException {
   command: string;
   archiveTime: number;
   eventDigest: string;
-  observations?: {
+  observations: {
     commandLine: string;
     cwd: string;
     providerSession: string;
@@ -111,8 +105,8 @@ export interface MissingExitException {
     taskStopSequence: number;
     failedTurnSequence: number;
   };
-  limits?: string;
-  materialEventDigest?: string;
+  limits: string;
+  materialEventDigest: string;
 }
 export interface Record {
   id: string;
@@ -121,9 +115,8 @@ export interface Record {
   environmentId: string;
   hostId: string;
   workspace: Workspace;
-  request: StoredRequest;
+  request: Request;
   skills: Selections;
-  skillProvider?: string;
   args: Submission;
   sourceHash: string;
   reservedAt: number;
@@ -131,9 +124,7 @@ export interface Record {
   workflowId?: string;
   submissionDiagnostic?: string;
   rejectedResume?: { attempt: string; diagnostic: string };
-  admitted?: Handoff;
-  proposed?: string;
-  proposalComplete?: boolean;
+  admitted: Handoff;
   revisedDecision?: string;
   reviewedDecision?: string;
   reviewed?: Evidence;
@@ -157,9 +148,8 @@ export interface Record {
   };
   started?: boolean;
   applied?: Evidence;
-  writerEvidence?: { complete: boolean; grants: Writer[] };
+  writerEvidence: { grants: Writer[] };
   missingExitException?: MissingExitException;
-  priorWorkers?: { call: string; child: string; phase: string }[];
   latest?: {
     fingerprint: string;
     phase: string;
@@ -189,10 +179,10 @@ export interface Record {
 const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
 const sourceHash = createHash("sha256").update(workflowSource).digest("hex");
 export function hasExecutionEvidence(r: Record) {
-  return !!(r.clearance || r.priorWorkers?.length || r.latest || r.proposed || r.proposalComplete ||
+  return !!(r.clearance || r.latest ||
     r.started || r.revisedDecision || r.reviewedDecision || r.reviewed || r.applied || r.decision ||
     r.answers?.length || r.verified || r.checks?.length || r.assessed || r.intent || r.nativePid ||
-    r.outcome || r.inspection || r.ownerClosure || r.writerEvidence?.grants.length);
+    r.outcome || r.inspection || r.ownerClosure || r.writerEvidence.grants.length);
 }
 export const matches = (r: Record, h: History["run"]) =>
   h.originThreadId === r.owner &&
@@ -224,20 +214,14 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
   const archiveHold = (host: string, root: string) =>
     db.prepare("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?")
       .get(host, root) as { handoff: string; intent: string } | undefined;
-  function conflict(resource: string, id: string, owner: string, inspect = "status " + id): never {
+  function conflict(resource: string, id: string, owner: string): never {
     throw new Error(resource + " is claimed by " + id + ", owning parent " + owner +
-      ". In that parent, run bb openspec-loop " + inspect + " --json.");
+      ". In that parent, run bb openspec-loop status " + id + " --json.");
   }
   function peer(host: string, root: string, id?: string) {
     const hold = archiveHold(host, root);
     if (hold && hold.handoff !== id)
       conflict("Archive intent " + hold.intent + " at " + root, hold.handoff, get(hold.handoff).owner);
-  }
-  function legacy() {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get()) return [];
-    return (db.prepare("SELECT body FROM runs").all() as { body: string }[])
-      .map((row) => JSON.parse(row.body))
-      .filter((r) => r.state !== "completed");
   }
   function sameOptions(a: Request, b: Request) {
     return a.change === b.change && a.store === b.store;
@@ -267,26 +251,16 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       if (keys.changeDir && keys.changeDir === other.workspace.changeDir)
         conflict("Active change " + keys.changeDir, other.id, other.owner);
     }
-    for (const other of legacy()) {
-      if (other.parentId === owner)
-        conflict("Parent " + owner + " with legacy run", other.id, other.parentId, "legacy");
-      if (host && other.hostId === host) {
-        if (keys.checkout && keys.checkout === other.workspace.checkout)
-          conflict("Checkout " + keys.checkout + " with legacy run", other.id, other.parentId, "legacy");
-        if (keys.planningRoot && keys.planningRoot === other.workspace.planningRoot)
-          conflict("Planning root " + keys.planningRoot + " with legacy run", other.id, other.parentId, "legacy");
-      }
-    }
     if (host && keys.planningRoot) peer(host, keys.planningRoot);
   }
   const create = db.transaction(
     (
       target: Pick<
         Record,
-        "hostId" | "owner" | "projectId" | "environmentId" | "workspace" | "admitted" | "skills" | "skillProvider"
+        "hostId" | "owner" | "projectId" | "environmentId" | "workspace" | "admitted" | "skills"
       >,
       request: Request,
-      phaseModels?: PhasePreferences,
+      phaseModels: PhasePreferences,
     ) => {
       const previous = existing(target.owner, request, target);
       if (previous) return { record: previous, submit: false };
@@ -298,7 +272,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
         sourceHash,
         reservedAt: Date.now(),
         predecessor: null,
-        writerEvidence: { complete: true, grants: [] },
+        writerEvidence: { grants: [] },
         args: {
           handoff: id,
           attempt: randomUUID(),
@@ -389,7 +363,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       row.ownerClosure = closure;
       save(row);
     }).immediate,
-    legacy,
     owner(owner: string, id: string) {
       const r = get(id);
       if (r.owner !== owner) throw new Error("Only the owning parent may control this handoff.");

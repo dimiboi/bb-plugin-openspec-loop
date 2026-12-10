@@ -10,11 +10,10 @@ import { assertLive, checkVerdict, phaseInput, verdict } from "../src/loop.ts";
 import { readHistory, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
 import { phases, type Phase } from "../src/phases.ts";
-import { allPhases, historicalPin } from "../src/worker-preferences.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
 import { loopCommand } from "../src/cli.ts";
 
-import { fixturePhaseModels, domainEvidence, harness, lifecycleEvents, request, target, workspace } from "./fixtures/workflow-harness.ts";
+import { fixturePhaseModels, fixturePin, domainEvidence, harness, lifecycleEvents, request, target, workspace } from "./fixtures/workflow-harness.ts";
 
 const clean = { kind: "clean" as const, findings: [], checks: ["full suite"], evidence: "input-hash" };
 const done = { ...clean, kind: "done" as const };
@@ -75,7 +74,7 @@ test("stock model rejection leaves start and resume without a new submission", a
 
 test("start resolves mixed-provider skills without a Propose skill", async (t) => {
   const { api, store, hooks, preferences } = harness(t);
-  await preferences.savePreferences({ projectId: null, phases: ["Apply"], selection: historicalPin });
+  await preferences.savePreferences({ projectId: null, phases: ["Apply"], selection: fixturePin });
   hooks.thread = () => ({ providerId: "claude-code" });
   const names: string[] = [];
   hooks.nativeSkill = ({ checkout, provider, name }) => {
@@ -94,50 +93,6 @@ test("start resolves mixed-provider skills without a Propose skill", async (t) =
   assert.equal(record.skills.Apply?.path, "/codex/openspec-apply-change");
 });
 
-test("legacy resume replaces skill selections once the worker provider can resolve them", async (t) => {
-  const { api, store, publish, hooks, bindFixture, workers, createLegacy } = harness(t);
-  const legacySkills = { Apply: { name: "openspec-apply-change", path: "/legacy/apply", digest: "old" } };
-  const initial = createLegacy({ ...target, skills: legacySkills }, request).record;
-  const record = store.update(initial, r => {
-    r.sourceHash = "acd670b00ecf953ccd05b728480e82d5e383984aed70f2f4584b3fa277a0cfcd";
-    return r;
-  });
-  hooks.thread = () => ({ providerId: "claude-code" });
-  const previous = publish(record.id, "Review");
-  bindFixture(record.id);
-  previous.run.status = previous.calls[0].status = "cancelled";
-  const bound = store.get(record.id);
-
-  hooks.nativeSkill = () => null;
-  await assert.rejects(api.resume(record.owner, record.id), /requires one resolvable installed skill/);
-  assert.deepEqual(store.get(record.id), bound);
-
-  hooks.nativeSkill = ({ provider, name }) => {
-    assert.equal(provider, "codex");
-    return { name, path: "/codex/" + name, digest: "new" };
-  };
-  const resumed = await api.resume(record.owner, record.id);
-  assert.ok(resumed?.workflowId);
-  const migrated = store.get(record.id);
-  assert.notEqual(migrated.args.attempt, bound.args.attempt);
-  assert.equal(migrated.predecessor, previous.run.id);
-  assert.deepEqual(migrated.args.phaseModels, allPhases(historicalPin));
-  assert.equal(migrated.skills.Apply?.path, "/codex/openspec-apply-change");
-  assert.deepEqual(store.get(resumed.handoff).args.skills, migrated.skills);
-  assert.deepEqual(previous.run.args, bound.args);
-
-  const replacement = publish(record.id, "Review");
-  Object.assign(replacement.calls[0], { id: "replacement-call", childThreadId: "replacement-worker" });
-  workers.set("child", { callId: "call", runId: previous.run.id });
-  workers.set("replacement-worker", { callId: "replacement-call", runId: replacement.run.id });
-  await api.status(record.owner, record.id);
-  replacement.run.status = replacement.calls[0].status = "cancelled";
-  hooks.nativeSkill = () => { throw Error("Pinned skills should be reused"); };
-  const retried = await api.resume(record.owner, record.id);
-  assert.ok(retried?.workflowId);
-  assert.deepEqual(store.get(retried.handoff).args.skills, migrated.skills);
-});
-
 test("owner resume confirms a settled archive intent through status without launching", async (t) => {
   const { api, store, publish, hooks, bindFixture, dispatches, stock } = harness(t);
   const { record } = store.create(target, request);
@@ -152,10 +107,9 @@ test("owner resume confirms a settled archive intent through status without laun
   stock.validate = async () => { throw Error("Archive recovery should not validate a new run"); };
   hooks.gate = () => { throw Error("Archive recovery should not authorize an invocation"); };
   let observations = 0;
-  hooks.observe = ({ intent: observed, settled }) => {
+  hooks.observe = ({ intent: observed }) => {
     observations++;
     assert.deepEqual(observed, intent);
-    assert.equal(settled, true);
     return { kind: "success", intentId: intent.id };
   };
   const resumed = await api.resume(record.owner, record.id);
@@ -163,7 +117,6 @@ test("owner resume confirms a settled archive intent through status without laun
   assert.equal(resumed?.disposition, "confirmed-archive");
   const reconciled = store.get(record.id);
   assert.deepEqual(reconciled.intent, intent);
-  assert.equal(reconciled.skillProvider, undefined);
   assert.equal(reconciled.closed, true);
   assert.deepEqual(await api.status(record.owner, record.id), resumed);
   assert.equal(observations, 1);
@@ -256,20 +209,14 @@ test("exact duplicate start dispatches once and clearance uses the acknowledged 
   assert.ok(!matches(store.get(id), separate.run));
 });
 
-test("legacy conflict, missing dependency, and skill mismatch fail before writes", async (t) => {
-  const { api, store, db, stock, publish } = harness(t);
+test("missing dependency and skill mismatch fail before writes", async (t) => {
+  const { api, store, stock, publish } = harness(t);
   stock.validate = async () => {
     throw Error("Workflows unavailable");
   };
   await assert.rejects(api.start("parent", request), /unavailable/);
   assert.equal(store.rows().length, 0);
   stock.validate = async () => ({ valid: true });
-  db.exec("CREATE TABLE runs(body TEXT)");
-  db.prepare("INSERT INTO runs VALUES (?)").run(
-    JSON.stringify({ ...target, id: "legacy", request, state: "stopped", phase: "archive" }),
-  );
-  await assert.rejects(api.start("parent", request), /legacy.*owning parent.*openspec-loop legacy/);
-  db.exec("DELETE FROM runs");
   const first = await api.start("parent", request);
   const r = store.get(first!.handoff);
   publish(r.id, "Review");
@@ -478,17 +425,15 @@ test("only Archive follows nextAction and submits its observation directly to st
   for (const { stage, prompt, options } of calls) {
     const assignment = JSON.parse(prompt.match(/^Assignment (.+)$/m)![1]);
     if (stage === "Archive") {
-      assert.equal(assignment.archiveResult, true);
       assert.deepEqual(options.schema.properties.kind.enum, [waiting.kind, "blocked"]);
       assert.match(prompt, /single nextAction/);
       assert.match(prompt, /run-helper.*nextAction.handoff and nextAction.attempt/);
-      assert.match(prompt, /directly for observe, call openspec_loop_phase observe with archiveResult: true/);
+      assert.match(prompt, /directly for observe, call openspec_loop_phase observe\./);
       assert.match(prompt, /exact available diagnostic and exit code or signal/);
       assert.match(prompt, /without observing or launching the helper again/);
       assert.match(prompt, /Forward the returned workflowResult verbatim as the bb_workflow_result value/);
       assert.doesNotMatch(prompt, /openspec_loop_phase result/);
     } else {
-      assert.equal(assignment.archiveResult, undefined);
       assert.deepEqual(options.schema.properties.kind.enum, verdict.shape.kind.options);
       assert.match(prompt, /Call openspec_loop_phase result.*bb_workflow_result/);
     }
@@ -698,7 +643,7 @@ test("Archive clearance selects the persisted action and early observation prese
   const writes = () => db.prepare("SELECT total_changes()").pluck().get();
   const count = writes();
   const start = reads.length;
-  const correction = await api.phase("child", { ...observe, archiveResult: true });
+  const correction = await api.phase("child", observe);
   assert.ok(correction && "reason" in correction && correction.reason);
   assert.match(correction.reason, /requires a recorded archive intent/);
   assert.deepEqual((correction as { nextAction?: unknown }).nextAction, (cleared as { nextAction?: unknown }).nextAction);
@@ -719,7 +664,7 @@ test("Archive clearance selects the persisted action and early observation prese
   hooks.gate = () => true;
   await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
   assert.equal(record.args.intent, undefined);
-  const awaiting = await api.phase("child", { ...observe, archiveResult: true });
+  const awaiting = await api.phase("child", observe);
   assert.deepEqual(awaiting, {
     workflowResult: { kind: "awaiting-writer-settlement", checks: [], findings: [],
       evidence: "Archive is pending full writer settlement. The owning parent can run bb openspec-loop status " + record.id + " --json." },
@@ -729,13 +674,9 @@ test("Archive clearance selects the persisted action and early observation prese
   assert.deepEqual(existing.nextAction, { kind: "observe", instruction: "Call openspec_loop_phase observe." });
   hooks.processes = () => [4321];
   const held = db.serialize();
-  hooks.observe = () => ({ kind: "inspection" });
-  const legacy = await api.phase("child", observe);
-  assert.match((legacy as { settlement?: string }).settlement ?? "", /pending full writer settlement.*Report blocked/);
-  assert.equal(legacy && "workflowResult" in legacy, false);
-  const beforeOptIn = reads.length;
-  assert.deepEqual(await api.phase("child", { ...observe, archiveResult: true }), awaiting);
-  assert.deepEqual(reads.slice(beforeOptIn), []);
+  const beforeObserve = reads.length;
+  assert.deepEqual(await api.phase("child", observe), awaiting);
+  assert.deepEqual(reads.slice(beforeObserve), []);
   assert.deepEqual(db.serialize(), held);
 });
 
@@ -1225,46 +1166,40 @@ for (const [action, origin] of [["Apply", "begin"], ["Repair", "result"]] as con
     assert.deepEqual(await phase({ action: "result", result: done }), current.latest?.result);
   });
 
-for (const legacy of [false, true])
-  test("Apply resumes only after a fresh bound clarification" + (legacy ? " in the single-answer field" : ""), async (t) => {
-    const f = harness(t);
-    const id = (await f.api.start("parent", request))!.handoff;
-    const first = await phaseRun(f, id);
-    await (await first.begin("Review"))(clean);
-    const requestDecision = { question: "Use the fixture?", evidence: "Existing fixture", consequence: "Use the selected input", planRevision: false };
-    // The first block is retried by a fresh worker. Its own block reaches the owner.
-    const firstBlock = await first.open("Apply");
-    firstBlock.call.result = await firstBlock.phase({ action: "result", result: blocked, decision: requestDecision });
-    firstBlock.call.status = "succeeded";
-    assert.equal(f.store.get(id).decision, undefined);
-    const { call, phase, opened } = await first.open("Apply");
-    await phase({ action: "result", result: blocked, decision: requestDecision });
-    const current = f.store.get(id);
-    f.api.answer("parent", id, current.args.attempt, current.decision!.id, "Use the fixture");
-    const answered = f.store.get(id).decision;
-    await assert.rejects(phase({ action: "begin" }), new RegExp(answered!.id));
-    await assert.rejects(opened()!, new RegExp(answered!.id));
-    call.result = await phase({ action: "result", result: done });
-    assert.deepEqual(call.result, { ...blocked, evidence: domainEvidence.full + " " + answered!.evidence });
-    assert.deepEqual(f.store.get(id).decision, answered);
-    call.status = "succeeded";
-    first.cancel();
+test("Apply resumes only after a fresh bound clarification", async (t) => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const first = await phaseRun(f, id);
+  await (await first.begin("Review"))(clean);
+  const requestDecision = { question: "Use the fixture?", evidence: "Existing fixture", consequence: "Use the selected input", planRevision: false };
+  // The first block is retried by a fresh worker. Its own block reaches the owner.
+  const firstBlock = await first.open("Apply");
+  firstBlock.call.result = await firstBlock.phase({ action: "result", result: blocked, decision: requestDecision });
+  firstBlock.call.status = "succeeded";
+  assert.equal(f.store.get(id).decision, undefined);
+  const { call, phase, opened } = await first.open("Apply");
+  await phase({ action: "result", result: blocked, decision: requestDecision });
+  const current = f.store.get(id);
+  f.api.answer("parent", id, current.args.attempt, current.decision!.id, "Use the fixture");
+  const answered = f.store.get(id).decision;
+  await assert.rejects(phase({ action: "begin" }), new RegExp(answered!.id));
+  await assert.rejects(opened()!, new RegExp(answered!.id));
+  call.result = await phase({ action: "result", result: done });
+  assert.deepEqual(call.result, { ...blocked, evidence: domainEvidence.full + " " + answered!.evidence });
+  assert.deepEqual(f.store.get(id).decision, answered);
+  call.status = "succeeded";
+  first.cancel();
 
-    await f.api.resume("parent", id);
-    const resumed = f.store.get(id);
-    assert.notEqual(resumed.args.attempt, current.args.attempt);
-    assert.deepEqual(resumed.args.decision, answered);
-    if (legacy) {
-      // Retained submissions can predate the array of delivered answers.
-      f.store.update(resumed, (row) => { delete row.args.answers; });
-    } else {
-      assert.deepEqual(resumed.args.answers, [answered]);
-    }
-    const next = await phaseRun(f, id);
-    await (await next.begin("Review"))(clean);
-    await (await next.begin("Apply"))(done);
-    assert.deepEqual(f.store.get(id).applied, domainEvidence);
-  });
+  await f.api.resume("parent", id);
+  const resumed = f.store.get(id);
+  assert.notEqual(resumed.args.attempt, current.args.attempt);
+  assert.deepEqual(resumed.args.decision, answered);
+  assert.deepEqual(resumed.args.answers, [answered]);
+  const next = await phaseRun(f, id);
+  await (await next.begin("Review"))(clean);
+  await (await next.begin("Apply"))(done);
+  assert.deepEqual(f.store.get(id).applied, domainEvidence);
+});
 
 test("Apply retries a transient block without a decision", async (t) => {
   const f = harness(t);
@@ -1591,7 +1526,6 @@ function failedVerifyFixture(t: TestContext) {
   Object.assign(h.run, { status: "failed", error: failed.error, result: null });
   hooks.identity = () => "admitted";
   store.update(r, record => {
-    record.proposed = "admitted";
     record.started = true;
     record.reviewed = record.applied = domainEvidence;
     record.latest = { attempt: r.args.attempt, phase: "Apply", call: apply.id, child: apply.childThreadId!,
@@ -1804,6 +1738,9 @@ test("resume routes preserve durable receipts and apply only the requested side 
               applyFingerprint: domainEvidence.full, runError: "failed run", callError: "failed call",
               call: "earlier-call", worker: "earlier-worker", archiveTime: 11, eventDigest: "events",
               limits: "One command only. Full process-family termination and the end of writes remain uncertain.",
+              materialEventDigest: "material-events",
+              observations: { commandLine: "command", cwd: "/fixture", providerSession: "session", turn: "turn",
+                commandStartSequence: 1, interruptedSequence: 2, linkedTask: "task", taskStopSequence: 3, failedTurnSequence: 4 },
             };
           });
         }
@@ -2040,9 +1977,6 @@ test("the owner exception waives one interrupted exit and refuses new writer or 
   };
   await expectBlocker(/Incomplete stock call history/);
   stock.history = history;
-  store.update(r, row => { delete row.writerEvidence; });
-  await expectBlocker(/Prior writer and process coverage cannot be established/);
-  store.update(store.get(r.id), row => { row.writerEvidence = r.writerEvidence; });
   hooks.terminals = id => id === "child" ? [{ id: "still-writing", status: "running" }] : [];
   await assert.rejects(retry(), /still-writing/);
   delete hooks.terminals;
@@ -2123,18 +2057,11 @@ test("the owner exception waives one interrupted exit and refuses new writer or 
   await assert.rejects(reloaded.close(r.owner, r.id), /Archived worker history changed/);
   assert.deepEqual(store.get(r.id), saved);
   hooks.events = id => id === "child" ? staleEvents : [];
-  // The incident format used the original lifecycle digest and exact witness fields.
-  store.update(saved, record => {
-    const audit = record.missingExitException!;
-    delete audit.observations;
-    delete audit.limits;
-    delete audit.materialEventDigest;
-  });
-  const legacy = store.get(r.id).missingExitException;
+  const recorded = store.get(r.id).missingExitException;
   assert.equal((await reloaded.status(r.owner, r.id))?.settlement, undefined);
-  assert.deepEqual((await reloaded.resume(r.owner, r.id, true, approval))?.missingExitException, legacy);
+  assert.deepEqual((await reloaded.resume(r.owner, r.id, true, approval))?.missingExitException, recorded);
   assert.equal((await reloaded.close(r.owner, r.id))?.checkoutReleased, true);
-  assert.deepEqual((await reloaded.resume(r.owner, r.id, true, approval))?.missingExitException, legacy);
+  assert.deepEqual((await reloaded.resume(r.owner, r.id, true, approval))?.missingExitException, recorded);
   assert.equal(dispatches.length, 1);
 });
 
@@ -2170,7 +2097,6 @@ async function resumedCloseFixture(t: TestContext) {
     }
   }
   const [original, middle, bound] = runs;
-  original.run.sourceHash = "older-workflow-source";
   const r = store.get(record.id);
   const read = stock.history;
   const historyById = new Map(runs.map(h => [h.run.id, h]));
@@ -2443,33 +2369,6 @@ test("settlement distinguishes disappearing activity, partial details and newly 
   assert.deepEqual(store.get(r.id), held);
   assert.equal(db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get(), r.id);
   await assert.rejects(api.start(r.owner, { ...request, change: "other" }), /owning parent/);
-});
-
-test("an unresolved archive intent from an earlier workflow source keeps its inspection route", async t => {
-  const { api, db, store, r: current, bound, hooks, historyReads, dispatches } = await resumedCloseFixture(t);
-  store.update(current, row => { row.sourceHash = bound.run.sourceHash = "earlier-workflow-digest"; });
-  const r = store.get(current.id);
-  const submissionCount = dispatches.length;
-  const intent = { id: "archive-held", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
-  store.reserve(r, intent, 4321, store.rootGeneration(r));
-  const held = store.get(r.id);
-  await assert.rejects(api.close(r.owner, r.id), /Inspect unresolved archive intent archive-held at \/fixture/);
-  assert.deepEqual(historyReads, []);
-  assert.deepEqual(store.get(r.id), held);
-  hooks.observe = input => {
-    assert.deepEqual(input, { intent, settled: true });
-    return { kind: "inspection", intentId: intent.id, differences: ["Archive proof is incomplete."] };
-  };
-  const result = await api.resume(r.owner, r.id);
-  assert.ok(result && "disposition" in result);
-  assert.equal(result.disposition, "inspection");
-  assert.equal(result.submit, false);
-  assert.equal(result.workflowId, r.workflowId);
-  assert.equal(result.attempt, r.args.attempt);
-  assert.equal(dispatches.length, submissionCount);
-  assert.equal(store.get(r.id).closed, undefined);
-  assert.deepEqual(db.prepare("SELECT handoff,intent FROM workflow_archive_holds").all(),
-    [{ handoff: r.id, intent: intent.id }]);
 });
 
 test("close requires exact binding, complete calls and positive worker and queue evidence", async t => {
@@ -3021,7 +2920,7 @@ test("a same-run replay with its local worker must have local execution provenan
 });
 
 test("a terminal run without calls can only have reached its entry phase", async t => {
-  for (const [entry, firstPhase] of [["propose", "Propose"], ["review", "Review"], ["revise", "Revise"]] as const) {
+  for (const [entry, firstPhase] of [["review", "Review"], ["revise", "Revise"]] as const) {
     for (const phase of [null, firstPhase]) {
       const { api, store, publish, workers } = harness(t);
       const { record } = store.create(target, request);
@@ -3149,28 +3048,6 @@ test("failure entering Archive preserves its run error and the last Verify call 
   assert.equal(report?.ownerClosure?.callPhase, "Verify");
   assert.equal(report?.ownerClosure?.child, "child");
   assert.deepEqual(report?.ownerClosure?.callResult, clean);
-});
-
-test("an earlier workflow source stays bound through inspection and an authorized resume", async t => {
-  const { api, store, r, h, dispatches } = closeFixture(t, "Review");
-  store.update(r, row => {
-    row.sourceHash = h.run.sourceHash = "earlier-workflow-digest";
-    h.run.status = "succeeded";
-    h.run.result = { kind: "blocked", prior: blocked };
-  });
-  const previous = store.get(r.id);
-  const status = await api.status(previous.owner, h.run.id);
-  assert.equal(status?.workflowId, h.run.id);
-  assert.equal(status?.attempt, previous.args.attempt);
-  assert.equal(status?.stockStatus, "succeeded");
-  assert.deepEqual(status?.runResult, h.run.result);
-  assert.equal(status?.disposition, "pending");
-  assert.deepEqual(store.get(previous.id), previous);
-  const resumed = await api.resume(previous.owner, h.run.id);
-  assert.ok(resumed?.workflowId && resumed.workflowId !== h.run.id);
-  assert.equal(store.get(previous.id).predecessor, h.run.id);
-  assert.notEqual(store.get(previous.id).sourceHash, previous.sourceHash);
-  assert.equal(dispatches.length, 1);
 });
 
 test("a stale worker result cannot replace the original evidence after close", async t => {
@@ -3407,8 +3284,7 @@ test("Archive helper failure remains execution evidence through settled closeout
       call.result = h.run.result = failure;
       call.status = h.run.status = "succeeded";
       let observations = 0;
-      hooks.observe = ({ settled }) => {
-        assert.equal(settled, true);
+      hooks.observe = () => {
         observations++;
         return archiveOutcome(store.get(r.id), move === "completed" ? "success" : "inspection");
       };
@@ -3446,31 +3322,22 @@ test("Archive diagnostics cannot confirm across foreground turns or terminal sto
   const held = store.get(r.id);
   h.run.status = h.calls.at(-1)!.status = "running";
   const observer = { handoff: r.id, attempt: r.args.attempt, phase: "Archive" as const, action: "observe" as const };
-  const observations: boolean[] = [];
-  const observing = gate();
-  const nextTurn = gate();
-  let diagnostics = 0;
-  hooks.observe = async ({ settled }) => {
-    observations.push(settled);
-    if (!settled && ++diagnostics === 1) {
-      observing.open();
-      await nextTurn.wait;
-    }
+  const observations: true[] = [];
+  hooks.observe = async () => {
+    observations.push(true);
     return archiveOutcome(held, "success");
   };
-  const initial = api.phase("child", observer);
-  await observing.wait;
   // A corrective turn can replace the observing turn without changing the stock call or child.
-  hooks.thread = id => id === "child" ? { status: "active", runtime: { displayStatus: "active" } } : {};
-  assert.match((await api.status(r.owner, r.id))?.settlement ?? "", /Stock run .* is running/);
-  nextTurn.open();
-  const corrective = api.phase("child", observer);
-  for (const result of await Promise.all([initial, corrective])) {
-    assert.match((result as { settlement?: string }).settlement ?? "", /pending full writer settlement/);
+  const turns = await Promise.all([api.phase("child", observer), api.phase("child", observer)]);
+  for (const result of turns) {
+    assert.ok(result && "workflowResult" in result);
+    assert.equal(result.workflowResult?.kind, "awaiting-writer-settlement");
     assert.deepEqual(store.get(r.id), held);
   }
-  assert.equal(diagnostics, 2);
-  const reported = await api.phase("child", { ...observer, archiveResult: true });
+  assert.deepEqual(observations, []);
+  hooks.thread = id => id === "child" ? { status: "active", runtime: { displayStatus: "active" } } : {};
+  assert.match((await api.status(r.owner, r.id))?.settlement ?? "", /Stock run .* is running/);
+  const reported = turns[0];
   assert.ok(reported && "workflowResult" in reported);
   assert.equal(reported.workflowResult?.kind, "awaiting-writer-settlement");
   h.run.result = h.calls.at(-1)!.result = reported.workflowResult;
@@ -3485,7 +3352,7 @@ test("Archive diagnostics cannot confirm across foreground turns or terminal sto
   assert.match(active?.settlement ?? "", /Worker child for call call is not settled \(active\/active\)/);
   assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot)?.handoff, r.id);
   assert.deepEqual(store.get(r.id), held);
-  assert.deepEqual(observations, [false, false]);
+  assert.deepEqual(observations, []);
   delete hooks.listed;
   delete hooks.thread;
   hooks.terminals = thread => thread === "child" ? [{ id: "live-foreground", status: "running" }] : [];
@@ -3518,7 +3385,7 @@ test("Archive diagnostics cannot confirm across foreground turns or terminal sto
   assert.deepEqual(released?.outcome, pendingRelease?.outcome);
   assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot), undefined);
   assert.equal(store.get(r.id).closed, true);
-  assert.deepEqual(observations, [false, false, true]);
+  assert.deepEqual(observations, [true]);
   assert.ok((await api.start(r.owner, { ...request, change: "fresh" }))?.workflowId);
 });
 
@@ -3559,15 +3426,16 @@ test("owner resume keeps both claims while an earlier writer is active and inspe
   assert.deepEqual(granted && "nextAction" in granted && granted.nextAction,
     { kind: "observe", instruction: "Call openspec_loop_phase observe." });
   const held = store.get(r.id);
-  const observations: { settled: boolean; kind: string }[] = [];
-  hooks.observe = ({ settled }) => {
+  const observations: string[] = [];
+  hooks.observe = () => {
     const kind = readFileSync(verifiedFile, "utf8") === "verified" ? "success" : "inspection";
-    observations.push({ settled, kind });
+    observations.push(kind);
     return archiveOutcome(held, kind);
   };
   await assert.rejects(api.phase("bound-worker", { ...scope, action: "authorize", pid: 4322 }), /read-only observation/);
-  const diagnostic = await api.phase("bound-worker", { ...scope, action: "observe" });
-  assert.match((diagnostic as { settlement?: string }).settlement ?? "", /pending full writer settlement/);
+  const reported = await api.phase("bound-worker", { ...scope, action: "observe" });
+  assert.ok(reported && "workflowResult" in reported);
+  assert.equal(reported.workflowResult?.kind, "awaiting-writer-settlement");
   bound.run.status = bound.calls[0].status = "succeeded";
 
   const pending = await api.resume(r.owner, r.id);
@@ -3586,11 +3454,7 @@ test("owner resume keeps both claims while an earlier writer is active and inspe
   assert.equal(inspection?.inspectionReason, "Verified implementation changed");
   assert.deepEqual(inspection?.inspection?.differences, ["Verified implementation changed"]);
   assert.deepEqual(await api.status(r.owner, r.id), inspection);
-  assert.deepEqual(observations, [
-    { settled: false, kind: "success" },
-    { settled: true, kind: "inspection" },
-    { settled: true, kind: "inspection" },
-  ]);
+  assert.deepEqual(observations, ["inspection", "inspection"]);
   assert.equal(store.get(r.id).closed, undefined);
   assert.equal(store.get(r.id).outcome, undefined);
   assert.equal(holder(), r.id);
@@ -3646,89 +3510,6 @@ for (const itemType of ["toolCall", "fileChange"] as const) {
   });
 }
 
-test("a legacy initial handoff can release after a proven failure before the first call", async t => {
-  const { api, store, publish, stock, workers, reload } = harness(t);
-  const { record } = store.create(target, request);
-  const h = publish(record.id, "Review");
-  store.update(record, row => {
-    row.workflowId = h.run.id;
-    delete row.writerEvidence;
-  });
-  const legacy = store.get(record.id);
-  const history = stock.history;
-  let totalCalls = h.calls.length;
-  stock.history = async (id, complete) => complete ? completeHistory(h, id, totalCalls) : history(id);
-  h.run.status = "failed";
-  h.run.error = "Review dispatch failed";
-  h.run.result = null;
-  h.calls[0].status = "failed";
-  h.calls[0].result = null;
-  await assert.rejects(api.close(record.owner, record.id), /Prior writer and process coverage/);
-
-  h.calls = [];
-  await assert.rejects(api.close(record.owner, record.id), /history/);
-  totalCalls = 0;
-  await assert.rejects(api.close(record.owner, record.id), /Prior writer and process coverage/);
-  workers.clear();
-  store.update(legacy, row => { row.started = true; });
-  await assert.rejects(api.close(record.owner, record.id), /Prior writer and process coverage/);
-  store.update(store.get(record.id), row => { delete row.started; });
-  assert.deepEqual(store.get(record.id), legacy);
-  await assert.rejects(api.start("another-parent", { ...request, change: "fresh" }), /Checkout/);
-
-  assert.equal((await api.close(record.owner, record.id)).disposition, "owner-closed");
-  assert.ok((await api.start("another-parent", { ...request, change: "fresh" }))?.workflowId);
-  const old = await reload().status(record.owner, record.id);
-  assert.equal(old?.disposition, "owner-closed");
-  assert.equal(old?.ownerClosure?.stockError, h.run.error);
-});
-
-test("a legacy initial replacement cannot certify erased writer evidence on close or resume", async t => {
-  const { api, store, r, h, workers } = closeFixture(t, "Review");
-  store.update(r, row => {
-    row.sourceHash = h.run.sourceHash = "pre-writer-tracking-source";
-    delete row.writerEvidence;
-    row.clearance!.child = row.latest!.child = "replacement";
-  });
-  workers.delete("child");
-  h.calls.at(-1)!.childThreadId = "replacement";
-  h.calls.at(-1)!.providerRetryAttempts = 0;
-  workers.set("replacement", { callId: "call", runId: h.run.id });
-
-  await assert.rejects(api.close(r.owner, r.id), /Prior writer and process coverage/);
-  assert.equal(store.existing(r.owner, request)?.id, r.id);
-  const legacy = store.get(r.id);
-  await assert.rejects(api.resume(r.owner, r.id), /Prior writer and process coverage/);
-  assert.deepEqual(store.get(r.id), legacy);
-});
-
-test("legacy resumed evidence gaps retain all claims even with an attached idle replacement", async t => {
-  const { api, db, store, r, original, workers, hooks } = await resumedCloseFixture(t);
-  store.update(r, row => {
-    row.writerEvidence!.grants.push({ run: original.run.id, attempt: (original.run.args as Submission).attempt,
-      call: "original-call", child: "original-worker", phase: "Review", processes: ["pid:4321 build"] });
-  });
-  store.update(store.get(r.id), row => { delete row.writerEvidence; });
-  const legacy = store.get(r.id);
-  workers.delete("original-worker");
-  original.calls[0].childThreadId = "replacement";
-  workers.set("replacement", { callId: "original-call", runId: original.run.id, archived: true });
-  await assert.rejects(api.close(r.owner, r.id), /Prior writer and process coverage/);
-  const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
-  store.reserve(legacy, intent, 4321, store.rootGeneration(legacy));
-  const held = store.get(r.id);
-  const inspection = archiveOutcome(held, "inspection");
-  store.finish(held, inspection);
-  hooks.observe = () => { throw Error("Must prove settlement before observing"); };
-  await assert.rejects(api.resolve(r.owner, r.id, intent.id, inspection.observation), /Prior writer and process coverage/);
-  store.finish(store.get(r.id), archiveOutcome(held, "success"));
-  const retained = await api.status(r.owner, r.id);
-  assert.equal(retained?.disposition, "confirmed-archive");
-  assert.match(retained?.settlement ?? "", /Prior writer and process coverage/);
-  assert.equal(store.get(r.id).closed, undefined);
-  assert.equal(db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get(), r.id);
-});
-
 test("inspected resolution is exact and cannot overwrite a concurrent archive confirmation", async t => {
   const { api, db, store, r, hooks } = closeFixture(t, "Archive");
   const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
@@ -3767,7 +3548,7 @@ test("abandonment refuses saved execution evidence and uncertain resume attempts
   const initial = store.create({
     ...target, owner: "another-parent", workspace: { ...workspace, checkout: "/linked", changeDir: "/linked/change" },
   }, request).record;
-  store.update(initial, row => { row.proposed = "recorded execution evidence"; });
+  store.update(initial, row => { row.started = true; });
   await assert.rejects(api.close(initial.owner, initial.id, initial.args.attempt), /without execution evidence/);
 });
 
@@ -4881,20 +4662,6 @@ test("the evidence record reaches later attempts and calls with match flags and 
   assert.deepEqual(retry.match, { meaning: true, full: true });
 });
 
-test("recorded handoffs seed the evidence record from the latest accepted result on resume", async t => {
-  const { f, id, run } = await startedRun(t);
-  await (await run.begin("Review"))(clean);
-  const apply = await run.begin("Apply");
-  await apply({ ...blocked, evidence: "Apply stopped" }, { ...question, planRevision: true });
-  run.cancel();
-  const current = f.store.get(id);
-  f.store.update(current, v => { delete v.evidence; });
-  // The automatic revision needs no owner answer.
-  await f.api.resume("parent", id);
-  const latest = f.store.get(id).latest!;
-  assert.deepEqual(f.dispatches.at(-1)!.evidence, { Apply: { attempt: latest.attempt, call: latest.call, result: latest.result, full: latest.fingerprint } });
-});
-
 test("a worker still finishing its reporting turn is settling progress until the window passes", async t => {
   const { api, r, h, hooks } = closeFixture(t, "Verify");
   const events = lifecycleEvents("child");
@@ -5300,13 +5067,9 @@ test("a bare start reserves the only active change, replays, and refuses zero or
   }
 });
 
-test("a new start for a change with an open legacy record returns that handoff", async t => {
+test("a new start for a change with an open handoff returns that handoff", async t => {
   const { api, store } = harness(t);
   const { record } = store.create(target, request);
-  store.update(record, row => {
-    row.request = { ...row.request, brief: "Legacy brief", fromExistingPlan: true };
-    row.args.brief = "Legacy brief";
-  });
   assert.equal((await api.start("parent", request))?.handoff, record.id);
   assert.equal((await api.start("parent", {}))?.handoff, record.id);
   assert.equal(store.rows().length, 1);
@@ -5324,8 +5087,8 @@ test("a provider without the Propose skill starts and a Propose phase operation 
   assert.equal(phaseInput.safeParse({ ...operation, phase: "Review" }).success, true);
 });
 
-test("assignments never mention Propose or the brief outside the serialized legacy assignment", async () => {
-  const { calls } = await trace("review", [finding, done, scoped, done, clean, done, clean, done], undefined, { brief: "Legacy brief" });
+test("assignments never mention Propose or the brief", async () => {
+  const { calls } = await trace("review", [finding, done, scoped, done, clean, done, clean, done]);
   assert.ok(calls.length);
   for (const { prompt } of calls) {
     const directions = prompt.split("\n").filter(line => !line.startsWith("Assignment ")).join("\n");
@@ -5336,47 +5099,33 @@ test("assignments never mention Propose or the brief outside the serialized lega
   assert.match(calls[0].prompt, /Owner constraints count only where the approved plan or a recorded owner answer states them/);
 });
 
-function legacyFixture(t: TestContext, complete: boolean) {
-  const f = harness(t);
-  const { record } = f.store.create({ ...target, admitted: undefined }, request);
-  const fixturePropose = { ...fixturePhaseModels.Review, model: "legacy-propose" };
-  f.store.update(record, row => {
-    row.args.entry = "propose";
-    row.args.brief = "Legacy brief";
-    row.request = { ...row.request, brief: "Legacy brief" };
-    row.args.phaseModels = { ...fixturePhaseModels, Propose: fixturePropose } as never;
-    row.proposed = "admitted";
-    if (complete) row.proposalComplete = true;
-  });
-  const h = f.publish(record.id, "Propose");
-  f.bindFixture(record.id);
+test("resume refuses a handoff whose pinned change directory is missing or changed, and it still reports and closes", async t => {
+  const { api, store, dispatches, hooks, publish, bindFixture } = harness(t);
+  const { record } = store.create(target, request);
+  const h = publish(record.id, "Review");
+  bindFixture(record.id);
   h.run.status = h.calls[0].status = "cancelled";
-  return { ...f, h, id: record.id };
-}
-
-test("a legacy handoff whose plan Loop never finished refuses resume and still reports and closes", async t => {
-  const { api, store, dispatches, id } = legacyFixture(t, false);
-  const before = store.get(id);
-  await assert.rejects(api.resume("parent", id),
-    /began before Loop stopped writing plans.*never finished\. Close it with bb openspec-loop close .* and start again once the plan exists\./);
+  hooks.identity = () => null;
+  const before = store.get(record.id);
+  await assert.rejects(api.resume("parent", record.id),
+    /pinned change directory is missing or changed\. Close it with bb openspec-loop close .* and start again once the change exists\./);
   assert.equal(dispatches.length, 0);
-  assert.deepEqual(store.get(id), before);
-  assert.equal((await api.status("parent", id))?.handoff, id);
-  assert.equal((await api.close("parent", id)).disposition, "owner-closed");
+  assert.deepEqual(store.get(record.id), before);
+  assert.equal((await api.status("parent", record.id))?.handoff, record.id);
+  assert.equal((await api.close("parent", record.id)).disposition, "owner-closed");
+  hooks.identity = () => "admitted";
 });
 
-test("a legacy handoff with a finished proposal resumes at Review, drops the frozen Propose model and keeps its brief out of the prompts", async t => {
-  const { api, store, dispatches, id } = legacyFixture(t, true);
-  const resumed = await api.resume("parent", id);
-  assert.ok(resumed?.workflowId);
-  const next = store.get(resumed.handoff);
-  assert.equal(next.args.entry, "review");
-  assert.equal(dispatches.length, 1);
-  assert.equal("Propose" in (next.args.phaseModels ?? {}), false);
-  assert.deepEqual(Object.keys(next.args.phaseModels!).sort(), [...phases].sort());
-  assert.equal(next.args.brief, "Legacy brief");
-  const { calls } = await trace("review", [clean, done, clean, done], undefined, { brief: next.args.brief });
-  for (const { prompt } of calls)
-    assert.doesNotMatch(prompt.split("\n").filter(line => !line.startsWith("Assignment ")).join("\n"), /brief/i);
-  assert.equal((await api.status("parent", id))?.handoff, id);
+test("resume refuses a handoff whose change directory was replaced", async t => {
+  const { api, store, dispatches, hooks, publish, bindFixture } = harness(t);
+  const { record } = store.create(target, request);
+  const h = publish(record.id, "Review");
+  bindFixture(record.id);
+  h.run.status = h.calls[0].status = "cancelled";
+  hooks.identity = () => "replaced";
+  const before = store.get(record.id);
+  await assert.rejects(api.resume("parent", record.id), /pinned change directory is missing or changed/);
+  assert.equal(dispatches.length, 0);
+  assert.deepEqual(store.get(record.id), before);
+  hooks.identity = () => "admitted";
 });

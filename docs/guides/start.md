@@ -19,6 +19,8 @@ Start from an active BB project environment at the Git checkout root. Repo-local
 
 Every live [worker](../concepts.md#terms) inherits the parent's effective BB permissions and acts within its phase assignment. Start checks the host's [worker provider and model](../reference/phases.md) and required skills. Each phase inherits the starting thread’s effective choice unless it has an override. The manifest floors in the [README](../../README.md#requirements) govern plugin loading. New submissions, including resumes that submit work, require the exact verified stock **BB server 0.51.0**. A refusal identifies the detected version or failed lookup and any retained claims. Existing receipts and outcomes remain available through status.
 
+Finish or close running handoffs before updating Loop; a handoff never runs across an update.
+
 Loop supports only the standalone OpenSpec binary from the official installer, version 2.3.0 or newer, on macOS and Linux. Before any reservation, submission or resume change, Loop resolves the first `openspec` on the BB host's PATH and checks that it is a binary, not a script such as an npm-installed command, and that its `--version` is at least 2.3.0. A missing, script or older `openspec` is refused with its path and version and the installer command `curl -fsSL https://openspec.dev/cli/install.sh | sh`. A refused start or resume creates no reservation, run or scope decision and leaves a saved handoff and its claims unchanged. BB keeps the PATH it started with, so restart BB when the installer's folder was not on PATH at startup.
 
 ## Choose phase models
@@ -33,7 +35,7 @@ If BB cannot verify an inherited reasoning level for explicit dispatch, Loop lis
 
 An exact duplicate while the handoff is open returns the original reservation or bound run, even after the plan changes. The same owner can use another explicit checkout path when both requests name their checkout, identity lookup proves the same pinned host and complete canonical workspace, and all other request options match. These replays keep the original request and use status even when the version gate blocks new submissions.
 
-The [checkout claim](../concepts.md#terms) is for the physical Git worktree root within one BB host and plugin database. Paths resolving to the same root contend. Separate linked worktrees can run independently subject to parent, active-change, legacy and archive-hold conflicts. A conflict names the resource, handoff and owning parent, with instructions for inspection.
+The [checkout claim](../concepts.md#terms) is for the physical Git worktree root within one BB host and plugin database. Paths resolving to the same root contend. Separate linked worktrees can run independently subject to parent, active-change and archive-hold conflicts. A conflict names the resource, handoff and owning parent, with instructions for inspection.
 
 Loop reserves once and binds only a verified stock run. If stock's acknowledgement is lost and the available history cannot prove retention coverage, report the same pending reservation and its blocker. A run ID passed with `--workflow` cannot establish a binding. When the run binds, [follow its progress](follow-progress.md).
 

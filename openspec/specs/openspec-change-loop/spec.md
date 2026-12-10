@@ -29,10 +29,6 @@ The loop SHALL start only on the owner's instruction to run an active change thr
 - **THEN** start refuses, lists the active change names when there are any, and asks the owner to name one or to write the plan first
 - **AND** Loop creates no reservation, claim or stock submission
 
-#### Scenario: Start receives a removed option
-- **WHEN** a start request includes `--brief` or `--from-existing-plan`
-- **THEN** start rejects the request, naming the unsupported option, before any workspace check, reservation or submission
-
 #### Scenario: Duplicate or conflicting start
 - **WHEN** the same start is repeated while its run is open, including a start without a change name that resolves to the open handoff's change
 - **THEN** the plugin returns the pending handoff while submission is unresolved or the same bound workflow ID once available, and only one first writer receives authority
@@ -41,7 +37,7 @@ The loop SHALL start only on the owner's instruction to run an active change thr
 #### Scenario: Aliases and linked worktrees contend by physical root
 - **WHEN** separate parents start simultaneously from environments or checkout options that resolve to the same Git worktree root on one host and plugin database
 - **THEN** exactly one reservation can submit and only its bound first worker can obtain clearance, even when the requests use separate database connections
-- **WHEN** the parents use different linked worktree roots without another parent, active-change, legacy or archive-hold conflict
+- **WHEN** the parents use different linked worktree roots without another parent, active-change or archive-hold conflict
 - **THEN** each worktree can progress independently
 
 #### Scenario: A claim appears during preflight
@@ -111,19 +107,10 @@ The loop SHALL give the plan reviser and the read-only reviewer distinct workflo
 - **THEN** a revision call receives each finding with its location, evidence and expected correction, and a fresh independent Review reads the revised artifacts
 - **AND** Apply begins only after the schema prerequisites are satisfied, the change validates, and the reviewer explicitly clears that version
 
-#### Scenario: Propose is interrupted after creating the change
-- **WHEN** a handoff recorded before Loop stopped writing plans has a stopped or interrupted Propose attempt that never completed the plan
-- **THEN** Loop dispatches no further Propose call, and resume refuses the handoff and directs the owner to close it
-- **AND** the owner writes the plan in the parent before starting the change again
-
-#### Scenario: Ownership of an existing proposal is uncertain
-- **WHEN** the loop cannot verify that an existing change directory belongs to a recorded interrupted proposal attempt
-- **THEN** the loop refuses to resume and asks the owner to resolve the discrepancy, without editing the directory
-
 #### Scenario: First Review of a handed-off plan
 - **WHEN** the first Review assesses a handed-off plan
 - **THEN** the reviewer measures the proposal, design, spec deltas and tasks against applicable canonical requirements and scenarios and against each other
-- **AND** the assignment carries no brief, and an owner constraint counts only where the plan states it
+- **AND** an owner constraint counts only where the plan states it
 
 #### Scenario: The target checkout changes during Review or before Apply starts
 - **WHEN** the checkout, reviewed plan, or relevant main-spec baseline changes during Review or before the initial Apply begins, including after BB admits the queued turn
@@ -345,20 +332,6 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 - **WHEN** the owner requests resume of an unbound or closed handoff or a handoff with archive intent
 - **THEN** Loop uses the existing owner status or archive reconciliation path and submits zero stock runs
 
-#### Scenario: Resume of a recorded handoff whose plan Loop never finished
-- **WHEN** the owner resumes a handoff recorded before Loop stopped writing plans, and Loop never recorded its plan as complete, reviewed or admitted
-- **THEN** resume refuses with the reason and the close command for that handoff
-- **AND** Loop creates no reservation or stock submission and keeps the existing claim until the owner closes it
-
-#### Scenario: Resume of a recorded handoff whose plan was finished
-- **WHEN** the owner resumes a recorded handoff whose plan Loop recorded as complete, reviewed or admitted
-- **THEN** resume selects its normal entry, never dispatches Propose and requires no Propose skill
-- **AND** a frozen phase selection that includes Propose remains valid and Loop uses the other phases' frozen selections
-
-#### Scenario: Status and close of a handoff recorded with a brief
-- **WHEN** the owner reads status for, replays or closes a recorded handoff whose request carries a brief or the existing-plan option, or whose stock history names Propose calls
-- **THEN** Loop reports and closes it under the existing rules
-
 ### Requirement: OpenSpec skill selection by worker phase
 
 After clearance, each live skill-backed worker SHALL resolve and open the selected installed OpenSpec skill itself before phase work and follow its instructions for the exact change name, pinned workspace and selected store when applicable. Review SHALL be an independent, read-only plan assessment in a separate workflow call. Archive SHALL use the native CLI directly.
@@ -440,11 +413,7 @@ The parent SHALL be able to hand an active plan to Loop for review through archi
 - **THEN** when Loop verifies the acknowledgement and binds the run, the parent receives its workflow run ID
 - **AND** while submission remains unresolved, the parent receives the same durable pending handoff and its blocker for inspection
 - **AND** if stock dispatches a first worker, its assignment is independent Review
-- **AND** that assignment identifies the selected artifacts and carries no brief
-
-#### Scenario: Provider has all workflows except Propose
-- **WHEN** the provider offers Update Change, Apply, Verify, and the native archive command but lacks Propose
-- **THEN** an eligible existing plan can enter Review, and start requires no Propose workflow
+- **AND** that assignment identifies the selected artifacts
 
 #### Scenario: Plan cannot enter Review
 - **WHEN** the selected change is missing, archived or fails an intake requirement, or its resolved location, directory identity, plan digest or main-spec baseline differs at the end of validation
@@ -499,11 +468,6 @@ When creating a worker, Loop SHALL set its title to the assigned one-word action
   2. `Apply: return-after-workflow-handoff`
   3. `Verify: return-after-workflow-handoff`
   4. `Archive: return-after-workflow-handoff`
-
-#### Scenario: Reuse a worker created under the previous format
-
-- **WHEN** a resumed workflow reuses a cached reviewer call titled `OpenSpec reviewer · add-search`
-- **THEN** history retains that exact title and the next live Review worker is titled `Review: add-search`
 
 #### Scenario: Review and revise a validated existing plan
 
@@ -645,27 +609,9 @@ Loop SHALL submit to stock BB Workflows in the originating owner and project con
 
 #### Scenario: The current inherited permission mode is incompatible on resume
 
-- **GIVEN** a bound handoff has a frozen inherited or legacy-recovered provider for a phase the attempt can dispatch
+- **GIVEN** a bound handoff has a frozen inherited provider for a phase the attempt can dispatch
 - **WHEN** the owner requests resume after changing the parent provider or permission mode and the mode stock would inherit for the new run is unsupported by that worker provider
 - **THEN** Loop reports the phase, selection and incompatible mode before any new reservation or submission and retains the predecessor binding
-
-#### Scenario: An owner resumes a handoff submitted before the change
-
-- **WHEN** an owner explicitly resumes a settled handoff created under the Codex pin, resume requires new workers and stock accepts the historical selection explicitly
-- **THEN** the workers continue with Codex `gpt-6.2-sol` and `medium` reasoning, regardless of the owner’s current preferences
-- **WHEN** the predecessor used the older inherited selection
-- **THEN** Loop recovers the effective selection from authoritative evidence for that historical run before dispatch
-- **AND** when the resolved stock call reasoning differs from the stored origin value, Loop uses the verified resolved level
-- **AND** if the effective selection is missing, conflicting or otherwise unprovable, the parent receives the blocker and the handoff retains its predecessor binding with no new reservation or submission
-- **AND** Loop requires stock to accept the same verified full historical selection explicitly in the pinned environment before any new reservation or submission
-- **AND** successful migration preserves stock history and verifies the phase skill selections for the recovered provider before reserving an attempt that can run skill-backed phases
-
-#### Scenario: A verified historical ACP selection can only be used implicitly
-
-- **GIVEN** matched predecessor history verifies the resolved BB worker preference for an ACP model with unknown reasoning discovery and no advertised reasoning levels
-- **WHEN** an owner requests a legacy resume that needs workers and stock rejects the same historical selection when supplied explicitly in the pinned environment
-- **THEN** Loop reports the affected phases, verified selection and stock restriction and retains the predecessor binding
-- **AND** Loop creates no new reservation or stock submission
 
 #### Scenario: An owner resumes a bound handoff with an archive intent
 
@@ -810,7 +756,7 @@ Loop SHALL digest ordered path, mode and content values with Verify's encoding r
 
 #### Scenario: An open recorded inspection is rechecked
 
-- **WHEN** owner status rechecks an open archive intent, including an intent recorded before the Purpose-spacing rule, and the fresh settled observation now satisfies all archive proof under that rule
+- **WHEN** owner status rechecks an open archive intent and the fresh settled observation now satisfies all archive proof under that rule
 - **THEN** Loop confirms the archive and releases the checkout and spec-root holds subject to the existing release proof
 - **AND** it makes zero additional native archive invocations and zero writes to the archived artifacts or canonical specs
 
@@ -908,16 +854,10 @@ Archive begin clearance SHALL supply exactly one explicit `nextAction` selected 
 
 #### Scenario: Report the observed disposition
 
-- **WHEN** an Archive worker assigned the new stock schema opts in to `observe` with a recorded intent after successful helper execution or on an observe-only assignment
+- **WHEN** an Archive worker calls `observe` with a recorded intent after successful helper execution or on an observe-only assignment
 - **THEN** Loop returns a stock-schema-valid `workflowResult` with kind `awaiting-writer-settlement`, and the worker forwards that value verbatim directly to stock Workflows without a Loop phase `result` call
 - **AND** the Archive schema also accepts a `blocked` error result, and worker observations convey neither durable confirmation nor durable inspection
 - **AND** the owning parent's status uses fresh evidence after writer settlement to determine the closeout disposition
-
-#### Scenario: An older Archive assignment observes after an upgrade
-
-- **WHEN** a live Archive assignment using the older stock schema calls `observe` without opting in
-- **THEN** Loop returns the legacy response, including the pending settlement diagnostic that the older assignment can submit to stock as `blocked`
-- **AND** the owning parent's status uses the same settlement and closeout proof rules for that handoff
 
 #### Scenario: The Archive helper fails before intent
 
@@ -985,7 +925,7 @@ The owning parent SHALL be able to issue `bb openspec-loop close <handoff-or-run
 #### Scenario: An earlier worker still has pending work
 
 - **GIVEN** the bound attempt is settled and a worker from any predecessor, including an attributed replacement, has a queued retry or active background work
-- **WHEN** the owner requests close, including after a resume performed before this change
+- **WHEN** the owner requests close
 - **THEN** close identifies the blocking run, call, worker, and activity when known and retains the claims
 - **AND** a conflicting start is refused
 - **WHEN** all relevant workers and previously authorized commands settle and the owner successfully closes the handoff
@@ -1083,11 +1023,6 @@ Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected
 #### Scenario: Replay and retry coverage are uncertain
 - **WHEN** a bound handoff cannot account for every relevant call, worker or retry, or cannot prove a workerless cached call derives from accounted-for execution
 - **THEN** checkout release is withheld until positive settlement evidence is available
-
-#### Scenario: An older resume erased writer evidence
-- **GIVEN** a pre-upgrade resume erased a predecessor's clearance or process evidence, and stock shows an idle zero-retry replacement but its superseded writer is absent from the thread listing
-- **WHEN** ordinary close, confirmed archive release or explicit inspected resolution cannot independently account for the original grant and settle its writer and commands
-- **THEN** Loop identifies the coverage gap, keeps the checkout claim and any archive hold, and preserves any previously recorded confirmed archive outcome for reporting
 
 #### Scenario: An inspection survives archive confirmation or closure
 - **GIVEN** resolution can commit only after settlement and disk re-observation against the unchanged durable handoff with its exact attempt, intent and recorded observation
@@ -1437,7 +1372,7 @@ Loop SHALL allow an explicit owner resume to start a new independent Verify from
 #### Scenario: A later operation checks resume ancestry
 
 - **WHEN** Loop checks settlement for a handoff whose stock ancestry includes a direct Verify entry, including when a later attempt takes the ordinary route
-- **THEN** Loop recognizes the direct Verify entry and validates its call provenance, predecessor, and workers, alongside the supported historical entry modes and stock replay evidence
+- **THEN** Loop recognizes the direct Verify entry and validates its call provenance, predecessor, and workers, alongside the other supported entries and stock replay evidence
 - **AND** release still requires settlement of the full ancestry and the applicable closeout proof
 
 ### Requirement: Owner acceptance of one missing command exit
@@ -1511,12 +1446,6 @@ For an open, bound handoff before archive with a failed live Verify and no accep
 - **WHEN** the durable handoff evidence changes during assessment, including closure, intent, decisions or audit, while the bound run and attempt remain the same
 - **THEN** status withholds the recovery advice computed from the earlier evidence and shows recovery advice only if a fresh assessment supports it
 
-#### Scenario: Existing handoffs use retained evidence
-
-- **WHEN** the owner inspects a handoff created before this status feature
-- **THEN** the same criteria apply to its retained evidence, with a specific blocker when coverage cannot be established
-- **AND** any existing acceptance continues to appear as its original audit without prompting for a second exception
-
 ### Requirement: Per-project phase model preferences
 
 Loop SHALL offer an optional provider, model, reasoning and speed tier selection for each of the five phases in BB’s OpenSpec Loop settings, for all projects and for each BB project. Preferences SHALL persist across reloads. At handoff start each phase SHALL use the starting project’s selection, else the all-projects selection, else stock BB’s effective inherited selection from the starting thread, subject to explicit acceptance at admission.
@@ -1571,17 +1500,6 @@ Loop SHALL offer an optional provider, model, reasoning and speed tier selection
 - **THEN** the worker receives the saved provider, model and reasoning level without the speed tier
 - **AND** settings show the saved tier and state that Loop does not use it yet
 
-#### Scenario: Preferences saved before per-project scopes
-
-- **GIVEN** phase selections were saved before per-project scopes existed
-- **WHEN** the user opens settings or starts a new handoff
-- **THEN** those selections appear and apply as All projects selections
-
-#### Scenario: A Propose selection saved before Loop stopped writing plans
-- **GIVEN** a Propose selection was saved in either scope
-- **WHEN** the user opens settings or starts a new handoff
-- **THEN** settings show no Propose row, the other phases keep their selections, and the saved Propose selection has no effect
-
 #### Scenario: An invalid edit is rejected
 
 - **WHEN** a settings write names an unknown phase or project or supplies a partial or malformed selection
@@ -1623,8 +1541,8 @@ When a live Review, Revise, Apply, Repair or Verify call fails or the provider r
 - **WHEN** the failed worker's settlement is not proven 10 minutes after the failed call ended in stock
 - **THEN** clearance is denied, no fresh worker starts and the attempt stops with the settlement blocker and the failure
 
-#### Scenario: Propose, Archive and Inspect are not retried
-- **WHEN** an Archive or reconcile Inspect call fails, or stock history records a failed Propose call from a recorded handoff
+#### Scenario: Archive and Inspect are not retried
+- **WHEN** an Archive or reconcile Inspect call fails
 - **THEN** Loop starts no automatic retry and the failure follows its existing route
 
 #### Scenario: The retry fails too
@@ -1796,15 +1714,6 @@ Review of a plan revised after an earlier Review SHALL classify the revision as 
 - **THEN** Review reports the revision as beyond-scope, with a reason
 - **AND** for an automatic revision, Loop records an owner decision under a new ID quoting the reason and the proposed revision, and Apply waits for the answer and a fresh independent Review
 - **AND** after the owner answers an automatic revision's decision, resume selects entry `revise` so Revise receives the answer before that Review
-
-#### Scenario: The revision breaks an explicit constraint in the brief
-- **WHEN** a handoff recorded before Loop stopped taking a brief has a brief that states a constraint, such as leaving the CLI unchanged, and the approved plan does not state it
-- **THEN** Review measures the revision against the approved plan and the recorded owner answers alone, and the brief does not make the revision beyond-scope
-- **AND** an owner constraint binds a revision only where the approved plan or a recorded owner answer states it
-
-#### Scenario: The brief only instructs delivery of the plan
-- **WHEN** a recorded brief only instructs delivery of the plan, such as implementing the change as written and carrying it through archive, or a handoff has no brief
-- **THEN** Review judges the revision against the approved proposal and recorded owner answers alone
 
 #### Scenario: Review rules an owner-answered revision beyond scope
 - **WHEN** Review clears a plan revised after an owner-answered revision decision and reports it beyond-scope

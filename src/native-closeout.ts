@@ -338,7 +338,6 @@ async function matchesPurposeSpacing(path: string, entry: Inventory[number], exp
 
 export async function reconcile(
   intent: Omit<ArchiveIntent, keyof Proof> & Partial<Omit<Proof, "verified">> & { verified?: unknown },
-  settled: boolean,
 ) {
   const { workspace, change, destination, checks = [], lastAction } = intent;
   const specRoot = join(workspace.planningRoot, "openspec", "specs");
@@ -361,7 +360,6 @@ export async function reconcile(
         proof.error.issues.map((issue) => issue.path.join(".") || "verified").join(", "),
     );
   let gitStatus: Evidence["gitStatus"] = [];
-  if (!settled) differences.push("Earlier invocation may still be running.");
   const lockPath = join(dirname(destination), ".openspec-archive.lock");
   const lock = await differencesFor(() => exists(lockPath));
   if (lock) differences.push("Native archive claim still present: " + lockPath);
@@ -447,7 +445,6 @@ export async function reconcile(
   });
   const observation =
     consistent &&
-    settled &&
     lock === false &&
     current &&
     activeTree &&

@@ -5,9 +5,10 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { openHandoffs, type Submission } from "../../src/handoffs.ts";
 import { loop } from "../../src/loop.ts";
 import { stockRun, type History } from "../../src/stock.ts";
-import { allPhases, historicalPin } from "../../src/worker-preferences.ts";
-import { preferences } from "../../src/phase-preferences.ts";
-export const fixturePhaseModels = allPhases(historicalPin);
+import { phases } from "../../src/phases.ts";
+import { phasePreferences, preferences } from "../../src/phase-preferences.ts";
+export const fixturePin = { provider: "codex", model: "gpt-6.2-sol", reasoningLevel: "medium" };
+export const fixturePhaseModels = phasePreferences.parse(Object.fromEntries(phases.map(phase => [phase, fixturePin])));
 import type { Evidence } from "../../src/host-contract.ts";
 
 export const workspace = {
@@ -90,7 +91,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       },
       threads: {
         defaultExecutionOptions: async (input: unknown) => hooks.execution?.(input) ??
-          { model: historicalPin.model, reasoningLevel: "medium", permissionMode: "workspace-write" },
+          { model: fixturePin.model, reasoningLevel: "medium", permissionMode: "workspace-write" },
         events: { list: async ({ threadId, afterSeq, beforeSeq, limit, order }: {
           threadId: string; afterSeq?: string; beforeSeq?: string; limit: string; order: "asc" | "desc";
         }) => {
@@ -243,7 +244,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       store.submission(row, (r) => { r.workflowId = history!.run.id; });
     }
   }
-  return { api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), createLegacy: durable.create, reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
+  return { api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
 }
 
 export function lifecycleEvents(threadId: string, requestId = "spawn", status = "completed", offset = 0) {

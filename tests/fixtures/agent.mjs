@@ -168,8 +168,6 @@ async function turn(prompt, update) {
     log("parent-report", { ...report, notification, notice: notice[0] });
     return JSON.stringify(report);
   }
-  if (existsSync(join(root, "stock-historical-verdict")))
-    return JSON.stringify({ kind: "blocked", evidence: "Settled historical fixture", checks: [], findings: [] });
   const args = JSON.parse(match[1]);
   const stage = message
     .split("\n")
@@ -310,7 +308,7 @@ async function turn(prompt, update) {
     if (existsSync(join(root, "close-archive")))
       return JSON.stringify({kind: "blocked", evidence: "Stopped before authorization", checks: [], findings: []});
     let action = clearance.nextAction;
-    const observe = () => phase("observe", args.archiveResult ? { archiveResult: true } : {});
+    const observe = () => phase("observe");
     if (existsSync(join(root, "early-observe"))) {
       const correction = observe();
       log("early-observe", correction);
@@ -349,14 +347,8 @@ async function turn(prompt, update) {
     } else if (action.kind !== "observe") throw Error("Unknown Archive action: " + action.kind);
     const outcome = observe();
     log("observation", { outcome });
-    if (args.archiveResult) {
-      if (!outcome.workflowResult) throw Error("Missing Loop-issued Archive result.");
-      return JSON.stringify(outcome.workflowResult);
-    }
-    if (outcome.kind === "inspection")
-      return JSON.stringify({ kind: "blocked", evidence: JSON.stringify(outcome), checks: outcome.checks, findings: [] });
-    if (outcome.kind !== "success") throw Error("Unknown Archive observation: " + outcome.kind);
-    return JSON.stringify({ kind: "done", evidence: outcome.archive, checks: outcome.checks, findings: [] });
+    if (!outcome.workflowResult) throw Error("Missing Loop-issued Archive result.");
+    return JSON.stringify(outcome.workflowResult);
   }
   const result = {
     kind: ["Review", "Verify"].includes(stage) ? "clean" : "done",

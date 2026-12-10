@@ -18,7 +18,7 @@ bb workflows status <run-id>
 bb workflows history <run-id> --cursor 0 --limit 10
 ```
 
-New live [worker](../concepts.md#terms) titles use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair and `Inspect` labels an archive reconciliation call. Reused workers retain their original titles.
+New live [worker](../concepts.md#terms) titles use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair and `Inspect` labels an archive reconciliation call.
 
 ## Read completion and failure evidence
 

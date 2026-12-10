@@ -4,7 +4,6 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, maxProcessProbe, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
-  hasExecutionEvidence,
   matches,
   openHandoffs,
   terminal,
@@ -23,9 +22,9 @@ import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts
 import { stockCli, type History } from "./stock.ts";
 import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleWitnesses, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
 import { workflowSource } from "./workflow.ts";
-import { phasePreferences, preferences, type PhasePreferences } from "./phase-preferences.ts";
+import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phases } from "./phases.ts";
-import { allPhases, recoverWorkerPreference, resolveWorkerPreferences } from "./worker-preferences.ts";
+import { resolveWorkerPreferences } from "./worker-preferences.ts";
 
 const location = z.string().trim().min(1);
 const finding = z.object({ location, evidence: location, expected: location });
@@ -56,7 +55,6 @@ export const phaseInput = z.object({
   processes: z.array(z.string()).optional(),
   decision: decision.optional(),
   pid: z.number().int().min(2).optional(),
-  archiveResult: z.boolean().optional(),
   // Workers may name the call they retry. Loop reads retries from stock history and never trusts this.
   retryOf: z.string().optional(),
 }).overwrite((input) => {
@@ -161,16 +159,15 @@ function outstandingRechecks(r: Handoff, history: History): Rechecks {
 }
 
 function ownerAnswers(r: Handoff): Answer[] {
-  // Older submissions stored only their latest scoped answer.
   // Automatic revisions are pre-answered by Loop, so they are never owner answers.
-  const answers = [...(r.answers ?? r.args.answers ?? (r.args.decision ? [r.args.decision] : []))].filter(a => !a.automatic);
+  const answers = [...(r.answers ?? r.args.answers ?? [])].filter(a => !a.automatic);
   if (r.decision?.answer && !r.decision.automatic && !answers.some((a) => a.id === r.decision!.id))
     answers.push({ ...r.decision, answer: r.decision.answer });
   return answers;
 }
 
 function verifyRetryInputs(r: Handoff, current: Evidence, fingerprint: string | undefined) {
-  const previousAnswers = r.args.answers ?? (r.args.decision ? [r.args.decision] : []);
+  const previousAnswers = r.args.answers ?? [];
   if ((r.decision && !r.decision.answer) || !isDeepStrictEqual(ownerAnswers(r), previousAnswers))
     throw new Error("Owner decisions changed. Use ordinary resume to deliver them.");
   if (!fingerprint || r.applied?.full !== fingerprint || current.full !== fingerprint)
@@ -271,8 +268,7 @@ const historicalArgs = z.object({
   attempt: z.string().min(1),
   change: z.string(),
   workspace,
-  entry: z.enum(["propose", "revise", "review", "reconcile", "verify"]),
-  verifyFingerprint: z.string().min(1).optional(),
+  entry: z.enum(["revise", "review", "reconcile", "verify"]),
   verifyCheckpoint: z.object({ fingerprint: z.string().min(1), historyDigest: z.string().min(1) }).optional(),
 });
 type SettlementArgs = z.infer<typeof historicalArgs>;
@@ -310,15 +306,13 @@ function verifyRetryCheckpoint(r: Handoff, chain: { history: History; args: Sett
     if (history.run.status !== "failed" || history.run.phase !== "Verify" || last?.phase !== "Verify" ||
         last.status !== "failed" || last.source !== "live" || !last.childThreadId || last.result != null)
       throw new Error("Verify-only resume requires a failed live Verify call.");
-    if (!isDeepStrictEqual(submitted.answers ?? (submitted.decision ? [submitted.decision] : []), ownerAnswers(r)))
+    if (!isDeepStrictEqual(submitted.answers ?? [], ownerAnswers(r)))
       throw new Error("Owner decisions changed. Use ordinary resume to deliver them.");
     if (index === appliedIndex && (args.entry === "verify" || args.entry === "reconcile"))
       throw new Error("The accepted Apply is outside the stock implementation entry.");
     if (index < appliedIndex && (args.entry !== "verify" ||
         history.calls.length !== failedVerifyTail(history.calls) || !isDeepStrictEqual(submitted.prior, accepted.result) ||
-        (args.verifyCheckpoint
-          ? !isDeepStrictEqual(args.verifyCheckpoint, { fingerprint: accepted.fingerprint, historyDigest })
-          : args.verifyFingerprint !== accepted.fingerprint)))
+        !isDeepStrictEqual(args.verifyCheckpoint, { fingerprint: accepted.fingerprint, historyDigest })))
       throw new Error("The stock Verify retry history does not match the accepted Apply checkpoint.");
     historyDigest = evidenceDigest([historyDigest, history]);
   }
@@ -329,7 +323,7 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
   predecessor: History | undefined, writers: Writer[], bound?: Handoff) {
   const calls = new Map(h.calls.map(call => [call.id, call]));
   const latest = bound?.latest?.attempt === args.attempt ? bound?.latest : undefined;
-  const witnesses = [...writers, ...(bound?.priorWorkers ?? []), bound?.clearance, latest];
+  const witnesses = [...writers, bound?.clearance, latest];
   for (const witness of witnesses) {
     if (!witness) continue;
     const call = calls.get(witness.call);
@@ -343,7 +337,7 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
     if (!calls.has(callId)) throw new Error("Missing call " + callId + " for worker " + threadId + " in run " + h.run.id);
     workerCounts.set(callId, (workerCounts.get(callId) ?? 0) + 1);
   }
-  const firstPhase = { propose: "Propose", revise: "Revise", review: "Review", reconcile: "Archive", verify: "Verify" }[args.entry];
+  const firstPhase = { revise: "Revise", review: "Review", reconcile: "Archive", verify: "Verify" }[args.entry];
   if (args.entry === "verify" && !verifyEntryPhases(h.calls.map(call => call.phase)))
     throw new Error("Stock calls are outside the Verify-only phase sequence in run " + h.run.id);
   if (!h.calls.length && (h.run.status === "succeeded" || (h.run.phase !== null && h.run.phase !== firstPhase)))
@@ -414,7 +408,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const selected: Selections = { ...previous?.skills };
     for (const phase of Object.keys(phaseSkills) as SkillPhase[]) {
       const { provider } = phaseModels[phase];
-      const previousProvider = previous?.args.phaseModels?.[phase].provider ?? previous?.skillProvider;
+      const previousProvider = previous?.args.phaseModels[phase].provider;
       if (previousProvider === provider && selected[phase]) continue;
       delete selected[phase];
       if (!applicable.includes(phase)) continue;
@@ -630,7 +624,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     try {
       await releaseProof(r);
       if (!r.outcome) {
-        const observation = await host.call("observe", { intent: r.intent!, settled: true }, options(r));
+        const observation = await host.call("observe", { intent: r.intent! }, options(r));
         r = records.finish(r, observation);
         if (!r.outcome) return report(r);
         await releaseProof(r);
@@ -977,9 +971,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (!witness || witness.commandSequence !== recovery.commandSequence || witness.execFamily !== recovery.execFamily ||
           !call || failedCallTurn(events, call)?.outcome.seq !== witness.observations.failedTurnSequence ||
           workerEventDigest(events) !== recovery.eventDigest ||
-          (recovery.materialEventDigest !== undefined &&
-            (evidenceDigest(lifecycleWitnesses(events, true)) !== recovery.materialEventDigest ||
-              !isDeepStrictEqual(witness.observations, recovery.observations))))
+          evidenceDigest(lifecycleWitnesses(events, true)) !== recovery.materialEventDigest ||
+          !isDeepStrictEqual(witness.observations, recovery.observations))
         throw new Error("Archived worker history changed since the missing-exit exception was recorded.");
     }
     for (const event of events) {
@@ -1127,10 +1120,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function releaseProof(r: Handoff, recovery: MissingExitEvidence | undefined = r.missingExitException, boundId = r.workflowId) {
     if (!boundId) throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
     if (recovery) await checkExceptionHost(r, recovery);
-    const coverage = writerEvidence(r);
-    const coverageError = "Prior writer and process coverage cannot be established for " + r.id;
-    if (!coverage.complete && (r.writerEvidence || r.predecessor !== null || hasExecutionEvidence(r)))
-      throw new Error(coverageError);
     const { chain, callRuns, childCalls } = await settlementChain(r, boundId);
     if (recovery) {
       const historical = chain.find(({ history }) => history.run.id === recovery.run)?.history;
@@ -1141,10 +1130,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     await workerInventory(r, inventories, callRuns, childCalls, recovery).catch(error => {
       throw new Error("Cannot verify workers for handoff " + r.id + ": " + error, { cause: error });
     });
-    // Complete stock evidence can establish legacy coverage when no call could have granted clearance.
-    if (!coverage.complete && (callRuns.size || inventories.get(boundId)!.size))
-      throw new Error(coverageError);
-    for (const writer of coverage.grants) {
+    for (const writer of r.writerEvidence.grants) {
       if (boundId !== r.workflowId && writer.run === r.workflowId) continue;
       if (!chain.some(({ history, args }) => history.run.id === writer.run && args.attempt === writer.attempt))
         throw new Error("Missing run " + writer.run + " for authorized writer " + writer.child);
@@ -1154,7 +1140,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       const inventory = inventories.get(runId)!;
       try {
         checkSettlementHistory(args, history, inventory, chain[index + 1]?.history,
-          coverage.grants.filter(w => w.run === runId), index === 0 && boundId === r.workflowId ? r : undefined);
+          r.writerEvidence.grants.filter(w => w.run === runId), index === 0 && boundId === r.workflowId ? r : undefined);
       } catch (error) {
         throw new Error("Cannot verify settlement history for run " + runId + ": " + error);
       }
@@ -1165,18 +1151,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       for (const threadId of inventory.keys()) await checkTerminals(threadId);
     return chain;
   }
-  function writerEvidence(r: Handoff) {
-    return r.writerEvidence ?? {
-      // Older code could overwrite clearance in the initial run without retaining the prior grant.
-      complete: false,
-      grants: r.clearance && r.workflowId ? [{
-        run: r.workflowId, attempt: r.args.attempt, child: r.clearance.child, call: r.clearance.call,
-        phase: r.clearance.phase, processes: r.clearance.processes,
-      }] : [],
-    };
-  }
   function reportedProcesses(r: Handoff) {
-    return [...new Set([...(r.clearance?.processes ?? []), ...writerEvidence(r).grants.flatMap(w => w.processes ?? [])])];
+    return [...new Set([...(r.clearance?.processes ?? []), ...r.writerEvidence.grants.flatMap(w => w.processes ?? [])])];
   }
   async function checkProcesses(r: Handoff) {
     if (r.intent && !r.nativePid)
@@ -1188,7 +1164,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const pids = reports.map((s) => Number(/^pid:(\d+)(?:\s|$)/.exec(s)?.[1]));
     const describe = (ids: number[]) => reports.flatMap((report, index) => {
       if (!ids.includes(pids[index])) return [];
-      const writers = writerEvidence(r).grants.filter(writer => writer.processes?.includes(report));
+      const writers = r.writerEvidence.grants.filter(writer => writer.processes?.includes(report));
       return writers.length ? writers.map(writer => report + " in run " + writer.run +
         " for call " + writer.call + " on worker " + writer.child) : [report];
     }).join(", ");
@@ -1248,7 +1224,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   function pendingApplyDecision(r: Handoff) {
     // The owner can answer during a live call, but only resume delivers that answer.
     const { decision } = r;
-    const answers = r.args.answers ?? (r.args.decision ? [r.args.decision] : []);
+    const answers = r.args.answers ?? [];
     // An automatic revision is never among the attempt's answers. It is resolved once Review cleared it.
     if (decision && !answers.some((answer) => answer.id === decision.id) &&
         !(decision.automatic && decision.id === r.reviewedDecision)) return decision;
@@ -1312,15 +1288,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   async function resumeIdentity(r: Handoff) {
     if (r.decision && !r.decision.answer) throw new Error("Answer the pending decision " + r.decision.id);
-    const identity = await host.call("identity", r.workspace, options(r));
-    if (identity && !r.admitted && r.proposed !== identity)
-      throw new Error("Uncertain proposal ownership at " + r.workspace.changeDir);
-    return identity;
+    return host.call("identity", r.workspace, options(r));
   }
   async function strictVerifyCheckpoint(r: Handoff, chain: Awaited<ReturnType<typeof releaseProof>>,
     identity: Awaited<ReturnType<typeof resumeIdentity>>, rechecks: Rechecks) {
     const candidate = verifyRetryCheckpoint(r, chain);
-    if (r.outcome || r.inspection || pendingRevision(r) || !identity || identity !== (r.admitted?.identity ?? r.proposed))
+    if (r.outcome || r.inspection || pendingRevision(r) || !identity || identity !== r.admitted.identity)
       throw new Error("Verify-only resume requires the pinned change directory and a reviewed plan.");
     if (rechecks.Review)
       throw new Error("Verify-only resume requires an independently cleared Review.");
@@ -1372,7 +1345,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   // Inventory can stop before it reaches the live activity of a failed or previously authorized worker.
   async function verifyWriterDiagnostics(r: Handoff, run: string, failed: NonNullable<ReturnType<typeof failedLiveCall>>) {
     const diagnostics: string[] = [];
-    const writers = new Map(writerEvidence(r).grants.map(grant => [grant.child, grant]));
+    const writers = new Map(r.writerEvidence.grants.map(grant => [grant.child, grant]));
     writers.set(failed.childThreadId, { run, child: failed.childThreadId, call: failed.id,
       attempt: r.args.attempt, phase: "Verify" });
     for (const { run, call, child } of writers.values()) {
@@ -1471,34 +1444,24 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const answers = ownerAnswers(r);
     const revision = pendingRevision(r);
     const entry = checkpoint ? "verify" : revision && r.revisedDecision !== revision.id
-      ? "revise" : identity && (r.proposalComplete || r.reviewed || r.admitted) ? "review" : undefined;
-    if (!entry) throw new Error("Cannot resume handoff " + r.id + ": This handoff began before Loop stopped writing plans and its plan was never finished. " +
-      "Close it with bb openspec-loop close " + r.id + " and start again once the plan exists.");
+      ? "revise" : identity && identity === r.admitted.identity ? "review" : undefined;
+    if (!entry) throw new Error("Cannot resume handoff " + r.id + ": The pinned change directory is missing or changed. " +
+      "Close it with bb openspec-loop close " + r.id + " and start again once the change exists.");
     // A direct Verify can send findings to repair, so it needs the Apply skill and model too.
     const applicable = entry === "verify" ? phases.slice(2) : phases;
-    // Records written before the Propose phase was removed may freeze a selection for it.
-    const frozen = r.args.phaseModels === undefined ? undefined : { ...r.args.phaseModels } as { Propose?: unknown };
-    delete frozen?.Propose;
-    const saved = frozen === undefined ? undefined : phasePreferences.parse(frozen);
     const phaseModels = await resolveWorkerPreferences(bb.sdk, stockFor(r), owner, r.projectId, r.environmentId,
-      applicable, saved ?? allPhases(recoverWorkerPreference(chain)), saved ? "frozen" : "legacy");
+      applicable, r.args.phaseModels, "frozen");
     const skills = await selections(r.projectId, r.environmentId, r.hostId, r.workspace.checkout, phaseModels,
       applicable, r);
     const next = records.update(r, (v) => {
       if (recovery) v.missingExitException = recovery;
       v.reservedAt = Date.now();
       v.sourceHash = createHash("sha256").update(workflowSource).digest("hex");
-      v.writerEvidence = writerEvidence(v);
       v.predecessor = v.workflowId!;
       delete v.workflowId;
       delete v.submissionDiagnostic;
       delete v.clearance;
-      delete v.priorWorkers;
       v.skills = skills;
-      delete v.skillProvider;
-      // Recorded handoffs seed the evidence record from the latest accepted result.
-      if (!v.evidence && v.latest) v.evidence = { [v.latest.phase]: {
-        attempt: v.latest.attempt, call: v.latest.call, result: v.latest.result, full: v.latest.fingerprint } };
       v.args = {
         ...v.args,
         skills,
@@ -1514,7 +1477,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           : undefined,
         rechecks,
         evidence: v.evidence,
-        verifyFingerprint: undefined,
         verifyCheckpoint: checkpoint,
       };
       delete v.verified;
@@ -1608,7 +1570,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         const checkpoint = verifyRetryCheckpoint(r, chain);
         if (!isDeepStrictEqual(checkpoint, r.args.verifyCheckpoint))
           throw new Error("Stock predecessor history differs from the reserved Verify checkpoint.");
-        if (pendingRevision(r) || r.args.rechecks?.Review || !(r.admitted?.identity ?? r.proposed))
+        if (pendingRevision(r) || r.args.rechecks?.Review || !r.admitted.identity)
           throw new Error("Verify-only clearance requires the pinned change directory and an independently cleared Review.");
       }
       if (retry && !(r.clearance?.call === call.id && r.clearance.child === thread)) {
@@ -1620,7 +1582,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (firstDirectVerify) verifyRetryInputs(r, before, r.args.verifyCheckpoint?.fingerprint);
       if (
         stage === "Review" &&
-        r.admitted &&
         !r.latest &&
         (before.plan !== r.admitted.plan ||
           before.mainSpecs !== r.admitted.mainSpecs ||
@@ -1650,11 +1611,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       ) {
         throw new Error("Reviewed plan or main specs changed before Verify. Resume for independent Review.");
       }
-      const pinnedIdentity = r.admitted?.identity ?? r.proposed;
       if (
-        pinnedIdentity &&
         !r.intent &&
-        (await host.call("identity", r.workspace, opts)) !== pinnedIdentity
+        (await host.call("identity", r.workspace, opts)) !== r.admitted.identity
       ) {
         throw new Error("The pinned change directory changed at " + r.workspace.changeDir);
       }
@@ -1709,7 +1668,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       } else {
         const step = automaticStep(r, calls, index, retry, call.id, thread);
         records.update(r, (v) => {
-          v.writerEvidence ??= writerEvidence(v);
           const grants = v.writerEvidence.grants;
           if (!grants.some(w => w.run === v.workflowId && w.call === call.id && w.child === thread))
             grants.push({ run: v.workflowId!, attempt: v.args.attempt, call: call.id, child: thread, phase: stage });
@@ -1746,21 +1704,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       throw new Error("Open the selected installed skill before phase work.");
     if (stage === "Archive") {
       if (action === "observe" && r.intent) {
-        if (input.archiveResult) {
-          records.current(r);
-          return {
-            workflowResult: {
-              kind: "awaiting-writer-settlement" as const,
-              findings: [],
-              checks: [],
-              evidence: "Archive is pending full writer settlement. The owning parent can run bb openspec-loop status " + r.id + " --json.",
-            },
-          };
-        }
-        const diagnostic = await host.call("observe", { intent: r.intent, settled: false }, opts);
-        await live(r, thread, input);
         records.current(r);
-        return { ...diagnostic, kind: "inspection" as const, settlement: "Archive is pending full writer settlement. Report blocked, then the owning parent can run bb openspec-loop status " + r.id + " --json." };
+        return {
+          workflowResult: {
+            kind: "awaiting-writer-settlement" as const,
+            findings: [],
+            checks: [],
+            evidence: "Archive is pending full writer settlement. The owning parent can run bb openspec-loop status " + r.id + " --json.",
+          },
+        };
       }
       if (r.intent) throw new Error("Recorded intent requires read-only observation.");
       if (!r.assessed || !r.verified) throw new Error("Missing verification evidence.");
@@ -1915,7 +1867,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         [stage]: { attempt: r.args.attempt, call: call.id, result: recorded, meaning: after.meaning, full: after.full },
       };
       if (input.processes?.length) {
-        v.writerEvidence ??= writerEvidence(v);
         const writer = v.writerEvidence.grants.find(w =>
           w.run === v.workflowId && w.call === c.call && w.child === c.child);
         if (!writer) throw new Error("Missing clearance witness for process report.");
@@ -1970,7 +1921,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     resume,
     close,
     phase,
-    legacy: records.legacy,
     async stop(owner: string, id: string) {
       const r = records.owner(owner, id);
       if (!r.workflowId) throw new Error("Submission pending.");
@@ -1993,7 +1943,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (r.closed || r.outcome || !r.intent || r.intent.id !== intentId || !observation || r.inspection?.observation !== observation)
         throw new Error("Inspect the exact open and unconfirmed intent and disk observation first.");
       await releaseProof(r);
-      const current = await host.call("observe", { intent: r.intent, settled: true }, options(r));
+      const current = await host.call("observe", { intent: r.intent }, options(r));
       if (!isDeepStrictEqual(current, r.inspection))
         throw new Error("Observed disk changed since inspection.");
       records.resolve(r, intentId, observation);

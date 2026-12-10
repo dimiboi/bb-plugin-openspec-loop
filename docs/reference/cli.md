@@ -12,7 +12,6 @@ bb openspec-loop stop <handoff-or-run> [--json]
 bb openspec-loop resume <handoff-or-run> [--verify-only [--failed-run <id> --accept-missing-exit <command-id> --risk-acceptance <text>]] [--json]
 bb openspec-loop answer <handoff> <attempt> <decision> --answer <text> [--json]
 bb openspec-loop resolve <handoff> <intent> --observation <digest> [--json]
-bb openspec-loop legacy [--json]
 bb openspec-loop phase <operation-json> [--json]
 ```
 
@@ -25,7 +24,6 @@ bb openspec-loop phase <operation-json> [--json]
 | `resume` | Give one ID. `--verify-only` is exclusive to `resume` and requires an eligible direct Verify. With that flag, the three missing-exit options must each appear exactly once if any is supplied. The failed run and command IDs must be nonempty and the risk rationale must contain non-whitespace text. |
 | `answer` | Give exactly the handoff, attempt and decision IDs and a nonblank `--answer` for the scoped owner decision. |
 | `resolve` | Give the handoff and intent IDs and a nonempty `--observation` digest. Loop checks the matching observation before release. |
-| `legacy` | Takes no positional arguments. Lists unfinished legacy records for the original parent. |
 | `phase` | Internal to Workflows workers, as is the `openspec_loop_phase` tool. Takes one JSON argument validated against the phase input schema. See [Phases and verdicts](phases.md). |
 
 `--help` or calling `bb openspec-loop` without a command prints the usage lines. Successful commands return JSON, pretty-printed by default and compact with `--json`. A failure exits with code 1 and writes the diagnostic to stderr. With `--json` it also writes `{ "error": "diagnostic" }` to stdout.

@@ -8,10 +8,6 @@ Independent Review checks the complete plan and canonical baseline. Planning fin
 
 Review also reports plan defects that Loop's phase rules would hit later: a task that requires Apply to edit planning artifacts beyond its checkbox, and a tracked task whose acceptance needs the change archived first. Every worker receives the [accepted evidence record](../reference/phases.md#accepted-evidence), so checks that passed survive Review, Revise and resume.
 
-## Resume a handoff that predates plan-first start
-
-Earlier builds could write the plan themselves through a Propose phase. Such a handoff resumes at Review when its plan was admitted, reviewed or completed. If Loop never finished the plan, resume refuses with `This handoff began before Loop stopped writing plans and its plan was never finished. Close it with bb openspec-loop close <id> and start again once the plan exists.` and submits nothing. Status and close still work for these handoffs. A saved Propose phase-model choice is ignored.
-
 ## Automatic recovery
 
 Loop retries routine hiccups itself before bringing them to the owner. A failed call, and a first Apply, Repair or Verify block that needs no decision, each get one fresh worker once the earlier worker is proven settled. Direct Verify findings go to repair and a fresh Verify. Each step is listed as `automaticSteps` in [status](../reference/status.md#automatic-steps). Treat them as progress. A second failure or block reaches the owner with both reports, and a decision requested by the first block is not lost. A worker still finishing its turn after the run ends shows as `settling` for up to 10 minutes.
@@ -37,7 +33,7 @@ Stop cancels the bound stock run and retains the handoff and checkout claim. A c
 bb openspec-loop resume <handoff-or-run> --json
 ```
 
-Ordinary owner resume uses the shared [settlement proof](../concepts.md#settlement) before reserving and submitting a successor with the pinned arguments and stock predecessor. If evidence is missing or work is unsettled, the current handoff and claims remain in place. A proven stock rejection caused by a moved parent restores the preceding attempt. An uncertain submission stays pending for inspection. Resumes use the original frozen phase choices. If a choice is retired or the current inherited permission mode is incompatible, Loop names the affected phase, selection and reason and keeps the predecessor bound. A legacy handoff needs verified historical choices that stock BB still accepts explicitly. Archive-intent reconciliation uses owner status without model discovery.
+Ordinary owner resume uses the shared [settlement proof](../concepts.md#settlement) before reserving and submitting a successor with the pinned arguments and stock predecessor. If evidence is missing or work is unsettled, the current handoff and claims remain in place. A proven stock rejection caused by a moved parent restores the preceding attempt. An uncertain submission stays pending for inspection. Resumes use the original frozen phase choices. If a choice is retired or the current inherited permission mode is incompatible, Loop names the affected phase, selection and reason and keeps the predecessor bound. Archive-intent reconciliation uses owner status without model discovery.
 
 After settlement, an eligible failed live Verify can resume directly from accepted Apply. Otherwise normal Review and Apply routing uses the recorded answers, revision gates and outstanding findings from settled history. For an unbound or closed handoff, or one with an archive intent, ordinary resume follows status and inspection.
 

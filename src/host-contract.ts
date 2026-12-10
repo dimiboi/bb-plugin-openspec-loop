@@ -111,7 +111,6 @@ export const hostContract = defineRpcContract({
       intent: intent
         .partial({ checks: true, baseline: true, expected: true })
         .extend({ verified: z.unknown().optional() }),
-      settled: z.boolean(),
     }),
     output: outcome,
   },
