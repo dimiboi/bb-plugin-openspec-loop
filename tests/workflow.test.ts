@@ -1693,7 +1693,7 @@ test("owner status reports the settled Apply checkpoint and discards advice afte
 test("resume routes preserve durable receipts and apply only the requested side effects", async t => {
   const staleApproval = { run: "recorded-predecessor", command: "missing-exit", riskAcceptance: "Accept this one missing exit." };
   const cases = [
-    { state: "open archive intent", strict: /without an archive intent/, writes: 3, observations: 1, submissions: 0 },
+    { state: "open archive intent", strict: /without an archive intent/, writes: 4, observations: 1, submissions: 0 },
     { state: "closed archive", strict: /open bound handoff/, writes: 0, observations: 0, submissions: 0 },
     { state: "changed inputs", strict: /Checkout differs/, writes: 3, observations: 0, submissions: 1 },
     { state: "accepted Verify findings", strict: /no later accepted verdict/, writes: 2, observations: 0, submissions: 1 },
@@ -2694,7 +2694,8 @@ test("old IDs retain the owner's disposition, blocked phase and evidence across 
     const [closed, simultaneous] = await Promise.all([api.close(r.owner, key), api.close(r.owner, key)]);
     assert.deepEqual(simultaneous, closed);
     assert.deepEqual(reads, []);
-    assert.deepEqual(store.get(r.id), { ...original, closed: true, ownerClosure: closed.ownerClosure });
+    assert.deepEqual(store.get(r.id), { ...original, closed: true, closedAt: store.get(r.id).closedAt, ownerClosure: closed.ownerClosure });
+    assert.ok(store.get(r.id).closedAt! <= Date.now());
     assert.equal(closed.phase, phase);
     assert.deepEqual(closed.ownerClosure?.callResult, blocked);
     assert.equal(closed.disposition, "owner-closed");
@@ -5136,4 +5137,124 @@ test("resume refuses a handoff whose change directory was replaced", async t => 
   assert.equal(dispatches.length, 0);
   assert.deepEqual(store.get(record.id), before);
   hooks.identity = () => "admitted";
+});
+
+const day = 24 * 60 * 60 * 1000;
+const backdate = (db: ReturnType<typeof harness>["db"], id: string, age: number, field = "closedAt") =>
+  db.prepare(`UPDATE workflow_handoffs SET body=json_set(body,'$.${field}',?) WHERE id=?`).run(Date.now() - age, id);
+// Closes a handoff by each of the four transactions.
+function closeBy(f: ReturnType<typeof harness>, how: "abandon" | "close" | "release" | "resolve", owner: string) {
+  const ws = { ...workspace, checkout: "/" + owner, changeDir: workspace.changeDir + owner };
+  const { record } = f.store.create({ ...target, owner, workspace: ws }, { ...request, change: owner });
+  if (how === "abandon") f.store.abandon(record.id, owner, record.args.attempt);
+  else if (how === "close") {
+    const bound = f.store.update(record, (v) => { v.workflowId = "run-" + owner; });
+    void bound;
+    f.store.close(f.store.get(record.id), owner, { phase: null, child: null });
+  } else {
+    f.store.update(record, (v) => {
+      v.workflowId = "run-" + owner;
+      v.intent = { id: owner, workspace: ws } as NonNullable<typeof v.intent>;
+      if (how === "release") v.outcome = { kind: "success", intentId: owner } as NonNullable<typeof v.outcome>;
+      else v.inspection = { kind: "inspect", intentId: owner, observation: "seen" } as unknown as NonNullable<typeof v.inspection>;
+    });
+    if (how === "release") f.store.release(f.store.get(record.id));
+    else f.store.resolve(f.store.get(record.id), owner, "seen");
+  }
+  return record.id;
+}
+
+test("each closing transaction records closedAt", (t) => {
+  const f = harness(t);
+  for (const how of ["abandon", "close", "release", "resolve"] as const) {
+    const before = Date.now();
+    const id = closeBy(f, how, how);
+    const row = f.store.get(id);
+    assert.equal(row.closed, true, how);
+    assert.ok(row.closedAt! >= before && row.closedAt! <= Date.now(), how);
+  }
+});
+
+test("retention deletes closed handoffs after 30 days on reopen and on create, and keeps the rest", (t) => {
+  const f = harness(t);
+  const old = closeBy(f, "abandon", "old"), recent = closeBy(f, "abandon", "recent"), later = closeBy(f, "abandon", "later");
+  const { record: openOld } = f.store.create({ ...target, owner: "open" }, { ...request, change: "open" });
+  backdate(f.db, openOld.id, 31 * day, "reservedAt");
+  backdate(f.db, old, 31 * day);
+  backdate(f.db, recent, 29 * day);
+  backdate(f.db, later, 31 * day);
+  openHandoffs(f.db);
+  assert.throws(() => f.store.get(old), /Unknown Loop handoff/);
+  assert.ok(f.store.get(recent));
+  assert.ok(f.store.get(openOld.id));
+  // The same row is deleted by create when it is already open.
+  assert.throws(() => f.store.get(later), /Unknown Loop handoff/);
+  const again = closeBy(f, "abandon", "again");
+  backdate(f.db, again, 31 * day);
+  f.store.create({ ...target, owner: "next", workspace: { ...workspace, checkout: "/next", changeDir: workspace.changeDir + "next" } }, { ...request, change: "next" });
+  assert.throws(() => f.store.get(again), /Unknown Loop handoff/);
+});
+
+test("retention keeps a closed handoff that an archive hold references", (t) => {
+  const f = harness(t);
+  const id = closeBy(f, "abandon", "held");
+  f.db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)").run("host", "/root", id, "intent");
+  backdate(f.db, id, 31 * day);
+  openHandoffs(f.db);
+  assert.ok(f.store.get(id));
+});
+
+test("a pruned handoff and its run ID report unknown and submit nothing", async (t) => {
+  const f = harness(t);
+  const { record } = f.store.create(target, request);
+  f.store.update(record, (v) => { v.workflowId = "run-gone"; });
+  f.store.close(f.store.get(record.id), record.owner, { phase: null, child: null });
+  backdate(f.db, record.id, 31 * day);
+  openHandoffs(f.db);
+  for (const method of ["status", "close", "resume"] as const)
+    for (const id of [record.id, "run-gone"])
+      await assert.rejects(f.api[method](record.owner, id), /Unknown Loop handoff/, method);
+  assert.deepEqual(f.dispatches, []);
+});
+
+test("the archive gate still fails when a peer closeout is followed by pruning", async (t) => {
+  const f = harness(t);
+  const { api, store, publish, hooks, db } = f;
+  const ws = { ...workspace, checkout: "/gate", changeDir: workspace.changeDir + "gate" };
+  const { record: r } = store.create({ ...target, owner: "gate", workspace: ws }, { ...request, change: "gate" });
+  const h = publish(r.id, "Archive");
+  store.update(r, (v) => {
+    v.workflowId = h.run.id;
+    v.verified = domainEvidence;
+    v.assessed = { id: "gate", workspace: ws, invocation: ["archive", "gate"], verified: domainEvidence } as NonNullable<typeof v.assessed>;
+  });
+  const scope = { handoff: r.id, attempt: r.args.attempt, phase: "Archive" as const };
+  await api.phase("child", { ...scope, action: "begin", roots: [ws.checkout, ws.planningRoot] });
+  hooks.gate = async () => {
+    const id = closeBy(f, "release", "peer");
+    const peerRow = store.get(id);
+    // Same host and planning root as the gate's handoff.
+    assert.equal(peerRow.workspace.planningRoot, ws.planningRoot);
+    backdate(db, id, 31 * day);
+    openHandoffs(db);
+    assert.throws(() => store.get(id), /Unknown Loop handoff/);
+    return true;
+  };
+  await assert.rejects(api.phase("child", { ...scope, action: "authorize", pid: 4321 }), /Peer closeout changed/);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM workflow_archive_holds").get() as { n: number }).n, 0);
+});
+
+test("a closed handoff does not block a new start, and status without an ID returns the newest", async (t) => {
+  const f = harness(t);
+  const first = await f.api.start("parent", request);
+  assert.ok(first);
+  const closed = f.store.get(first.handoff);
+  f.store.update(closed, (v) => { v.workflowId = "run-first"; });
+  f.store.close(f.store.get(closed.id), "parent", { phase: null, child: null });
+  const status = await f.api.status("parent");
+  assert.equal(status?.handoff, closed.id);
+  const second = await f.api.start("parent", request);
+  assert.ok(second && second.handoff !== closed.id);
+  assert.equal((await f.api.status("parent"))?.handoff, second.handoff);
+  assert.equal(f.store.open().length, 1);
 });

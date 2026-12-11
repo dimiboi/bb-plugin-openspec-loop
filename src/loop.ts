@@ -597,7 +597,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   // A stock run hint cannot establish retention coverage for discovery.
   async function status(owner: string, id?: string, _hint?: string) {
-    let r = id ? records.owner(owner, id) : records.rows().find((item) => item.owner === owner);
+    let r = id ? records.owner(owner, id) : records.latest(owner);
     if (!r) return null;
     if (r.intent && r.workflowId && !r.closed) return reconcileIntent(r);
     r = await recordFailedRetry(r);

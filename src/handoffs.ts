@@ -135,6 +135,7 @@ export interface Record {
   nativePid?: number;
   outcome?: Outcome;
   closed?: boolean;
+  closedAt?: number;
   ownerClosure?: {
     reason?: string;
     phase: string | null;
@@ -176,6 +177,8 @@ export interface Record {
   answers?: Answer[];
   inspection?: Outcome;
 }
+// Closed handoffs are deleted this long after they close.
+const retention = 30 * 24 * 60 * 60 * 1000;
 const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
 const sourceHash = createHash("sha256").update(workflowSource).digest("hex");
 export function hasExecutionEvidence(r: Record) {
@@ -195,11 +198,26 @@ export const terminal = (status: string) => ["succeeded", "failed", "cancelled"]
 export type Store = ReturnType<typeof openHandoffs>;
 export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>) {
   db.exec(`CREATE TABLE IF NOT EXISTS workflow_handoffs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS workflow_archive_holds (host TEXT, root TEXT, handoff TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(host,root))`);
-  const rows = () =>
-    (db.prepare("SELECT body FROM workflow_handoffs ORDER BY rowid DESC").all() as { body: string }[]).map(
-      (row) => JSON.parse(row.body) as Record,
-    );
+    CREATE TABLE IF NOT EXISTS workflow_archive_holds (host TEXT, root TEXT, handoff TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(host,root));
+    CREATE TABLE IF NOT EXISTS workflow_root_generations (host TEXT, root TEXT, generation INTEGER NOT NULL, PRIMARY KEY(host,root))`);
+  const parse = (row: { body: string }) => JSON.parse(row.body) as Record;
+  const openRows = () =>
+    (db.prepare("SELECT body FROM workflow_handoffs WHERE coalesce(json_extract(body,'$.closed'),0)<>1 ORDER BY rowid DESC")
+      .all() as { body: string }[]).map(parse);
+  const latest = (owner: string) => {
+    const row = db.prepare("SELECT body FROM workflow_handoffs WHERE json_extract(body,'$.owner')=? ORDER BY rowid DESC LIMIT 1")
+      .get(owner) as { body: string } | undefined;
+    return row && parse(row);
+  };
+  // Rows without closedAt never match, and a hold keeps its handoff.
+  const prune = () =>
+    db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
+      AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)`)
+      .run(Date.now() - retention);
+  prune();
+  const advance = (r: Record) =>
+    db.prepare(`INSERT INTO workflow_root_generations VALUES (?,?,1)
+      ON CONFLICT(host,root) DO UPDATE SET generation=generation+1`).run(r.hostId, r.workspace.planningRoot);
   const get = (id: string) => {
     const row = db
       .prepare("SELECT body FROM workflow_handoffs WHERE id=? OR json_extract(body,'$.workflowId')=?")
@@ -231,7 +249,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     const host = identity?.hostId;
     const workspace = identity && "workspace" in identity ? identity.workspace : undefined;
     const keys = workspace ?? (identity && "keys" in identity ? identity.keys : undefined) ?? {};
-    const open = rows().filter(r => !r.closed);
+    const open = openRows();
     const owned = open.find(r => r.owner === owner);
     if (owned) {
       if (sameOptions(owned.request, request)) {
@@ -262,6 +280,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       request: Request,
       phaseModels: PhasePreferences,
     ) => {
+      prune();
       const previous = existing(target.owner, request, target);
       if (previous) return { record: previous, submit: false };
       const id = randomUUID();
@@ -303,22 +322,18 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       })
       .immediate();
   }
-  // Intents survive success and owner resolution. A completed peer therefore
-  // invalidates a concurrent gate even after its exclusive hold is released.
+  // Release and resolve advance a counter that deleting handoffs never lowers.
+  // A completed peer therefore invalidates a concurrent gate even after its
+  // exclusive hold is released and its row is pruned.
   function rootGeneration(r: Record) {
-    return (
-      db
-        .prepare(
-          `SELECT count(*) AS count FROM workflow_handoffs
-      WHERE json_extract(body,'$.hostId')=? AND json_extract(body,'$.workspace.planningRoot')=?
-      AND json_extract(body,'$.intent.id') IS NOT NULL AND json_extract(body,'$.closed')=1`,
-        )
-        .get(r.hostId, r.workspace.planningRoot) as { count: number }
-    ).count;
+    const row = db.prepare("SELECT generation FROM workflow_root_generations WHERE host=? AND root=?")
+      .get(r.hostId, r.workspace.planningRoot) as { generation: number } | undefined;
+    return row?.generation ?? 0;
   }
   return {
     get,
-    rows,
+    open: openRows,
+    latest,
     submission: db.transaction((expected: Record, change: (r: Record) => Record | void) => {
       const row = get(expected.id);
       if (row.closed || row.workflowId || row.args.attempt !== expected.args.attempt ||
@@ -336,6 +351,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       if (row.closed || row.workflowId || row.predecessor || hasExecutionEvidence(row))
         throw new Error("Only an initial unbound submission without execution evidence can be abandoned.");
       row.closed = true;
+      row.closedAt = Date.now();
       row.ownerClosure = {
         reason: abandoned,
         phase: null,
@@ -353,13 +369,14 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       const row = get(expected.id);
       if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");
       if (row.ownerClosure) {
-        current({ ...expected, closed: true, ownerClosure: closure }, row);
+        current({ ...expected, closed: true, closedAt: row.closedAt, ownerClosure: closure }, row);
         return;
       }
       current(expected, row);
       if (row.closed || !row.workflowId || row.intent)
         throw new Error("Handoff is no longer eligible for close: " + row.id);
       row.closed = true;
+      row.closedAt = Date.now();
       row.ownerClosure = closure;
       save(row);
     }).immediate,
@@ -399,6 +416,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
           throw new Error("No open confirmed archive to release.");
         db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=? AND intent=?").run(r.id, r.intent.id);
         r.closed = true;
+        r.closedAt = Date.now();
+        advance(r);
         return r;
       });
     },
@@ -408,6 +427,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
           throw new Error("Resolution must match the inspected archive intent.");
         db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=? AND intent=?").run(r.id, intentId);
         r.closed = true;
+        r.closedAt = Date.now();
+        advance(r);
         r.decision = {
           id: intentId,
           question: "Resolve inspected closeout",

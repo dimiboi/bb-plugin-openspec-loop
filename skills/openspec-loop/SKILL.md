@@ -43,7 +43,7 @@ For `recovery.kind` equal to `missing-exit`, show the witness and its limits. Te
 
 A plain stop keeps the handoff resumable. Only on explicit owner instruction to move on, run `bb openspec-loop close <handoff-or-run> --json` in the owning parent. Close requires proven settlement of the bound run and all its stock resume predecessors before archive intent. On refusal, report the identified binding, history, worker, retry, process or intent blocker and preserve the claim. An unresolved intent retains its shared spec-root hold through inspection. For a never-bound initial reservation with no execution evidence, use `bb openspec-loop close <handoff> --abandon-unbound <attempt> --json` only on the owning parent's explicit instruction. Report the durable unknown submission outcome.
 
-For `owner-closed`, report the original change, attempt, recorded execution evidence and any unanswered decision. Use the old handoff or run ID even after starting a different change. A repeated close or ordinary resume returns this status with zero submissions. Report `confirmed-archive` only with the recorded archive proof and `owner-resolved` for explicit acceptance of an inspected intent.
+For `owner-closed`, report the original change, attempt, recorded execution evidence and any unanswered decision. Use the old handoff or run ID even after starting a different change. Loop keeps a closed handoff for 30 days; after that its ID is unknown, so rely on the archived change in Git. A repeated close or ordinary resume returns this status with zero submissions. Report `confirmed-archive` only with the recorded archive proof and `owner-resolved` for explicit acceptance of an inspected intent.
 
 Archive workers follow the single `nextAction` returned by begin clearance.
 

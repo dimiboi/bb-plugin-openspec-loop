@@ -61,4 +61,5 @@ Report `owner-closed` with the original change and attempt, last phase, blocked 
 - [Archive worker's next action](../../openspec/specs/openspec-change-loop/spec.md#requirement-archive-workers-next-action)
 - [Owner closure of a settled handoff](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-closure-of-a-settled-handoff)
 - [Durable owner-closed reporting](../../openspec/specs/openspec-change-loop/spec.md#requirement-durable-owner-closed-reporting)
+- [Retention of closed handoffs](../../openspec/specs/openspec-change-loop/spec.md#requirement-retention-of-closed-handoffs)
 - [Exact abandonment of an unbound initial submission](../../openspec/specs/openspec-change-loop/spec.md#requirement-exact-abandonment-of-an-unbound-initial-submission)

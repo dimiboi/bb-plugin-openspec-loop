@@ -201,7 +201,10 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
   const reload = () => loop(mock as unknown as BbPluginApi, () => stock);
   const api = reload();
   const durable = openHandoffs(db);
-  const store = { ...durable, create: (record: Parameters<typeof durable.create>[0], input: Parameters<typeof durable.create>[1]) =>
+  // Test-only: every stored handoff, closed or not, newest first.
+  const rows = () => (db.prepare("SELECT body FROM workflow_handoffs ORDER BY rowid DESC").all() as { body: string }[])
+    .map((row) => JSON.parse(row.body));
+  const store = { ...durable, rows, create: (record: Parameters<typeof durable.create>[0], input: Parameters<typeof durable.create>[1]) =>
     durable.create(record, input, fixturePhaseModels) };
   function publish(id: string, phase: string) {
     const r = store.get(id);
