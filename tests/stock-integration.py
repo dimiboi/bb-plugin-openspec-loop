@@ -1059,14 +1059,18 @@ def run(root, case):
             write_greeting_plan(root_spec/"changes"/"next-change","Next greeting","next")
             before=inventory(checkout)
             key=workflow if phase=="Archive" else submission["handoff"]
+            closing=int(time.time()*1000)
             status=bb("openspec-loop","close",key,context=ctx)
+            closed=int(time.time()*1000)
             assert status["disposition"]=="owner-closed" and status["stockStatus"]=="succeeded", status
             assert status["checkoutReleased"] is True
             assert status["phase"]==phase and status["ownerClosure"]["callResult"]["kind"]=="blocked"
             assert status["callResult"]["kind"]=="blocked" and status["runPhase"]==phase
             if phase=="Archive":
                 assert status["callResult"]==dict(kind="blocked", evidence="Stopped before authorization", checks=[], findings=[])
-            assert stored()[0]=={**record,"closed":True,"ownerClosure":status["ownerClosure"]} and stored()[1] is None
+            saved,hold=stored()
+            assert closing<=saved["closedAt"]<=closed,(closing,saved["closedAt"],closed)
+            assert saved=={**record,"closed":True,"closedAt":saved["closedAt"],"ownerClosure":status["ownerClosure"]} and hold is None
             assert inventory(checkout)==before
             new=bb("openspec-loop","start","next-change",context=ctx)
             assert new["workflowId"] and new["handoff"]!=submission["handoff"]
