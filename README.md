@@ -4,7 +4,7 @@ OpenSpec Loop takes an agreed OpenSpec change from an existing plan through inde
 
 ## Requirements
 
-- BB 0.51.0 or newer and Plugin SDK 0.6.216 or newer for plugin loading. New submissions have an exact [BB server version gate](docs/guides/start.md#pin-the-workspace-and-qualify-the-host).
+- BB 0.52.0 or newer and Plugin SDK 0.6.255 or newer. New submissions also check the running [BB server version](docs/guides/start.md#pin-the-workspace-and-qualify-the-host).
 - Stock BB Workflows enabled in the parent project, Git and OpenSpec on the workspace host, and the installed [phase skills](docs/reference/phases.md). Loop supports only the standalone OpenSpec binary from the official installer, version 2.3.0 or newer, on macOS and Linux: `curl -fsSL https://openspec.dev/cli/install.sh | sh`. An npm-installed `openspec` is refused. Archive uses a Node runtime with POSIX process replacement support, such as the repository's pinned Node 24, and a temporary directory on an executable filesystem.
 
 ## Start from the parent thread

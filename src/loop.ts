@@ -68,8 +68,15 @@ type Verdict = z.infer<typeof verdict>;
 type BackgroundActivity = { label: string; count: number; matches: (taskType: string) => boolean };
 type MissingExitEvidence = Omit<MissingExitException, "riskAcceptance" | "acceptedAt">;
 const isBackgroundAgentTaskType = (type: string) => type === "local_agent" || type === "local_subagent";
-const verifiedInventoryVersion = "0.51.0";
-const verifiedMovedEnvironmentRejectionVersion = "0.51.0";
+// Stock behavior Loop relies on for submission, worker inventory and resume rejection.
+const minimumBbVersion = [0, 52, 0];
+// A release version at or above the minimum. Prereleases and unreadable versions do not qualify.
+export function supportedBbVersion(version: string | undefined) {
+  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version?.trim() ?? "")?.slice(1).map(Number);
+  if (!parts) return false;
+  const diff = parts.map((part, index) => part - minimumBbVersion[index]).find(value => value !== 0) ?? 0;
+  return diff >= 0;
+}
 const retryWindow = 10 * 60_000;
 const autoRevisionLimit = 2;
 const automaticAnswer = "Route the change through Revise and independent Review within the approved scope.";
@@ -447,11 +454,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return undefined;
     }
   }
-  function versionMismatch(detected: string | undefined, verified: string) {
+  function versionMismatch(detected: string | undefined) {
     const observation = detected === undefined
       ? "Detected BB server version unavailable"
       : "Detected BB server version " + JSON.stringify(detected);
-    return observation + "; verified stock BB version " + verified + ".";
+    return observation + "; minimum supported stock BB version " + minimumBbVersion.join(".") + ".";
   }
   function heldClaims(r: Handoff) {
     const hold = records.archiveHold(r.hostId, r.workspace.planningRoot);
@@ -460,8 +467,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   async function qualifySubmission(r?: Handoff) {
     const detected = await detectedVersion();
-    if (detected !== verifiedInventoryVersion)
-      throw new Error("Loop submission refused. " + versionMismatch(detected, verifiedInventoryVersion) +
+    if (!supportedBbVersion(detected))
+      throw new Error("Loop submission refused. " + versionMismatch(detected) +
         (r ? heldClaims(r) : " This request acquired no reservation."));
   }
   async function launch(r: Handoff, predecessor?: Handoff) {
@@ -476,9 +483,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         diagnostic = acknowledgement.rejectedResume;
         if (predecessor) {
           const detected = await detectedVersion();
-          if (detected === verifiedMovedEnvironmentRejectionVersion) rejection = diagnostic;
+          if (supportedBbVersion(detected)) rejection = diagnostic;
           else diagnostic += ". Cannot qualify the stock resume rejection. " +
-            versionMismatch(detected, verifiedMovedEnvironmentRejectionVersion) + heldClaims(r);
+            versionMismatch(detected) + heldClaims(r);
         }
       } else {
         acknowledgedRunId = acknowledgement.runId;
@@ -649,7 +656,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   async function attributedFailure(r: Handoff, h: History) {
     const call = failedLiveCall(r, h);
-    if (!call || await detectedVersion() !== verifiedInventoryVersion ||
+    if (!call || !supportedBbVersion(await detectedVersion()) ||
         !await stockWorkerIdentity(r, h.run.id, call.id, call.childThreadId)) return undefined;
     return failureCause(await workerEvents(bb.sdk, call.childThreadId), call);
   }
@@ -771,11 +778,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function listWorkers(r: Handoff) {
     const pageSize = 200;
     const detected = await detectedVersion();
-    // The verified 0.51.0 SDK route applies the requested limit without a cap.
+    // Supported SDK routes apply the requested limit without a cap.
     const proveShort = () => {
-      if (detected !== verifiedInventoryVersion)
+      if (!supportedBbVersion(detected))
         throw new Error("Worker inventory coverage unavailable: effective thread list limit is unknown. " +
-          versionMismatch(detected, verifiedInventoryVersion) + heldClaims(r));
+          versionMismatch(detected) + heldClaims(r));
     };
     const page = (limit: number, offset: number) => bb.sdk.threads.list({
       projectId: r.projectId, originPluginId: "workflows", includeHidden: true, limit, offset,
@@ -954,7 +961,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
   }
   async function checkTerminals(threadId: string) {
-    // BB 0.51.0 returns the unpaginated inventory of live sessions for this thread.
+    // Supported BB returns the unpaginated inventory of live sessions for this thread.
     const { sessions } = await bb.sdk.terminals.list({ scope: { kind: "thread", threadId } });
     if (!Array.isArray(sessions)) throw new Error("Terminal session inventory unavailable");
     const active = sessions.find(session => session.status !== "exited");

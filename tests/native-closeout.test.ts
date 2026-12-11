@@ -170,7 +170,7 @@ function settledLoop(
       },
     }) },
     sdk: {
-      system: { version: async () => ({ currentVersion: "0.51.0" }) },
+      system: { version: async () => ({ currentVersion: "0.52.0" }) },
       terminals: { list: async () => ({ sessions: [] }) },
       threads: {
         list: async () => [worker],

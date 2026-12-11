@@ -85,7 +85,7 @@ export function stockCli(serverUrl: string, projectId: string, threadId: string)
       }).parse(JSON.parse(envelope.stdout));
       const message = failure.error.message;
       if (envelope.exitCode === 1 && failure.error.code === "command_failed" && predecessor &&
-          message === "bb workflows failed: Cannot resume workflow run " + predecessor + " from a different environment or workspace")
+          message === "bb workflows failed: Cannot resume workflow run " + predecessor + " from a different environment or folder")
         return { rejectedResume: message };
       throw new Error("Stock launch failed: " + message);
     },

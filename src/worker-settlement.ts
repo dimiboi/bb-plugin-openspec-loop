@@ -69,7 +69,7 @@ export async function workerEvents(sdk: Sdk, threadId: string) {
     }
     if (page.length < pageSize) break;
   }
-  // BB 0.51.0 prunes deltas and snapshots without renumbering surviving rows.
+  // Supported BB prunes deltas and snapshots without renumbering surviving rows.
   // Check sparse pages in both directions. Dispatch and settlement still require their own witnesses.
   if (sparse) {
     let index = events.length - 1;

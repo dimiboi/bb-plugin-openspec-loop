@@ -20,7 +20,7 @@ For a canonical `spec.md` created by Archive, Loop can confirm one optional empt
 
 While Loop waits for [settlement](../concepts.md#settlement), status can report a blocker and a held checkout. Once confirmed, the outcome remains visible even if a final settlement check delays release. Read `checkoutReleased` for this handoff's release state and report `stockStatus` separately. See [Status JSON](../reference/status.md) for field definitions.
 
-BB 0.51.0 exposes stock call and worker identity, but the SDK provides no operation-scoped write fence that Loop can verify through the confirmation commit. Stock can accept the Archive result while its worker is active, and a corrective turn can reuse the same call and worker. Loop keeps both holds and waits for full settlement before taking the fresh observation used for confirmation.
+Supported BB exposes stock call and worker identity, but the SDK provides no operation-scoped write fence that Loop can verify through the confirmation commit. Stock can accept the Archive result while its worker is active, and a corrective turn can reuse the same call and worker. Loop keeps both holds and waits for full settlement before taking the fresh observation used for confirmation.
 
 Use the current `settlement` diagnostic to decide whether to check status again after writers settle. An `awaiting-writer-settlement` stock result describes the earlier call, and a recorded writer PID requires separate evidence to determine its current state. When status reports `inspection` and omits `settlement`, report the inspection reason and held checkout and spec root, then end automatic settlement polling and proceed to owner inspection.
 

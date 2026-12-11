@@ -6,7 +6,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { Worker } from "node:worker_threads";
 import { openHandoffs, matches, type Rechecks, type Request, type Submission } from "../src/handoffs.ts";
-import { assertLive, checkVerdict, phaseInput, verdict } from "../src/loop.ts";
+import { assertLive, checkVerdict, phaseInput, supportedBbVersion, verdict } from "../src/loop.ts";
 import { readHistory, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
 import { phases, type Phase } from "../src/phases.ts";
@@ -23,18 +23,26 @@ const blocked = { ...clean, kind: "blocked" as const, evidence: "Owner decision 
 const scoped = { ...clean, scope: "within-scope" as const, scopeReason: "Keeps the approved proposal and criteria" };
 const beyond = { ...clean, scope: "beyond-scope" as const, scopeReason: "Changes a named acceptance criterion" };
 const versionRefusals = [
-  { label: "newer", read: () => "0.52.0", diagnostic: /Detected BB server version "0\.52\.0"; verified stock BB version 0\.51\.0/ },
+  { label: "older", read: () => "0.51.0", diagnostic: /Detected BB server version "0\.51\.0"; minimum supported stock BB version 0\.52\.0/ },
   { label: "failed", read: () => { throw Error("Stock version endpoint failed"); },
-    diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
-  { label: "blank", read: () => "  ", diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
-  { label: "missing", read: () => undefined, diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
-  { label: "non-string", read: () => 51, diagnostic: /Detected BB server version unavailable; verified stock BB version 0\.51\.0/ },
+    diagnostic: /Detected BB server version unavailable; minimum supported stock BB version 0\.52\.0/ },
+  { label: "blank", read: () => "  ", diagnostic: /Detected BB server version unavailable; minimum supported stock BB version 0\.52\.0/ },
+  { label: "missing", read: () => undefined, diagnostic: /Detected BB server version unavailable; minimum supported stock BB version 0\.52\.0/ },
+  { label: "non-string", read: () => 51, diagnostic: /Detected BB server version unavailable; minimum supported stock BB version 0\.52\.0/ },
+  { label: "prerelease", read: () => "0.52.0-beta.1",
+    diagnostic: /Detected BB server version "0\.52\.0-beta\.1"; minimum supported stock BB version 0\.52\.0/ },
 ];
 function gate() {
   let open!: () => void;
   const wait = new Promise<void>(resolve => { open = resolve; });
   return { open, wait };
 }
+
+test("BB 0.52.0 and newer releases qualify; older, prerelease and unreadable versions do not", () => {
+  for (const version of ["0.52.0", "0.52.7", "0.53.0", "1.0.0", " 0.52.0 "]) assert.equal(supportedBbVersion(version), true, version);
+  for (const version of ["0.51.0", "0.51.99", "0.9.0", "0.52.0-beta.1", "0.52", "v0.52.0", "", undefined])
+    assert.equal(supportedBbVersion(version), false, String(version));
+});
 
 test("the parent report prefers the stock run phase and falls back to the latest call", async (t) => {
   const { api, publish } = harness(t);
@@ -2283,7 +2291,7 @@ for (const action of ["close", "confirm", "release", "resolve"] as const) {
     }
     while (workers.size < 201) workers.set("filler-" + workers.size, { runId: "unrelated", callId: "other" });
     const pages: number[][] = [];
-    hooks.version = () => "0.51.1";
+    hooks.version = () => "0.51.9";
     hooks.page = ({ listed, limit, offset }) => {
       pages.push([offset, limit]);
       return listed.slice(offset, offset + Math.min(limit, 100));
@@ -3703,7 +3711,7 @@ test("late trusted rejection cannot restore over a changed resume reservation", 
     assert.equal(predecessor, h.run.id);
     entered.open();
     await pause.wait;
-    return { rejectedResume: "bb workflows failed: Cannot resume workflow run " + predecessor + " from a different environment or workspace" };
+    return { rejectedResume: "bb workflows failed: Cannot resume workflow run " + predecessor + " from a different environment or folder" };
   };
   const resumed = api.resume(r.owner, r.id);
   await entered.wait;
@@ -3719,7 +3727,7 @@ test("late trusted rejection cannot restore over a changed resume reservation", 
 for (const version of versionRefusals.slice(0, 2)) {
   test("a dispatch-time " + version.label + " BB version leaves the moved-environment rejection pending", async t => {
     const { api, store, stock, hooks, r, h, db } = closeFixture(t);
-    const rejection = "bb workflows failed: Cannot resume workflow run " + h.run.id + " from a different environment or workspace";
+    const rejection = "bb workflows failed: Cannot resume workflow run " + h.run.id + " from a different environment or folder";
     let launches = 0;
     stock.launch = async (_script, _args, predecessor) => {
       launches++;

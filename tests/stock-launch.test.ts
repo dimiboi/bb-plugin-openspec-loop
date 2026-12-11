@@ -79,7 +79,7 @@ test("the loopback POST accepts only the complete exact stock resume rejection",
     evidence: { Review: { result: "\"'".repeat(8000) } }, attempt: "attempt",
   };
   const predecessor = "wfr_predecessor";
-  const previousMessage = "Cannot resume workflow run " + predecessor + " from a different environment or workspace";
+  const previousMessage = "Cannot resume workflow run " + predecessor + " from a different environment or folder";
   const message = "bb workflows failed: " + previousMessage;
   const failure = (code: string, value: string) => JSON.stringify({ ok: false, error: { code, message: value } });
   let response = new Response("\n\n" + JSON.stringify({

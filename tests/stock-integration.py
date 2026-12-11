@@ -92,7 +92,7 @@ def fixture_package(root, launch_control=False, case=None):
         assert node("-p",'require("node:child_process").execFileSync("node",["--version"],{encoding:"utf8"}).trim()')==pinned
         assert node("-p",'require.resolve("@get-bb/plugin-sdk")').endswith("/dist/index.js")
         assert node("-e",'const db = new (require("better-sqlite3"))(":memory:"); console.log(db.prepare("SELECT 1 AS ok").get()); db.close()')=="{ ok: 1 }"
-        assert json.loads((APP/"package.json").read_text())["version"]=="0.51.0"
+        assert tuple(map(int,json.loads((APP/"package.json").read_text())["version"].split(".")))>=(0,52,0)
     if case == "node-free-path":
         stock=package/"src/stock.ts"
         source=stock.read_text()
@@ -379,7 +379,7 @@ def run(root, case):
             literal='export const meta = { name: "test-selection", description: "Test a stock selection" };\n'
             explicit=literal+'return await agent("Ready", '+json.dumps(worker_selection(UNKNOWN_PROVIDER))+');'
             rejected=outcome("workflows","validate","--script",explicit,context=unknown_ctx)
-            assert rejected.returncode and "Unsupported reasoning level" in (rejected.stdout+rejected.stderr),rejected
+            assert rejected.returncode and "Could not verify reasoning level" in (rejected.stdout+rejected.stderr),rejected
             db_path=root/"instance/plugins/openspec-loop/data.db"
             def saved_handoffs():
                 with sqlite3.connect(db_path) as db:
@@ -1501,9 +1501,10 @@ def seed_worker_inventory(root, run, call, worker):
     with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
         db.execute("""INSERT INTO threads
             (id, project_id, environment_id, provider_id, title, status, archived_at, latest_attention_at,
-             created_at, updated_at, origin_kind, origin_plugin_id, visibility, lifecycle_owner_thread_id)
+             created_at, updated_at, origin_kind, origin_plugin_id, visibility, lifecycle_owner_thread_id,
+             created_by_user_id)
             SELECT ?, project_id, environment_id, provider_id, 'Superseded predecessor fixture', 'idle', 1, 1,
-                   1, 1, origin_kind, origin_plugin_id, 'hidden', lifecycle_owner_thread_id
+                   1, 1, origin_kind, origin_plugin_id, 'hidden', lifecycle_owner_thread_id, created_by_user_id
             FROM threads WHERE id=?""",(retired,worker))
         db.execute("INSERT INTO thread_plugin_metadata VALUES (?, 'workflows', ?)",
                    (retired,json.dumps(dict(workflowWorker=1,runId=run,callId=call,
@@ -1530,9 +1531,9 @@ def seed_worker_inventory(root, run, call, worker):
         now=int(time.time()*1000)
         db.executemany("""INSERT INTO threads
             (id, project_id, environment_id, provider_id, title, status, latest_attention_at, created_at,
-             updated_at, origin_kind, origin_plugin_id)
+             updated_at, origin_kind, origin_plugin_id, created_by_user_id)
             SELECT ?, project_id, environment_id, provider_id, 'Unrelated fixture', 'idle', ?, ?, ?,
-                   origin_kind, origin_plugin_id FROM threads WHERE id=?""",
+                   origin_kind, origin_plugin_id, created_by_user_id FROM threads WHERE id=?""",
             ((f"thr_fixture_{index}",now+index,now+index,now+index,worker) for index in range(201)))
         db.commit()
     return retired
@@ -1747,8 +1748,9 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
     assert len(fixture_dispatches(root))==2
     resume=["resume",bound["handoff"]]
     restored=paused_action(resume)
-    expected_rejection="bb workflows failed: Cannot resume workflow run "+bound["workflowId"]+" from a different environment or workspace"
-    assert restored.get("workflowId")==bound["workflowId"] and restored.get("rejectedResume",{}).get("diagnostic")==expected_rejection, +        {key:restored.get(key) for key in ("workflowId","rejectedResume","submissionDiagnostic")}
+    expected_rejection="bb workflows failed: Cannot resume workflow run "+bound["workflowId"]+" from a different environment or folder"
+    assert restored.get("workflowId")==bound["workflowId"] and restored.get("rejectedResume",{}).get("diagnostic")==expected_rejection, \
+        {key:restored.get(key) for key in ("workflowId","rejectedResume","submissionDiagnostic")}
     restored_record=fixture_record(root,bound["handoff"])
     assert restored_record=={**before,"rejectedResume":restored["rejectedResume"]}
     assert len(bb("workflows","list",context=ctx))==2
@@ -1764,7 +1766,7 @@ def ownership_fixture(bb, base, project, machine, checkout, root, url):
     assert run["resumedFromRunId"]==bound["workflowId"]
     lost=paused_action(resume,drop=True)
     assert not lost.get("workflowId") and "retention coverage" in lost["submissionBlocker"],lost
-    assert "different environment or workspace" in (root/"lost-ack").read_text()
+    assert "different environment or folder" in (root/"lost-ack").read_text()
     assert fixture_record(root,bound["handoff"])["predecessor"]==resumed["workflowId"]
     assert len(bb("workflows","list",context=ctx))==3
     assert len(fixture_dispatches(root))==5

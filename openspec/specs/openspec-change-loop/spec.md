@@ -1070,38 +1070,38 @@ After start or owner-authorized resume returns a bound active run, the originati
 
 ### Requirement: Supported BB runtime
 
-Loop SHALL declare BB 0.51.0 and Plugin SDK 0.6.216 as its minimum supported versions. Before reserving or submitting a new run, Loop SHALL require the detected BB server version to match the exact stock version qualified for worker inventory proof, currently 0.51.0. The submission gate SHALL apply before any resume scope decision or other resume mutation on that path.
+Loop SHALL declare BB 0.52.0 and Plugin SDK 0.6.255 as its minimum supported versions. Before reserving or submitting a new run, Loop SHALL require the detected BB server version to be a release at or above 0.52.0. A prerelease or unreadable version SHALL NOT qualify. The submission gate SHALL apply before any resume scope decision or other resume mutation on that path.
 
 #### Scenario: BB evaluates plugin compatibility
 
 - **WHEN** BB checks the plugin manifest
-- **THEN** BB 0.51.0 with SDK 0.6.216 satisfies the declared minimums and BB 0.50.x falls below them
+- **THEN** BB 0.52.0 with SDK 0.6.255 satisfies the declared minimums and BB 0.51.x falls below them
 - **AND** newer BB versions meeting the manifest floors can load Loop for inspection
 
 #### Scenario: The BB server version is verified
 
-- **WHEN** an otherwise eligible fresh start or owner resume would submit on verified stock BB 0.51.0
+- **WHEN** an otherwise eligible fresh start or owner resume would submit on a stock BB release 0.52.0 or newer
 - **THEN** Loop proceeds through its existing checks and the winning reservation can submit once
 
 #### Scenario: A new submission cannot qualify the server version
 
-- **WHEN** a fresh start or an owner resume on the submission path observes an unverified server version or cannot read the version
-- **THEN** Loop refuses the request with the detected version or an explicit unavailable lookup, the verified version, and any claims retained by the affected handoff
+- **WHEN** a fresh start or an owner resume on the submission path observes a server version below 0.52.0 or a prerelease, or cannot read the version
+- **THEN** Loop refuses the request with the detected version or an explicit unavailable lookup, the minimum supported version, and any claims retained by the affected handoff
 - **AND** the refused request creates zero reservations, submissions, scope decisions or changes to the saved handoff and its claims
 
 #### Scenario: An owner inspects existing work without submitting
 
 - **WHEN** an owner asks for status, repeats an exact or qualifying alias start, or resumes an unbound, closed or archive-intent handoff
-- **THEN** Loop returns the existing status under its normal proof rules, even if the server version is unverified or unavailable
+- **THEN** Loop returns the existing status under its normal proof rules, even if the server version is unsupported or unavailable
 - **AND** the original receipt or saved outcome remains available and the inspection makes zero new stock submissions
 - **AND** stop remains available under its existing eligibility rules
 
 #### Scenario: Dispatch cannot qualify a moved-environment resume rejection
 
 - **GIVEN** verified admission allowed an owner resume to submit
-- **WHEN** stock returns the moved-environment rejection and the dispatch-time check detects an unverified BB version or cannot read the version
+- **WHEN** stock returns the moved-environment rejection and the dispatch-time check detects an unsupported BB version or cannot read the version
 - **THEN** Loop keeps the resume pending and unbound, preserves predecessor evidence, and retains the checkout claim and any archive hold
-- **AND** the pending submission diagnostic preserves the stock rejection text and reports the detected version or an explicit unavailable lookup, the verified version, the handoff, its held checkout path, and any archive hold with its planning root
+- **AND** the pending submission diagnostic preserves the stock rejection text and reports the detected version or an explicit unavailable lookup, the minimum supported version, the handoff, its held checkout path, and any archive hold with its planning root
 
 ### Requirement: Failure attribution in parent status
 
@@ -1172,7 +1172,7 @@ Loop SHALL establish complete worker coverage across the bound run and its resum
 
 #### Scenario: Worker inventory cannot qualify the server version
 
-- **WHEN** settlement reaches worker inventory proof and the stock list contract is unverified for the detected BB server version or the version cannot be read
+- **WHEN** settlement reaches worker inventory proof and the detected BB server version is below 0.52.0 or a prerelease, so the stock list contract is unsupported, or the version cannot be read
 - **THEN** Loop reports the inventory blocker with the detected version or an explicit unavailable lookup, the verified version, the handoff, the held checkout and any archive hold
 - **AND** it preserves the claims and any already recorded outcome
 
@@ -1259,7 +1259,7 @@ For the bound run and its predecessors, the shared proof SHALL use independent s
 
 #### Scenario: Stock prunes resolved-item events while retaining settlement evidence
 
-- **GIVEN** supported BB 0.51.0 pruning leaves a sequence gap and the pinned retention contract and independent stock evidence account for all dispatches, request acceptances or rejections, turn lifecycles, and operations
+- **GIVEN** supported BB pruning leaves a sequence gap and the pinned retention contract and independent stock evidence account for all dispatches, request acceptances or rejections, turn lifecycles, and operations
 - **WHEN** Loop checks settlement and the other settlement checks pass
 - **THEN** the sparse history satisfies dispatch and turn coverage for ordinary resume and checkout release
 

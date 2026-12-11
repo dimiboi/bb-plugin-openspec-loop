@@ -75,7 +75,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     } },
     server: { loopbackBaseUrl: "fixture" },
     sdk: {
-      system: { version: async () => ({ currentVersion: hooks.version ? await hooks.version(null) : "0.51.0" }) },
+      system: { version: async () => ({ currentVersion: hooks.version ? await hooks.version(null) : "0.52.0" }) },
       plugins: { callRpc: async ({ input }: { input: { threadId: string } }) => hooks.retryDecision?.(input.threadId) ?? null },
       terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
         hooks.terminalInventory ? hooks.terminalInventory(scope.threadId) : { sessions: hooks.terminals?.(scope.threadId) ?? [] } },
