@@ -27,7 +27,7 @@ Loop supports only the standalone OpenSpec binary from the official installer, v
 
 Open **Settings → Plugins → OpenSpec Loop → Phase models**. Pick a **Scope**: **All projects** or one project. The **All phases** row sets all five phases at once, and each phase row below it sets one. Choose a provider, model and reasoning level in the BB picker, and the choice saves as soon as you pick. **Choose** saves BB's default for a row that still uses **Starting thread**, and **x** clears a row. In a project, a row without its own choice shows the **All projects** choice dimmed. A project's choice wins over **All projects**, which wins over the starting thread's choice.
 
-If a saved model is no longer available, its row shows a warning naming the saved and replacement choices. Nothing is rewritten until you pick one. A saved speed tier is kept and shown, but Loop workers do not use it yet.
+If a saved model is no longer available, its row shows a warning naming the saved and replacement choices. Nothing is rewritten until you pick one. A saved speed tier is kept and shown, but Loop workers do not use it yet. A saved selection with no speed tier is treated as the provider default tier for comparison, so it shows no warning when BB reconciles it to that default tier; a saved non-default tier receding to the default still shows the warning. See [Tier-less saved selection comparison](../../openspec/specs/openspec-change-loop/spec.md#requirement-tier-less-saved-selection-comparison).
 
 If BB cannot verify an inherited reasoning level for explicit dispatch, Loop lists the affected phases before reserving a run. Retry when BB can verify the selection or choose a supported override for each listed phase.
 

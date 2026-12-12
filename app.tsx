@@ -14,6 +14,7 @@ import {
 } from "./components/ui/settings-section";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
 import type { preferencesContract, PreferenceSettings, SavedPreference } from "./src/phase-preferences.ts";
+import { sameRecord } from "./src/preference-equality.ts";
 import { createPickGuard } from "./src/pick-guard.ts";
 import { phases, type Phase } from "./src/phases.ts";
 
@@ -25,9 +26,6 @@ const ALL = "all";
 const empty: PreferenceSettings = { all: {}, projects: {} };
 const describe = (value: SavedPreference) =>
   [value.provider, value.model, value.reasoningLevel, value.serviceTier].filter(Boolean).join(" · ");
-const sameChoice = (a: SavedPreference, b: SavedPreference) =>
-  a.provider === b.provider && a.model === b.model && a.reasoningLevel === b.reasoningLevel;
-const sameRecord = (a: SavedPreference, b: SavedPreference) => sameChoice(a, b) && a.serviceTier === b.serviceTier;
 const isSaved = (row: Row): row is SavedPreference => row !== undefined && !("error" in row);
 const toValue = (value: SavedPreference): ExperimentalProviderModelPickerValue =>
   ({ providerId: value.provider, model: value.model, reasoningLevel: value.reasoningLevel, serviceTier: value.serviceTier });
