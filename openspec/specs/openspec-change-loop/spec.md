@@ -1509,6 +1509,24 @@ Loop SHALL offer an optional provider, model, reasoning and speed tier selection
 - **WHEN** a settings write names an unknown phase or project or supplies a partial or malformed selection
 - **THEN** Loop reports the error and retains the previously saved preferences
 
+### Requirement: Tier-less saved selection comparison
+
+A saved selection that names no speed tier SHALL compare as the provider default tier rather than as a distinct or missing value.
+
+#### Scenario: A tier-less saved selection reconciled to the default is not out of date
+
+- **GIVEN** a saved selection for a phase names a provider, model and reasoning level but no speed tier
+- **WHEN** the user opens settings and BB's picker reconciles the saved selection to the same provider, model and reasoning level with the default speed tier before the user interacts with that row
+- **THEN** Loop shows no warning on that row and does not offer the reconciled value as a replacement
+- **WHEN** every phase in the scope carries a tier-less record for the same provider, model and reasoning level
+- **THEN** the All phases row reads as one shared selection rather than `Phases differ`
+
+#### Scenario: A saved non-default tier receding to the default still warns
+
+- **GIVEN** a saved selection for a phase names a non-default speed tier
+- **WHEN** the user opens settings and BB's picker offers the same provider, model and reasoning level with the default speed tier before the user interacts with that row
+- **THEN** Loop keeps the saved selection and shows a warning on that row naming the saved and replacement selections
+
 ### Requirement: Handoff model selection across attempts
 
 Loop SHALL freeze each phase’s BB worker preference at handoff only after selected-model lookup and stock acceptance of the full explicit provider, model and reasoning selection in the pinned environment. Live calls SHALL reuse it through rechecks, retries, restarts and owner-authorized resumes. Before reserving an attempt that can dispatch workers, Loop SHALL check the current inherited permission mode against every provider the attempt can dispatch.
