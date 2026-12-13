@@ -1,0 +1,2 @@
+export const meta = { name: "live-second", description: "Independently verify the greeting", phases: [{ title: "Check" }] };
+return await agent("Run this exact Node executable: " + JSON.stringify(args.node) + " on tests/fixtures/bb-live/step.mjs with argument verify, in the current checkout. Return its result. Do not change the helper or greeting, start threads, workflows, or retries, or ask for approval or instructions.", { provider: "codex", model: "gpt-6-luna", reasoningLevel: "low", phase: "Check" });

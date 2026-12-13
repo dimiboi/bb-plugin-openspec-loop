@@ -1,0 +1,208 @@
+"""Disposable BB lifecycle shared by stock regressions and contributor trials."""
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import time
+from urllib.request import urlopen
+
+REPO = Path(__file__).resolve().parents[1]
+CLI = Path(os.environ.get("BB_CLI") or shutil.which("bb")).resolve()
+APP = Path(os.environ.get("BB_APP_PACKAGE", CLI.parents[2]))
+NODE = str(Path(shutil.which("node")).resolve())
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def until(fn, timeout=45):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            value = fn()
+            if value:
+                return value
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            pass
+        if time.monotonic() > deadline:
+            raise RuntimeError("Timed out waiting for " + fn.__name__)
+        time.sleep(.3)
+
+
+@contextlib.contextmanager
+def service(script, args, env, log, runtime=NODE):
+    with log.open("w") as output:
+        proc = subprocess.Popen([runtime, str((APP / "dist" / script).resolve()), *args], env=env,
+                                stdout=output, stderr=output, start_new_session=True)
+        try:
+            yield proc
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(8)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+
+def inventory(directory):
+    return sorted((dict(path=str(path.relative_to(directory)), mode=path.stat().st_mode,
+                        content=hashlib.sha256(path.read_bytes()).hexdigest())
+                   for path in directory.rglob("*") if path.is_file()), key=lambda entry: entry["path"])
+
+
+def copy_package(root, source=REPO):
+    source = Path(source).resolve()
+    package = root / "plugin"
+    shutil.copytree(source, package, symlinks=True,
+                    ignore=lambda directory, _: {".git", "dist", "__pycache__"} if Path(directory) == source else {"__pycache__"})
+    return package
+
+
+class DisposableBB:
+    def __init__(self, root, source=REPO, extra_env=None):
+        self.root, self.source = Path(root).resolve(), Path(source).resolve()
+        self.codex_executable = shutil.which("codex")
+        self.server, self.daemon = port(), port()
+        self.url = f"http://127.0.0.1:{self.server}"
+        # Do not inherit operator routing, provider homes, or credentials. Live callers
+        # may explicitly select the native Codex home via extra_env.
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("BB_", "CODEX_", "OPENAI_", "ANTHROPIC_"))
+                    and not k.endswith("_API_KEY")
+                    and k not in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")}
+        home = self.root / "home"
+        home.mkdir(parents=True)
+        self.env.update(HOME=str(home), BB_DATA_DIR=str(self.root / "instance"), BB_SERVER_URL=self.url,
+                        BB_SERVER_PORT=str(self.server), BB_HOST_DAEMON_PORT=str(self.daemon),
+                        BB_CLI=str(CLI), OPENSPEC_TELEMETRY="0", DO_NOT_TRACK="1")
+        self.env.update(extra_env or {})
+        self.server_runtime = NODE
+        self.server_env = {**self.env, "BB_SERVER_BIND_HOST": "127.0.0.1", "NODE_ENV": "production",
+                           "BB_APP_VERSION": json.loads((APP / "package.json").read_text())["version"]}
+        # Copy only the installed build toolchain; never provider settings or auth.
+        cache = Path(os.environ.get("BB_DATA_DIR", Path.home() / ".bb")) / "plugins"
+        for toolchain in cache.glob("toolchain-*"):
+            if toolchain.is_dir() and ".staging" not in toolchain.name:
+                shutil.copytree(toolchain, self.root / "instance/plugins" / toolchain.name, symlinks=True)
+        self.checkout = self.root / "project"
+        self.checkout.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
+        self.base, self.package = {}, None
+        self.cleanup = {"portsClosed": None, "servicesStopped": None}
+        self.processes = []
+
+    def bb(self, *args, context=None):
+        result = subprocess.run([NODE, str(CLI), *args, "--json"], cwd=self.checkout,
+                                env={**self.env, **self.base, **(context or {})},
+                                capture_output=True, text=True, timeout=55)
+        if result.returncode:
+            # Stock regressions inspect precise refusal diagnostics. Trial reports
+            # serialize only safe assertion names and never this exception text.
+            error = RuntimeError("bb " + " ".join(args[:2]) + ": " + (result.stderr or result.stdout)[-1400:])
+            error.operation = "bb " + " ".join(args[:2])
+            raise error
+        return json.loads(result.stdout)
+
+    def listening(self):
+        with socket.create_connection(("127.0.0.1", self.server), .25):
+            return True
+
+    def services_closed(self):
+        for number in [self.server, self.daemon]:
+            with socket.socket() as sock:
+                sock.settimeout(.25)
+                if sock.connect_ex(("127.0.0.1", number)) == 0:
+                    return False
+        return True
+
+    def launch_daemon(self, log="daemon.log"):
+        proc = self.daemon_services.enter_context(service("bb-host-daemon.js",
+                ["join", "--server-url", self.url, "--host-daemon-port", str(self.daemon)],
+                self.env, self.root / log))
+        self.processes.append(proc)
+
+    def connected_machine(self):
+        return next((m for m in self.bb("machine", "list") if m["status"] == "connected"), None)
+
+    def add_cleanup(self, callback, *args, **kwargs):
+        self.stack.callback(callback, *args, **kwargs)
+
+    def __enter__(self):
+        self.stack = contextlib.ExitStack()
+        try:
+            self.processes.append(self.stack.enter_context(service("../server/dist/index.js", [],
+                self.server_env, self.root / "server.log", self.server_runtime)))
+            until(self.listening)
+            self.daemon_services = self.stack.enter_context(contextlib.ExitStack())
+            self.launch_daemon()
+            self.machine = until(self.connected_machine)
+            project = self.bb("project", "create", "--name", "Loop integration", "--root", str(self.checkout),
+                              "--machine", self.machine["id"])
+            self.project_id = project.get("project", project)["id"]
+            self.base = {"BB_PROJECT_ID": self.project_id}
+            for task in ("thread-title", "commit-message", "voice"):
+                self.bb("settings", "ai-services", "set", task, "off")
+            self.bb("plugin", "enable", "workflows")
+            return self
+        except BaseException:
+            self.__exit__(*__import__("sys").exc_info())
+            raise
+
+    def __exit__(self, kind, value, traceback):
+        errors = []
+        try:
+            self.stack.close()
+        except Exception as error:
+            errors.append(type(error).__name__)
+        try:
+            until(self.services_closed, 8)
+        except Exception as error:
+            errors.append(type(error).__name__)
+        self.cleanup.update(portsClosed=self.services_closed(),
+                            servicesStopped=all(p.poll() is not None for p in self.processes))
+        if errors:
+            self.cleanup["errors"] = errors
+            if kind is None:
+                raise RuntimeError("Disposable BB teardown failed")
+        return False
+
+    def install(self):
+        self.package = copy_package(self.root, self.source)
+        self.bb("plugin", "install", str(self.package), "--yes")
+        return self.package
+
+    def history(self, run_id, context=None):
+        output = subprocess.check_output([NODE, str(CLI), "workflows", "history", run_id, "--limit", "100"],
+            cwd=self.checkout, env={**self.env, **self.base, **(context or {})}, text=True, timeout=55)
+        rows = [json.loads(line) for line in output.splitlines()]
+        # Two-call probe and greeting control must never silently truncate history.
+        page = next((r for r in rows if r.get("type") == "page"), {})
+        if page.get("nextCursor") is not None:
+            raise RuntimeError("Unexpected truncated workflow history")
+        return rows
+
+    def thread_events(self, thread_id):
+        rows, after = [], 0
+        while True:
+            with urlopen(f"{self.url}/api/v1/threads/{thread_id}/events?afterSeq={after}&order=asc&limit=100", timeout=10) as response:
+                result = json.load(response)
+            batch = result if isinstance(result, list) else result.get("events", [])
+            rows.extend(batch)
+            if not batch:
+                return rows
+            newest = max(row["seq"] for row in batch)
+            if newest <= after:
+                raise RuntimeError("Thread event pagination did not advance")
+            after = newest

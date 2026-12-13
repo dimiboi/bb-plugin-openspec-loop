@@ -1,0 +1,1 @@
+- [ ] Add JSON output and verify both greeting modes

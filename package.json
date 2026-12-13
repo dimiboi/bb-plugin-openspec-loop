@@ -37,7 +37,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts",
-    "test:stock": "python3 tests/stock-integration.py"
+    "test:stock": "python3 tests/stock-integration.py",
+    "test:trial": "python3 tests/bb_trial.py",
+    "test:harness": "python3 -m unittest discover -s tests -p \"test_bb_*.py\""
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true

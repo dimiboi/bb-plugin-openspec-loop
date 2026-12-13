@@ -17,10 +17,9 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 
-REPO = Path(__file__).resolve().parents[1]
-CLI = Path(os.environ.get("BB_CLI") or shutil.which("bb")).resolve()
-APP = Path(os.environ.get("BB_APP_PACKAGE", CLI.parents[2]))
-NODE = str(Path(shutil.which("node")).resolve())
+from bb_test_instance import (REPO, CLI, APP, NODE, DisposableBB, copy_package,
+                              port, until, service, inventory)
+
 WORKER_PROVIDER = "acp-loop-fixture"
 WORKER_MODEL = "fixture"
 WORKER_REASONING = "medium"
@@ -41,49 +40,8 @@ def check_execution(call, expected):
     assert dict(provider=call["resolvedProvider"],model=call["resolvedModel"],
                 reasoningLevel=call["resolvedReasoningLevel"]) == expected,call
 
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-def until(fn, timeout=45):
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            value = fn()
-            if value:
-                return value
-        except (OSError, ValueError, subprocess.CalledProcessError):
-            pass
-        if time.monotonic() > deadline:
-            raise RuntimeError("Timed out waiting for " + fn.__name__)
-        time.sleep(.3)
-
-@contextlib.contextmanager
-def service(script, args, env, log, runtime=NODE):
-    with log.open("w") as output:
-        proc = subprocess.Popen([runtime, str((APP / "dist" / script).resolve()), *args], env=env,
-                                stdout=output, stderr=output, start_new_session=True)
-        try:
-            yield
-        finally:
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(8)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-
-def inventory(directory):
-    return sorted((dict(path=str(path.relative_to(directory)), mode=path.stat().st_mode,
-                        content=hashlib.sha256(path.read_bytes()).hexdigest())
-                   for path in directory.rglob("*") if path.is_file()), key=lambda entry: entry["path"])
-
 def fixture_package(root, launch_control=False, case=None):
-    package = root / "plugin"
-    shutil.copytree(REPO, package, symlinks=True,
-                    ignore=lambda directory, _: {".git", "dist"} if Path(directory) == REPO else set())
+    package = copy_package(root)
     if case in ("verify-only", "verify-fallback", "missing-exit"):
         pinned="v"+(package/".node-version").read_text().strip()
         def node(*args):
@@ -231,11 +189,8 @@ def write_worker_skills(workspace):
         path.write_text("---\nname: openspec-"+name+"\ndescription: Fixture skill.\n---\nRecord the evidence word fixture-"+name+".\n")
 
 def run(root, case):
-    server, daemon = port(), port()
-    url = f"http://127.0.0.1:{server}"
-    env = {k:v for k,v in os.environ.items() if not k.startswith("BB_")}
-    env.update(BB_DATA_DIR=str(root/"instance"), BB_SERVER_URL=url, BB_SERVER_PORT=str(server),
-               BB_HOST_DAEMON_PORT=str(daemon), BB_CLI=str(CLI), OPENSPEC_TELEMETRY="0", DO_NOT_TRACK="1")
+    instance = DisposableBB(root)
+    server, daemon, url, env = instance.server, instance.daemon, instance.url, instance.env
     node_free=case=="node-free-path"
     launch_control=case in ("ownership", "retention")
     selection_case=case == "phase-models"
@@ -258,7 +213,7 @@ def run(root, case):
     server_args=[]
     if node_free:
         home=root/"home"
-        home.mkdir()
+        home.mkdir(exist_ok=True)
         env["HOME"]=str(home)
         server_env["PATH"]="/usr/bin:/bin:/usr/sbin:/sbin"
         for command in ("node", "bb"):
@@ -272,47 +227,15 @@ def run(root, case):
         codex.write_text("#!/bin/sh\nexec "+shlex.join([NODE,str(REPO/"tests/fixtures/codex-catalog.mjs")])+"\n")
         codex.chmod(0o755)
         env["PATH"]=str(host_bin)+os.pathsep+env["PATH"]
-    # Reuse the stock build toolchain when it is already installed locally.
-    cache=Path(os.environ.get("BB_DATA_DIR",Path.home()/".bb"))/"plugins"
-    for toolchain in cache.glob("toolchain-*"):
-        if toolchain.is_dir() and ".staging" not in toolchain.name:
-            shutil.copytree(toolchain,root/"instance"/"plugins"/toolchain.name,symlinks=True)
-    checkout=root/"project"
-    checkout.mkdir()
-    subprocess.run(["git","init","-q",str(checkout)], check=True)
+    checkout = instance.checkout
     if node_free:
-        subprocess.run(["git","-C",str(checkout),"-c","user.name=Loop Fixture","-c","user.email=loop@example.invalid",
+        subprocess.run(["git","-C",str(checkout),"-c","user.name=Loop Fixture","-c","user.email=fixture@example.invalid",
                         "commit","-qm","Fixture root","--allow-empty"], env=env,check=True)
-    def bb(*args, context=None):
-        result=subprocess.run([NODE,CLI,*args,"--json"], cwd=checkout,env={**env,**(context or {})},capture_output=True,text=True,timeout=55)
-        if result.returncode: raise RuntimeError("bb " + " ".join(args[:2]) + ": " + (result.stderr or result.stdout)[-1400:])
-        return json.loads(result.stdout)
-    def listening():
-        with socket.create_connection(("127.0.0.1",server),.25): return True
-    def services_closed():
-        for port_number in [server, daemon]:
-            with socket.socket() as sock:
-                sock.settimeout(.25)
-                if sock.connect_ex(("127.0.0.1",port_number))==0:
-                    return False
-        return True
-    with contextlib.ExitStack() as stack:
-        stack.callback(until, services_closed, 8)
-        stack.enter_context(service(server_entry,server_args,server_env,root/"server.log",server_runtime))
-        until(listening)
-        daemon_services=stack.enter_context(contextlib.ExitStack())
-        def launch_daemon(log):
-            daemon_services.enter_context(service("bb-host-daemon.js",
-                ["join","--server-url",url,"--host-daemon-port",str(daemon)],env,root/log))
-        launch_daemon("daemon.log")
-        def machine():
-            value=bb("machine","list")
-            return next((m for m in value if m["status"]=="connected"),None)
-        m=until(machine)
-        project=bb("project","create","--name","Loop integration","--root",str(checkout),"--machine",m["id"])
-        project_id=project.get("project",project)["id"]
-        base={"BB_PROJECT_ID":project_id}
-        bb("plugin","enable","workflows")
+    instance.server_env, instance.server_runtime = server_env, server_runtime
+    bb = instance.bb
+    with instance:
+        daemon_services, launch_daemon = instance.daemon_services, instance.launch_daemon
+        m, project_id, base = instance.machine, instance.project_id, instance.base
         bb("plugin","enable","provider-acp")
         if node_free:
             bb("plugin","enable","provider-codex")
@@ -969,7 +892,7 @@ def run(root, case):
                 bb("thread","archive",worker,context=ctx)
             finally:
                 pause.unlink()
-            until(machine)
+            until(instance.connected_machine)
             def restart_refused():
                 log=root/"instance/logs/server.1.log"
                 if log.exists():
@@ -1338,7 +1261,7 @@ return await agent("Review", args.selection);"""
         if case=="verify-settlement":
             pause_correction=root/"pause-correction-dispatch"
             pause_correction.touch()
-            stack.callback(pause_correction.unlink,missing_ok=True)
+            instance.add_cleanup(pause_correction.unlink,missing_ok=True)
         reused=bb("openspec-loop","start","reuse-checkout",context=ctx)
         assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
         def missing_skill():

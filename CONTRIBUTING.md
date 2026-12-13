@@ -56,3 +56,58 @@ bb plugin build
 Measure both intervals from the start of the first independent Verify call. The first ends when Loop first accepts an actionable finding. The second ends when Loop accepts a clean Verify after the final candidate's agreed checks.
 
 After clean Verify acceptance or the end of the run, use the run record to report both intervals. Mark the finding milestone as absent if the record shows no accepted actionable finding. Mark final acceptance as not reached if the run ends without it. Mark a duration as unavailable if a required timestamp is missing. Report individual command durations and overlapping work separately.
+
+## Disposable contributor trials
+
+[`tests/bb_test_instance.py`](tests/bb_test_instance.py) owns private instance setup,
+scoped CLI calls, source copies and teardown for both `npm run test:stock -- --case fresh`
+and the contributor trial. It starts a server and host with private ports, HOME and BB
+storage. It copies only the installed build toolchain cache; provider logins and BB
+settings are not copied. Use the pinned Node on PATH and the dependency checks above.
+
+The default trial uses deterministic ACP workers, the versioned greeting fixture and
+an agreed JSON flag plan. It makes no paid model calls. Reports must be outside the
+disposable root; choose a different filename when retaining several comparisons.
+
+```sh
+npm run test:trial -- --source . --report /tmp/bb-harness-greeting.json
+npm run test:harness
+```
+
+`--source` selects the package bytes to copy and install, including local edits.
+Reports fingerprint the fixture, source and installed copy, record external CLI
+assertions, native archive count, canonical specification update, checkout release,
+BB version and service teardown. Scratch repositories and logs are removed even on
+failure. The report retains compact partial evidence without provider transcripts,
+credentials or local filesystem paths. A failure returns exit code 1; blocked or
+inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
+
+The live completion probe is a separate opt-in command. Install Codex and sign in
+with its supported local CLI login first (`codex login status` checks availability).
+The driver keeps BB HOME and storage private and explicitly forwards the existing
+`CODEX_HOME` (or the invoking user's default Codex home) to the disposable provider.
+It never reads, copies or links authentication files, and strips API key variables.
+Codex may write its own normal session state to that provider home. A missing login
+or unavailable in-instance model blocks the probe before a parent or child launches;
+the driver never substitutes another model.
+
+```sh
+npm run test:trial -- --live --source . --report /tmp/bb-harness-live.json --timeout 180
+```
+
+The intended selection is Codex `gpt-6-luna`, medium reasoning for the parent and
+low reasoning for two children, with ordinary service. The single assignment
+authorizes exactly two single-child stock workflows. A bounded fixture barrier
+releases the first child only after the parent ends its launch turn. This control
+sends no parent message. The driver stops excess dispatches or a timed-out trial;
+`--timeout` accepts 10–300 seconds. These work limits are not a monetary ceiling.
+
+Interpret a positive result only with the full event chain: the original parent's
+ended launch turn, BB completion notice, second dispatch by that parent, distinct
+children, effective model evidence and independently checked fixture outputs. A
+human tool approval in either parent or child counts as an intervention, including
+an approval with no follow-up message. Provider interaction events may establish
+an automatic resolution; unresolved attribution is unknown. A catalog selection
+alone does not prove access or provider-effective reasoning. Missing events,
+provider access, usage or attribution must stay explicit. A behavioral failure is
+an observed result only after the required access and event evidence exists.

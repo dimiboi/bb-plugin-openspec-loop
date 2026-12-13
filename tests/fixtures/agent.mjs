@@ -295,6 +295,9 @@ async function turn(prompt, update) {
     }
     writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
+    if (existsSync(join(root, "greeting-control"))) {
+      writeFileSync(join(checkout, "greet.mjs"), readFileSync(new URL("./greeting-applied.mjs", import.meta.url)));
+    }
   }
   if (reviewRound > 0) {
     const result = phase("result", { result: {
@@ -349,6 +352,13 @@ async function turn(prompt, update) {
     log("observation", { outcome });
     if (!outcome.workflowResult) throw Error("Missing Loop-issued Archive result.");
     return JSON.stringify(outcome.workflowResult);
+  }
+  if (stage === "Verify" && existsSync(join(root, "greeting-control"))) {
+    const output = (...args) => execFileSync(process.execPath, ["greet.mjs", ...args], { cwd: checkout, encoding: "utf8" });
+    if (output("Ada") !== "Hello, Ada!\n" || JSON.stringify(JSON.parse(output("--json", "Ada"))) !== JSON.stringify({message: "Hello, Ada!"}))
+      throw Error("Greeting acceptance failed");
+    execFileSync(process.execPath, ["--test", "greet.test.mjs"], { cwd: checkout });
+    log("greeting-verified");
   }
   const result = {
     kind: ["Review", "Verify"].includes(stage) ? "clean" : "done",
