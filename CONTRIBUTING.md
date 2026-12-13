@@ -100,7 +100,13 @@ npm run test:trial -- --live-revision --source . --report /tmp/revision-native.j
 
 The parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response and exercise the revision. The parent and independent Verify worker use native Codex with the Luna selections described below. Stock workers inherit the parent's permission mode. This mixed-provider trial uses `accept-edits`, the shared workspace-write mode supported by Codex and the ACP fixture. The driver checks stock completion notices, parent commands, phase history, effective selections, intervention counts and verified archive. The scripted scope trial covers the owner decision.
 
-To diagnose writer settlement without sending any model prompts, use `--revision-retry-control enabled` or `--revision-retry-control disabled` with the same source and a separate report path. Both check local native login and model availability, then use deterministic ACP for every role. The enabled control requires a decline for the exact failed request and verified archive. The disabled control requires a held checkout and zero successors.
+To diagnose writer settlement without sending any model prompts, use `--revision-retry-control enabled` or `--revision-retry-control disabled` with the same source and a separate report path. Both check local native login and model availability, then use deterministic ACP for every role. The enabled control requires a decline for the exact failed request and verified archive. Verify decodes the Loop tool’s MCP text response, forwards the issued receipt through the stock result tool, and checks that all seven accepted checks survive archive. The disabled control requires a held checkout and zero successors.
+
+To see how stock BB requests a missing structured result, run the deterministic ACP probe. The worker ends its first turn without a result and submits one when Workflows asks again. The report records the stock call's repair count, the origin of the new input and whether the same worker received it.
+
+```sh
+python3 tests/bb_stock_correction_probe.py --source . --report /tmp/stock-correction.json --timeout 60
+```
 
 The live completion probe is a separate opt-in command. Install Codex and sign in
 with its supported local CLI login first (`codex login status` checks availability).

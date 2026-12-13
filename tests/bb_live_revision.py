@@ -13,9 +13,10 @@ import subprocess
 import time
 
 from bb_live_probe import (CHILD, PARENT, _access_problem, _before, _notice, _time,
-                           _turns, _usage, classify_interventions,
+                           _turns, _usage,
                            effective_selections, preflight)
 from bb_test_instance import NODE
+from bb_stock_corrections import classify_trial_interventions, may_resample_stock_proof
 
 FIXTURE_SELECTION = {"provider": "acp-loop-fixture", "model": "fixture", "reasoningLevel": "medium"}
 PHASES = ["Review", "Apply", "Revise", "Review", "Apply", "Verify", "Archive"]
@@ -69,11 +70,12 @@ def prepare(instance):
         "focused test; plain greeting; JSON greeting; reviewed plan and completed tracker; read-only verification. "
         "Record commands and results in a clean Loop phase result only after success. "
         "For this single-phase assignment, the result response contains workflowResult, a one-field opaque receipt. "
-        "In the same code-mode exec call that records the result, pass response.workflowResult directly as the "
-        "bb_workflow_result value, then end the turn. For example, after building the final result arguments: "
-        "const response = await tools.openspec_loop_phase(finalResultArguments); "
-        "await tools.bb_workflow_result({value: response.workflowResult}); "
-        "Forward the returned object without retyping receipt fields or rebuilding protocol metadata. "
+        "The tool returns MCP text content, which the provider may render as JSON text; do not assume the raw "
+        "JavaScript tool return is the parsed phase response. First inspect the actual result, for example: "
+        "const toolReply = await tools.openspec_loop_phase(finalResultArguments); text(toolReply); "
+        "Decode the returned JSON text to obtain workflowResult, or read the rendered workflowResult object. "
+        "Then call bb_workflow_result separately with that exact issued object as value and end the turn. "
+        "Preserve the complete receipt string and do not rebuild protocol metadata. "
         "Do not reconstruct, summarize or render the saved full verdict, checks or evidence as the stock result.\n")
     for phase in ("Review", "Apply", "Revise", "Verify", "Archive"):
         _rpc(instance, "savePreferences", {"projectId": instance.project_id, "phases": [phase],
@@ -422,7 +424,7 @@ def assess(evidence):
     calls = sorted(evidence.get("calls", []), key=lambda c: (
         run_order.get(c.get("runId"), len(runs)), c.get("callIndex", c.get("startedAt", c.get("createdAt", 0)))))
     fault = evidence.get("fault", [])
-    interventions = classify_interventions(events_by_thread)
+    interventions = classify_trial_interventions(evidence)
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -658,6 +660,7 @@ def run_live_revision(instance, report, timeout=300):
                 "requirePublicWireProof": True,
                 "eventsComplete": None, "fixtureResult": None, "final": {}}
     parent, known_threads, known_runs, context = None, set(), set(), None
+    stock_proof_attempts, stock_proof_since = 0, None
     operation = "prepare"
     try:
         evidence["sourceHash"] = prepare(instance)
@@ -717,6 +720,7 @@ def run_live_revision(instance, report, timeout=300):
                                   "--include-hidden", "--include-archived", "--limit", "100")
             known_threads.update(t["id"] for t in threads)
             evidence["threadCount"] = len(threads)
+            evidence["threadInventory"] = threads
             evidence["events"] = {thread: instance.thread_events(thread)
                                   for thread in [parent, *sorted(known_threads - {parent})]}
             evidence["eventsComplete"] = True
@@ -749,7 +753,7 @@ def run_live_revision(instance, report, timeout=300):
                 # Status can reconcile native closeout. It is permitted here only
                 # after the actual parent already received confirmation and release.
                 receipt = parent_archive_receipt(evidence["events"][parent], latest["id"])
-                if receipt:
+                if receipt and not evidence["final"]:
                     evidence["final"] = instance.bb("openspec-loop", "status", latest["id"], context=context)
                 archive = Path(evidence["final"].get("outcome", {}).get("archive", ""))
                 canonical = instance.checkout / "openspec/specs/greeting/spec.md"
@@ -780,6 +784,18 @@ def run_live_revision(instance, report, timeout=300):
             excessive = (len(listed) > MAX_RUNS or len(evidence["calls"]) > len(PHASES) + 1
                          or len(threads) > len(PHASES) + 2
                          or len(_turns(evidence["events"][parent], "started")) > 8)
+            attribution = live["interventions"]
+            if attribution.get("pendingStockCorrectionProofCount", 0):
+                if stock_proof_since is None:
+                    stock_proof_since = time.monotonic()
+                if not excessive and may_resample_stock_proof(attribution, stock_proof_attempts,
+                                                              time.monotonic() - stock_proof_since):
+                    stock_proof_attempts += 1
+                    live["stockCorrectionProofResamples"] = live.get("stockCorrectionProofResamples", 0) + 1
+                    time.sleep(.25)
+                    continue
+            else:
+                stock_proof_attempts, stock_proof_since = 0, None
             if excessive or live["interventionCount"] or live["interventions"]["pendingCount"]:
                 live["stopReason"] = "excess-work" if excessive else "intervention-observed-or-needed"
                 break

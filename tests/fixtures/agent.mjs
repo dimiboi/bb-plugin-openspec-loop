@@ -28,7 +28,8 @@ const bb = (...args) => JSON.parse(run([...args, "--json"]));
 const id = randomUUID();
 let checkout;
 let mcpServers = [];
-async function submitStockResult(value, repair = false) {
+async function submitStockResult(value, repair = false, phaseInput, runId) {
+  if (repair && phaseInput) throw Error("A phase forwarding call cannot also be a result repair probe");
   const bridge = mcpServers.find(server => server.name === "bb-bridge");
   if (!bridge) throw Error("Stock ACP tool bridge missing");
   const child = spawn(bridge.command, bridge.args, {
@@ -36,14 +37,16 @@ async function submitStockResult(value, repair = false) {
     stdio: ["pipe", "pipe", "ignore"],
   });
   const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const timeout = setTimeout(() => child.kill(), 15_000);
-  const call = async (id, value) => {
+  const timeout = setTimeout(() => child.kill(), phaseInput ? 30_000 : 15_000);
+  let nextCallId = 1;
+  const call = async (name, args) => {
+    const requestId = nextCallId++;
     child.stdin.write(JSON.stringify({
-      jsonrpc: "2.0", id, method: "tools/call", params: { name: "bb_workflow_result", arguments: { value } },
+      jsonrpc: "2.0", id: requestId, method: "tools/call", params: { name, arguments: args },
     }) + "\n");
     for (let reply = await replies.next(); !reply.done; reply = await replies.next()) {
       const { id: replyId, result, error } = JSON.parse(reply.value);
-      if (replyId !== id) continue;
+      if (replyId !== requestId) continue;
       if (error || !result) throw Error("Stock MCP reply failed: " + JSON.stringify(error));
       return result;
     }
@@ -51,16 +54,33 @@ async function submitStockResult(value, repair = false) {
   };
   try {
     await delay(50);
+    if (phaseInput) {
+      const envelope = await call("openspec_loop_phase", phaseInput);
+      if (envelope.isError) throw Error("Loop phase MCP call was refused");
+      const first = envelope.content?.[0];
+      if (first?.type !== "text" || typeof first.text !== "string")
+        throw Error("Loop phase MCP reply must contain a text envelope");
+      const parsed = JSON.parse(first.text);
+      log("phase-result-envelope", { stage: phaseInput.phase, runId,
+        outerKeys: Object.keys(envelope).sort().slice(0, 8), parsedFromText: true });
+      value = parsed.workflowResult;
+      if (!value || Object.keys(value).join() !== "receipt" ||
+          !/^loop-(?:ack|retry)-v1:[a-f0-9]{64}$/.test(value.receipt))
+        throw Error("Loop phase MCP text did not contain a singleton opaque workflowResult");
+      log("mcp-phase-receipt-issued", { stage: phaseInput.phase, runId, value });
+    }
     if (repair) {
-      const invalid = await call(1, {});
+      const invalid = await call("bb_workflow_result", { value: {} });
       if (!invalid.isError || !JSON.stringify(invalid).includes("2 corrective retries remain"))
         throw Error("Expected stock in-turn invalid-result rejection: " + JSON.stringify(invalid));
     }
-    const valid = await call(repair ? 2 : 1, value);
-    if (valid.isError || !JSON.stringify(valid).includes("accepted"))
-      throw Error("Expected stock accepted structured result: " + JSON.stringify(valid));
+    const valid = await call("bb_workflow_result", { value });
+    const accepted = !valid.isError && JSON.stringify(valid).includes("accepted");
+    if (!accepted) throw Error("Expected stock accepted structured result: " + JSON.stringify(valid));
+    if (phaseInput) log("mcp-phase-receipt-submitted", { stage: phaseInput.phase, runId, value, accepted });
     if (repair) log("in-turn-repair-rejected");
     await delay(50);
+    return value;
   } finally {
     clearTimeout(timeout);
     child.stdin.end();
@@ -490,6 +510,8 @@ async function turn(prompt, update) {
       : "The fixture revision keeps the approved proposal" }),
   };
   if (revisionConfig && stage === "Review") log("scope-reviewed", { runId, scope: result.scope, reason: result.scopeReason });
+  if (stage === "Verify" && args.resultTransport === "ack-v1" && existsSync(join(root, "mcp-phase-forward")))
+    return { mcpPhaseInput: { ...data, action: "result", result }, stage, runId };
   const response = phase("result", { result });
   if (args.resultTransport === "ack-v1") {
     if (!response.workflowResult || Object.keys(response.workflowResult).join() !== "receipt" ||
@@ -521,6 +543,25 @@ async function request(line) {
   } else if (m.method === "session/set_config_option") {
     result = { configOptions };
   } else if (m.method === "session/prompt") {
+    const probeText = m.params.prompt.map(part => part.text || "").join("\n");
+    const stockCorrectionProbePath = join(root, "stock-correction-started-" + process.env.BB_THREAD_ID);
+    const stockCorrectionProbeStarted = existsSync(stockCorrectionProbePath);
+    const correctionProbe = existsSync(join(root, "stock-correction-probe")) &&
+      (stockCorrectionProbeStarted || probeText.includes("LOOP_FIXTURE_STOCK_CORRECTION"));
+    if (correctionProbe) {
+      if (!stockCorrectionProbeStarted) {
+        writeFileSync(stockCorrectionProbePath, "once\n");
+        log("stock-correction-ended-without-result");
+      } else {
+        if (!probeText.includes("Structured result missing or invalid (") ||
+            !probeText.includes("Corrective turn 1 of 2."))
+          throw Error("Expected the first genuine stock corrective input");
+        await submitStockResult({ receipt: "fixture-corrected" });
+        log("stock-correction-submitted");
+      }
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (m.params.prompt.some(part => part.text?.includes("LOOP_FIXTURE_RETRYABLE_ERROR"))) {
       send({ jsonrpc: "2.0", id: m.id, error: {
         code: -32603, message: "Fixture retryable provider failure",
@@ -550,9 +591,9 @@ async function request(line) {
     let reply;
     try {
       reply = await turn(m.params.prompt, update);
-      if (reply?.stockResult) {
-        await submitStockResult(reply.stockResult);
-        log("compact-result-submitted", { runId: reply.runId, stage: reply.stage, value: reply.stockResult, rendered: false });
+      if (reply?.stockResult || reply?.mcpPhaseInput) {
+        const submitted = await submitStockResult(reply.stockResult, false, reply.mcpPhaseInput, reply.runId);
+        log("compact-result-submitted", { runId: reply.runId, stage: reply.stage, value: submitted, rendered: false });
         send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;
       }

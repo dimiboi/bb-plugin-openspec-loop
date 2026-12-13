@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from bb_live_revision import (PHASES, CHILD, PARENT, FIXTURE_SELECTION, PERMISSION_MODE, ROLE_PROVIDERS,
-                              assess, assignment, parent_archive_receipt, permission_compatibility, prepare, run_live_revision,
+                              assess, assignment, parent_archive_receipt, permission_compatibility, run_live_revision,
                               terminal_settlement_blocker, verification_timing, acknowledgement, acknowledgement_audit,
                               canonical_digest, capture_acceptances, public_wire_evidence)
 from test_bb_live_probe import event, notice
@@ -410,11 +410,52 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn(internal, text)
 
     def test_driver_only_sends_initial_assignment_and_teardown_controls(self):
+        self._run_driver()
+
+    def test_driver_resamples_stock_counter_before_classifying_correction(self):
+        report = self._run_driver(stale_reads=1)
+        self.assertEqual(report['live']['stockCorrectionProofResamples'], 1)
+        self.assertEqual(report['live']['interventions']['expectedStockCorrectionCount'], 1)
+        self.assertEqual(report['live']['interventions']['count'], 0)
+
+    def test_driver_keeps_unprovable_correction_unknown_after_bounded_resampling(self):
+        report = self._run_driver(stale_reads=100, expected_status='inconclusive')
+        self.assertEqual(report['live']['stockCorrectionProofResamples'], 3)
+        self.assertEqual(report['live']['interventions']['count'], 'unknown')
+        self.assertEqual(report['live']['interventions']['knownHumanCount'], 0)
+
+    def _run_driver(self, stale_reads=0, expected_status='passed'):
         observed = coalesced_evidence()
         receipt=observed['calls'][5]['result']
         observed['events']['thr_fixture_child_5'][2:2]=[
             event('item/completed',417,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'result'},'result':{'workflowResult':receipt}}),
             event('item/completed',418,item={'type':'toolCall','tool':'bb_workflow_result','arguments':{'value':receipt},'result':{'accepted':True}})]
+        if stale_reads:
+            from test_bb_stock_corrections import TEXT
+            worker = 'thr_fixture_child_5'
+            call = next(call for call in observed['calls'] if call['childThreadId'] == worker)
+            call.update(source='live', repairAttempts=1, providerRetryAttempts=0, startedAt=410, finishedAt=435)
+            observed['runs'][4]['finishedAt'] = 436
+            for run in observed['runs']:
+                run.update(projectId='fixture-project', environmentId='fixture-environment')
+            mode = {'permissionMode': PERMISSION_MODE}
+            observed['events'][worker] = [
+                event('client/turn/requested',411,requestId='creq_fixture_first_verify',source='spawn',
+                      originPluginId='workflows',target={'kind':'thread-start'},execution=mode),
+                event('turn/started',412,'turn-fixture-verify-first'),
+                event('turn/input/accepted',413,'turn-fixture-verify-first',clientRequestId='creq_fixture_first_verify'),
+                event('item/completed',417,item={'type':'toolCall','tool':'openspec_loop_phase',
+                      'arguments':{'action':'result'},'result':{'workflowResult':receipt}}),
+                event('turn/completed',429,'turn-fixture-verify-first',status='completed'),
+                event('client/turn/requested',430,requestId='creq_fixture_verify_fix',source='tell',
+                      originPluginId='workflows',initiator='user',target={'kind':'new-turn'},
+                      input=[{'type':'text','text':TEXT}],execution=mode),
+                event('turn/started',431,'turn-fixture-verify-second'),
+                event('turn/input/accepted',432,'turn-fixture-verify-second',clientRequestId='creq_fixture_verify_fix'),
+                event('item/completed',434,item={'type':'toolCall','tool':'bb_workflow_result',
+                      'arguments':{'value':receipt},'result':{'accepted':True}}),
+                event('turn/completed',439,'turn-fixture-verify-second',status='completed')]
+            observed['effective'][worker] = [CHILD.copy(), CHILD.copy()]
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             archive = root / "openspec/changes/archive/fixture-show-greeting"
@@ -449,22 +490,32 @@ class BoundaryTests(unittest.TestCase):
                     return observed["runs"]
                 if args[:2] == ("thread", "list"):
                     return [{"id": thread,'status':'idle','queuedWork':'none','hasPendingInteraction':False,
+                             'originPluginId':'workflows','lifecycleOwnerThreadId':observed['parent'],
+                             'projectId':'fixture-project','environmentId':'fixture-environment',
                              'activity':{'activeBackgroundAgentCount':0,'activeBackgroundCommandCount':0,'activeWorkflowCount':0}}
                             for thread in observed["events"]]
                 if args[:2] == ("openspec-loop", "status"):
                     return observed["final"]
                 return {}
+            verify_reads = 0
+            def history(run_id, **kwargs):
+                nonlocal verify_reads
+                rows = [dict(type='run', **next(run for run in observed['runs'] if run['id'] == run_id)),
+                        *[dict(type='call', **call) for call in observed['calls'] if call['runId'] == run_id]]
+                if stale_reads and run_id == observed['runs'][4]['id']:
+                    verify_reads += 1
+                    if verify_reads <= stale_reads:
+                        rows[1]['repairAttempts'] = 0
+                return rows
             instance = SimpleNamespace(root=root, checkout=root, project_id="fixture-project", machine={"id": "fixture-machine"},
-                bb=bb, thread_events=lambda t: observed["events"][t],
-                history=lambda r, **kw: [dict(type="run", **next(x for x in observed["runs"] if x["id"] == r)),
-                                        *[dict(type="call", **c) for c in observed["calls"] if c["runId"] == r]])
+                bb=bb, thread_events=lambda t: observed["events"][t], history=history)
             with patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare", return_value="fixture-source"), patch(
                 "bb_live_revision.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                 "bb_trial.fixture_events", return_value=observed["fault"]), patch("bb_trial.greeting_outputs", return_value={}), patch(
                 "bb_live_revision.capture_acceptances",return_value=observed['acceptances']):
                 report = {}
-                run_live_revision(instance, report, timeout=1)
-            self.assertEqual(report["status"], "passed")
+                run_live_revision(instance, report, timeout=3)
+            self.assertEqual(report["status"], expected_status)
             self.assertEqual(sum(c[:3] == ("thread", "queue", "send") for c in calls), 1)
             self.assertFalse(any(c[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run"),
                                          ("openspec-loop", "advance"), ("openspec-loop", "resume")) for c in calls))
@@ -473,3 +524,4 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(sum(c[:2] == ("openspec-loop", "status") for c in calls), 1)
             self.assertIn(("plugin", "enable", "provider-retry"), calls)
             self.assertNotIn(("plugin", "disable", "provider-retry"), calls)
+            return report

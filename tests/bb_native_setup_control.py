@@ -5,7 +5,6 @@ The native driver limits, permission mode, controlled failure and phase setup
 are retained. No synthetic completion notice or owner message is sent.
 """
 import json
-from pathlib import Path
 import sqlite3
 import time
 
@@ -28,6 +27,8 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
     auth = {}
     check('nativeCatalogStillAvailable', preflight(instance, diagnostics=auth) is None)
     prepare(instance)
+    if retry_enabled:
+        (instance.root/'mcp-phase-forward').touch()
     opened_hold = instance.root/'hold-opened-correction'
     if retry_enabled:
         opened_hold.touch()
@@ -154,6 +155,18 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
                 and correction.get('correction',{}).get('missing')==['digest'])
             control['sameWorkerOpenedCorrection']={'missingField':'digest','verifyStockCalls':1,
                 'sameWorker':True,'acceptedAfterCorrection':True}
+            if retry_enabled:
+                envelopes=[row for row in observations if row.get('action')=='phase-result-envelope']
+                issued=[row for row in observations if row.get('action')=='mcp-phase-receipt-issued']
+                submitted=[row for row in observations if row.get('action')=='mcp-phase-receipt-submitted']
+                check('actualMcpTextEnvelopeParsed',len(envelopes)==1 and envelopes[0].get('parsedFromText') is True
+                    and 'content' in envelopes[0].get('outerKeys',[]))
+                check('sameBridgeExactSingletonReceiptSubmitted',len(issued)==len(submitted)==1
+                    and issued[0]['value']==submitted[0]['value']=={'receipt':verify['stockReceipt']}
+                    and set(issued[0]['value'])=={'receipt'} and submitted[0].get('accepted') is True
+                    and envelopes[0]['thread']==issued[0]['thread']==submitted[0]['thread']==verify_calls[0]['childThreadId'])
+                control['mcpPhaseForwarding']={'parsedFromText':True,'outerKeys':envelopes[0]['outerKeys'],
+                    'issued':issued[0]['value'],'submitted':submitted[0]['value'],'accepted':True,'sameStockWorker':True}
         else:
             check('sameMissingDeclineBlocker', not decision_available and 'Unresolved automatic retry' in str(final.get('settlement')))
             check('noSuccessorAndClaimHeld', len(runs)==1 and len(calls)==3 and final['checkoutReleased'] is False)
