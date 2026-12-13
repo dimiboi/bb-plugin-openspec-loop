@@ -2,7 +2,9 @@
 
 Read this when you need to interpret a Loop report or parse it in an agent or script.
 
-`bb openspec-loop status --json` returns the owning parent's latest report or JSON `null` if that parent has no handoff. The table describes a report object. An omitted key is absent from serialized JSON. A nullable key can be present as JSON `null`. The [report function](../../src/loop.ts) defines the contract.
+`bb openspec-loop status --json` returns the owning parent's active preparation first, then its latest delivery handoff, or JSON `null` when neither exists. A preparation receipt has `preparation: true`, an `id`, the selected `change`, `workspace` and agreed `brief`. It also reports `released` and `checkoutReleased`. Look up a released preparation by its ID. Once promoted, that ID resolves to the delivery handoff.
+
+The table describes a delivery handoff report. An omitted key is absent from serialized JSON. A nullable key can be present as JSON `null`. The [report function](../../src/loop.ts) defines the contract.
 
 | Field | Meaning | JSON presence | Nullable |
 | --- | --- | --- | --- |

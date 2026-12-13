@@ -4,14 +4,20 @@ Read this when the owner has agreed the scope and acceptance criteria for a name
 
 ## Choose a starting point
 
-From the [owning parent](../concepts.md#terms), use the installed `openspec-loop` skill and run `start` once the plan is on disk. The start command reserves a [handoff](../concepts.md#terms) and submits the workflow through BB's loopback JSON route.
+After Explore establishes the outcome, constraints and acceptance criteria, **“deliver this”** authorizes the owning parent to prepare the plan and run it through archive. Continuing the discussion or asking to capture the brief authorizes only that work. Workers receive the written plan and recorded owner answers.
+
+For a new change, the parent reserves its name and workspace before writing. It reads OpenSpec’s create instructions, creates the change, then fills the required artifacts in dependency order. For an existing partial plan, it first verifies that the content belongs to this brief. An unrelated active plan stays intact. If the discussion leaves two plausible targets or a material criterion unresolved, the parent asks the owner to choose.
+
+If planning is interrupted, rerunning `prepare` with the same name, workspace and brief retrieves the reservation. To abandon planning, the owner can release the preparation and keep its files. Once the plan passes admission, named `start` promotes the preparation into the [delivery handoff](../concepts.md#terms) and submits the first Review.
+
+For a ready plan, use the installed skill or run either command from the owning parent:
 
 ```sh
 bb openspec-loop start add-search --json
 bb openspec-loop start --json
 ```
 
-Loop never writes the plan. Write it in the parent first, with any owner constraints in the plan itself, because workers see only the plan and recorded owner answers. Name the change, or omit the name when exactly one change is active. With no active change, `start` refuses with `No active change. Write the plan in the parent first.` With several, it refuses with `Several active changes: <names>. Name one.` An active plan begins at Review after intake checks complete, capturable planning artifacts and strictly validates them with the captured config and canonical specs. It requires described, unchecked tasks. Loop checks that the admitted plan and baseline still match before the reviewer reads them. A stale baseline or review requires a fresh check before implementation can start.
+A bare direct start selects the only active change. With no active change or several possible changes it reports the selection problem. Admission strictly validates the captured artifacts against their configuration and canonical specs, and requires described, unchecked tasks. Loop checks the admitted plan and baseline again before the independent reviewer reads them.
 
 ## Pin the workspace and qualify the host
 
@@ -49,6 +55,7 @@ A handoff already bricked by a stock/recorded verdict mismatch recovers through 
 
 ## Spec
 
+- [Ownership during brief preparation](../../openspec/specs/openspec-change-loop/spec.md#requirement-ownership-during-brief-preparation)
 - [Explicit handoff from exploration](../../openspec/specs/openspec-change-loop/spec.md#requirement-explicit-handoff-from-exploration)
 - [Supported planning and implementation locations](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-planning-and-implementation-locations)
 - [Explicit intake of an existing plan](../../openspec/specs/openspec-change-loop/spec.md#requirement-explicit-intake-of-an-existing-plan)

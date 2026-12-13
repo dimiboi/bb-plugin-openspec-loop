@@ -5,6 +5,8 @@ Read this when you need a command's exact arguments or output format.
 Run these commands in a BB project thread. Handoff controls are scoped to the owning parent. A bound stock run ID can stand in for the handoff ID where the usage says `<handoff-or-run>`.
 
 ```text
+bb openspec-loop prepare <change> --brief <agreed-brief-text> [--existing-plan] [--store <id>] [--checkout <path>] [--json]
+bb openspec-loop release <preparation-id> [--json]
 bb openspec-loop start [<change>] [--store <id>] [--checkout <path>] [--json]
 bb openspec-loop status [<handoff-or-run>] [--workflow <run-id>] [--json]
 bb openspec-loop advance <completed-stock-run-id> [--json]
@@ -18,8 +20,10 @@ bb openspec-loop phase <operation-json> [--json]
 
 | Command | Arguments and constraints |
 | --- | --- |
+| `prepare` | Reserve the named change and checkout for parent planning. Supply the agreed brief. When explicitly adopting an identified partial plan, add `--existing-plan`. Replay with the same brief and location to recover the reservation. |
+| `release` | Release an unpromoted preparation by ID from its owning parent. Its planning files remain available. |
 | `start` | Give at most one change name of at most 100 characters, using lowercase ASCII letters or digits grouped with single hyphens. With no name, Loop uses the only active change in the resolved root. With none it refuses with `No active change. Write the plan in the parent first.`, and with several it refuses with `Several active changes: <names>. Name one.` The plan must already exist and pass admission. A missing change directory reports `No active plan at <dir>. Write the plan in the parent first.` `--store` selects a registered store. A store-backed start requires an explicit `--checkout` unless the OpenSpec declaration identifies the implementation checkout. Any explicit checkout must be absolute and resolve to the parent’s Git root. See [Start a handoff](../guides/start.md). |
-| `status` | Give zero or one ID. With no ID, return the newest handoff recorded for the owning parent, including a closed handoff if it is newest, or JSON `null` if that parent has no handoff. Loop deletes a closed handoff 30 days after it closes, so a closed handoff's ID is unknown after that. `--workflow` is a hint only and cannot establish a binding. See [Status JSON](status.md). |
+| `status` | Give zero or one ID. With no ID, return the active preparation when one exists, otherwise the newest handoff for that parent or JSON `null`. A preparation ID resolves to its planning receipt until promotion, then to its delivery handoff. Loop deletes a closed handoff 30 days after it closes, so a closed handoff's ID is unknown after that. `--workflow` is a hint only and cannot establish a binding. See [Status JSON](status.md). |
 | `advance` | Give the exact stock run ID from the completion notice in the owning parent. Loop uses a saved accepted revision and writer settlement to determine the next phase. Concurrent or repeated calls for that completed run share a single successor reservation. See [Follow progress](../guides/follow-progress.md). |
 | `close` | Give one ID for settled owner closure. `--abandon-unbound` is exclusive to `close` and requires the exact handoff ID and attempt for an initial unbound submission without execution evidence. Repeating `close` returns the recorded closure for 30 days; after that the handoff is deleted and the ID is unknown. |
 | `stop` | Give one ID to stop the bound stock run while retaining the handoff. |

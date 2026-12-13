@@ -90,6 +90,13 @@ export const hostContract = defineRpcContract({
       z.object({ error: z.string(), keys: claimKeys }),
     ]),
   },
+  planning: {
+    input: preflightInput.extend({ existingPlan: z.boolean() }),
+    output: z.union([
+      z.object({ workspace, identity: z.string().nullable() }),
+      z.object({ error: z.string(), keys: claimKeys }),
+    ]),
+  },
   nativeSkill: {
     input: z.object({ checkout: z.string(), provider: z.string(), name: z.string() }),
     output: z.object({ name: z.string(), path: z.string(), digest: z.string() }).nullable(),

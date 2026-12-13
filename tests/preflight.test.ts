@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import type { ClaimKeys, PreflightInput } from "../src/host-contract.ts";
 import { admitPlan } from "../src/native-closeout.ts";
 import { planStatus, snapshot } from "../src/host-evidence.ts";
-import { type Command, command, confirmWritable, nativeSkillOrigin, resolveOpenSpec, resolveWorkspace } from "../src/host-workspace.ts";
+import { type Command, command, confirmWritable, nativeSkillOrigin, resolveOpenSpec, resolvePlanningWorkspace, resolveWorkspace } from "../src/host-workspace.ts";
 
 async function tempFixture(t: TestContext) {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "bb-openspec-preflight-")));
@@ -534,4 +534,30 @@ test("the host resolves only a standalone OpenSpec binary at 2.3.0 or newer", {
     { input: '#include <stdio.h>\nint main(void){puts("2.10.0");return 0;}' });
   assert.deepEqual(await resolveOpenSpec({ PATH: supported }),
     { path: await realpath(join(supported, "openspec")), version: "2.10.0" });
+});
+
+
+test("preparation resolves an absent changes directory without writes and requires explicit partial-plan adoption", async t => {
+  const temp = await tempFixture(t);
+  const checkout = join(temp, "checkout");
+  await createRepo(checkout, true);
+  await rm(join(checkout, "openspec", "changes"), { recursive: true });
+  const input = { cwd: checkout, change: "feature", existingPlan: false };
+  const result = await resolvePlanningWorkspace(input);
+  assert.equal(result.identity, null);
+  assert.equal(result.workspace.changeDir, join(checkout, "openspec", "changes", "feature"));
+  assert.deepEqual((await readdir(join(checkout, "openspec"))).sort(), ["config.yaml", "specs"]);
+  await assert.rejects(resolveWorkspace(input), /ENOENT/);
+  await command("openspec", ["new", "change", "feature", "--json"], checkout);
+  const proposal = join(result.workspace.changeDir, "proposal.md");
+  await writeFile(proposal, "# Captured outcome\nPreserve this content.\n");
+  await assert.rejects(resolvePlanningWorkspace(input), /active plan already exists.*--existing-plan/);
+  const adopted = await resolvePlanningWorkspace({ ...input, existingPlan: true });
+  assert.ok(adopted.identity);
+  assert.equal(await readFile(proposal, "utf8"), "# Captured outcome\nPreserve this content.\n");
+  await rm(join(checkout, "openspec", "changes"), { recursive: true });
+  const outside = join(temp, "outside");
+  await mkdir(outside);
+  await symlink(outside, join(checkout, "openspec", "changes"));
+  await assert.rejects(resolvePlanningWorkspace(input), /pinned planning root/);
 });

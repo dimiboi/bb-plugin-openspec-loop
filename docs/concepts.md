@@ -6,12 +6,13 @@ Read this when you want to understand the IDs, claims and state changes shared b
 
 | Term | Meaning |
 | --- | --- |
+| Preparation | Owner-scoped reservation for writing the agreed brief into native artifacts. Its ID becomes the handoff ID when start admits that plan. |
 | Handoff | Durable Loop record for one named OpenSpec change. Holds the pinned workspace, current attempt, owner decisions and delivery evidence. Its ID stays stable across resumes. |
 | Attempt | One Loop submission reservation. It gets an ID before stock returns a run ID. A successful owner resume creates a successor attempt with a stock predecessor. |
 | Run | The stock BB Workflows execution bound to an attempt after Loop verifies its identity. |
 | Worker | Thread created by stock Workflows for a live phase call. Its clearance is scoped to the pinned assignment and stock identity. |
 | Owner and parent | The owner is the person who directs the change. The parent is the originating BB project thread that owns the handoff and can exercise the controls on the owner's instruction. |
-| Checkout claim | The open handoff's exclusive ownership of the canonical Git worktree root on its BB host and plugin database. |
+| Checkout claim | The preparation or open handoff's exclusive ownership of the canonical Git worktree root on its BB host and plugin database. |
 | Archive intent and hold | The recorded intent pins the expected native closeout and its destination before the archive invocation. Its hold protects the physical main-spec root, including when separate worktrees share a planning store. |
 | Settlement | Proof that the bound run, its resume ancestry and their writers are accounted for and have stopped work relevant to the handoff. |
 | Disposition | Loop's recorded closeout verdict. See [Status JSON](reference/status.md) for its values and separate stock execution status. |
@@ -20,6 +21,7 @@ Read this when you want to understand the IDs, claims and state changes shared b
 
 ```mermaid
 flowchart TD
+    prep["Parent prepares the agreed brief"] -->|Plan admitted| reserved
     reserved["Pending reservation"] -->|Verified binding| bound["Bound run, checkout held"]
     reserved -->|Eligible exact abandonment| closed["Owner closed, checkout released"]
     bound -->|Settled owner close| closed

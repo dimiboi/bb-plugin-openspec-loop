@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
 import { snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
-import { confirmWritable, directoryIdentity, nativeSkill, resolveOpenSpec, resolveWorkspace } from "./src/host-workspace.ts";
+import { confirmWritable, directoryIdentity, nativeSkill, resolveOpenSpec, resolvePlanningWorkspace, resolveWorkspace } from "./src/host-workspace.ts";
 
 export default experimental_defineHostEntry({
   contract: hostContract,
@@ -17,6 +17,14 @@ export default experimental_defineHostEntry({
           ? { workspace: await resolveWorkspace(input, signal, undefined, onKeys, true) }
           : await admitPlan(input, signal, undefined, onKeys);
         return { ...result, change: basename(result.workspace.changeDir) };
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error), keys };
+      }
+    },
+    planning: async (input, { signal }) => {
+      let keys: ClaimKeys = {};
+      try {
+        return await resolvePlanningWorkspace(input, signal, undefined, resolved => { keys = resolved; });
       } catch (error) {
         return { error: error instanceof Error ? error.message : String(error), keys };
       }

@@ -5,6 +5,8 @@ import { changeName } from "./host-contract.ts";
 import { phaseInput, type loop } from "./loop.ts";
 
 const usages = {
+  prepare: "<change> --brief <agreed-brief-text> [--existing-plan] [--store <id>] [--checkout <path>]",
+  release: "<preparation-id>",
   start: "[<change>] [--store <id>] [--checkout <path>]",
   status: "[<handoff-or-run>] [--workflow <run-id>]",
   close: "<handoff-or-run> [--abandon-unbound <attempt>]",
@@ -38,6 +40,8 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         tokens: true,
         options: {
           json: { type: "boolean" },
+          brief: { type: "string" },
+          "existing-plan": { type: "boolean" },
           store: { type: "string" },
           checkout: { type: "string" },
           workflow: { type: "string" },
@@ -51,6 +55,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         },
       });
       const [id, attempt, decision] = positionals;
+      if (command !== "prepare" && (v.brief !== undefined || v["existing-plan"] !== undefined)) throw new Error(help);
       if (command !== "close" && v["abandon-unbound"] !== undefined) throw new Error(help);
       if (command !== "resume" && v["verify-only"] !== undefined) throw new Error(help);
       const [run, item, riskAcceptance] = [v["failed-run"], v["accept-missing-exit"], v["risk-acceptance"]];
@@ -61,6 +66,15 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           (command !== "resume" || !v["verify-only"] || !approval || approvalTokens.length !== 3)) throw new Error(help);
       let result;
       switch (command) {
+        case "prepare":
+          if (positionals.length !== 1 || !v.brief?.trim()) throw new Error(help);
+          result = await api.prepare(owner, { change: changeName.parse(id), store: v.store, checkout: v.checkout },
+            v.brief, v["existing-plan"]);
+          break;
+        case "release":
+          if (positionals.length !== 1) throw new Error(help);
+          result = api.release(owner, id);
+          break;
         case "start":
           if (positionals.length > 1) throw new Error(help);
           result = await api.start(owner, {
@@ -71,7 +85,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           break;
         case "status":
           if (positionals.length > 1) throw new Error(help);
-          result = await api.status(owner, id, v.workflow);
+          result = api.preparationStatus(owner, id) ?? await api.status(owner, id, v.workflow);
           break;
         case "close":
           if (positionals.length !== 1) throw new Error(help);

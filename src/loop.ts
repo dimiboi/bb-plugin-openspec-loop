@@ -18,6 +18,7 @@ import {
   type EvidenceRecord,
   type OwnerDecision,
   type Submission,
+  type Preparation,
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { stockCli, type History } from "./stock.ts";
@@ -631,12 +632,59 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const identity = await host.call("intake", { ...input, identify: true }, opts);
     return { parent, env, input, opts, identity };
   }
+  function preparationReport(p: Preparation) {
+    return { ...p, preparation: true as const, change: p.request.change,
+      released: !!p.released, checkoutReleased: !!p.released };
+  }
+  function preparationStatus(owner: string, id?: string) {
+    const p = id ? records.preparation(id) : records.activePreparation(owner);
+    if (!p || p.promoted) return null;
+    if (p.owner !== owner) throw new Error("Only the owning parent may inspect this preparation.");
+    return preparationReport(p);
+  }
+  async function prepare(owner: string, request: Request, brief: string, existingPlan = false) {
+    if (!brief.trim()) throw new Error("Preparation requires the agreed brief.");
+    const pending = records.activePreparation(owner);
+    if (pending && pending.brief !== brief)
+      throw new Error("The owning parent's preparation pins a different brief.");
+    const promoted = records.preparations().find(p => p.owner === owner && p.promoted &&
+      p.brief === brief && isDeepStrictEqual(p.request, JSON.parse(JSON.stringify(request))) &&
+      records.open().some(r => r.id === p.id));
+    if (!pending && promoted) return status(owner, promoted.id);
+    const { parent, env, input, opts, identity } = await identifyStart(owner, request);
+    records.existing(owner, request, "error" in identity
+      ? { ...opts, keys: identity.keys } : { ...opts, workspace: identity.workspace });
+    if ("error" in identity) throw new Error(identity.error);
+    if (pending && (pending.hostId !== env.hostId || pending.projectId !== parent.projectId ||
+        pending.environmentId !== env.id || !sameWorkspace(pending.workspace, identity.workspace)))
+      throw new Error("The preparation's pinned parent workspace changed.");
+    const generation = records.rootGeneration({ hostId: env.hostId, workspace: identity.workspace });
+    let planning;
+    try {
+      await host.call("openspec", {}, opts);
+      planning = await host.call("planning", { ...input, existingPlan: existingPlan || !!pending }, opts);
+    } catch (error) {
+      records.existing(owner, request, { ...opts, workspace: identity.workspace });
+      throw error;
+    }
+    if ("error" in planning) {
+      records.existing(owner, request, { ...opts, keys: planning.keys });
+      throw new Error(planning.error);
+    }
+    if (!sameWorkspace(identity.workspace, planning.workspace))
+      throw new Error("The selected OpenSpec workspace changed during preparation.");
+    return preparationReport(records.prepare({
+      owner, projectId: parent.projectId, environmentId: env.id, hostId: env.hostId,
+      workspace: planning.workspace, request, brief, planIdentity: planning.identity,
+    }, generation, pending));
+  }
   async function start(owner: string, named: Partial<Request>) {
     // A bare start has no change to replay until the host resolves the only active one.
     if (named.change) {
       const existing = records.existing(owner, named as Request);
       if (existing) return status(owner, existing.id);
     }
+    const pending = records.activePreparation(owner);
     const identified = await identifyStart(owner, named).catch(error => {
       const winning = named.change ? records.existing(owner, named as Request, {}) : undefined;
       if (winning) return { winning };
@@ -691,6 +739,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       request,
       phaseModels,
       1,
+      pending,
     );
     return created.submit ? launch(created.record) : status(owner, created.record.id);
   }
@@ -2224,6 +2273,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   return {
     start,
+    prepare,
+    preparationStatus,
+    release(owner: string, id: string) {
+      return preparationReport(records.releasePreparation(owner, id));
+    },
     status,
     resume,
     advance,

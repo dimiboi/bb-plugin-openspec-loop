@@ -5812,7 +5812,7 @@ test("start takes an optional change and rejects the removed options without a h
   for (const [argv, option] of [[["start", "--brief", "x"], "brief"], [["start", "--from-existing-plan"], "from-existing-plan"]] as const) {
     const refused = await cli(argv as unknown as string[], ctx);
     assert.equal(refused.exitCode, 1);
-    assert.match(refused.stderr!, new RegExp("Unknown option '--" + option + "'"));
+    assert.match(refused.stderr!, option === "brief" ? /bb openspec-loop prepare/ : new RegExp("Unknown option '--" + option + "'"));
   }
   const usage = await cli(["start", "one", "two"], ctx);
   assert.equal(usage.exitCode, 1);
@@ -6034,4 +6034,282 @@ test("a closed handoff does not block a new start, and status without an ID retu
   assert.ok(second && second.handoff !== closed.id);
   assert.equal((await f.api.status("parent"))?.handoff, second.handoff);
   assert.equal(f.store.open().length, 1);
+});
+
+const agreedBrief = "Deliver the agreed outcome, preserve existing behavior and verify both accepted outputs.";
+async function prepared(f: ReturnType<typeof harness>, options = request, brief = agreedBrief, existingPlan = false) {
+  const p = await f.api.prepare("parent", options, brief, existingPlan);
+  assert.ok(p && "preparation" in p);
+  return p;
+}
+
+test("preparation protects parent planning without admitting a plan or dispatching a workflow", async t => {
+  const f = harness(t);
+  f.hooks.intake = ({ identify }) => identify ? { workspace, change: request.change }
+    : { error: "No active plan. Write the plan in the parent first.", keys: workspace };
+  await assert.rejects(f.api.start("parent", request), /No active plan/);
+  assert.equal(f.store.preparations().length, 0);
+  f.reads.length = 0;
+  const p = await prepared(f);
+  assert.equal(p.change, request.change);
+  assert.equal(p.preparation, true);
+  assert.equal(p.checkoutReleased, false);
+  assert.equal(p.brief, agreedBrief);
+  assert.deepEqual(p.workspace, workspace);
+  assert.equal(f.reads.includes("planning"), true);
+  assert.equal(f.reads.includes("nativeSkill"), false);
+  assert.deepEqual(f.store.rows(), []);
+  assert.deepEqual(f.dispatches, []);
+  await assert.rejects(f.api.start("parent", request), /No active plan/);
+  assert.equal(f.store.preparation(p.id)?.promoted, undefined);
+  assert.equal(f.store.activePreparation("parent")?.id, p.id);
+});
+
+test("interrupted preparation survives reload, pins its first observed directory and rejects replacement", async t => {
+  const f = harness(t);
+  let identity: string | null = null;
+  f.hooks.planning = () => ({ workspace, identity });
+  const first = await prepared(f);
+  identity = "first-directory";
+  const replay = await f.reload().prepare("parent", request, agreedBrief);
+  assert.ok(replay && "preparation" in replay);
+  assert.equal(replay.id, first.id);
+  assert.equal(replay.reservedAt, first.reservedAt);
+  assert.equal(replay.planIdentity, identity);
+  await assert.rejects(f.api.prepare("parent", request, "different agreed brief"), /different brief/);
+  identity = "replacement-directory";
+  await assert.rejects(prepared(f), /different brief or workspace/);
+  await assert.rejects(f.api.start("parent", request), /changed during admission/);
+  assert.equal(f.dispatches.length, 0);
+  assert.equal(f.store.preparation(first.id)?.planIdentity, "first-directory");
+});
+
+test("ordinary start fully admits and atomically promotes a preparation once, and prepare replays the active delivery", async t => {
+  const f = harness(t);
+  const p = await prepared(f);
+  const [a, b] = await Promise.all([f.api.start("parent", request), f.api.start("parent", request)]);
+  assert.equal(a?.handoff, p.id);
+  assert.equal(b?.handoff, p.id);
+  assert.equal((await f.api.start("parent", request))?.workflowId, a?.workflowId);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.dispatches[0].entry, "review");
+  assert.equal("brief" in f.dispatches[0], false);
+  assert.equal(f.store.preparation(p.id)?.promoted, true);
+  assert.equal(f.store.activePreparation("parent"), undefined);
+  assert.equal(f.store.get(p.id).args.entry, "review");
+  const replay = await f.api.prepare("parent", request, agreedBrief);
+  assert.ok(replay && "handoff" in replay);
+  assert.equal(replay.workflowId, a?.workflowId);
+  assert.throws(() => f.api.release("parent", p.id), /promoted/);
+});
+
+test("preparation status is passive and release is owner-only, idempotent and preserves the record", async t => {
+  const f = harness(t);
+  const p = await prepared(f);
+  const cli = loopCommand(f.api);
+  const ctx = { threadId: "parent" } as Parameters<typeof cli>[1];
+  f.reads.length = 0;
+  const inspected = await cli(["status", p.id, "--json"], ctx);
+  assert.equal(JSON.parse(inspected.stdout!).id, p.id);
+  assert.equal(JSON.parse(inspected.stdout!).preparation, true);
+  assert.deepEqual(f.reads, []);
+  assert.throws(() => f.api.release("sibling", p.id), /owning parent/);
+  assert.throws(() => f.api.preparationStatus("sibling", p.id), /owning parent/);
+  await assert.rejects(f.api.close("parent", p.id), /Unknown Loop handoff/);
+  const released = f.api.release("parent", p.id);
+  assert.equal(released.checkoutReleased, true);
+  assert.deepEqual(f.api.release("parent", p.id), released);
+  assert.equal(f.store.activePreparation("parent"), undefined);
+  assert.equal(f.store.preparation(p.id)?.brief, agreedBrief);
+  assert.equal(f.dispatches.length, 0);
+  assert.deepEqual(f.store.rows(), []);
+});
+
+test("preparation pins physical checkout, host, store and parent environment across retry and promotion", async t => {
+  const f = harness(t);
+  await prepared(f);
+  f.hooks.preflight = () => ({ ...workspace, planningRoot: "/remapped", changeDir: "/remapped/openspec/changes/feature" });
+  await assert.rejects(prepared(f), /claimed by|workspace changed/);
+  await assert.rejects(f.api.start("parent", request), /claimed by|changed during admission/);
+  delete f.hooks.preflight;
+  f.hooks.environment = () => ({ hostId: "different-host" });
+  await assert.rejects(prepared(f), /claimed by|workspace changed/);
+  await assert.rejects(f.api.start("parent", request), /claimed by|changed during admission/);
+  delete f.hooks.environment;
+  await assert.rejects(prepared(f, { ...request, store: "another" } as typeof request), /claimed by/);
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("closed promoted history cannot shadow a newer parent claim or a fresh preparation", async t => {
+  const f = harness(t);
+  const first = await prepared(f);
+  await f.api.start("parent", request);
+  f.store.update(f.store.get(first.id), r => { r.closed = true; r.closedAt = Date.now(); });
+  const next = await f.api.start("parent", { change: "another" });
+  await assert.rejects(prepared(f), /Parent parent.*claimed by/);
+  f.store.update(f.store.get(next!.handoff), r => { r.closed = true; r.closedAt = Date.now(); });
+  const fresh = await prepared(f);
+  assert.notEqual(fresh.id, first.id);
+});
+
+test("a planning failure reports a claim that wins during preflight using the failing store keys", async t => {
+  const f = harness(t);
+  const remapped = { ...workspace, checkout: "/linked", planningRoot: "/other-store", changeDir: "/other-store/changes/feature" };
+  f.hooks.planning = () => {
+    f.store.create({ ...target, owner: "sibling", workspace: remapped }, request);
+    return { error: "Native partial plan error", keys: remapped };
+  };
+  await assert.rejects(prepared(f), /claimed by.*owning parent sibling/);
+  assert.equal(f.store.preparations().length, 0);
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("prepare and start reclassify independent-connection races before granting any authority", async t => {
+  for (const winner of ["prepare", "start"] as const) {
+    const temp = realpathSync(mkdtempSync(join(tmpdir(), "loop-preparation-race-")));
+    const file = join(temp, "claims.db");
+    const a = harness(t, new Database(file));
+    const b = harness(t, new Database(file));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    const entered = gate();
+    const resume = gate();
+    a.hooks.planning = async () => { entered.open(); await resume.wait; return { workspace, identity: null }; };
+    const competing = prepared(a);
+    await entered.wait;
+    const won = winner === "prepare"
+      ? await b.api.prepare("sibling", request, agreedBrief)
+      : await b.api.start("sibling", request);
+    assert.ok(won);
+    resume.open();
+    await assert.rejects(competing, /claimed by.*owning parent sibling/);
+    assert.equal(a.dispatches.length, 0);
+    await assert.rejects(a.api.start("parent", request), /claimed by.*owning parent sibling/);
+    assert.equal(b.dispatches.length, winner === "start" ? 1 : 0);
+  }
+});
+
+test("release during admission prevents promotion and a concurrent preparation cannot hijack a bare start", async t => {
+  const f = harness(t);
+  const p = await prepared(f);
+  f.hooks.intake = ({ identify }) => {
+    if (!identify) f.api.release("parent", p.id);
+    return { workspace, change: request.change, ...(!identify && { handoff: target.admitted }) };
+  };
+  await assert.rejects(f.api.start("parent", request), /changed during admission/);
+  assert.equal(f.dispatches.length, 0);
+  delete f.hooks.intake;
+  const g = harness(t);
+  let pending = true;
+  g.hooks.intake = async ({ identify }) => {
+    if (!identify && pending) { pending = false; await prepared(g); }
+    return { workspace, change: request.change, ...(!identify && { handoff: target.admitted }) };
+  };
+  await assert.rejects(g.api.start("parent", {}), /changed during admission/);
+  assert.equal(g.dispatches.length, 0);
+  assert.ok(g.store.activePreparation("parent"));
+});
+
+test("archive and preparation exclude each other atomically and release cannot erase a crossed archive gate", async t => {
+  const f = harness(t);
+  const archive = f.store.create(target, request).record;
+  const intent = { id: "fixture-intent" } as Parameters<typeof f.store.reserve>[1];
+  const linked = { ...workspace, checkout: "/linked", changeDir: "/fixture/openspec/changes/other" };
+  const planning = { owner: "sibling", projectId: target.projectId, environmentId: target.environmentId,
+    hostId: target.hostId, workspace: linked, request: { change: "other" }, brief: agreedBrief, planIdentity: null };
+  const generation = f.store.rootGeneration(archive);
+  const p = f.store.prepare(planning, generation);
+  assert.throws(() => f.store.reserve(archive, intent, 4321, generation), /Planning preparation/);
+  f.store.releasePreparation("sibling", p.id);
+  assert.throws(() => f.store.reserve(archive, intent, 4321, generation), /changed.*archive gate/);
+  f.store.reserve(archive, intent, 4321, f.store.rootGeneration(archive));
+  assert.throws(() => f.store.prepare(planning, f.store.rootGeneration(archive)), /Archive intent/);
+  assert.equal(f.store.activePreparation("sibling"), undefined);
+});
+
+test("a completed archive crossing preparation preflight invalidates its generation even after hold release", async t => {
+  const f = harness(t);
+  const otherWorkspace = { ...workspace, checkout: "/linked", changeDir: "/fixture/openspec/changes/other" };
+  const other = f.store.create({ ...target, owner: "sibling", workspace: otherWorkspace }, { change: "other" }).record;
+  f.hooks.planning = () => {
+    const intent = { id: "fixture-intent" } as Parameters<typeof f.store.reserve>[1];
+    f.store.reserve(other, intent, 4321, f.store.rootGeneration(other));
+    f.store.finish(f.store.get(other.id), { kind: "success", intentId: intent.id } as never);
+    f.store.release(f.store.get(other.id));
+    return { workspace, identity: null };
+  };
+  await assert.rejects(prepared(f), /Shared spec root changed/);
+  assert.deepEqual(f.store.preparations(), []);
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("preparation migration preserves old delivery records and retention removes released and dangling promoted rows", async t => {
+  const f = harness(t);
+  const r = f.store.create(target, request).record;
+  const old = JSON.stringify(r);
+  f.db.exec("DROP TABLE workflow_preparations");
+  const migrated = openHandoffs(f.db);
+  assert.equal(JSON.stringify(migrated.get(r.id)), old);
+  assert.equal((await f.api.start("parent", request))?.handoff, r.id);
+  assert.equal(f.dispatches.length, 0);
+  const expired = Date.now() - 31 * 24 * 60 * 60 * 1000;
+  for (const [id, state] of [["released", { released: true, releasedAt: expired }], ["promoted", { promoted: true }]] as const) {
+    f.db.prepare("INSERT INTO workflow_preparations VALUES (?,?)").run(id, JSON.stringify({
+      id, owner: "sibling", hostId: target.hostId, workspace, request, brief: agreedBrief,
+      projectId: target.projectId, environmentId: target.environmentId, reservedAt: expired, planIdentity: null, ...state,
+    }));
+  }
+  assert.equal(openHandoffs(f.db).preparations().length, 0);
+  assert.equal(JSON.stringify(f.store.get(r.id)), old);
+});
+
+test("an uncommitted preparation defeats both prepare and start through a physical checkout alias", async t => {
+  for (const operation of ["prepare", "start"] as const) await t.test(operation, async t => {
+    const temp = realpathSync(mkdtempSync(join(tmpdir(), "loop-preparation-contention-")));
+    const file = join(temp, "claims.db");
+    const db = new Database(file);
+    const f = harness(t, db);
+    db.pragma("journal_mode = WAL");
+    const checkout = join(temp, "checkout");
+    const alias = join(temp, "alias");
+    mkdirSync(checkout);
+    await command("git", ["init", "--quiet"], checkout);
+    mkdirSync(join(checkout, "openspec", "changes"), { recursive: true });
+    mkdirSync(join(checkout, "openspec", "specs"));
+    writeFileSync(join(checkout, "openspec", "config.yaml"), "schema: spec-driven\n");
+    symlinkSync(checkout, alias, "junction");
+    const signals = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+    let contender: Worker | undefined;
+    t.after(async () => { await contender?.terminate(); rmSync(temp, { recursive: true, force: true }); });
+    f.hooks.environmentPath = () => checkout;
+    f.hooks.intake = async ({ identify, ...input }) => ({
+      workspace: await resolveWorkspace(input, undefined, undefined, undefined, identify), change: "feature",
+    });
+    f.hooks.planning = async input => {
+      const { resolvePlanningWorkspace } = await import("../src/host-workspace.ts");
+      const result = await resolvePlanningWorkspace(input);
+      assert.notEqual(Atomics.wait(signals, 0, 0, 15000), "timed-out", "contender must finish preflight");
+      return result;
+    };
+    db.function("hold_preparation", () => {
+      Atomics.store(signals, 1, 1);
+      Atomics.notify(signals, 1);
+      assert.notEqual(Atomics.wait(signals, 2, 0, 15000), "timed-out", "contender must enter SQLite");
+    });
+    db.exec(`CREATE TEMP TRIGGER hold_preparation AFTER INSERT ON workflow_preparations
+      BEGIN SELECT hold_preparation(); END`);
+    contender = new Worker(new URL("./fixtures/checkout-contender.ts", import.meta.url), {
+      workerData: { file, alias, signals, operation },
+    });
+    const contention = new Promise<{ error?: string; dispatches: number }>((resolve, reject) => {
+      contender!.once("message", resolve);
+      contender!.once("error", reject);
+      contender!.once("exit", code => reject(new Error("Contender exited without a result: " + code)));
+    });
+    const [winner, loser] = await Promise.all([prepared(f, { ...request, checkout } as typeof request), contention]);
+    assert.ok(loser.error?.includes("claimed by " + winner.id + ", owning parent parent"), loser.error);
+    assert.equal(loser.dispatches, 0);
+    assert.equal(f.dispatches.length, 0);
+    assert.equal(f.store.preparations().length, 1);
+    assert.equal(f.store.rows().length, 0);
+  });
 });

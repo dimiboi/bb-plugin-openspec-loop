@@ -1,6 +1,6 @@
 # OpenSpec Loop
 
-OpenSpec Loop takes an agreed OpenSpec change from an existing plan through independent plan review, implementation, independent verification and native OpenSpec archive. The `start` command submits to stock BB Workflows, which runs the phase workers and reports completion to the originating thread. Loop records the handoff, owner decisions and delivery evidence.
+OpenSpec Loop delivers an agreed brief or an existing OpenSpec plan through independent plan review, implementation, independent verification and native OpenSpec archive. The `start` command submits to stock BB Workflows, which runs the phase workers and reports completion to the originating thread. Loop records the handoff, owner decisions and delivery evidence.
 
 ## Requirements
 
@@ -9,7 +9,7 @@ OpenSpec Loop takes an agreed OpenSpec change from an existing plan through inde
 
 ## Start from the parent thread
 
-Ask the parent to run the named change through archive. Write the plan first. The installed `openspec-loop` skill runs the command, and the change name is optional when exactly one change is active.
+After agreeing on the outcome, constraints and acceptance criteria in Explore, tell the parent **“deliver this.”** The installed `openspec-loop` skill reserves the named change, prepares the plan with OpenSpec and hands it to independent Review. For an existing ready plan, you can start it directly.
 
 ```sh
 bb openspec-loop start add-search --json

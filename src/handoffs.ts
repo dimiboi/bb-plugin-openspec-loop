@@ -13,6 +13,21 @@ export interface Request {
   checkout?: string;
   store?: string;
 }
+export interface Preparation {
+  id: string;
+  owner: string;
+  projectId: string;
+  environmentId: string;
+  hostId: string;
+  workspace: Workspace;
+  request: Request;
+  brief: string;
+  reservedAt: number;
+  planIdentity: string | null;
+  released?: boolean;
+  releasedAt?: number;
+  promoted?: boolean;
+}
 export type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
@@ -212,24 +227,42 @@ export const terminal = (status: string) => ["succeeded", "failed", "cancelled"]
 export type Store = ReturnType<typeof openHandoffs>;
 export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>) {
   db.exec(`CREATE TABLE IF NOT EXISTS workflow_handoffs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS workflow_preparations (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workflow_archive_holds (host TEXT, root TEXT, handoff TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(host,root));
     CREATE TABLE IF NOT EXISTS workflow_root_generations (host TEXT, root TEXT, generation INTEGER NOT NULL, PRIMARY KEY(host,root))`);
   const parse = (row: { body: string }) => JSON.parse(row.body) as Record;
   const openRows = () =>
     (db.prepare("SELECT body FROM workflow_handoffs WHERE coalesce(json_extract(body,'$.closed'),0)<>1 ORDER BY rowid DESC")
       .all() as { body: string }[]).map(parse);
+  const preparations = () => (db.prepare("SELECT body FROM workflow_preparations ORDER BY rowid DESC").all() as { body: string }[])
+    .map(row => JSON.parse(row.body) as Preparation);
+  const activePreparations = () => (db.prepare(`SELECT body FROM workflow_preparations
+    WHERE coalesce(json_extract(body,'$.released'),0)<>1 AND coalesce(json_extract(body,'$.promoted'),0)<>1
+    ORDER BY rowid DESC`).all() as { body: string }[]).map(row => JSON.parse(row.body) as Preparation);
+  const preparation = (id: string) => {
+    const row = db.prepare("SELECT body FROM workflow_preparations WHERE id=?").get(id) as { body: string } | undefined;
+    return row ? JSON.parse(row.body) as Preparation : undefined;
+  };
+  const savePreparation = (p: Preparation) => db.prepare(
+    "INSERT INTO workflow_preparations VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body"
+  ).run(p.id, JSON.stringify(p));
   const latest = (owner: string) => {
     const row = db.prepare("SELECT body FROM workflow_handoffs WHERE json_extract(body,'$.owner')=? ORDER BY rowid DESC LIMIT 1")
       .get(owner) as { body: string } | undefined;
     return row && parse(row);
   };
   // Rows without closedAt never match, and a hold keeps its handoff.
-  const prune = () =>
+  const prune = () => {
     db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
       AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)`)
       .run(Date.now() - retention);
+    db.prepare(`DELETE FROM workflow_preparations WHERE
+      (json_extract(body,'$.released')=1 AND json_extract(body,'$.releasedAt')<?)
+      OR (json_extract(body,'$.promoted')=1 AND id NOT IN (SELECT id FROM workflow_handoffs))`)
+      .run(Date.now() - retention);
+  };
   prune();
-  const advance = (r: Record) =>
+  const advance = (r: Pick<Record, "hostId" | "workspace">) =>
     db.prepare(`INSERT INTO workflow_root_generations VALUES (?,?,1)
       ON CONFLICT(host,root) DO UPDATE SET generation=generation+1`).run(r.hostId, r.workspace.planningRoot);
   const get = (id: string) => {
@@ -283,6 +316,17 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       if (keys.changeDir && keys.changeDir === other.workspace.changeDir)
         conflict("Active change " + keys.changeDir, other.id, other.owner);
     }
+    for (const p of activePreparations()) {
+      if (p.owner === owner) {
+        if (sameOptions(p.request, request) && (!workspace || (p.hostId === host && sameWorkspace(p.workspace, workspace)))) continue;
+        conflict("Parent " + owner, p.id, p.owner);
+      }
+      if (p.hostId !== host) continue;
+      if (keys.checkout && keys.checkout === p.workspace.checkout)
+        conflict("Checkout " + keys.checkout, p.id, p.owner);
+      if (keys.changeDir && keys.changeDir === p.workspace.changeDir)
+        conflict("Active change " + keys.changeDir, p.id, p.owner);
+    }
     if (host && keys.planningRoot) peer(host, keys.planningRoot);
   }
   const create = db.transaction(
@@ -294,11 +338,20 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       request: Request,
       phaseModels: PhasePreferences,
       coordinatorVersion?: 1,
+      expectedPreparation?: Preparation,
     ) => {
       prune();
       const previous = existing(target.owner, request, target);
       if (previous) return { record: previous, submit: false };
-      const id = randomUUID();
+      const pending = activePreparations().find(p => p.owner === target.owner);
+      if (pending || expectedPreparation) {
+        if (!pending || !expectedPreparation || !isDeepStrictEqual(pending, expectedPreparation) ||
+            !sameWorkspace(pending.workspace, target.workspace) || pending.hostId !== target.hostId ||
+            pending.projectId !== target.projectId || pending.environmentId !== target.environmentId ||
+            (pending.planIdentity !== null && pending.planIdentity !== target.admitted.identity))
+          throw new Error("Planning preparation changed during admission. Retry start from the pinned parent.");
+      }
+      const id = pending?.id ?? randomUUID();
       const r: Record = {
         ...target,
         id,
@@ -319,6 +372,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
         },
       };
       save(r);
+      if (pending) savePreparation({ ...pending, promoted: true });
       return { record: r, submit: true };
     },
   );
@@ -341,13 +395,54 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
   // Release and resolve advance a counter that deleting handoffs never lowers.
   // A completed peer therefore invalidates a concurrent gate even after its
   // exclusive hold is released and its row is pruned.
-  function rootGeneration(r: Record) {
+  function rootGeneration(r: Pick<Record, "hostId" | "workspace">) {
     const row = db.prepare("SELECT generation FROM workflow_root_generations WHERE host=? AND root=?")
       .get(r.hostId, r.workspace.planningRoot) as { generation: number } | undefined;
     return row?.generation ?? 0;
   }
   return {
     get,
+    preparation,
+    preparations,
+    activePreparation: (owner: string) => activePreparations().find(p => p.owner === owner),
+    prepare: db.transaction((target: Omit<Preparation, "id" | "reservedAt">, generation: number, expected?: Preparation) => {
+      prune();
+      existing(target.owner, target.request, target);
+      const pending = activePreparations().find(p => p.owner === target.owner);
+      if (expected && (!pending || !isDeepStrictEqual(pending, expected)))
+        throw new Error("Planning preparation changed concurrently. Inspect its status before retrying.");
+      if (pending) {
+        if (pending.brief !== target.brief || pending.projectId !== target.projectId ||
+            pending.environmentId !== target.environmentId || !sameWorkspace(pending.workspace, target.workspace) ||
+            (pending.planIdentity !== null && pending.planIdentity !== target.planIdentity))
+          throw new Error("The owning parent's preparation pins a different brief or workspace.");
+        if (pending.planIdentity === null && target.planIdentity !== null) {
+          pending.planIdentity = target.planIdentity;
+          savePreparation(pending);
+        }
+        return pending;
+      }
+      const handoff = openRows().find(r => r.owner === target.owner);
+      if (handoff) conflict("Parent " + target.owner, handoff.id, handoff.owner);
+      if (rootGeneration(target) !== generation)
+        throw new Error("Shared spec root changed during preparation. Retry prepare.");
+      const p: Preparation = { ...target, id: randomUUID(), reservedAt: Date.now() };
+      savePreparation(p);
+      advance(p);
+      return p;
+    }).immediate,
+    releasePreparation: db.transaction((owner: string, id: string) => {
+      const p = preparation(id);
+      if (!p || p.owner !== owner) throw new Error("Only the owning parent may release this preparation.");
+      if (p.promoted) throw new Error("Preparation was promoted to a delivery handoff; use its status and close controls.");
+      if (!p.released) {
+        p.released = true;
+        p.releasedAt = Date.now();
+        savePreparation(p);
+        advance(p);
+      }
+      return p;
+    }).immediate,
     completed(id: string) {
       const row = db.prepare(`SELECT body FROM workflow_handoffs
         WHERE EXISTS (SELECT 1 FROM json_each(body,'$.continuation.runs') WHERE value=?)`).get(id) as { body: string } | undefined;
@@ -410,6 +505,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     reserve(expected: Record, intent: ArchiveIntent, pid: number, generation: number) {
       return update(expected, (r) => {
         if (r.closed || r.intent || r.outcome) throw new Error("Archive handoff is closed or already has an intent.");
+        const planning = activePreparations().find(p => p.hostId === r.hostId && p.workspace.planningRoot === r.workspace.planningRoot);
+        if (planning) conflict("Planning preparation at " + r.workspace.planningRoot, planning.id, planning.owner);
         if (rootGeneration(r) !== generation)
           throw new Error("Peer closeout changed the shared spec root during the archive gate.");
         db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)").run(

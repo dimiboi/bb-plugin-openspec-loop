@@ -220,6 +220,7 @@ export async function resolveWorkspace(
   run: Command = command,
   onKeys?: (keys: ClaimKeys) => void,
   identify = false,
+  planning = false,
 ): Promise<Workspace> {
   onKeys?.({});
   if (!isAbsolute(input.cwd)) throw new Error("The parent environment has no absolute checkout path.");
@@ -267,6 +268,7 @@ export async function resolveWorkspace(
 
   await assertManagedPathsOutsideGitlinks(workspace, change, signal);
   for (const folder of [specRoot, join(specRoot, "changes"), join(specRoot, "specs")]) {
+    if (planning && folder === join(specRoot, "changes") && !await exists(folder)) continue;
     if (!(await stat(folder)).isDirectory() || await realpath(folder) !== folder) {
       throw new Error(`OpenSpec requires a directory within the pinned planning root at ${folder}.`);
     }
@@ -300,4 +302,17 @@ export async function confirmWritable(workspace: Workspace, roots: string[], unr
     await access(path, constants.R_OK | constants.W_OK | constants.X_OK);
   }
   return true;
+}
+
+// Planning admission resolves the normal native layout without pretending a plan is complete.
+export async function resolvePlanningWorkspace(
+  input: PreflightInput & { existingPlan: boolean }, signal?: AbortSignal, run: Command = command,
+  onKeys?: (keys: ClaimKeys) => void,
+) {
+  const workspace = await resolveWorkspace(input, signal, run, onKeys, false, true);
+  const identity = await directoryIdentity(workspace);
+  if (identity && !input.existingPlan)
+    throw new Error("An active plan already exists at " + workspace.changeDir +
+      ". Read it and explicitly select --existing-plan only for the same agreed brief.");
+  return { workspace, identity };
 }
