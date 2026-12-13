@@ -288,14 +288,23 @@ async function turn(prompt, update) {
       while (existsSync(join(root, "hold-opened-correction"))) await delay(50);
       correctedSkillOpening = true;
     }
-    const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, phase);
+    let openedResponse;
+    const readPhase = correctedSkillOpening ? (action, fields) => {
+      const response = phase(action, fields);
+      if (action === "opened") {
+        if (response.accepted !== true) throw Error("Corrected skill opening was not accepted");
+        openedResponse = response;
+      }
+      return response;
+    } : phase;
+    const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, readPhase);
     if (read.blocked) {
       if (existsSync(proposal)) log("error", { message: read.blocked.evidence });
       return args.resultTransport === "ack-v1"
         ? { stockResult: read.blocked.workflowResult, stage, runId } : JSON.stringify(read.blocked);
     }
     const content = read.bytes;
-    if (correctedSkillOpening) log("opened-corrected", { stage, runId, accepted: true });
+    if (correctedSkillOpening) log("opened-corrected", { stage, runId, accepted: openedResponse.accepted });
     log("opened", { stage, path: expected.path });
     const instruction = /^Record the evidence word (\S+)\.$/m.exec(content.toString());
     // The accepted evidence record can carry an earlier worker's word, so check the instruction sentence.

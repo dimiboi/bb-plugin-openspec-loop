@@ -148,8 +148,10 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
             check('missingDigestCorrectedInSameWorker',len(omitted)==len(refused)==len(corrected)==len(verify_calls)==1
                 and omitted[0]['thread']==refused[0]['thread']==corrected[0]['thread']==verify_calls[0]['childThreadId']
                 and corrected[0].get('accepted') is True)
-            check('explicitMissingDigestCorrection',omitted[0].get('correction',{}).get('action')=='opened'
-                and omitted[0].get('correction',{}).get('missing')==['digest'])
+            correction=omitted[0].get('correction',{})
+            check('explicitMissingDigestCorrection',correction.get('accepted') is False
+                and 'workflowResult' not in correction and correction.get('correction',{}).get('action')=='opened'
+                and correction.get('correction',{}).get('missing')==['digest'])
             control['sameWorkerOpenedCorrection']={'missingField':'digest','verifyStockCalls':1,
                 'sameWorker':True,'acceptedAfterCorrection':True}
         else:

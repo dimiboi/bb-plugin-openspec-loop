@@ -12,7 +12,7 @@ from unittest.mock import patch
 from bb_live_revision import (PHASES, CHILD, PARENT, FIXTURE_SELECTION, PERMISSION_MODE, ROLE_PROVIDERS,
                               assess, assignment, parent_archive_receipt, permission_compatibility, prepare, run_live_revision,
                               terminal_settlement_blocker, verification_timing, acknowledgement, acknowledgement_audit,
-                              canonical_digest, capture_acceptances)
+                              canonical_digest, capture_acceptances, public_wire_evidence)
 from test_bb_live_probe import event, notice
 from bb_test_instance import NODE
 
@@ -107,6 +107,29 @@ def coalesced_evidence():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_public_wire_capture_preserves_issued_submitted_and_redacts_refusal(self):
+        observed=valid_evidence()
+        receipt=observed['calls'][5]['result']
+        rows=observed['events']['thr_fixture_child_5']
+        rows[2:2]=[
+            event('item/completed',415,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'opened','source':'fixture-path'},
+                'result':{'accepted':False,'correction':{'action':'opened','missing':['digest']}}}),
+            event('item/completed',416,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'opened','source':'fixture-path','digest':'f'*64},'result':{'accepted':True}}),
+            event('item/completed',417,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'result'},'result':{'workflowResult':receipt}}),
+            event('item/completed',418,item={'type':'toolCall','tool':'bb_workflow_result','arguments':{'value':receipt},'result':{'accepted':True}})]
+        proof=public_wire_evidence(observed)
+        worker=proof['workers'][0]
+        self.assertEqual(worker['opened'][0]['missing'],['digest'])
+        self.assertTrue(worker['opened'][1]['accepted'])
+        self.assertTrue(worker['submittedMatchesIssued'])
+        self.assertEqual(worker['issued'][0]['wire']['receipt'],receipt['receipt'])
+        rows[-1]=event('item/completed',419,item={'type':'agentMessage','text':'private diagnostic for fixture@example.invalid'})
+        serialized = json.dumps(public_wire_evidence(observed))
+        self.assertNotIn('fixture@example.invalid', serialized)
+        self.assertNotIn('private diagnostic', serialized)
+        rows[-2]['data']['item']['arguments']['value']={'receipt':'unrecorded','reason':'Opened skill source differs.'}
+        self.assertFalse(public_wire_evidence(observed)['workers'][0]['submittedMatchesIssued'])
+
     def test_ack_is_exact_and_bound_to_full_saved_evidence(self):
         for field,value in (('digest','0'*64),('version',True),('retryable',0),('evidence','unexpected')):
             self.reject(lambda e,field=field,value=value:e['calls'][5]['result'].update({field:value}))
@@ -388,6 +411,10 @@ class BoundaryTests(unittest.TestCase):
 
     def test_driver_only_sends_initial_assignment_and_teardown_controls(self):
         observed = coalesced_evidence()
+        receipt=observed['calls'][5]['result']
+        observed['events']['thr_fixture_child_5'][2:2]=[
+            event('item/completed',417,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'result'},'result':{'workflowResult':receipt}}),
+            event('item/completed',418,item={'type':'toolCall','tool':'bb_workflow_result','arguments':{'value':receipt},'result':{'accepted':True}})]
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             archive = root / "openspec/changes/archive/fixture-show-greeting"

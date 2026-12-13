@@ -10,7 +10,7 @@
 - [x] 2.1 Implement the owning parent's completion command, exact replay and settlement before reservation. Exercise premature, concurrent, stale and foreign run IDs, ambiguous acknowledgements, explicit stop and legacy records in focused coordinator tests.
 - [x] 2.2 Route accepted automatic revisions through separate Revise, Review, Apply, Verify and Archive stock runs. Exercise returned and lost responses, carried evidence and bounded repair, and prove that retry cannot edit over an acceptance.
 - [x] 2.3 Update the parent skill and operator guides for completion-driven progress, bounded settlement observation and one owner answer. Verify the documented interface and all documentation checks.
-- [ ] 2.4 Reproduce a native verifier rewriting its accepted checks during forwarding. Implement and verify compact acknowledgements on new single-phase workers, with exact saved-result binding, retry handling and compatibility with full-verdict runs. Require one opaque receipt and test same-worker correction of an omitted skill digest.
+- [x] 2.4 Reproduce a native verifier rewriting its accepted checks during forwarding. Implement and verify compact acknowledgements on new single-phase workers, with exact saved-result binding, retry handling and compatibility with full-verdict runs. Require one opaque receipt and test same-worker correction of an omitted skill digest.
 
 ## 3. Verify delivery
 

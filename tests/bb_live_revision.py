@@ -182,6 +182,93 @@ def _objects(value, depth=0):
             yield from _objects(parsed, depth + 1)
 
 
+def redact_diagnostic(value):
+    # Only fixed plugin diagnostics may be copied into a portable report.
+    for field in ("acknowledgement", "evidence", "checks", "kind", "scope"):
+        known = f"Completed stock result conflicts with saved phase acceptance at {field}."
+        if known in value:
+            return known
+    opened_error = "Opened skill source differs from the selected installation."
+    if opened_error in value:
+        return opened_error
+    return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
+
+
+def _wire_shape(value):
+    if not isinstance(value, dict):
+        return {"type": type(value).__name__}
+    receipt = value.get("receipt")
+    shape = {"type": "object", "fields": sorted(key if key in ("receipt", "reason", "digest", "version", "kind", "retryable")
+             else "unrecognized" for key in value), "receiptType": type(receipt).__name__}
+    if isinstance(receipt, str):
+        if receipt == "unrecorded" or re.fullmatch(r"loop-(?:ack|retry)-v1:[0-9a-f]{64}", receipt):
+            shape["receipt"] = receipt
+        else:
+            shape["receiptSha256"] = hashlib.sha256(receipt.encode()).hexdigest()
+    if isinstance(value.get("reason"), str):
+        shape["reason"] = redact_diagnostic(value["reason"])
+    return shape
+
+
+def public_wire_evidence(evidence):
+    """Preserve bounded public tool proof before disposable storage disappears."""
+    proof = []
+    for call in evidence.get("calls", []):
+        if call.get("phase") != "Verify":
+            continue
+        rows = evidence.get("events", {}).get(call.get("childThreadId"), [])
+        issued, submitted, opened, errors = [], [], [], []
+        issued_value = submitted_value = None
+        for event in rows:
+            item = event.get("data", {}).get("item", {})
+            if event.get("type") != "item/completed" or item.get("type") != "toolCall":
+                continue
+            tool, args = item.get("tool", ""), item.get("arguments", {})
+            if "openspec_loop_phase" in tool:
+                if args.get("action") == "opened":
+                    attempt = {"seq": event.get("seq"), "sourceSupplied": bool(args.get("source")),
+                               "digestSupplied": bool(args.get("digest")), "accepted": None, "missing": []}
+                    for response in _objects(item.get("result")):
+                        if type(response.get("accepted")) is bool:
+                            attempt["accepted"] = response["accepted"]
+                        correction = response.get("correction", {})
+                        if isinstance(correction, dict) and isinstance(correction.get("missing"), list):
+                            attempt["missing"] = [field for field in correction["missing"] if field in ("source", "digest")]
+                    opened.append(attempt)
+                for response in _objects(item.get("result")):
+                    value = response.get("workflowResult")
+                    if isinstance(value, dict):
+                        issued_value = value
+                        issued.append({"seq": event.get("seq"), "wire": _wire_shape(value)})
+                if isinstance(item.get("error"), str):
+                    errors.append(redact_diagnostic(item["error"]))
+            if "bb_workflow_result" in tool:
+                submitted_value = args.get("value")
+                submitted.append({"seq": event.get("seq"), "wire": _wire_shape(args.get("value"))})
+        final_messages = [redact_diagnostic(event.get("data", {}).get("item", {}).get("text", ""))
+            for event in rows if event.get("type") == "item/completed" and
+            event.get("data", {}).get("item", {}).get("type") == "agentMessage"]
+        proof.append({"phase": "Verify", "opened": opened, "issued": issued, "submitted": submitted,
+            "submittedMatchesIssued": bool(issued and submitted and issued_value == submitted_value),
+            "publicToolErrors": list(dict.fromkeys(errors)), "finalWorkerMessage": final_messages[-1] if final_messages else None})
+    parent_refusals = []
+    for event in evidence.get("events", {}).get(evidence.get("parent"), []):
+        item = event.get("data", {}).get("item", {})
+        if event.get("type") != "item/completed" or item.get("type") != "commandExecution" or not item.get("exitCode"):
+            continue
+        if not re.search(r"\bbb\s+openspec-loop\s+advance\b", item.get("command", "")):
+            continue
+        output = item.get("aggregatedOutput", "")
+        for value in _objects(output):
+            error = value.get("error")
+            message = error.get("message") if isinstance(error, dict) else error if isinstance(error, str) else None
+            if message:
+                parent_refusals.append(redact_diagnostic(message))
+        for message in re.findall(r"Completed stock[^\n\r\"}]{1,250}", output):
+            parent_refusals.append(redact_diagnostic(message.rstrip("\\")))
+    return {"workers": proof, "parentRefusals": list(dict.fromkeys(parent_refusals))}
+
+
 def _event_before(first, second):
     if not first or not second:
         return False
@@ -403,6 +490,11 @@ def assess(evidence):
         row["identityCorrelated"] and row["stockAckMatchesFullAcceptance"] for row in ack_audit),
         all(row["available"] for row in ack_audit) and (len(ack_audit) == 4 or len(runs) < MAX_RUNS))
     verify_ack = next((row for row in ack_audit if row["phase"] == "Verify"), {})
+    wire_proof = public_wire_evidence(evidence)
+    if evidence.get("requirePublicWireProof"):
+        wire = next(iter(wire_proof["workers"]), {})
+        available = bool(wire.get("issued") and wire.get("submitted"))
+        check("nativePublicWireCaptured", available and wire.get("submittedMatchesIssued") is True, available)
     check("sevenAcceptedVerifyChecksPreserved", verify_ack.get("acceptedKind") == "clean" and
           verify_ack.get("acceptedCheckCount") == 7 and verify_ack.get("stockAckMatchesFullAcceptance") is True,
           bool(verify_ack) if len(runs) == MAX_RUNS else True)
@@ -533,6 +625,7 @@ def assess(evidence):
     return {"status": status, "assertions": assertions, "missingEvidence": missing,
             "observedCause": cause, "callOutcomes": outcomes,
             "acknowledgements": ack_audit,
+            "publicWireEvidence": wire_proof,
             "finalVerifyChecksSha256": canonical_digest(final_checks) if isinstance(final_checks, list) else None,
             "completionProof": completion_proof,
             "verificationTiming": verification_timing(evidence),
@@ -562,6 +655,7 @@ def run_live_revision(instance, report, timeout=300):
         live.update(status="blocked", blockedReason=blocked, parentTurns=0, childDispatches=0)
         return
     evidence = {"events": {}, "runs": [], "calls": [], "effective": {}, "fault": [], "strictNoticeBindings": True,
+                "requirePublicWireProof": True,
                 "eventsComplete": None, "fixtureResult": None, "final": {}}
     parent, known_threads, known_runs, context = None, set(), set(), None
     operation = "prepare"
