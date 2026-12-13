@@ -57,6 +57,12 @@ def greeting_outputs(checkout):
     return {"text": "Hello, Ada!\n", "json": {"message": "Hello, Ada!"}}
 
 
+def canonical_greeting_contract(text):
+    """Check acceptance content, allowing independently chosen requirement names."""
+    baseline = (FIXTURE / "openspec/specs/greeting/spec.md").read_text().split("## Requirements\n", 1)[1].strip()
+    return baseline in text and all(part in text for part in ("--json", "message"))
+
+
 def fixture_events(root):
     path = root / "events.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -73,11 +79,8 @@ def verify_greeting(checkout, report):
     return outputs
 
 
-def run_scripted(instance, report, timeout=180):
+def configure_greeting_fixture(instance):
     root, bb = instance.root, instance.bb
-    report["scripted"] = dict(parentTurns="unavailable", childDispatches=0, usage="unavailable",
-        paidModelCalls=0, interventionCount="unknown", assertions={}, controls=["initial assignment"])
-    report["milestone"] = "configuring-scripted-provider"
     (root / "greeting-control").touch()
     bb("plugin", "enable", "provider-acp")
     agent = dict(id="loop-fixture", displayName="Loop fixture", command=NODE,
@@ -85,6 +88,14 @@ def run_scripted(instance, report, timeout=180):
         nativeReasoning=dict(configId="reasoning", supportedLevels=["medium"], defaultLevel="medium"),
         nativeSkillRoots={"project": ["fixture-skills"]})
     bb("plugin", "config", "provider-acp", "set", "customAgents", json.dumps([agent]))
+
+
+def run_scripted(instance, report, timeout=180):
+    root, bb = instance.root, instance.bb
+    report["scripted"] = dict(parentTurns="unavailable", childDispatches=0, usage="unavailable",
+        paidModelCalls=0, interventionCount="unknown", assertions={}, controls=["initial assignment"])
+    report["milestone"] = "configuring-scripted-provider"
+    configure_greeting_fixture(instance)
     parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
         "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",
         "--prompt", "LOOP_FIXTURE_START")
@@ -126,7 +137,7 @@ def run_scripted(instance, report, timeout=180):
     assertions["archivedArtifacts"] = (not (instance.checkout / "openspec/changes/show-greeting").exists()
         and all((archive / name).is_file() for name in [".openspec.yaml", "proposal.md", "design.md", "tasks.md", "specs/greeting/spec.md"]))
     canonical = (instance.checkout / "openspec/specs/greeting/spec.md").read_text()
-    assertions["canonicalSpec"] = "### Requirement: JSON greeting" in canonical and "### Requirement: Plain greeting" in canonical
+    assertions["canonicalSpec"] = canonical_greeting_contract(canonical)
     assertions["checkoutReleased"] = result["checkoutReleased"] is True
     # Confirm the workflow source came from the selected installed copy, not this driver's checkout.
     source = subprocess.check_output([NODE, "--input-type=module", "-e",
@@ -174,7 +185,7 @@ def collect_scripted(instance, report):
         summary["interventionEvidence"] = "unavailable"
 
 
-def execute(source, report_path, live=False, timeout=180, instance_factory=DisposableBB, scenario=None):
+def execute(source, report_path, live=False, timeout=180, instance_factory=DisposableBB, scenario=None, seed_fixture=seed):
     source, report_path = Path(source).resolve(), Path(report_path).resolve()
     started = time.monotonic()
     report = dict(schemaVersion=1, scenario="live-completion" if live else "scripted-greeting", status="failed",
@@ -195,7 +206,7 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Dispo
                 raise ValueError("Report must be outside disposable root")
             instance = instance_factory(root, source=source,
                 extra_env={"CODEX_HOME": os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))} if live else {})
-            seed(instance.checkout)
+            seed_fixture(instance.checkout)
             report["fixture"]["seedSha256"] = fingerprint(instance.checkout)
             try:
                 report["milestone"] = "starting-services"
@@ -254,13 +265,19 @@ def main():
     mode.add_argument("--revision", choices=["within", "beyond", "delivered"],
         help="Scripted real-BB accepted Apply revision regression (no paid models)")
     mode.add_argument("--live-revision", action="store_true", help="Opt in to native-parent accepted Apply revision probe")
+    mode.add_argument("--brief-delivery", action="store_true",
+        help="Scripted packaged brief preparation, replay and ownership checks (no paid models)")
+    mode.add_argument("--live-brief-delivery", action="store_true",
+        help="Opt in to one bounded native brief-to-archive trial including Apply response loss and native Verify")
     mode.add_argument("--revision-retry-control", choices=["enabled", "disabled"],
         help="Exercise native trial setup with deterministic workers and the selected stock retry plugin state")
     parser.add_argument("--cli-mode", choices=["json", "text"], default="json",
         help="Parent advance output mode for scripted revision trials")
-    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
-    parser.error("--timeout must be between 10 and 300 seconds") if not 10 <= args.timeout <= 300 else None
+    limit = 480 if args.live_brief_delivery else 300
+    args.timeout = args.timeout if args.timeout is not None else (480 if args.live_brief_delivery else 180)
+    parser.error(f"--timeout must be between 10 and {limit} seconds") if not 10 <= args.timeout <= limit else None
     scenario = None
     if args.revision:
         from bb_scripted_revision import run_scripted_revision
@@ -275,8 +292,15 @@ def main():
         from bb_native_setup_control import run_control
         def scenario(instance, report, timeout):
             return run_control(instance, report, timeout, retry_enabled=args.revision_retry_control == "enabled")
-    native_setup = args.live or args.live_revision or args.revision_retry_control is not None
-    report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario)
+    elif args.brief_delivery or args.live_brief_delivery:
+        from bb_brief_delivery import run_scripted_brief, run_native_brief
+        scenario = run_native_brief if args.live_brief_delivery else run_scripted_brief
+    native_setup = args.live or args.live_revision or args.live_brief_delivery or args.revision_retry_control is not None
+    seed_fixture = seed
+    if args.brief_delivery or args.live_brief_delivery:
+        from bb_brief_delivery import seed_brief
+        seed_fixture = seed_brief
+    report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario, seed_fixture=seed_fixture)
     print(json.dumps({"status": report["status"], "report": str(args.report)}))
     return 0 if report["status"] == "passed" else 2 if report["status"] in ("blocked", "inconclusive") else 1
 

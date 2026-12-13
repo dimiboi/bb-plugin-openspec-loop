@@ -465,7 +465,9 @@ class BoundaryTests(unittest.TestCase):
                 path.touch()
             canonical = root / "openspec/specs/greeting/spec.md"
             canonical.parent.mkdir(parents=True)
-            canonical.write_text("### Requirement: Plain greeting\n### Requirement: JSON greeting\n")
+            from bb_trial import FIXTURE
+            canonical.write_text((FIXTURE / "openspec/specs/greeting/spec.md").read_text() + "\n" +
+                                 (FIXTURE / "openspec/changes/show-greeting/specs/greeting/spec.md").read_text())
             observed["final"]["outcome"]["archive"] = str(archive)
             calls = []
             sent=False

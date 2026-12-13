@@ -443,7 +443,7 @@ def assess(evidence):
     check("phaseSequence", actual_phases == PHASES or retry)
     check("oneReviseSuccessor", sum(c.get("phase") == "Revise" for c in calls) == 1)
     check("distinctWorkers", len({c.get("childThreadId") for c in calls}) == len(calls))
-    check("boundedParentTurns", 2 <= len(_turns(parent_events, "started")) <= 8)
+    check("boundedParentTurns", 2 <= len(_turns(parent_events, "started")) <= evidence.get("parentTurnLimit", 8))
     check("noUnexpectedThreads", evidence.get("threadCount") == len(calls) + 1,
           evidence.get("threadCount") is not None)
     accepted = [e for e in fault if e.get("action") == "accepted-revision"]
@@ -640,10 +640,10 @@ def assess(evidence):
             "effectiveSelections": selections, "usage": _usage(events_by_thread)}
 
 
-def run_live_revision(instance, report, timeout=300):
+def run_live_revision(instance, report, timeout=300, *, delivery=None):
     report["scenario"] = "live-accepted-apply-revision"
     started = time.monotonic()
-    deadline = started + min(max(float(timeout), 1), 300)
+    deadline = started + min(max(float(timeout), 1), delivery.timeout_limit if delivery else 300)
     live = report.setdefault("live", {})
     live.update(selected={"parent": PARENT.copy(), "Verify": CHILD.copy(), "serviceTier": "default", "permissionMode": PERMISSION_MODE},
                 roles={"parent": "native coordinator", "Review": "deterministic fixture",
@@ -659,11 +659,18 @@ def run_live_revision(instance, report, timeout=300):
     evidence = {"events": {}, "runs": [], "calls": [], "effective": {}, "fault": [], "strictNoticeBindings": True,
                 "requirePublicWireProof": True,
                 "eventsComplete": None, "fixtureResult": None, "final": {}}
+    if delivery:
+        evidence["parentTurnLimit"] = delivery.parent_turn_limit
+    def assessment():
+        value = assess(evidence)
+        return delivery.assess(evidence, value) if delivery else value
     parent, known_threads, known_runs, context = None, set(), set(), None
     stock_proof_attempts, stock_proof_since = 0, None
     operation = "prepare"
     try:
         evidence["sourceHash"] = prepare(instance)
+        if delivery:
+            delivery.prepared(instance, evidence, live)
         live["permissionPreflight"] = permission_compatibility(instance)
         if not live["permissionPreflight"]["compatible"]:
             report["status"] = live["status"] = "blocked"
@@ -685,7 +692,7 @@ def run_live_revision(instance, report, timeout=300):
             live["blockedReason"] = "retry-settlement-handler-unavailable"
             return
         prompt = instance.root / "live-revision-assignment.txt"
-        prompt.write_text(assignment())
+        prompt.write_text(delivery.assignment() if delivery else assignment())
         operation = "prepare-native-parent"
         prepared = instance.bb("environment", "create", "--project", instance.project_id,
             "--machine", instance.machine["id"], "--provider", "project-checkout",
@@ -731,9 +738,12 @@ def run_live_revision(instance, report, timeout=300):
             for thread in [parent, *[c.get("childThreadId") for c in evidence["calls"] if c.get("phase") == "Verify"]]:
                 evidence["effective"][thread] = effective_selections(instance, thread, evidence["events"].get(thread, []))
             barrier = instance.root / "pause-first"
-            if barrier.exists() and _turns(evidence["events"][parent], "completed"):
+            if delivery:
+                delivery.observe(instance, evidence)
+            if barrier.exists() and _turns(evidence["events"][parent], "completed") and (
+                    not delivery or delivery.ready_to_release(evidence)):
                 barrier.unlink()
-            from bb_trial import fixture_events, greeting_outputs
+            from bb_trial import canonical_greeting_contract, fixture_events, greeting_outputs
             evidence["fault"] = fixture_events(instance.root)
             parent_info = next((thread for thread in threads if thread.get("id") == parent), {})
             starts = _turns(evidence["events"][parent], "started")
@@ -762,14 +772,13 @@ def run_live_revision(instance, report, timeout=300):
                     and all((archive / name).is_file() for name in (
                         ".openspec.yaml", "proposal.md", "design.md", "tasks.md", "specs/greeting/spec.md"))
                     and canonical.is_file()
-                    and all(name in canonical.read_text() for name in (
-                        "### Requirement: Plain greeting", "### Requirement: JSON greeting")))
+                    and canonical_greeting_contract(canonical.read_text()))
                 try:
                     greeting_outputs(instance.checkout)
                     evidence["fixtureResult"] = True
                 except (AssertionError, ValueError, subprocess.CalledProcessError):
                     evidence["fixtureResult"] = False
-            live.update(assess(evidence))
+            live.update(assessment())
             if not evidence["runs"] and parent_settled and intake_refused(evidence["events"][parent]):
                 live["stopReason"] = "intake-refused"
                 break
@@ -783,7 +792,7 @@ def run_live_revision(instance, report, timeout=300):
                     break
             excessive = (len(listed) > MAX_RUNS or len(evidence["calls"]) > len(PHASES) + 1
                          or len(threads) > len(PHASES) + 2
-                         or len(_turns(evidence["events"][parent], "started")) > 8)
+                         or len(_turns(evidence["events"][parent], "started")) > evidence.get("parentTurnLimit", 8))
             attribution = live["interventions"]
             if attribution.get("pendingStockCorrectionProofCount", 0):
                 if stock_proof_since is None:
@@ -807,7 +816,7 @@ def run_live_revision(instance, report, timeout=300):
             time.sleep(.25)
         else:
             live["stopReason"] = "timeout"
-        live.update(assess(evidence))
+        live.update(assessment())
         report["status"] = live["status"]
         if live.get("stopReason") == "intake-refused":
             report["status"] = live["status"] = "blocked"
@@ -815,9 +824,14 @@ def run_live_revision(instance, report, timeout=300):
             report["status"] = live["status"] = "failed"
     except Exception as error:
         live.update(status="inconclusive", exceptionType=type(error).__name__, lastOperation=operation)
-        live.update({key: value for key, value in assess(evidence).items() if key != "status"})
+        live.update({key: value for key, value in assessment().items() if key != "status"})
         report["status"] = "inconclusive"
     finally:
+        if delivery:
+            try:
+                live["terminalEvidence"] = delivery.terminal(instance, evidence)
+            except Exception as error:
+                live["terminalEvidence"] = {"available": False, "errorType": type(error).__name__}
         # Control actions begin only once measurement has ended. They are teardown,
         # never a substitute for parent continuation or recovery.
         for run in known_runs:

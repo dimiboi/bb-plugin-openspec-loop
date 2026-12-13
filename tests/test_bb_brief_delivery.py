@@ -1,0 +1,190 @@
+"""Unpaid controls for brief fixtures, provenance and native failure evidence."""
+from contextlib import closing
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from bb_brief_delivery import BRIEF, NativeBriefDelivery, plan_scope, run_native_brief, seed_brief
+from bb_live_revision import assess
+from bb_test_instance import NODE
+from bb_trial import FIXTURE, canonical_greeting_contract, fingerprint
+from test_bb_live_probe import event
+from test_bb_live_revision import command, valid_evidence
+
+
+def native_evidence():
+    observed = valid_evidence()
+    observed["parentTurnLimit"] = 10
+    observed["brief"] = {"noSeededPlan": True, "briefSha256": "fixture-digest", "reviewSnapshot": {
+        "completePlan": True, "beforeAnyApply": True, "openTasks": True,
+        "implementationUnchanged": True, "canonicalUnchanged": True,
+        "durableParentPreparationBeforeArtifacts": True, "preparationRecordsAcceptanceScope": True,
+        "acceptanceScope": {"plainAcceptance": True, "jsonAcceptance": True, "formatterReuse": True,
+                            "noNewDependencies": True, "bothModesTested": True}}}
+    parent = observed["parent"]
+    prep = command("bb openspec-loop prepare show-greeting --brief 'Agreed acceptance' --json", 6, "turn-fixture-1")
+    prep["data"]["item"]["aggregatedOutput"] = json.dumps({
+        "preparation": True, "owner": parent, "change": "show-greeting", "id": "fixture-preparation"})
+    write = command("python3 -c 'Path(\"openspec/changes/show-greeting/proposal.md\").write_text(plan)'", 8, "turn-fixture-1")
+    message = event("item/completed", 610, "turn-fixture-7",
+                    item={"type": "agentMessage", "text": "Archived successfully; verification passed."})
+    observed["events"][parent].extend([prep, write, message])
+    observed["events"][parent].sort(key=lambda row: row["createdAt"])
+    return observed
+
+
+class BriefDeliveryTests(unittest.TestCase):
+    def test_seed_has_working_baseline_and_no_active_change_or_parent_prompt(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b = Path(root) / "a", Path(root) / "b"
+            seed_brief(a)
+            seed_brief(b)
+            self.assertEqual(fingerprint(a), fingerprint(b))
+            self.assertFalse((a / "openspec/changes").exists())
+            self.assertFalse((a / "AGENTS.md").exists())
+            self.assertFalse((a / ".agents").exists())
+            subprocess.run([NODE, "--test", "greet.test.mjs"], cwd=a, check=True, capture_output=True)
+            self.assertEqual(subprocess.check_output([NODE, "greet.mjs", "Ada"], cwd=a, text=True), "Hello, Ada!\n")
+            self.assertNotEqual(subprocess.run([NODE, "greet.mjs", "--json", "Ada"], cwd=a, capture_output=True).returncode, 0)
+
+    def test_only_normal_brief_and_explicit_delivery_reach_native_parent(self):
+        self.assertEqual(NativeBriefDelivery.assignment(), BRIEF + "\n")
+        self.assertTrue(BRIEF.endswith("Deliver this."))
+        for coaching in ("bb openspec-loop", "skill", "receipt", "Review", "archive", "fixture", "prepare"):
+            self.assertNotIn(coaching, BRIEF)
+        self.assertEqual(NativeBriefDelivery.timeout_limit, 480)
+
+    def test_independently_named_requirement_and_multiple_tasks_are_valid(self):
+        with tempfile.TemporaryDirectory() as root:
+            change = Path(root) / "plan"
+            shutil.copytree(FIXTURE / "openspec/changes/show-greeting", change)
+            (change / "tasks.md").write_text("- [ ] Reuse the existing formatter\n- [ ] Test plain output\n- [ ] Test JSON output\n")
+            delta = change / "specs/greeting/spec.md"
+            delta.write_text(delta.read_text().replace("JSON greeting", "Structured output"))
+            self.assertTrue(all(plan_scope(change).values()), plan_scope(change))
+            baseline = (FIXTURE / "openspec/specs/greeting/spec.md").read_text()
+            self.assertTrue(canonical_greeting_contract(baseline + delta.read_text()))
+            (change / "design.md").write_text("Use a new dependency.\n")
+            self.assertFalse(plan_scope(change)["noNewDependencies"])
+
+    def test_parent_provenance_and_meaningful_receipt_without_product_wording(self):
+        evidence = native_evidence()
+        result = NativeBriefDelivery.assess(evidence, assess(evidence))
+        self.assertEqual(result["status"], "passed", result)
+        self.assertTrue(all(result["briefDelivery"]["assertions"].values()))
+
+    def test_first_write_or_scaffold_before_claim_cannot_be_hidden_by_later_write(self):
+        for text in ("mkdir -p openspec/changes/show-greeting", "cat > openspec/changes/show-greeting/proposal.md <<'EOF'"):
+            evidence = native_evidence()
+            evidence["events"][evidence["parent"]].append(command(text, 4, "turn-fixture-1"))
+            result = NativeBriefDelivery.assess(evidence, assess(evidence))
+            self.assertFalse(result["assertions"]["actualParentPreparedBeforePlanWrites"])
+            self.assertNotEqual(result["status"], "passed")
+
+    def test_read_only_cat_does_not_count_as_authorship(self):
+        evidence = native_evidence()
+        rows = evidence["events"][evidence["parent"]]
+        for row in rows:
+            item = row.get("data", {}).get("item", {})
+            if "write_text" in item.get("command", ""):
+                item["command"] = "cat openspec/changes/show-greeting/proposal.md"
+        result = NativeBriefDelivery.assess(evidence, assess(evidence))
+        self.assertFalse(result["assertions"]["actualParentPreparedBeforePlanWrites"])
+
+    def test_tool_envelope_absolute_patch_is_parent_authorship(self):
+        evidence = native_evidence()
+        for row in evidence["events"][evidence["parent"]]:
+            item = row.get("data", {}).get("item", {})
+            if "write_text" in item.get("command", ""):
+                row["data"]["item"] = {"type": "toolCall", "tool": "functions.exec", "arguments": {
+                    "code": 'await tools.apply_patch("*** Add File: /workspace/openspec/changes/show-greeting/proposal.md")'},
+                    "result": {"content": [{"type": "text", "text": "{}"}]}}
+        result = NativeBriefDelivery.assess(evidence, assess(evidence))
+        self.assertTrue(result["assertions"]["actualParentPreparedBeforePlanWrites"])
+
+    def test_missing_scope_or_foreign_receipt_cannot_pass(self):
+        for field in ("formatterReuse", "jsonAcceptance", "noNewDependencies"):
+            evidence = native_evidence()
+            evidence["brief"]["reviewSnapshot"]["acceptanceScope"][field] = False
+            result = NativeBriefDelivery.assess(evidence, assess(evidence))
+            self.assertNotEqual(result["status"], "passed")
+        evidence = native_evidence()
+        for row in evidence["events"][evidence["parent"]]:
+            item = row.get("data", {}).get("item", {})
+            if "prepare show-greeting" in item.get("command", ""):
+                item["aggregatedOutput"] = item["aggregatedOutput"].replace(evidence["parent"], "thr_fixture_foreign")
+        self.assertNotEqual(NativeBriefDelivery.assess(evidence, assess(evidence))["status"], "passed")
+
+    def test_extra_owner_input_is_an_intervention(self):
+        evidence = native_evidence()
+        evidence["events"][evidence["parent"]].append(event("client/turn/requested", 250, initiator="user"))
+        result = NativeBriefDelivery.assess(evidence, assess(evidence))
+        self.assertNotEqual(result["interventionCount"], 0)
+        self.assertNotEqual(result["status"], "passed")
+
+    def test_no_authentication_cannot_launch_paid_parent(self):
+        instance = SimpleNamespace(env={})
+        with patch("bb_live_revision.prepare") as prepare:
+            report = {}
+            run_native_brief(instance, report)
+        self.assertEqual(report["scenario"], "native-brief-to-delivery")
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["live"]["paidLaunches"], 0)
+        prepare.assert_not_called()
+
+    def test_snapshot_is_passive_and_retains_only_safe_artifact_witnesses(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            checkout = root / "checkout"
+            seed_brief(checkout)
+            instance = SimpleNamespace(root=root, checkout=checkout)
+            observer, evidence = NativeBriefDelivery(), {"parent": "thr_fixture_parent"}
+            observer.prepared(instance, evidence, {"roles": {}})
+            change = checkout / "openspec/changes/show-greeting"
+            shutil.copytree(FIXTURE / "openspec/changes/show-greeting", change)
+            (change / "tasks.md").write_text("- [ ] Reuse the existing formatter and test plain and JSON outputs\n")
+            database = root / "instance/plugins/openspec-loop/data.db"
+            database.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("CREATE TABLE workflow_preparations(body TEXT)")
+                # Legitimate parent paraphrase, not the exact driver assignment.
+                db.execute("INSERT INTO workflow_preparations VALUES (?)", (json.dumps({
+                    "owner": evidence["parent"], "request": {"change": "show-greeting"}, "reservedAt": 0,
+                    "brief": "Preserve plain Ada greeting; JSON sole message key for Ada."}),))
+            (root / "events.jsonl").write_text(json.dumps({"action": "cleared", "stage": "Review"}) + "\n")
+            before = fingerprint(checkout)
+            observer.observe(instance, evidence)
+            self.assertEqual(fingerprint(checkout), before)
+            snapshot = evidence["brief"]["reviewSnapshot"]
+            self.assertTrue(snapshot["durableParentPreparationBeforeArtifacts"])
+            self.assertTrue(snapshot["preparationRecordsAcceptanceScope"])
+            self.assertTrue(all(snapshot["acceptanceScope"].values()))
+            self.assertNotIn(str(root), json.dumps(evidence["brief"]))
+            self.assertNotIn("Preserve plain Ada", json.dumps(evidence["brief"]))
+            self.assertTrue(observer.ready_to_release(evidence))
+
+    def test_partial_failure_artifacts_and_results_survive_as_redacted_witnesses(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            checkout = root / "checkout"
+            seed_brief(checkout)
+            change = checkout / "openspec/changes/show-greeting"
+            change.mkdir(parents=True)
+            (change / "proposal.md").write_text("private fixture content; incomplete planning")
+            result = NativeBriefDelivery.terminal(SimpleNamespace(checkout=checkout, env={}), {})
+            self.assertEqual(result["activeArtifacts"][0]["path"], "proposal.md")
+            self.assertTrue(result["greetingChecks"]["plain"]["passed"])
+            self.assertFalse(result["greetingChecks"]["json"]["passed"])
+            serialized = json.dumps(result)
+            self.assertNotIn("private fixture content", serialized)
+            self.assertNotIn(str(root), serialized)
+
+
+if __name__ == "__main__":
+    unittest.main()

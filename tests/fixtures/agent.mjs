@@ -2,7 +2,7 @@
 // by stock-integration.py and uses the same bb commands as the packaged skill.
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -128,6 +128,21 @@ async function turn(prompt, update) {
         throw Error("Parent skill is missing the Verify recovery instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
+      if (existsSync(join(root, "brief-control.json"))) {
+        const brief = JSON.parse(readFileSync(join(root, "brief-control.json"), "utf8")).brief;
+        const preparation = bb("openspec-loop", "prepare", "show-greeting", "--brief", brief);
+        if (!preparation.preparation || preparation.owner !== process.env.BB_THREAD_ID)
+          throw Error("Missing parent preparation claim");
+        log("scripted-parent-prepared", { id: preparation.id });
+        // Explicit deterministic control, never used in native evidence.
+        cpSync(new URL("./greeting/openspec/changes/show-greeting", import.meta.url),
+          join(checkout, "openspec/changes/show-greeting"), { recursive: true });
+        writeFileSync(join(checkout, "openspec/changes/show-greeting/tasks.md"),
+          "- [ ] Implement the JSON flag using the formatter\n- [ ] Test plain and JSON output\n- [ ] Check compatibility\n");
+        const delta = join(checkout, "openspec/changes/show-greeting/specs/greeting/spec.md");
+        writeFileSync(delta, readFileSync(delta, "utf8").replaceAll("JSON greeting", "Structured greeting output"));
+        log("scripted-parent-planned");
+      }
       // One named and one bare start: the bare form resolves the only active change and must replay the named one.
       const prepare = (...name) =>
         new Promise((resolve, reject) =>
@@ -137,7 +152,8 @@ async function turn(prompt, update) {
             (e, stdout, stderr) => (e ? reject(Error(stderr || e.message)) : resolve(JSON.parse(stdout))),
           ),
         );
-      const submissions = await Promise.all([prepare("show-greeting"), prepare()]);
+      const submissions = await Promise.all([prepare("show-greeting"),
+        existsSync(join(root, "brief-control.json")) ? prepare("show-greeting") : prepare()]);
       if (submissions[0].handoff !== submissions[1].handoff || submissions.some(v => v.submit))
         throw Error("Concurrent submissions lost exclusivity.");
       const out = submissions.find(v => v.workflowId);
@@ -416,7 +432,7 @@ async function turn(prompt, update) {
       log("apply-restored", { runId, verdict: retry });
       return args.resultTransport === "ack-v1" ? { stockResult: retry.workflowResult, stage, runId } : JSON.stringify(retry);
     }
-    writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
+    writeFileSync(file, readFileSync(file, "utf8").replaceAll("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
     if (existsSync(join(root, "greeting-control"))) {
       writeFileSync(join(checkout, "greet.mjs"), readFileSync(new URL("./greeting-applied.mjs", import.meta.url)));
@@ -488,7 +504,7 @@ async function turn(prompt, update) {
       if (!readFileSync(join(checkout, "openspec/specs/greeting/spec.md"), "utf8").includes("### Requirement: Plain greeting"))
         throw Error("Plain greeting contract missing");
       const delta = readFileSync(join(args.workspace.changeDir, "specs/greeting/spec.md"), "utf8");
-      if (!delta.includes("### Requirement: JSON greeting") || delta.includes("## REMOVED"))
+      if (!["--json", "message"].every(part => delta.includes(part)) || delta.includes("## REMOVED"))
         throw Error("Reviewed JSON addition changed the plain greeting contract");
       let rejected = false;
       try { output(); } catch (error) { rejected = error.status === 2; }
