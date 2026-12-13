@@ -4,7 +4,7 @@ Read this when the owner has agreed the scope and acceptance criteria for a name
 
 ## Choose a starting point
 
-After Explore establishes the outcome, constraints and acceptance criteria, **“deliver this”** authorizes the owning parent to prepare the plan and run it through archive. Continuing the discussion or asking to capture the brief authorizes only that work. Workers receive the written plan and recorded owner answers.
+After Explore establishes the outcome, constraints and acceptance criteria, **“deliver this”** authorizes the owning parent to prepare the plan and run it through archive. Continuing the discussion or asking to capture the brief authorizes only that work. Workers receive the written plan and recorded owner answers. Loop supplies eligible BB parent sessions with an instruction to open the installed skill for an authorized OpenSpec delivery. The parent reserves or starts the change before implementation.
 
 For a new change, the parent reserves its name and workspace before writing. It reads OpenSpec’s create instructions, creates the change, then fills the required artifacts in dependency order. For an existing partial plan, it first verifies that the content belongs to this brief. An unrelated active plan stays intact. If the discussion leaves two plausible targets or a material criterion unresolved, the parent asks the owner to choose.
 
@@ -25,7 +25,7 @@ Start from an active BB project environment at the Git checkout root. Repo-local
 
 Every live [worker](../concepts.md#terms) inherits the parent's effective BB permissions and acts within its phase assignment. Start checks the host's [worker provider and model](../reference/phases.md) and required skills. Each phase inherits the starting thread’s effective choice unless it has an override. The manifest floors in the [README](../../README.md#requirements) govern plugin loading. New submissions, including resumes that submit work, require a stock **BB server release 0.52.0 or newer**. Prereleases do not qualify. A refusal identifies the detected version or failed lookup, the minimum version and any retained claims. Existing receipts and outcomes remain available through status.
 
-Finish or close running handoffs before updating Loop; a handoff never runs across an update.
+Finish or close running handoffs before updating Loop; a handoff never runs across an update. A provider session already open during installation or update can retain its previous instructions. In that Explore thread, invoke the installed `openspec-loop` skill explicitly for the handoff. Fresh parent sessions receive the plugin’s current instructions.
 
 Loop supports only the standalone OpenSpec binary from the official installer, version 2.3.0 or newer, on macOS and Linux. Before any reservation, submission or resume change, Loop resolves the first `openspec` on the BB host's PATH and checks that it is a binary, not a script such as an npm-installed command, and that its `--version` is at least 2.3.0. A missing, script or older `openspec` is refused with its path and version and the installer command `curl -fsSL https://openspec.dev/cli/install.sh | sh`. A refused start or resume creates no reservation, run or scope decision and leaves a saved handoff and its claims unchanged. BB keeps the PATH it started with, so restart BB when the installer's folder was not on PATH at startup.
 

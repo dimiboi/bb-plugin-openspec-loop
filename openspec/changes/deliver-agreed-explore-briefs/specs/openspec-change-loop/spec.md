@@ -55,6 +55,11 @@ An explicit delivery instruction for an agreed brief SHALL authorize the parent 
 - **THEN** the alias retry cannot replay the handoff and the existing ownership rules apply
 - **AND** exact request replay still uses the stored request
 
+#### Scenario: A delivery request reaches an ordinary parent
+- **WHEN** a BB parent receives explicit authorization to deliver an agreed OpenSpec brief
+- **THEN** the installed plugin supplies parent instructions to open the Loop skill and use its preparation or start command before editing
+- **AND** phase workers receive their assigned worker protocol and independent clearance
+
 #### Scenario: An agreed brief has no plan files
 - **WHEN** the owner asks the parent to deliver an agreed outcome with constraints and acceptance criteria
 - **THEN** the parent reserves the selected workspace and named change, reads native create instructions and creates the change through OpenSpec

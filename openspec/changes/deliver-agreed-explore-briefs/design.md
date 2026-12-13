@@ -10,6 +10,10 @@ The trusted start command admits a complete captured plan, then reserves a hando
 4. Promote ownership through the existing start transaction after admission. The first worker is independent Review and the existing verified delivery and recovery protocols apply. Release of a preparation retains any captured files.
 5. Exercise the installed parent skill from an empty changes directory. Observe the plan at first Review, verify that it carries the brief, and follow the workflow through native archive and release. A bounded local Codex trial combines that intake with an accepted Apply revision whose final stock response is lost.
 
+## Ordinary parent activation
+
+In a stock BB trial, the native parent saw the skill name in its catalog, implemented the feature directly and reported completion with zero preparations or workflows. Register concise parent instructions through BB’s agent configuration hook so an explicit OpenSpec delivery request opens the installed skill before any edits. Scope the instruction to this delivery intent and keep Workflows workers on their assigned protocol.
+
 ## Risks and verification
 
 An interrupted author may leave an incomplete plan. Persist the preparation before the first write and make retries owner- and brief-specific. Test competing starts and native archive holds, including an archive gate that overlaps creation or release of a preparation. Capture evidence outside the worker for Review-first submission, duplicate suppression, scope preservation and absence of additional owner input.
