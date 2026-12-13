@@ -365,6 +365,11 @@ After clearance, each live skill-backed worker SHALL resolve and open the select
 - **THEN** the worker inspects verified evidence and disk before any further write
 - **AND** the parent receives the classified closeout outcome, including when the earlier response was lost
 
+#### Scenario: The worker opens the skill but omits an identity field
+- **WHEN** a skill-backed worker reports opening the selected installation with the source or its digest omitted
+- **THEN** Loop identifies the missing field and instructs the same worker to resubmit after reading the selected source
+- **AND** phase work remains gated until both values match, and a conflicting supplied value is refused
+
 ### Requirement: Verification findings across repair rounds
 
 The loop SHALL carry each round’s actionable findings to the implementation repair call and then to a fresh verifier for an independent check of the repaired checkout. An in-scope repair SHALL record its evidence in the worker result. Every Apply or Repair prompt SHALL direct the worker to preserve reviewed artifacts except for checking off existing tasks, record notes and checks in its result, and request a plan revision through a blocked result before editing the plan.
@@ -820,13 +825,13 @@ Loop SHALL lead its status and parent closeout report with the durable closeout 
 #### Scenario: Stock completion wakes the origin
 
 - **WHEN** BB delivers a completion notice for the bound run to its idle originating parent
-- **THEN** the parent reads Loop status for the matching handoff and reports the recorded disposition, any inspection reason and stock execution status separately
+- **THEN** the parent asks Loop to advance the completed run when an accepted revision is eligible, and reports any launched successor or the recorded disposition, inspection reason and stock execution status separately
 - **AND** existing archive proof, owner decision and inspection rules govern the report
 
 #### Scenario: A completion notice is repeated or refers to another run
 
 - **WHEN** BB repeats a completion notice for the same bound run
-- **THEN** the parent may repeat the report from status and performs no additional submission or archive invocation
+- **THEN** the parent can replay the completed run ID and obtains the existing reservation or its recorded outcome, with no second submission or archive invocation for that completion
 - **WHEN** a completion notice cannot be matched to the currently bound run of a Loop handoff owned by that parent
 - **THEN** the parent performs no mutating control and does not attribute another run's outcome to that notice
 
@@ -1037,7 +1042,7 @@ Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected
 
 ### Requirement: Parent returns after a bound workflow launch
 
-After start or owner-authorized resume returns a bound active run, the originating parent SHALL report its launch and explain the BB completion wake-up. The parent SHALL end the turn by default, including when the owner asks for the final outcome. The parent SHALL use the existing status and recovery paths for terminal runs and unproven bindings.
+After start or owner-authorized resume returns a bound active run, the originating parent SHALL report its launch and explain the BB completion wake-up. The parent SHALL end the turn by default, including when the owner asks for the final outcome. On completion the parent SHALL advance an eligible accepted revision and report its successor. Other terminal runs and unproven bindings use existing status and recovery paths.
 
 #### Scenario: An active run is bound
 
@@ -1060,7 +1065,7 @@ After start or owner-authorized resume returns a bound active run, the originati
 - **WHEN** the owner asks to follow the bound active run through archive confirmation and checkout release or asks to hear the final outcome, and makes no explicit request for live chat updates
 - **THEN** the parent issues the launch receipt and goes idle while Workflows continues
 - **AND** the parent starts no polling loop or blocking wait for that run
-- **AND** when BB delivers the matching completion notice, the parent checks current Loop status and reports the archive and checkout outcome or the concrete blocker under the existing closeout rules
+- **AND** when BB delivers the matching completion notice, the parent advances any eligible accepted revision using the completed run ID and yields again after a successor launch, or reports the archive and checkout outcome or concrete blocker
 
 #### Scenario: The bound run is already terminal
 
@@ -1549,7 +1554,7 @@ Loop SHALL freeze each phase’s BB worker preference at handoff only after sele
 - **AND** repeating the original start returns the existing handoff, and a new handoff uses the current selections
 
 ### Requirement: Automatic retry of a failed worker call
-When a live Review, Revise, Apply, Repair or Verify call fails or the provider refuses it, Loop SHALL start one fresh worker for the same step in the same attempt, once the failed worker is proven settled. The limit is one retry per workflow call, that is per step per round. A failure of the retry call SHALL stop the attempt for the owner. Archive and reconcile Inspect calls SHALL NOT be retried automatically.
+For a failed or refused Review, Revise, Apply, Repair or Verify call, Loop SHALL allow one fresh retry of that step per round after writer settlement. A retry following a saved revision or accepted single-phase result SHALL receive no further write clearance for that result. A failed retry SHALL stop the attempt. Archive and reconcile Inspect SHALL have no automatic retry.
 
 #### Scenario: A worker call fails
 - **WHEN** a live Review, Revise, Apply, Repair or Verify call ends failed, including a provider refusal, and Loop proves the failed worker settled
@@ -1710,8 +1715,8 @@ When the planning content or relevant main specs differ from the reviewed plan, 
 #### Scenario: Apply proposes a plan revision in a direct Verify attempt
 - **WHEN** a Repair call in a direct Verify attempt reports blocked with a plan revision and the handoff has an automatic revision left
 - **THEN** Loop records the automatic revision and the attempt stops with no owner decision, since that attempt has no Revise or Review call
-- **AND** status gives an ordinary resume as the recovery action, and the parent reports the stop as needing only that resume, with no decision to answer
-- **AND** the next ordinary resume selects entry `revise` for that revision, with the recorded proposed revision delivered to Revise as its finding, followed by independent Review, Apply and Verify
+- **AND** the owning parent advances a handoff supporting completion-driven recovery on its matching completion notice, and an older handoff can use ordinary resume, with no decision to answer
+- **AND** the successor starts with Revise for that revision, with the recorded proposed revision delivered to Revise as its finding, followed by independent Review, Apply and Verify
 
 #### Scenario: Automatic decisions are not owner answers
 - **WHEN** Loop records an automatic revision
@@ -1736,7 +1741,7 @@ Review of a plan revised after an earlier Review SHALL classify the revision as 
 - **WHEN** the revision changes a named acceptance criterion, adds or drops a requirement the approved proposal covers, widens what workers may change beyond the change's scope, or contradicts a recorded owner answer
 - **THEN** Review reports the revision as beyond-scope, with a reason
 - **AND** for an automatic revision, Loop records an owner decision under a new ID quoting the reason and the proposed revision, and Apply waits for the answer and a fresh independent Review
-- **AND** after the owner answers an automatic revision's decision, resume selects entry `revise` so Revise receives the answer before that Review
+- **AND** after the owner answers an automatic revision's decision, the owning parent continues with Revise so it receives the answer before that Review
 
 #### Scenario: Review rules an owner-answered revision beyond scope
 - **WHEN** Review clears a plan revised after an owner-answered revision decision and reports it beyond-scope
@@ -1809,7 +1814,7 @@ Loop SHALL record when each handoff closes and SHALL delete a closed handoff 30 
 
 ### Requirement: Canonical verdict equivalence
 
-A stock phase result SHALL count as Loop's recorded verdict when kind, findings and scope match exactly and evidence matches exactly after stripping Loop's fingerprint prefix from either side, only where that exact prefix is present. Any other difference in these fields refuses clearance and names the differing field.
+A full stock verdict SHALL match Loop's recorded kind, findings and scope exactly. Evidence SHALL match after stripping the exact recorded fingerprint prefix from either copy when present. Any other difference in these fields refuses clearance and names the field. For a compact acknowledgement, Loop SHALL verify its binding to the accepted call and use the saved verdict.
 
 #### Scenario: Evidence forwarded without its prefix clears
 
@@ -1818,7 +1823,7 @@ A stock phase result SHALL count as Loop's recorded verdict when kind, findings 
 
 #### Scenario: Changed verdict still refuses
 
-- **WHEN** a stock result differs from Loop's record in kind, findings, evidence wording, or scope
+- **WHEN** a full stock verdict differs from Loop's record in kind, findings, evidence wording, or scope
 - **THEN** clearance refuses and names the differing field
 
 ### Requirement: Abbreviation equivalence for checks and scope reason
@@ -1872,3 +1877,45 @@ A handoff blocked at Archive by a stock/recorded verdict mismatch SHALL recover 
 - **GIVEN** a handoff whose latest recorded verdict is frozen behind unrecorded later calls
 - **WHEN** the owning parent runs ordinary resume after full settlement
 - **THEN** a fresh attempt replays the phases under canonical equivalence and the run can reach Archive without data migration
+
+### Requirement: Completion-driven revision recovery
+
+After accepting an automatic Apply revision, Loop SHALL let the owning parent advance the bound stock run using its saved decision once writers settle. Each subsequent revision phase SHALL have its own stock run. Replaying a completion SHALL produce at most one successor for that run. Handoffs created under earlier protocols SHALL retain their available inspection and recovery paths.
+
+#### Scenario: An accepted revision loses its stock response
+- **WHEN** Apply records a revision within the automatic limit, its final stock response is lost, and the owning parent receives completion
+- **THEN** after confirming settlement Loop sends the saved revision to one Revise worker, then an independent Review worker
+- **AND** a within-scope revision returns to Apply and independent Verify, reaches one verified native archive and releases the checkout without a human message or approval
+
+#### Scenario: Notices overlap or the submission acknowledgement is lost
+- **WHEN** early, simultaneous or repeated notices identify the same completed run, including after the parent's first submission loses its acknowledgement
+- **THEN** the outstanding reservation is reused and can bind only to matching stock evidence, with no second dispatch and no advancement of an unrelated or later run
+
+#### Scenario: BB archives the writer in error after it records the revision
+- **WHEN** stock reports a failed Apply call and BB archives its worker in error after Loop saved the accepted revision
+- **THEN** Loop can use the matching accepted result, terminal failed turn and complete settlement evidence to advance
+- **AND** an unresolved foreground operation, outstanding task, pending interaction or unverified process keeps the checkout held
+
+#### Scenario: An independent worker acknowledges its committed verdict
+- **WHEN** a new single-phase Review, Revise, Apply or Verify worker submits a verdict and Loop accepts it
+- **THEN** the worker may return Loop's compact acknowledgement to stock and the coordinator resolves it to the full saved verdict for that exact handoff, run, attempt, phase, call and worker
+- **AND** an acknowledgement without a matching committed result grants no clearance, a changed full verdict must still pass canonical equivalence, and all checks from a clean Verify reach archive
+- **AND** earlier full-verdict transports, blocked workers without a saved result, retry limits and Archive observations retain their existing handling
+
+#### Scenario: A worker must return only the issued receipt
+- **WHEN** Loop accepts a result on an acknowledgement-based step, including an accepted retryable block
+- **THEN** the stock result requires one opaque receipt encoding the bound acceptance and retry decision; an omitted or altered receipt cannot advance the handoff
+
+#### Scenario: The revision would drop an acceptance criterion
+- **WHEN** independent Review judges an automatic revision beyond the agreed scope
+- **THEN** Loop records one unanswered decision and no implementation proceeds
+- **AND** one owner answer permits Revise and fresh independent Review before Apply continues, even when the completion is replayed
+
+#### Scenario: Writers cannot yet be proven settled
+- **WHEN** a completion arrives before settlement or a required observation is unavailable
+- **THEN** the checkout stays held and no successor starts until settlement is proven
+- **AND** if bounded observation ends with the blocker still present, the parent reports the affected run and blocker for inspection
+
+#### Scenario: The owner stops the run
+- **WHEN** the owner has stopped an attempt or stock has cancelled it
+- **THEN** its completion cannot start a successor automatically
