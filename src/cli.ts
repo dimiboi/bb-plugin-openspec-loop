@@ -10,6 +10,7 @@ const usages = {
   close: "<handoff-or-run> [--abandon-unbound <attempt>]",
   stop: "<handoff-or-run>",
   resume: "<handoff-or-run> [--verify-only [--failed-run <id> --accept-missing-exit <command-id> --risk-acceptance <text>]]",
+  advance: "<completed-stock-run-id>",
   answer: "<handoff> <attempt> <decision> --answer <text>",
   resolve: "<handoff> <intent> --observation <digest>",
   phase: "<operation-json>",
@@ -83,6 +84,10 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         case "resume":
           if (positionals.length !== 1) throw new Error(help);
           result = await api.resume(owner, id, v["verify-only"], approval);
+          break;
+        case "advance":
+          if (positionals.length !== 1) throw new Error(help);
+          result = await api.advance(owner, id);
           break;
         case "answer":
           if (positionals.length !== 3 || !v.answer?.trim()) throw new Error(help);

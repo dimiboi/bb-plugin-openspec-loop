@@ -52,6 +52,10 @@ export interface Submission {
   handoff: string;
   attempt: string;
   entry: "review" | "reconcile" | "revise" | "verify";
+  coordinatorVersion?: 1;
+  // After an automatic revision, the parent advances one settled phase at a time.
+  step?: "Review" | "Revise" | "Apply" | "Verify" | "Archive";
+  resultTransport?: "ack-v1";
   verifyCheckpoint?: VerifyCheckpoint;
   change: string;
   workspace: Workspace;
@@ -165,6 +169,16 @@ export interface Record {
   evidence?: EvidenceRecord;
   automatic?: AutomaticStep[];
   autoRevisions?: number;
+  continuation?: {
+    version: 1;
+    active: boolean;
+    // Consumed notices stay recognizable after binding a successor or reloading.
+    runs: string[];
+    accepted?: { run: string; call: string; worker: string }[];
+    checkers?: { [stage in "Review" | "Verify"]?: { rounds: number; previous: string } };
+    limit?: string;
+  };
+  ownerStopped?: boolean;
   clearance?: {
     child: string;
     phase: string;
@@ -279,6 +293,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       >,
       request: Request,
       phaseModels: PhasePreferences,
+      coordinatorVersion?: 1,
     ) => {
       prune();
       const previous = existing(target.owner, request, target);
@@ -300,6 +315,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
           skills: target.skills,
           phaseModels,
           entry: "review",
+          ...(coordinatorVersion && { coordinatorVersion }),
         },
       };
       save(r);
@@ -332,6 +348,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
   }
   return {
     get,
+    completed(id: string) {
+      const row = db.prepare(`SELECT body FROM workflow_handoffs
+        WHERE EXISTS (SELECT 1 FROM json_each(body,'$.continuation.runs') WHERE value=?)`).get(id) as { body: string } | undefined;
+      return row && parse(row);
+    },
     open: openRows,
     latest,
     submission: db.transaction((expected: Record, change: (r: Record) => Record | void) => {

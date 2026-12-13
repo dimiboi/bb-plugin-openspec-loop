@@ -14,7 +14,7 @@ Loop does not write plans, so no Propose phase exists. An admitted plan starts a
 
 Stock Workflows dispatches each live call with its phase’s frozen provider, model and reasoning preference. Repair uses Apply’s preference and skill. Inspect uses Archive’s preference. Loop freezes these choices only when stock BB accepts them explicitly in the pinned environment. If BB cannot verify an inherited reasoning level, retry when BB can verify it or choose a supported override for each affected phase. BB history records the resolved worker preference. Provider-side effort requires evidence from the provider.
 
-Skill-backed phases resolve the exact installed source for their selected provider. The worker opens it after clearance and reports its identity before editing. A missing, unreadable or mismatched source blocks the phase.
+Skill-backed phases resolve the exact installed source for their selected provider. The worker reads it after clearance, then submits its path in `source` and the lowercase SHA-256 of the bytes it read in `digest` with `action: opened`. If a field is missing, Loop names it and the same worker can complete the request. Phase work begins only after Loop accepts both fields. A missing, unreadable or mismatched installation blocks the phase.
 
 ## Accepted evidence
 
@@ -31,13 +31,13 @@ Loop keeps the latest accepted result of each phase on the handoff across all at
 
 A plan revision comes from an Apply or Repair block that proposes one, or from planning content or relevant main specs that differ from the reviewed plan, whoever changed them. Loop routes it through Revise and a fresh independent Review without recording an owner decision, up to two automatic revisions per handoff. Each appears in [status](status.md#automatic-steps) as `plan-revision`.
 
-- **In an attempt.** Loop marks the accepted blocked Apply or Repair verdict `reroute: "revise"`. The workflow then runs Revise, Review, Apply and Verify in the same attempt. Apply revisits the completed tasks.
-- **After a stop.** A direct Verify attempt has no Revise or Review call, so it stops. Status gives an ordinary resume as the [recovery](status.md#recovery) action, and that resume enters at Revise with the recorded finding. Drift found at resume takes the same entry.
+- **Accepted revision.** Loop saves the revision before returning the Apply or Repair verdict. On completion, the parent advances the saved decision even if the worker lost its stock response. After settlement, each successor runs one phase. Revise and independent Review clear the revised plan before Apply revisits completed tasks. Verify and native Archive follow.
+- **Recovery.** An accepted revision from Repair during direct Verify can use the completion path. For a handoff from an earlier protocol, follow the returned [recovery](status.md#recovery) action. An explicit owner stop requires owner-directed resume. Drift found at resume still enters through Revise.
 - **Past the limit.** With no automatic revisions left, Loop records an owner decision that lists the earlier automatic revisions.
 
 A Review that follows a plan revision must set `scope` to `within-scope` or `beyond-scope` and give `scopeReason`. A verdict without them is invalid and the reviewer can correct it. Review measures the revision against the approved proposal (Why and What Changes, plus acceptance criteria named in the design or tasks) and the recorded owner answers. Owner constraints count only where the approved plan or a recorded owner answer states them. A revision is beyond-scope when it changes a named acceptance criterion, adds or drops a requirement the proposal covers, widens the write scope, or contradicts a recorded owner answer. When unsure, Review reports beyond-scope.
 
-A beyond-scope verdict on an automatic revision does not record the revision as reviewed. Loop records an owner decision under a new ID that quotes `scopeReason`, and the attempt stops. After the owner answers, resume enters at Revise with the answer, then a fresh Review. A beyond-scope verdict after an owner-answered revision is recorded as reviewed, because the owner's answer is the authority. The reason stays in the evidence and no new decision is raised.
+A beyond-scope verdict on an automatic revision does not record the revision as reviewed. Loop records an owner decision under a new ID that quotes `scopeReason`, and the attempt stops. After the owner answers, the parent continues delivery through Revise with that answer and a fresh Review. A beyond-scope verdict after an owner-answered revision is recorded as reviewed, because the owner's answer is the authority. The reason stays in the evidence and no new decision is raised.
 
 ## Planning and live-check rules
 
@@ -55,6 +55,8 @@ A phase verdict contains `kind`, `findings`, `checks` and `evidence`. Review als
 | `blocked` | The worker cannot proceed and reports the reason. |
 
 The Archive assignment uses the same fields with kinds `awaiting-writer-settlement` and `blocked`. The worker passes back Loop's observation verdict. If the helper fails, it reports the diagnostic and available exit code or signal in a blocked result, or returns the exact stock execution error. The owning parent checks Loop status for closeout.
+
+On the revision path, a single-phase Review, Revise, Apply or Verify worker submits its full verdict to Loop. After acceptance it forwards the returned acknowledgement to stock. Loop checks that it matches the exact saved call and verdict, then uses the complete saved findings, evidence and checks for the next phase. An unmatched acknowledgement holds the checkout. Earlier full-verdict runs use the canonical verdict comparison.
 
 Review and Verify each have an eight-round limit in the ordinary loop. Invalid checker verdicts consume rounds. Repeated findings on the same inputs can stop the loop early. See [workflow source](../../src/workflow.ts) and [phase skills](../../src/phase-skills.ts) for the assignment contracts.
 

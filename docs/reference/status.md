@@ -11,6 +11,7 @@ Read this when you need to interpret a Loop report or parse it in an agent or sc
 | `settlement` | Current diagnostic from an incomplete writer-settlement check on an open handoff. | When available | No |
 | `settling` | `{ run, call, worker, since }` while a worker is still finishing the turn in which it reported. Shown in place of `settlement` for up to 10 minutes after the run ended. See below. | When settling | No |
 | `automaticSteps` | Retries and re-routes Loop made on its own. See below. | Always, possibly empty | No |
+| `continuation` | Revision coordinator version and activity, consumed stock run IDs in `runs`, and available checker progress, accepted call identities or repair `limit`. | When recorded | No |
 | `inspectionReason` | First recorded difference, suppressed once archive is confirmed. | When available | No |
 | `stockStatus` | Stock run status or a Loop fallback. See below. | Always | No |
 | `handoff` | Stable Loop handoff ID. | Always | No |
@@ -21,7 +22,7 @@ Read this when you need to interpret a Loop report or parse it in an agent or sc
 | `submissionDiagnostic` | Recorded diagnostic from an unverified submission. | When recorded | No |
 | `rejectedResume` | Attempt ID and diagnostic for a rejected resume that restored the predecessor. | When recorded | No |
 | `missingExitException` | The single accepted missing-exit audit, including the witness and owner rationale. | When recorded | No |
-| `recovery` | Direct Verify advice for an eligible failed live Verify before archive. See below. | When assessed and still current | No |
+| `recovery` | The available continuation or recovery action for this handoff. See below. | When assessed and still current | No |
 | `submissionBlocker` | Stock cannot prove retention coverage for this pending submission. | When open and unbound | No |
 | `state` | Loop lifecycle state or the value of `stockStatus`. See below. | Always | No |
 | `phase` | Saved owner-closure phase, or the stock run phase with a last-call phase fallback. | When defined | Yes |
@@ -48,6 +49,8 @@ Read this when you need to interpret a Loop report or parse it in an agent or sc
 | `processes` | Recorded writer process identifiers, including the native Archive PID while open. Determining their current state requires separate evidence. | Always, possibly empty | No |
 
 During live reporting, `phase` and `stockResult` fall through when the run value is null or absent. A null last-call value survives the fallback. Without that call value, the key is omitted. `runPhase` and `runResult` preserve explicit run nulls. On owner close, the fields use the saved evidence, which can retain nulls even if stock history becomes unavailable. Ordinary close saves null call IDs and phases when no call exists. Abandonment saves null phase and child with call IDs and phases omitted.
+
+On single-phase revision runs, the issued stock receipt identifies a verdict already committed by Loop. Read `latest` for the accepted phase verdict and `outcome.checks` for the checks carried into confirmed archive.
 
 ## Settling
 
@@ -97,6 +100,7 @@ With stock history, `stockStatus` passes through the run's status string unchang
 | `verify-only` | Direct Verify qualifies. Includes the exact command, accepted Apply result and checkpoint. |
 | `missing-exit` | One missing exit is the sole qualifying settlement gap. Includes the witness, instructions and a command template requiring an explicit owner rationale. |
 | `blocked` | The assessment found a blocker. Includes the diagnostic and available writer details. |
+| `advance` | Completion-driven revision recovery. The owning parent uses the completed stock run ID from the notice and reports the successor or settlement evidence. |
 | `resume` | An attempt stopped on an automatic plan revision that it could not route itself, such as a direct Verify attempt. Includes the exact ordinary `resume` command. No decision is waiting. The resume enters at Revise, then Review, Apply and Verify. |
 
 See [Review, repair and resume](../guides/review-repair-resume.md) for what to do with the advice.

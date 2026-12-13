@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -296,7 +297,7 @@ type WorkerOptions = {
 const scriptedPhaseModels = Object.fromEntries(phases.map((phase, index) => [phase,
   { provider: "provider-" + index, model: "model-" + index, reasoningLevel: "effort-" + index },
 ])) as typeof fixturePhaseModels;
-async function trace(entry: string, results: (FixtureVerdict | Error)[], rechecks?: Rechecks, extra: object = {}) {
+async function trace(entry: string, results: (FixtureVerdict | { receipt: string; reason?: string } | Error)[], rechecks?: Rechecks, extra: object = {}) {
   const calls: { stage: string; prompt: string; title: string; options: WorkerOptions }[] = [];
   // Execute the exact packaged script against canned stock call responses.
   const execute = Object.getPrototypeOf(async () => {}).constructor(
@@ -1034,6 +1035,9 @@ type Respond =
   | { stockOnly: unknown }
   | { fail: string; finishedAt?: number }
   | { result: RunResult; decision?: TestDecision; retryOf?: string };
+function stockPhaseResult(response: unknown): unknown {
+  return response && typeof response === "object" && "workflowResult" in response ? response.workflowResult : response;
+}
 async function phaseRun(f: ReturnType<typeof harness>, id: string) {
   const r = f.store.get(id);
   const history = f.publish(id, "Review");
@@ -1041,9 +1045,16 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
   history.calls = [];
   history.run.phase = null;
   f.workers.delete("child");
-  const failedWorkers = new Set<string>();
-  f.hooks.lifecycle = worker => failedWorkers.has(worker) ? lifecycleEvents(worker, "spawn", "failed") : undefined;
-  f.hooks.retryDecision = worker => failedWorkers.has(worker) ? { requestId: "spawn", decision: { kind: "decline" } } : null;
+  const failedWorkers = new Map<string, string>();
+  const priorLifecycle = f.hooks.lifecycle;
+  const priorRetry = f.hooks.retryDecision;
+  f.hooks.lifecycle = worker => {
+    if (!failedWorkers.has(worker)) return priorLifecycle?.(worker);
+    const events = lifecycleEvents(worker, "spawn", "failed");
+    Object.assign(events.at(-1)!.data, { error: { message: failedWorkers.get(worker) } });
+    return events;
+  };
+  f.hooks.retryDecision = worker => failedWorkers.has(worker) ? { requestId: "spawn", decision: { kind: "decline" } } : priorRetry?.(worker) ?? null;
   function spawn(stage: TestStage) {
     const callId = r.args.attempt + "-" + history.calls.length;
     const thread = "worker-" + callId;
@@ -1078,14 +1089,14 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
   async function begin(stage: TestStage) {
     const { call, phase } = await open(stage);
     return async (result: RunResult, decision?: TestDecision) => {
-      call.result = await phase({ action: "result", result, decision });
+      call.result = stockPhaseResult(await phase({ action: "result", result, decision }));
       call.status = "succeeded";
       return call.result;
     };
   }
   function fail(call: History["calls"][number], error: string, finishedAt = Date.now()) {
     Object.assign(call, { status: "failed", error, startedAt: 1, lastActivityAt: 1, finishedAt });
-    failedWorkers.add(call.childThreadId!);
+    failedWorkers.set(call.childThreadId!, error);
   }
   function cancel() {
     history.run.status = "cancelled";
@@ -1118,7 +1129,7 @@ async function phaseRun(f: ReturnType<typeof harness>, id: string) {
         }
         const { result, decision, retryOf } = "result" in response ? response : { result: response } as {
           result: RunResult; decision?: TestDecision; retryOf?: string };
-        call.result = await send({ action: "result", result, decision, retryOf });
+        call.result = stockPhaseResult(await send({ action: "result", result, decision, retryOf }));
         call.status = "succeeded";
         return call.result;
       },
@@ -1229,6 +1240,7 @@ test("Apply retries a transient block without a decision", async (t) => {
 test("Verify denies clearance when stock-only Apply completion conflicts with Loop's block", async (t) => {
   const f = harness(t);
   const id = (await f.api.start("parent", request))!.handoff;
+  f.store.update(f.store.get(id), v => { delete v.args.coordinatorVersion; });
   const run = await phaseRun(f, id);
   await (await run.begin("Review"))(clean);
   const { call, phase } = await run.open("Apply");
@@ -3409,7 +3421,7 @@ test("Archive diagnostics cannot confirm across foreground turns or terminal sto
   const turns = await Promise.all([api.phase("child", observer), api.phase("child", observer)]);
   for (const result of turns) {
     assert.ok(result && "workflowResult" in result);
-    assert.equal(result.workflowResult?.kind, "awaiting-writer-settlement");
+    assert.equal((result.workflowResult as { kind?: string } | undefined)?.kind, "awaiting-writer-settlement");
     assert.deepEqual(store.get(r.id), held);
   }
   assert.deepEqual(observations, []);
@@ -3417,7 +3429,7 @@ test("Archive diagnostics cannot confirm across foreground turns or terminal sto
   assert.match((await api.status(r.owner, r.id))?.settlement ?? "", /Stock run .* is running/);
   const reported = turns[0];
   assert.ok(reported && "workflowResult" in reported);
-  assert.equal(reported.workflowResult?.kind, "awaiting-writer-settlement");
+  assert.equal((reported.workflowResult as { kind?: string } | undefined)?.kind, "awaiting-writer-settlement");
   h.run.result = h.calls.at(-1)!.result = reported.workflowResult;
   h.run.status = h.calls.at(-1)!.status = "succeeded";
   hooks.listed = hooks.thread;
@@ -3513,7 +3525,7 @@ test("owner resume keeps both claims while an earlier writer is active and inspe
   await assert.rejects(api.phase("bound-worker", { ...scope, action: "authorize", pid: 4322 }), /read-only observation/);
   const reported = await api.phase("bound-worker", { ...scope, action: "observe" });
   assert.ok(reported && "workflowResult" in reported);
-  assert.equal(reported.workflowResult?.kind, "awaiting-writer-settlement");
+  assert.equal((reported.workflowResult as { kind?: string } | undefined)?.kind, "awaiting-writer-settlement");
   bound.run.status = bound.calls[0].status = "succeeded";
 
   const pending = await api.resume(r.owner, r.id);
@@ -4280,10 +4292,12 @@ test("restart work can be outstanding after a successful turn with no provider r
 const question = { question: "Use the fixture?", evidence: "Existing fixture", consequence: "Use the selected input", planRevision: false };
 const archiveBlock = { ...clean, kind: "blocked" as const, evidence: "Archive pending" };
 
-async function startedRun(t: TestContext) {
+async function startedRun(t: TestContext, versioned = false) {
   const f = harness(t);
   f.hooks.prepare = () => ({ id: "prepared", destination: "archive", verified: domainEvidence });
   const id = (await f.api.start("parent", request))!.handoff;
+  // These existing scenarios also specify compatibility with already saved handoffs.
+  if (!versioned) f.store.update(f.store.get(id), v => { delete v.args.coordinatorVersion; });
   return { f, id, run: await phaseRun(f, id) };
 }
 const proceed = (stage: TestStage): RunResult =>
@@ -5094,6 +5108,700 @@ test("a direct Verify attempt stops on a Repair plan revision and ordinary resum
   assert.match(second.prompts[2], /Revisit affected completed tasks/);
   assert.equal(applies, 1);
   assert.equal(store.get(r.id).reviewedDecision, recorded.decision!.id);
+});
+
+// Versioned parent advancement uses saved acceptance even when its stock response is lost.
+async function acceptedRevision(t: TestContext, lost = false) {
+  const { f, id, run } = await startedRun(t, true);
+  await (await run.begin("Review"))(clean);
+  const apply = await run.open("Apply");
+  const accepted = await apply.phase({ action: "result", result: blocked, decision: planRevision });
+  if (lost) {
+    run.fail(apply.call, "Accepted result response lost");
+    const retry = run.spawn("Apply");
+    await assert.rejects(retry.phase({ action: "begin", roots: [workspace.checkout] }), /pending/);
+    Object.assign(retry.call, { status: "succeeded", result: blocked });
+  } else Object.assign(apply.call, { status: "succeeded", result: accepted });
+  return { f, id, run, accepted };
+}
+function completedRun(run: Awaited<ReturnType<typeof phaseRun>>) {
+  Object.assign(run.history.run, { status: "succeeded", result: run.history.calls.at(-1)?.result });
+}
+
+for (const lost of [false, true]) test(`advance recovers an automatic revision with ${lost ? "lost response and refused retry" : "delivered response"}`, async t => {
+  const { f, id, run, accepted } = await acceptedRevision(t, lost);
+  const original = f.store.get(id);
+  assert.equal(original.args.coordinatorVersion, 1);
+  assert.equal(original.writerEvidence.grants.length, 2);
+  const initial = run.history.run.id;
+  // Early completion signals cannot dispatch while stock is still running.
+  assert.equal((await f.api.advance("parent", initial)).workflowId, initial);
+  assert.equal(f.dispatches.length, 1);
+  completedRun(run);
+  const ready = (await f.reload().status("parent", id))!;
+  assert.equal(ready.recovery?.kind, "advance");
+  assert.equal(ready.decision, undefined);
+  const receipts = await Promise.all([f.api.advance("parent", initial), f.reload().advance("parent", initial)]);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(receipts[0].attempt, receipts[1].attempt);
+  assert.equal(f.store.get(id).args.step, "Revise");
+  assert.deepEqual(f.store.get(id).args.prior, accepted);
+  assert.equal(f.store.get(id).args.revisionId, original.decision!.id);
+  const stages: TestStage[] = [];
+  for (const stage of ["Revise", "Review", "Apply", "Verify"] as const) {
+    assert.equal(f.store.get(id).args.step, stage);
+    const next = await phaseRun(f, id);
+    await next.execute((called, prompt) => {
+      stages.push(called);
+      assert.equal(called, stage);
+      if (stage === "Apply") assert.match(prompt, /Revisit affected completed tasks/);
+      return proceed(called);
+    });
+    completedRun(next);
+    const before: number = f.dispatches.length;
+    await f.reload().advance("parent", initial);
+    assert.equal(f.dispatches.length, before, "an old notice cannot advance the current step");
+    await f.api.advance("parent", next.history.run.id);
+  }
+  assert.deepEqual(stages, ["Revise", "Review", "Apply", "Verify"]);
+  assert.equal(f.store.get(id).args.step, "Archive");
+  assert.equal(f.store.get(id).autoRevisions, 1);
+  assert.equal(f.store.get(id).reviewedDecision, original.decision!.id);
+  assert.equal(f.dispatches.length, 6);
+});
+
+test("advance holds all evidence until settlement and rejects stale owner controls after succession", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const initial = run.history.run.id;
+  const held = f.store.get(id);
+  f.hooks.thread = worker => worker.startsWith("worker-") ? { status: "running", runtime: { displayStatus: "running" } } : {};
+  const receipt = await f.api.advance("parent", initial);
+  assert.match(receipt.settlement!, /not settled/);
+  assert.deepEqual(f.store.get(id), held);
+  assert.equal(f.dispatches.length, 1);
+  delete f.hooks.thread;
+  await f.api.advance("parent", initial);
+  const successor = f.store.get(id);
+  for (const command of ["stop", "close", "resume"] as const)
+    await assert.rejects(f.api[command]("parent", initial), /Unknown Loop handoff/);
+  assert.deepEqual(f.store.get(id), successor);
+  await assert.rejects(f.api.advance("other-parent", initial), /owning parent/);
+});
+
+test("advance reconciles an ambiguous successor from its exact completed notice without resubmitting", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const launch = f.stock.launch;
+  f.stock.launch = async (...args) => { await launch(...args); throw Error("Acknowledgement lost"); };
+  const pending = await f.api.advance("parent", run.history.run.id);
+  assert.equal(pending.workflowId, undefined);
+  const reserved = f.store.get(id);
+  assert.match(pending.submissionDiagnostic!, /Acknowledgement lost/);
+  await f.reload().advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 2);
+  const history = await f.stock.history("stock-" + reserved.args.attempt);
+  Object.assign(history.run, { status: "failed", error: "Dispatch failed before worker creation" });
+  const reconciled = await f.reload().advance("parent", history.run.id);
+  assert.equal(reconciled.workflowId, history.run.id);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).args.attempt, reserved.args.attempt);
+});
+
+test("an owner stop raced with advancement persists before dispatch and denies worker clearance", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const barrier = gate();
+  const entered = gate();
+  f.hooks.nativeSkill = () => { entered.open(); return barrier.wait; };
+  // The existing source selection is reused; block qualification instead.
+  f.hooks.version = async () => { entered.open(); await barrier.wait; return "0.52.0"; };
+  const advancing = f.api.advance("parent", run.history.run.id);
+  await entered.wait;
+  await f.api.stop("parent", id);
+  barrier.open();
+  const stopped = await advancing;
+  assert.equal(stopped.workflowId, run.history.run.id);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).ownerStopped, true);
+  await f.reload().advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 1);
+});
+
+async function advanceRevision(t: TestContext) {
+  const fixture = await acceptedRevision(t);
+  completedRun(fixture.run);
+  await fixture.f.api.advance("parent", fixture.run.history.run.id);
+  return fixture;
+}
+async function singleStep(f: ReturnType<typeof harness>, id: string, result: RunResult,
+  inspect?: (stage: TestStage, prompt: string) => void) {
+  const run = await phaseRun(f, id);
+  await run.execute((stage, prompt) => { inspect?.(stage, prompt); return result; });
+  completedRun(run);
+  return run;
+}
+async function advanceStep(f: ReturnType<typeof harness>, id: string, result: RunResult) {
+  const run = await singleStep(f, id, result);
+  return f.api.advance("parent", run.history.run.id);
+}
+
+test("advance sends Review findings to Revise and stops when that Revise is blocked", async t => {
+  const { f, id } = await advanceRevision(t);
+  await advanceStep(f, id, done);
+  await advanceStep(f, id, finding);
+  assert.equal(f.store.get(id).args.step, "Revise");
+  assert.deepEqual(f.store.get(id).args.rechecks?.Review?.verdict, { ...finding, evidence: "input-hash input-hash" });
+  const blockedRun = await singleStep(f, id, blocked);
+  const count = f.dispatches.length;
+  await f.api.advance("parent", blockedRun.history.run.id);
+  assert.equal(f.dispatches.length, count);
+  assert.equal(f.store.get(id).args.step, "Revise");
+});
+
+test("advance carries scope answers through a fresh Revise and independent Review", async t => {
+  const { f, id } = await advanceRevision(t);
+  await advanceStep(f, id, done);
+  const review = await singleStep(f, id, beyond);
+  const receipt = await f.api.advance("parent", review.history.run.id);
+  assert.equal(receipt.decision?.answer, undefined);
+  assert.equal(receipt.decision?.planRevision, true);
+  assert.equal(receipt.recovery, undefined);
+  const count = f.dispatches.length;
+  await f.reload().advance("parent", review.history.run.id);
+  assert.equal(f.dispatches.length, count);
+  f.api.answer("parent", id, receipt.attempt, receipt.decision!.id, "Change that criterion");
+  await f.reload().advance("parent", review.history.run.id);
+  assert.equal(f.store.get(id).args.step, "Revise");
+  assert.equal(f.store.get(id).args.decision?.answer, "Change that criterion");
+  assert.equal(f.store.get(id).args.revisionId, receipt.decision!.id);
+  await advanceStep(f, id, done);
+  await advanceStep(f, id, beyond);
+  assert.equal(f.store.get(id).args.step, "Apply");
+  assert.equal(f.store.get(id).reviewedDecision, receipt.decision!.id);
+  assert.equal(f.store.get(id).autoRevisions, 1);
+});
+
+test("advance refuses changed Verify evidence and permits only its canonical fingerprint prefix", async t => {
+  const { f, id } = await advanceRevision(t);
+  for (const result of [done, scoped, done]) await advanceStep(f, id, result);
+  // An already reserved historical successor retains its original verdict transport.
+  f.store.update(f.store.get(id), v => { delete v.args.resultTransport; });
+  const verify = await singleStep(f, id, { ...clean, evidence: "All final checks passed on the candidate" });
+  const accepted = f.store.get(id);
+  const call = verify.history.calls[0];
+  const saved = call.result as typeof clean;
+  const count = f.dispatches.length;
+  call.result = { ...saved, evidence: "The candidate passed verification" };
+  await assert.rejects(f.api.advance("parent", verify.history.run.id), /conflicts with saved phase acceptance at evidence/);
+  assert.equal(f.dispatches.length, count);
+  assert.deepEqual(f.store.get(id), accepted);
+  call.result = { ...saved, evidence: accepted.latest!.fingerprint + " " + saved.evidence };
+  await f.api.advance("parent", verify.history.run.id);
+  assert.equal(f.store.get(id).args.step, "Archive");
+  assert.equal(f.dispatches.length, count + 1);
+});
+
+test("advance preserves Verify findings across a revision and enforces repeated-finding progress", async t => {
+  const { f, id, run } = await startedRun(t, true);
+  await (await run.begin("Review"))(clean);
+  await (await run.begin("Apply"))(done);
+  await (await run.begin("Verify"))(finding);
+  await (await run.begin("Apply"))(blocked, planRevision);
+  completedRun(run);
+  await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.store.get(id).continuation?.checkers?.Verify?.rounds, 1);
+  for (const result of [done, scoped, done]) {
+    const step = await singleStep(f, id, result, (stage, prompt) => {
+      if (stage === "Revise" || stage === "Apply") assert.match(prompt, /Empty input failed/);
+    });
+    await f.api.advance("parent", step.history.run.id);
+  }
+  assert.equal(f.store.get(id).args.step, "Verify");
+  assert.ok(f.store.get(id).args.rechecks?.Verify?.repairs.length);
+  const repeated = await singleStep(f, id, finding);
+  const count = f.dispatches.length;
+  const limited = await f.api.advance("parent", repeated.history.run.id);
+  assert.match(limited.continuation!.limit!, /insufficient progress/);
+  assert.equal(limited.recovery, undefined);
+  await f.reload().advance("parent", repeated.history.run.id);
+  assert.equal(f.dispatches.length, count);
+});
+
+test("advance stops at eight checker rounds and retains the two automatic revision limit", async t => {
+  await t.test("eight Review rounds", async t => {
+    const { f, id } = await advanceRevision(t);
+    await advanceStep(f, id, done);
+    for (let round = 1; round <= 8; round++) {
+      const checked = await singleStep(f, id, { ...finding, findings: [{ ...issue, expected: "Correction " + round }] });
+      const before = f.dispatches.length;
+      const receipt = await f.api.advance("parent", checked.history.run.id);
+      if (round === 8) {
+        assert.match(receipt.continuation!.limit!, /insufficient progress/);
+        assert.equal(f.dispatches.length, before);
+      } else {
+        assert.equal(f.store.get(id).args.step, "Revise");
+        await advanceStep(f, id, done);
+      }
+    }
+  });
+  await t.test("third revision requires the owner", async t => {
+    const { f, id } = await advanceRevision(t);
+    for (let revision = 2; revision <= 3; revision++) {
+      await advanceStep(f, id, done);
+      await advanceStep(f, id, scoped);
+      const apply = await phaseRun(f, id);
+      await (await apply.begin("Apply"))(blocked, { ...planRevision, evidence: "Revision " + revision });
+      completedRun(apply);
+      const before = f.dispatches.length;
+      const receipt = await f.api.advance("parent", apply.history.run.id);
+      assert.equal(f.store.get(id).autoRevisions, 2);
+      if (revision === 3) {
+        assert.equal(receipt.decision?.answer, undefined);
+        assert.match(receipt.decision!.evidence, /Earlier automatic revisions/);
+        assert.equal(f.dispatches.length, before);
+        assert.equal(receipt.recovery, undefined);
+      } else assert.equal(f.store.get(id).args.step, "Revise");
+    }
+  });
+});
+
+test("advance presents the saved decision when a retryable block's retry fails", async t => {
+  const { f, id } = await advanceRevision(t);
+  await advanceStep(f, id, done);
+  await advanceStep(f, id, scoped);
+  const apply = await phaseRun(f, id);
+  await (await apply.begin("Apply"))(blocked, question);
+  const retry = apply.spawn("Apply");
+  apply.fail(retry.call, "Retry transport failed");
+  Object.assign(apply.history.run, { status: "failed", error: "Retry transport failed" });
+  const before = f.dispatches.length;
+  const receipt = await f.api.advance("parent", apply.history.run.id);
+  assert.equal(receipt.decision?.planRevision, false);
+  assert.match(receipt.decision!.evidence, /First blocked report:[\s\S]*Retry stock error: Retry transport failed/);
+  assert.equal(f.dispatches.length, before);
+  assert.equal((await f.reload().advance("parent", apply.history.run.id)).decision?.id, receipt.decision!.id);
+});
+
+for (const lostApply of [false, true]) test(`advance preserves Verify-only recovery after a ${lostApply ? "lost" : "delivered"} separate Apply acceptance`, async t => {
+  const { f, id } = await advanceRevision(t);
+  await advanceStep(f, id, done);
+  await advanceStep(f, id, scoped);
+  const applied = await phaseRun(f, id);
+  const worker = await applied.open("Apply");
+  const accepted = await worker.phase({ action: "result", result: done });
+  if (lostApply) {
+    applied.fail(worker.call, "Saved Apply response lost");
+    const retry = applied.spawn("Apply");
+    await assert.rejects(retry.phase({ action: "begin" }), /already has an accepted result/);
+    Object.assign(retry.call, { status: "succeeded", result: blocked });
+  } else Object.assign(worker.call, { status: "succeeded", result: stockPhaseResult(accepted) });
+  completedRun(applied);
+  await f.api.advance("parent", applied.history.run.id);
+  const verify = await phaseRun(f, id);
+  await assert.rejects(verify.execute(() => ({ fail: "Verify worker failed" })), /Verify worker failed/);
+  Object.assign(verify.history.run, { status: "failed", error: "Verify worker failed" });
+  const count = f.dispatches.length;
+  const receipt = await f.api.advance("parent", verify.history.run.id);
+  assert.equal(receipt.recovery?.kind, "verify-only", JSON.stringify(receipt));
+  assert.equal(f.dispatches.length, count);
+  if (!lostApply) {
+    const savedStock = worker.call.result;
+    worker.call.result = { receipt: "loop-ack-v1:" + "0".repeat(64) };
+    await assert.rejects(f.api.resume("parent", id, true), /prior stock Apply call differs/);
+    assert.equal(f.dispatches.length, count);
+    worker.call.result = savedStock;
+  }
+  // A Verify worker without accepted Loop evidence keeps the existing error-state gate.
+  f.hooks.thread = f.hooks.listed = worker => verify.history.calls.some(call => call.childThreadId === worker)
+    ? { status: "error", runtime: { displayStatus: "error" } } : {};
+  const held = await f.api.advance("parent", verify.history.run.id);
+  assert.match(held.settlement!, /not settled/);
+  assert.equal(f.dispatches.length, count);
+  delete f.hooks.thread;
+  delete f.hooks.listed;
+  const resumed = await f.api.resume("parent", id, true);
+  assert.equal(f.store.get(id).args.entry, "verify");
+  assert.equal(f.store.get(id).args.step, undefined);
+  assert.notEqual(resumed!.workflowId, verify.history.run.id);
+});
+
+test("advance proves accepted terminal-error writers without permitting active or unrelated failures", async t => {
+  for (const variant of ["settled", "active", "missing turn attribution", "missing acceptance", "unsettled command", "retry still pending", "retry diagnostic unavailable"] as const)
+    await t.test(variant, async t => {
+      const { f, id, run } = await acceptedRevision(t, true);
+      completedRun(run);
+      const child = run.history.calls[1].childThreadId!;
+      const lifecycle = f.hooks.lifecycle;
+      f.hooks.thread = f.hooks.listed = worker => worker === child ? {
+        status: variant === "active" ? "running" : "error",
+        runtime: { displayStatus: variant === "active" ? "running" : "error" },
+      } : {};
+      if (variant === "missing turn attribution") f.hooks.lifecycle = worker => worker === child ? lifecycleEvents(worker, "spawn", "failed") : lifecycle(worker);
+      if (variant === "missing acceptance") f.store.update(f.store.get(id), v => { delete v.continuation!.accepted; });
+      if (variant === "unsettled command") f.hooks.events = worker => worker === child ? [{
+        type: "item/started", id: "command", seq: 1, threadId: worker, scope: { kind: "turn", turnId: "spawn-turn" },
+        data: { providerThreadId: worker + "-session", item: { id: "command", type: "commandExecution", command: "build" } },
+      }] : [];
+      if (variant === "retry still pending") f.hooks.retryDecision = worker => worker === child ? { requestId: "spawn", decision: { kind: "retry" } } : null;
+      if (variant === "retry diagnostic unavailable") f.hooks.retryDecision = () => { throw Error("Retry decision plugin is unavailable"); };
+      const receipt = await f.api.advance("parent", run.history.run.id);
+      if (variant === "settled") {
+        assert.equal(f.store.get(id).args.step, "Revise", JSON.stringify(receipt));
+        assert.equal(f.dispatches.length, 2);
+      } else {
+        assert.ok(receipt.settlement || receipt.settling, JSON.stringify(receipt));
+        assert.equal(f.dispatches.length, 1);
+        if (variant === "retry diagnostic unavailable") {
+          assert.match(receipt.settlement!, /Unresolved automatic retry for failed request spawn/);
+          assert.deepEqual(f.store.get(id).continuation?.runs, []);
+          // A verified decline for this request, rather than an empty queue, closes the path.
+          f.hooks.retryDecision = () => ({ requestId: "spawn", decision: { kind: "decline" } });
+          await f.reload().advance("parent", run.history.run.id);
+          assert.equal(f.dispatches.length, 2);
+          assert.equal(f.store.get(id).args.step, "Revise");
+        }
+      }
+    });
+});
+
+test("advance reconciles ordinary and revision Archive completions directly", async t => {
+  for (const versioned of [false, true]) await t.test(versioned ? "revision" : "ordinary", async t => {
+    const { f, id, run } = versioned ? await advanceRevision(t) : await startedRun(t);
+    if (versioned) for (const result of [done, scoped, done, clean]) await advanceStep(f, id, result);
+    else {
+      await (await run.begin("Review"))(clean);
+      await (await run.begin("Apply"))(done);
+      await (await run.begin("Verify"))(clean);
+    }
+    const archive = versioned ? await phaseRun(f, id) : run;
+    if (versioned) assert.equal(f.store.get(id).args.entry, "review");
+    f.hooks.gate = () => true;
+    const worker = await archive.open("Archive");
+    await worker.phase({ action: "authorize", pid: 4321 });
+    const observed = await worker.phase({ action: "observe" });
+    assert.ok("workflowResult" in observed);
+    Object.assign(worker.call, { status: "succeeded", result: (observed as { workflowResult: unknown }).workflowResult });
+    completedRun(archive);
+    f.hooks.observe = () => archiveOutcome(f.store.get(id), "success");
+    const count = f.dispatches.length;
+    const receipt = await f.api.advance("parent", archive.history.run.id);
+    assert.equal(receipt.disposition, "confirmed-archive");
+    assert.equal(receipt.checkoutReleased, true);
+    assert.equal(f.dispatches.length, count);
+  });
+});
+
+test("a fresh single-phase Archive keeps the Archive assignment title", async () => {
+  const { calls } = await trace("review", [archiveBlock], undefined, { coordinatorVersion: 1, step: "Archive" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].stage, "Archive");
+  assert.equal(calls[0].title, "Archive: return-after-workflow-handoff");
+});
+
+test("stopping an ambiguous reserved successor prevents late-bound writers and further advance", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const launch = f.stock.launch;
+  f.stock.launch = async (...args) => {
+    const acknowledgement = await launch(...args);
+    await f.api.stop("parent", id);
+    return acknowledgement;
+  };
+  const pending = await f.api.advance("parent", run.history.run.id);
+  assert.equal(pending.workflowId, undefined);
+  const reserved = f.store.get(id);
+  assert.equal(reserved.ownerStopped, true);
+  const late = await f.stock.history("stock-" + reserved.args.attempt);
+  Object.assign(late.run, { status: "failed", error: "No worker dispatched" });
+  const stopped = await f.reload().advance("parent", late.run.id);
+  assert.equal(stopped.workflowId, late.run.id);
+  assert.equal(f.dispatches.length, 2);
+  const successor = await phaseRun(f, id);
+  await assert.rejects(successor.open("Revise"), /Wait read-only/);
+  assert.equal(f.store.get(id).writerEvidence.grants.length, 2);
+});
+
+function acknowledgementPayload(r: ReturnType<ReturnType<typeof harness>["store"]["get"]>) {
+  const accepted = r.latest!;
+  return { version: 1, handoff: r.id, attempt: r.args.attempt, run: r.workflowId!,
+    call: accepted.call, worker: accepted.child, phase: accepted.phase,
+    fingerprint: accepted.fingerprint, result: accepted.result };
+}
+function acknowledgementDigest(payload: object) {
+  function canonical(value: any): any {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+    return value;
+  }
+  return createHash("sha256").update(JSON.stringify(canonical(payload))).digest("hex");
+}
+
+test("single-phase result CLI returns a compact ACK bound to the exact saved verdict and execution", async t => {
+  const { f, id } = await advanceRevision(t);
+  await advanceStep(f, id, done);
+  await advanceStep(f, id, scoped);
+  await advanceStep(f, id, done);
+  const verify = await phaseRun(f, id);
+  const worker = await verify.open("Verify");
+  const checks = Array.from({ length: 7 }, (_, index) => "Independent check " + (index + 1));
+  const full = { ...clean, checks, evidence: "Full independent evidence with all seven check outcomes" };
+  const cli = loopCommand(f.api);
+  const input = { handoff: id, attempt: f.store.get(id).args.attempt, phase: "Verify", action: "result", result: full };
+  const response = await cli(["phase", JSON.stringify(input), "--json"], { threadId: worker.thread } as never);
+  assert.equal(response.exitCode, 0, response.stderr);
+  const envelope = JSON.parse(response.stdout!);
+  assert.deepEqual(Object.keys(envelope), ["workflowResult"]);
+  const ack = envelope.workflowResult;
+  assert.deepEqual(Object.keys(ack), ["receipt"]);
+  const accepted = f.store.get(id);
+  assert.equal(accepted.args.resultTransport, "ack-v1");
+  assert.deepEqual(accepted.latest!.result, full);
+  assert.deepEqual(accepted.checks, checks);
+  assert.equal(ack.receipt, "loop-ack-v1:" + acknowledgementDigest(acknowledgementPayload(accepted)));
+  assert.equal(JSON.stringify(ack).includes(full.evidence), false);
+  Object.assign(worker.call, { status: "succeeded", result: ack });
+  completedRun(verify);
+  await f.api.advance("parent", verify.history.run.id);
+  assert.equal(f.store.get(id).args.step, "Archive");
+  assert.equal(f.store.get(id).args.resultTransport, undefined);
+  assert.deepEqual(f.store.get(id).checks, checks);
+});
+
+test("a stock-only ACK without a saved phase acceptance grants no continuation authority", async t => {
+  const { f, id } = await advanceRevision(t);
+  const revise = await phaseRun(f, id);
+  await revise.execute(() => ({ stockOnly: { receipt: "loop-ack-v1:" + "0".repeat(64) } }));
+  completedRun(revise);
+  const before = f.store.get(id);
+  const count = f.dispatches.length;
+  const receipt = await f.api.advance("parent", revise.history.run.id);
+  assert.equal(receipt.recovery, undefined);
+  assert.equal(f.dispatches.length, count);
+  assert.deepEqual(f.store.get(id), before);
+});
+
+test("advance rejects tampered, stale and wrongly bound acknowledgements before any reservation", async t => {
+  const { f, id } = await advanceRevision(t);
+  const revise = await singleStep(f, id, done);
+  const accepted = f.store.get(id);
+  const call = revise.history.calls[0];
+  const ack = call.result as { receipt: string };
+  const payload = acknowledgementPayload(accepted);
+  const count = f.dispatches.length;
+  const variants = [
+    {}, { receipt: "unrecorded", reason: "No acceptance" },
+    { receipt: ack.receipt.replace("v1:", "v2:") }, { receipt: ack.receipt.replace("loop-ack-", "loop-retry-") },
+    { receipt: "loop-ack-v1:" + "0".repeat(64) }, { ...ack, evidence: "Worker-rendered prose" },
+    { kind: "loop-ack", version: 1, digest: ack.receipt.split(":")[1], retryable: false },
+    ...["handoff", "attempt", "run", "call", "worker", "phase", "fingerprint"].map(key =>
+      ({ receipt: "loop-ack-v1:" + acknowledgementDigest({ ...payload, [key]: "wrong-" + key }) })),
+    { receipt: "loop-ack-v1:" + acknowledgementDigest({ ...payload, result: { ...done, evidence: "Changed saved verdict" } }) },
+    { ...ack, ...done },
+  ];
+  for (const variant of variants) {
+    call.result = variant;
+    await assert.rejects(f.api.advance("parent", revise.history.run.id), /conflicts with saved phase acceptance at acknowledgement/);
+    assert.equal(f.dispatches.length, count);
+    assert.deepEqual(f.store.get(id), accepted);
+  }
+  call.result = ack;
+  await f.api.advance("parent", revise.history.run.id);
+  const review = await singleStep(f, id, scoped);
+  review.history.calls[0].result = ack;
+  const after = f.store.get(id);
+  await assert.rejects(f.api.advance("parent", review.history.run.id), /at acknowledgement/);
+  assert.deepEqual(f.store.get(id), after, "a prior phase's authentic receipt cannot advance another phase");
+});
+
+test("lost compact results survive refused retries in every non-Archive successor phase", async t => {
+  const { f, id } = await advanceRevision(t);
+  for (const phase of ["Revise", "Review", "Apply", "Verify"] as const) {
+    const run = await phaseRun(f, id);
+    const worker = await run.open(phase);
+    const response = await worker.phase({ action: "result", result: phase === "Review" ? scoped : phase === "Verify" ? clean : done });
+    assert.match((stockPhaseResult(response) as { receipt: string }).receipt, /^loop-ack-v1:[0-9a-f]{64}$/);
+    const saved = f.store.get(id);
+    const grants = saved.writerEvidence.grants.length;
+    run.fail(worker.call, "Compact accepted response lost");
+    const retry = run.spawn(phase);
+    await assert.rejects(retry.phase({ action: "begin" }), /already has an accepted result/);
+    Object.assign(retry.call, { status: "succeeded", result: blocked });
+    completedRun(run);
+    await f.reload().advance("parent", run.history.run.id);
+    assert.equal(f.store.get(id).writerEvidence.grants.length, grants);
+    assert.equal(f.store.get(id).latest!.call, saved.latest!.call);
+  }
+  assert.equal(f.store.get(id).args.step, "Archive");
+});
+
+test("compact retryable blocks preserve a fresh stock retry and the saved first report", async t => {
+  const { f, id } = await advanceRevision(t);
+  await advanceStep(f, id, done);
+  await advanceStep(f, id, scoped);
+  const apply = await phaseRun(f, id);
+  let calls = 0;
+  await apply.execute(stage => {
+    assert.equal(stage, "Apply");
+    return ++calls === 1 ? { result: blocked, decision: question } : done;
+  });
+  assert.equal(calls, 2);
+  assert.match((apply.history.calls[0].result as { receipt: string }).receipt, /^loop-retry-v1:/);
+  assert.match((apply.history.calls[1].result as { receipt: string }).receipt, /^loop-ack-v1:/);
+  assert.equal(f.store.get(id).decision?.automatic, true);
+  assert.equal(f.store.get(id).automatic?.at(-1)?.kind, "blocked-retry");
+  completedRun(apply);
+  await f.api.advance("parent", apply.history.run.id);
+  const verify = await phaseRun(f, id);
+  calls = 0;
+  await verify.execute(() => ++calls === 1 ? blocked : clean);
+  assert.equal(calls, 2, "the checker can also retry a saved compact block");
+  completedRun(verify);
+  await f.api.advance("parent", verify.history.run.id);
+  assert.equal(f.store.get(id).args.step, "Archive");
+});
+
+test("losing a retryable compact block does not erase the first acceptance or its retry eligibility", async t => {
+  const { f, id } = await advanceRevision(t);
+  await advanceStep(f, id, done);
+  await advanceStep(f, id, scoped);
+  const run = await phaseRun(f, id);
+  const first = await run.open("Apply");
+  const response = await first.phase({ action: "result", result: blocked, decision: question });
+  assert.match((stockPhaseResult(response) as { receipt: string }).receipt, /^loop-retry-v1:[0-9a-f]{64}$/);
+  run.fail(first.call, "Compact block response lost");
+  const retry = await run.open("Apply");
+  const doneResponse = await retry.phase({ action: "result", result: done });
+  Object.assign(retry.call, { status: "succeeded", result: stockPhaseResult(doneResponse) });
+  completedRun(run);
+  await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.store.get(id).args.step, "Verify");
+});
+
+test("a tampered checker ACK cannot bypass settlement through legacy verdict correction", async t => {
+  const { f, id } = await advanceRevision(t);
+  for (const result of [done, scoped, done]) await advanceStep(f, id, result);
+  const verify = await phaseRun(f, id);
+  const first = await verify.open("Verify");
+  const response = await first.phase({ action: "result", result: blocked });
+  Object.assign(first.call, { status: "succeeded", result: { receipt: "loop-retry-v1:" + "0".repeat(64) } });
+  const saved = f.store.get(id);
+  f.hooks.thread = worker => worker === first.thread ? { status: "running", runtime: { displayStatus: "running" } } : {};
+  const retry = verify.spawn("Verify");
+  await assert.rejects(retry.phase({ action: "begin" }), /phase evidence at acknowledgement/);
+  assert.deepEqual(f.store.get(id), saved);
+});
+
+test("a valid retryable checker ACK still waits for the earlier worker to settle", async t => {
+  const { f, id } = await advanceRevision(t);
+  for (const result of [done, scoped, done]) await advanceStep(f, id, result);
+  const verify = await phaseRun(f, id);
+  const first = await verify.open("Verify");
+  const response = await first.phase({ action: "result", result: blocked });
+  Object.assign(first.call, { status: "succeeded", result: stockPhaseResult(response) });
+  const saved = f.store.get(id);
+  f.hooks.thread = worker => worker === first.thread ? { status: "running", runtime: { displayStatus: "running" } } : {};
+  const retry = verify.spawn("Verify");
+  const waiting = await retry.phase({ action: "begin" });
+  assert.ok("pending" in waiting && waiting.pending);
+  assert.deepEqual(f.store.get(id), saved);
+});
+
+test("historical invalid checker results keep the existing correction route", async t => {
+  const { f, id, run } = await startedRun(t);
+  const first = await run.open("Review");
+  Object.assign(first.call, { status: "succeeded", result: { ...clean, findings: [issue] } });
+  const second = await run.open("Review");
+  assert.ok("clearance" in second.cleared && second.cleared.clearance);
+  assert.equal(f.store.get(id).clearance!.child, second.thread);
+});
+
+for (const stage of ["Revise", "Apply", "Verify"] as const)
+  test(`${stage} corrects missing opened fields in the same worker without reads, extra grants or accepted evidence`, async t => {
+    const { f, id } = await advanceRevision(t);
+    if (stage !== "Revise") {
+      await advanceStep(f, id, done);
+      await advanceStep(f, id, scoped);
+    }
+    if (stage === "Verify") await advanceStep(f, id, done);
+    const run = await phaseRun(f, id);
+    const worker = run.spawn(stage);
+    const begin = await worker.phase({ action: "begin", roots: [workspace.checkout] });
+    assert.ok("clearance" in begin && begin.clearance);
+    const skill = begin.skill!;
+    const unopened = f.store.get(id);
+    const reads = [...f.reads];
+    assert.equal(unopened.clearance?.opened, undefined);
+    const omitted = [
+      { fields: { source: skill.path }, missing: ["digest"] },
+      { fields: { digest: skill.digest }, missing: ["source"] },
+      { fields: {}, missing: ["source", "digest"] },
+      { fields: { source: " ", digest: " " }, missing: ["source", "digest"] },
+    ];
+    for (const { fields, missing } of omitted) {
+      const correction = await worker.phase({ action: "opened", ...fields });
+      assert.ok("accepted" in correction && correction.accepted === false && "correction" in correction);
+      assert.equal(correction.correction!.action, "opened");
+      assert.deepEqual(correction.correction!.missing, missing);
+      assert.equal(correction.correction!.source, skill.path);
+      assert.match(correction.correction!.instruction, /exact selected skill source bytes/);
+      assert.match(correction.correction!.instruction, /SHA-256/);
+      assert.match(correction.correction!.instruction, /same worker and call/);
+      assert.deepEqual(f.store.get(id), unopened);
+      assert.deepEqual(f.reads, reads, "omission correction does not read host evidence or grant permission");
+    }
+    for (const fields of [{ source: "/wrong-source" }, { digest: "incorrect-digest" },
+      { source: skill.path, digest: "incorrect-digest" }, { source: "/wrong-source", digest: skill.digest }]) {
+      await assert.rejects(worker.phase({ action: "opened", ...fields }), /differs from the selected installation/);
+      assert.deepEqual(f.store.get(id), unopened);
+      assert.deepEqual(f.reads, reads);
+    }
+    await assert.rejects(worker.phase({ action: "result", result: stage === "Verify" ? clean : done }), /Open the selected installed skill/);
+    assert.deepEqual(f.store.get(id), unopened);
+    const cli = loopCommand(f.api);
+    const sameCall = { handoff: id, attempt: unopened.args.attempt, phase: stage, action: "opened" };
+    const correction = await cli(["phase", JSON.stringify({ ...sameCall, source: skill.path }), "--json"], { threadId: worker.thread } as never);
+    assert.equal(correction.exitCode, 0);
+    assert.equal(JSON.parse(correction.stdout!).accepted, false);
+    assert.deepEqual(f.store.get(id), unopened);
+    const accepted = await worker.phase({ action: "opened", source: skill.path, digest: skill.digest });
+    assert.deepEqual(accepted, { accepted: true });
+    const opened = f.store.get(id);
+    assert.equal(opened.clearance?.opened, true);
+    assert.equal(opened.clearance?.call, worker.call.id);
+    assert.equal(opened.clearance?.child, worker.thread);
+    assert.equal(opened.writerEvidence.grants.length, unopened.writerEvidence.grants.length);
+    const result = await worker.phase({ action: "result", result: stage === "Verify" ? clean : done });
+    assert.match((stockPhaseResult(result) as { receipt: string }).receipt, /^loop-ack-v1:[0-9a-f]{64}$/);
+    assert.equal(f.store.get(id).latest?.call, worker.call.id);
+  });
+
+test("an explicit unrecorded stock receipt cannot replace missing Loop acceptance", async t => {
+  const { f, id } = await advanceRevision(t);
+  const run = await phaseRun(f, id);
+  const worker = run.spawn("Revise");
+  Object.assign(worker.call, { status: "succeeded", result: { receipt: "unrecorded", reason: "Begin clearance refused" } });
+  completedRun(run);
+  const saved = f.store.get(id);
+  const count = f.dispatches.length;
+  const receipt = await f.api.advance("parent", run.history.run.id);
+  assert.equal(receipt.recovery, undefined);
+  assert.deepEqual(f.store.get(id), saved);
+  assert.equal(f.dispatches.length, count);
+});
+
+test("compact assignments require only one stock receipt and explain same-worker opened correction", async () => {
+  const { calls } = await trace("revise", [{ receipt: "unrecorded", reason: "Fixture stopped" }], undefined,
+    { coordinatorVersion: 1, step: "Revise", resultTransport: "ack-v1" });
+  assert.equal(calls.length, 1);
+  const schema = calls[0].options.schema as unknown as { required: string[]; properties: Record<string, unknown> };
+  assert.deepEqual(schema.required, ["receipt"]);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ["reason", "receipt"]);
+  assert.match(calls[0].prompt, /source: the selected skill\.path, and digest: the computed digest/);
+  assert.match(calls[0].prompt, /lowercase SHA-256 digest of those exact bytes/);
+  assert.match(calls[0].prompt, /retry opened in this same worker and call/);
+  assert.match(calls[0].prompt, /Do no phase work or edits until opened returns accepted: true/);
+  assert.match(calls[0].prompt, /receipt:"unrecorded",reason:<exact refusal error>/);
 });
 
 // Start without a brief or mode flag, and without a Propose phase.

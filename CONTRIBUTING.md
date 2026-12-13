@@ -82,6 +82,26 @@ failure. The report retains compact partial evidence without provider transcript
 credentials or local filesystem paths. A failure returns exit code 1; blocked or
 inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
 
+The revision trials install the selected plugin and exercise an accepted Apply revision on the greeting fixture. Run the in-scope case, the acceptance-criterion change, and the delivered-response control separately:
+
+```sh
+npm run test:trial -- --revision within --source . --report /tmp/revision-within.json
+npm run test:trial -- --revision beyond --source . --report /tmp/revision-beyond.json
+npm run test:trial -- --revision delivered --source . --report /tmp/revision-delivered.json
+```
+
+The lost-response cases drop Apply's response after Loop accepts its revision. Inspect the receipt for successor identities, the single simulated owner answer in the beyond-scope case, plain and JSON greeting outputs, archive and checkout release. Injected notices are identified separately from owner inputs and BB notifications.
+
+To exercise the installed parent skill on the same fault, run the native revision trial with local Codex login:
+
+```sh
+npm run test:trial -- --live-revision --source . --report /tmp/revision-native.json --timeout 300
+```
+
+The parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response and exercise the revision. The parent and independent Verify worker use native Codex with the Luna selections described below. Stock workers inherit the parent's permission mode. This mixed-provider trial uses `accept-edits`, the shared workspace-write mode supported by Codex and the ACP fixture. The driver checks stock completion notices, parent commands, phase history, effective selections, intervention counts and verified archive. The scripted scope trial covers the owner decision.
+
+To diagnose writer settlement without sending any model prompts, use `--revision-retry-control enabled` or `--revision-retry-control disabled` with the same source and a separate report path. Both check local native login and model availability, then use deterministic ACP for every role. The enabled control requires a decline for the exact failed request and verified archive. The disabled control requires a held checkout and zero successors.
+
 The live completion probe is a separate opt-in command. Install Codex and sign in
 with its supported local CLI login first (`codex login status` checks availability).
 The driver keeps BB HOME and storage private and explicitly forwards the existing

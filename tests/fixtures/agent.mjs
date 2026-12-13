@@ -8,12 +8,19 @@ import { dirname, join } from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 const root = process.env.LOOP_FIXTURE_ROOT;
+const revisionConfigPath = join(root, "revision-config.json");
+const revisionConfig = existsSync(revisionConfigPath) ? JSON.parse(readFileSync(revisionConfigPath, "utf8")) : undefined;
+const lostRevisionResponse = Symbol("lost accepted revision response");
 const configOptions = [{
   id: "reasoning", name: "Reasoning", category: "thought_level", type: "select",
   currentValue: "medium", options: [{ value: "medium", name: "Medium" }],
 }];
 const trace = (entry) => appendFileSync(join(root, "events.jsonl"), JSON.stringify(entry) + "\n");
-const send = (v) => process.stdout.write(JSON.stringify(v) + "\n");
+const send = (v) => {
+  if (revisionConfig && v.method === "session/update" && v.params?.update?.sessionUpdate === "agent_message_chunk")
+    trace({ thread: process.env.BB_THREAD_ID, action: "text-rendered", length: v.params.update.content?.text?.length ?? 0 });
+  process.stdout.write(JSON.stringify(v) + "\n");
+};
 const text = (v) => ({ type: "text", text: v });
 const run = (args) =>
   execFileSync(process.env.BB_CLI || "bb", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -21,7 +28,7 @@ const bb = (...args) => JSON.parse(run([...args, "--json"]));
 const id = randomUUID();
 let checkout;
 let mcpServers = [];
-async function submitInvalidThenValid(value) {
+async function submitStockResult(value, repair = false) {
   const bridge = mcpServers.find(server => server.name === "bb-bridge");
   if (!bridge) throw Error("Stock ACP tool bridge missing");
   const child = spawn(bridge.command, bridge.args, {
@@ -44,13 +51,15 @@ async function submitInvalidThenValid(value) {
   };
   try {
     await delay(50);
-    const invalid = await call(1, {});
-    if (!invalid.isError || !JSON.stringify(invalid).includes("2 corrective retries remain"))
-      throw Error("Expected stock in-turn invalid-result rejection: " + JSON.stringify(invalid));
-    const valid = await call(2, value);
+    if (repair) {
+      const invalid = await call(1, {});
+      if (!invalid.isError || !JSON.stringify(invalid).includes("2 corrective retries remain"))
+        throw Error("Expected stock in-turn invalid-result rejection: " + JSON.stringify(invalid));
+    }
+    const valid = await call(repair ? 2 : 1, value);
     if (valid.isError || !JSON.stringify(valid).includes("accepted"))
       throw Error("Expected stock accepted structured result: " + JSON.stringify(valid));
-    log("in-turn-repair-rejected");
+    if (repair) log("in-turn-repair-rejected");
     await delay(50);
   } finally {
     clearTimeout(timeout);
@@ -66,7 +75,7 @@ function launchReply(command, launch) {
   const status = launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
   const { workflowId, stockStatus, phase } = status;
   if (!workflowId || !["queued", "running"].includes(stockStatus)) {
-    const report = workflowId ? bb("openspec-loop", "status", workflowId) : status;
+    const report = command === "advance" ? status : workflowId ? bb("openspec-loop", "status", workflowId) : status;
     log("parent-launch-outcome", { command, handoff: report.handoff, workflowId, stockStatus: report.stockStatus });
     return JSON.stringify(report);
   }
@@ -121,6 +130,15 @@ async function turn(prompt, update) {
       readFileSync(join(root, "owner"), "utf8") !== process.env.BB_THREAD_ID
     )
       return "ready";
+    if (revisionConfig && message.includes("LOOP_FIXTURE_SCOPE_REPLY")) {
+      const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
+      const status = bb("openspec-loop", "status", handoff);
+      if (!status.decision || status.decision.answer) throw Error("No unanswered scope decision");
+      bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id,
+        "--answer", "Preserve plain-text output and implement the additional JSON flag.");
+      log("owner-decision-answered");
+      return launchReply("advance", bb("openspec-loop", "advance", status.workflowId));
+    }
     if (message.includes("LOOP_FIXTURE_RESUME")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
       return launchReply("resume", bb("openspec-loop", "resume", handoff));
@@ -147,6 +165,23 @@ async function turn(prompt, update) {
     const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
     if (!notice) return "ready";
     const [, notification] = notice;
+    if (revisionConfig || existsSync(join(root, "apply-drift")) || existsSync(join(root, "apply-drift-limit"))) {
+      const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
+        ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
+        (error, stdout, stderr) => {
+          if (error) return reject(Error(stderr || error.message));
+          const receipt = JSON.parse(stdout);
+          log("advance-receipt", { notification, cliMode: revisionConfig?.cliMode ?? "json", receipt });
+          resolve(receipt);
+        }));
+      const receipts = await Promise.all(Array.from({ length: revisionConfig?.notices === "concurrent" ? 2 : 1 }, advance));
+      const status = receipts.find(value => value.disposition === "confirmed-archive" && value.checkoutReleased) ??
+        receipts.find(value => value.disposition === "confirmed-archive") ??
+        receipts.find(value => value.workflowId && value.workflowId !== notification) ?? receipts[0];
+      log("parent-report", { ...status, notification, notice: notice[0],
+        injected: message.includes("LOOP_FIXTURE_INJECTED_NOTICE") });
+      return launchReply("advance", status);
+    }
     let status;
     try {
       status = bb("openspec-loop", "status", notification);
@@ -198,6 +233,11 @@ async function turn(prompt, update) {
       break;
     } catch (e) {
       if (i === 0) log("waiting", { stage, runId });
+      if (revisionConfig && stage === "Apply" && existsSync(join(root, "accepted-revision.json")) &&
+          /owning parent must advance|Owner decision or independent plan review pending/.test(String(e.stderr))) {
+        log("revision-retry-denied", { runId, stage });
+        return JSON.stringify({ kind: "blocked", evidence: "Accepted Apply revision awaits parent advancement.", checks: [], findings: [] });
+      }
       if (
         existsSync(join(root, "direct-resume")) &&
         readFileSync(join(root, "direct-resume"), "utf8") === args.attempt &&
@@ -223,14 +263,39 @@ async function turn(prompt, update) {
     return JSON.stringify(phase("result", { result: {
       kind: "blocked", evidence: "Reuse fixture blocked Review", checks: [], findings: [] } }));
   let evidence = stage + " complete";
+  let correctedSkillOpening = false;
   if (clearance.skill) {
     const expected = clearance.skill;
+    if (revisionConfig && stage === "Verify" && !existsSync(join(root, "opened-digest-omitted"))) {
+      writeFileSync(join(root, "opened-digest-omitted"), "once");
+      const correction = phase("opened", { source: expected.path });
+      if (correction.accepted !== false || correction.workflowResult || correction.correction?.action !== "opened" ||
+          !correction.correction.missing?.includes("digest") || correction.correction.source !== expected.path ||
+          !correction.correction.instruction?.trim())
+        throw Error("Missing explicit same-worker correction for omitted skill digest");
+      log("opened-missing-digest", { stage, runId, correction });
+      let denied = false;
+      try {
+        const refusal = phase("result", { result: { kind: "clean", findings: [], checks: ["Unopened skill probe"],
+          evidence: "This result must be refused until the selected skill is opened." } });
+        denied = refusal.accepted === false && !refusal.workflowResult && refusal.correction?.action === "opened";
+      } catch (error) {
+        if (!/Open the selected installed skill before phase work/.test(String(error.stderr))) throw error;
+        denied = true;
+      }
+      if (!denied) throw Error("Omitted skill digest incorrectly granted phase result acceptance");
+      log("opened-before-correction-denied", { stage, runId });
+      while (existsSync(join(root, "hold-opened-correction"))) await delay(50);
+      correctedSkillOpening = true;
+    }
     const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, phase);
     if (read.blocked) {
       if (existsSync(proposal)) log("error", { message: read.blocked.evidence });
-      return JSON.stringify(read.blocked);
+      return args.resultTransport === "ack-v1"
+        ? { stockResult: read.blocked.workflowResult, stage, runId } : JSON.stringify(read.blocked);
     }
     const content = read.bytes;
+    if (correctedSkillOpening) log("opened-corrected", { stage, runId, accepted: true });
     log("opened", { stage, path: expected.path });
     const instruction = /^Record the evidence word (\S+)\.$/m.exec(content.toString());
     // The accepted evidence record can carry an earlier worker's word, so check the instruction sentence.
@@ -266,6 +331,35 @@ async function turn(prompt, update) {
       log("assignment-checked", { stage, runId });
     }
   }
+  if (revisionConfig && stage === "Apply" && !existsSync(join(root, "accepted-revision.json"))) {
+    const beyond = revisionConfig.scope === "beyond";
+    const report = phase("result", {
+      result: { kind: "blocked", evidence: beyond ? "Propose removing plain-text compatibility." :
+        "Reuse the existing greeting formatter.", findings: [], checks: [] },
+      decision: { question: beyond ? "May JSON replace plain-text output?" : "Reuse the existing formatter?",
+        evidence: beyond ? "This changes the approved plain greeting criterion." : "Both output contracts remain unchanged.",
+        consequence: "Revise the plan and independently review its scope.", planRevision: true },
+    });
+    writeFileSync(join(root, "accepted-revision.json"), JSON.stringify(report));
+    log("accepted-revision", { runId, kind: report.kind, reroute: report.reroute });
+    // The driver can deliver an early duplicate while stock is provably still waiting on this response.
+    while (existsSync(join(root, "hold-revision-response"))) await delay(50);
+    return revisionConfig.delivery === "lost" ? lostRevisionResponse : JSON.stringify(report);
+  }
+  if (revisionConfig && stage === "Revise") {
+    while (existsSync(join(root, "hold-first-revise"))) await delay(50);
+    const file = join(args.workspace.changeDir, "tasks.md");
+    appendFileSync(file, "\nReuse the existing greeting formatter for both output modes.\n");
+    if (revisionConfig.scope === "beyond") {
+      const delta = join(args.workspace.changeDir, "specs/greeting/spec.md");
+      const backup = join(root, "approved-greeting-delta");
+      if (!existsSync(backup)) {
+        writeFileSync(backup, readFileSync(delta));
+        appendFileSync(delta, "\n## REMOVED Requirements\n\n### Requirement: Plain greeting\n**Reason**: Switch to JSON only.\n**Migration**: Use JSON output.\n");
+      } else writeFileSync(delta, readFileSync(backup));
+    }
+    log("plan-revised", { runId });
+  }
   if (stage === "Apply") {
     if (existsSync(join(root, "close-apply"))) {
       writeFileSync(join(checkout, "partial.txt"), "Partial authentication edits\n");
@@ -284,14 +378,14 @@ async function turn(prompt, update) {
       writeFileSync(file, "- [ ] Implement a different greeting\n");
       try {
         const drift = phase("result", { result });
-        if (drift.kind !== "blocked") throw Error("Apply drift did not record a block.");
+        if (!drift.workflowResult && drift.kind !== "blocked") throw Error("Apply drift did not record a block.");
         log("apply-drift", { runId, verdict: drift });
       } finally {
         writeFileSync(file, reviewed);
       }
       const retry = phase("result", { result });
       log("apply-restored", { runId, verdict: retry });
-      return JSON.stringify(retry);
+      return args.resultTransport === "ack-v1" ? { stockResult: retry.workflowResult, stage, runId } : JSON.stringify(retry);
     }
     writeFileSync(file, readFileSync(file, "utf8").replace("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
@@ -353,22 +447,48 @@ async function turn(prompt, update) {
     if (!outcome.workflowResult) throw Error("Missing Loop-issued Archive result.");
     return JSON.stringify(outcome.workflowResult);
   }
+  let greetingChecks;
   if (stage === "Verify" && existsSync(join(root, "greeting-control"))) {
     const output = (...args) => execFileSync(process.execPath, ["greet.mjs", ...args], { cwd: checkout, encoding: "utf8" });
     if (output("Ada") !== "Hello, Ada!\n" || JSON.stringify(JSON.parse(output("--json", "Ada"))) !== JSON.stringify({message: "Hello, Ada!"}))
       throw Error("Greeting acceptance failed");
     execFileSync(process.execPath, ["--test", "greet.test.mjs"], { cwd: checkout });
-    log("greeting-verified");
+    if (revisionConfig) {
+      if (readFileSync(join(args.workspace.changeDir, "tasks.md"), "utf8").includes("- [ ]"))
+        throw Error("Incomplete greeting task");
+      if (!readFileSync(join(checkout, "openspec/specs/greeting/spec.md"), "utf8").includes("### Requirement: Plain greeting"))
+        throw Error("Plain greeting contract missing");
+      const delta = readFileSync(join(args.workspace.changeDir, "specs/greeting/spec.md"), "utf8");
+      if (!delta.includes("### Requirement: JSON greeting") || delta.includes("## REMOVED"))
+        throw Error("Reviewed JSON addition changed the plain greeting contract");
+      let rejected = false;
+      try { output(); } catch (error) { rejected = error.status === 2; }
+      if (!rejected) throw Error("Missing greeting arguments were not rejected");
+      greetingChecks = JSON.parse(readFileSync(new URL("./greeting-verify-checks.json", import.meta.url), "utf8"));
+    }
+    log("greeting-verified", { checks: greetingChecks });
   }
   const result = {
     kind: ["Review", "Verify"].includes(stage) ? "clean" : "done",
-    checks: stage === "Verify" ? ["Read greeting.txt and checked the completed tracker"] : [],
+    checks: stage === "Verify" ? greetingChecks ?? ["Read greeting.txt and checked the completed tracker"] : [],
     findings: [],
     evidence,
     // A Review of a revised plan must classify the revision. A first Review accepts the fields too.
-    ...(stage === "Review" && { scope: "within-scope", scopeReason: "The fixture revision keeps the approved proposal" }),
+    ...(stage === "Review" && { scope: revisionConfig &&
+      readFileSync(join(args.workspace.changeDir, "specs/greeting/spec.md"), "utf8").includes("## REMOVED")
+      ? "beyond-scope" : "within-scope", scopeReason: revisionConfig
+      ? "Compared the revised delta against the approved JSON flag and canonical plain greeting criteria"
+      : "The fixture revision keeps the approved proposal" }),
   };
-  return JSON.stringify(phase("result", { result }));
+  if (revisionConfig && stage === "Review") log("scope-reviewed", { runId, scope: result.scope, reason: result.scopeReason });
+  const response = phase("result", { result });
+  if (args.resultTransport === "ack-v1") {
+    if (!response.workflowResult || Object.keys(response.workflowResult).join() !== "receipt" ||
+        !/^loop-(?:ack|retry)-v1:[a-f0-9]{64}$/.test(response.workflowResult.receipt))
+      throw Error("Missing opaque Loop receipt");
+    return { stockResult: response.workflowResult, stage, runId };
+  }
+  return JSON.stringify(response);
 }
 async function request(line) {
   const m = JSON.parse(line);
@@ -421,13 +541,25 @@ async function request(line) {
     let reply;
     try {
       reply = await turn(m.params.prompt, update);
+      if (reply?.stockResult) {
+        await submitStockResult(reply.stockResult);
+        log("compact-result-submitted", { runId: reply.runId, stage: reply.stage, value: reply.stockResult, rendered: false });
+        send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+      if (reply === lostRevisionResponse) {
+        log("response-dropped-before-stock");
+        send({ jsonrpc: "2.0", id: m.id, error: { code: -32603,
+          message: "Controlled response loss after Loop acceptance" } });
+        return;
+      }
       if (existsSync(join(root, "pause-correction-dispatch")) &&
           m.params.prompt.some(part => part.text?.includes("\nReview reuse-checkout\n")))
         reply = "Unstructured fixture output";
       const repairFlag = join(root, "in-turn-apply-repair");
       if (existsSync(repairFlag) && m.params.prompt.some(part => part.text?.includes("\nApply show-greeting\n"))) {
         unlinkSync(repairFlag);
-        await submitInvalidThenValid(JSON.parse(reply));
+        await submitStockResult(JSON.parse(reply), true);
         send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;
       }

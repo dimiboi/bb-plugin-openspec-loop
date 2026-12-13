@@ -7,6 +7,7 @@ Run these commands in a BB project thread. Handoff controls are scoped to the ow
 ```text
 bb openspec-loop start [<change>] [--store <id>] [--checkout <path>] [--json]
 bb openspec-loop status [<handoff-or-run>] [--workflow <run-id>] [--json]
+bb openspec-loop advance <completed-stock-run-id> [--json]
 bb openspec-loop close <handoff-or-run> [--abandon-unbound <attempt>] [--json]
 bb openspec-loop stop <handoff-or-run> [--json]
 bb openspec-loop resume <handoff-or-run> [--verify-only [--failed-run <id> --accept-missing-exit <command-id> --risk-acceptance <text>]] [--json]
@@ -19,6 +20,7 @@ bb openspec-loop phase <operation-json> [--json]
 | --- | --- |
 | `start` | Give at most one change name of at most 100 characters, using lowercase ASCII letters or digits grouped with single hyphens. With no name, Loop uses the only active change in the resolved root. With none it refuses with `No active change. Write the plan in the parent first.`, and with several it refuses with `Several active changes: <names>. Name one.` The plan must already exist and pass admission. A missing change directory reports `No active plan at <dir>. Write the plan in the parent first.` `--store` selects a registered store. A store-backed start requires an explicit `--checkout` unless the OpenSpec declaration identifies the implementation checkout. Any explicit checkout must be absolute and resolve to the parent’s Git root. See [Start a handoff](../guides/start.md). |
 | `status` | Give zero or one ID. With no ID, return the newest handoff recorded for the owning parent, including a closed handoff if it is newest, or JSON `null` if that parent has no handoff. Loop deletes a closed handoff 30 days after it closes, so a closed handoff's ID is unknown after that. `--workflow` is a hint only and cannot establish a binding. See [Status JSON](status.md). |
+| `advance` | Give the exact stock run ID from the completion notice in the owning parent. Loop uses a saved accepted revision and writer settlement to determine the next phase. Concurrent or repeated calls for that completed run share a single successor reservation. See [Follow progress](../guides/follow-progress.md). |
 | `close` | Give one ID for settled owner closure. `--abandon-unbound` is exclusive to `close` and requires the exact handoff ID and attempt for an initial unbound submission without execution evidence. Repeating `close` returns the recorded closure for 30 days; after that the handoff is deleted and the ID is unknown. |
 | `stop` | Give one ID to stop the bound stock run while retaining the handoff. |
 | `resume` | Give one ID. `--verify-only` is exclusive to `resume` and requires an eligible direct Verify. With that flag, the three missing-exit options must each appear exactly once if any is supplied. The failed run and command IDs must be nonempty and the risk rationale must contain non-whitespace text. |

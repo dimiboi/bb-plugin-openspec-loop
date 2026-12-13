@@ -1,0 +1,9 @@
+[
+  "Plain greeting returns Hello, Ada! followed by a newline",
+  "JSON greeting contains only the unchanged message field",
+  "Greeting regression test suite passes",
+  "Every tracked implementation task is complete",
+  "Canonical plain greeting requirement remains present",
+  "Reviewed delta adds JSON without removing requirements",
+  "Missing greeting arguments are rejected with exit code 2"
+]

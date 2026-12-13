@@ -113,6 +113,11 @@ def run_scripted(instance, report, timeout=180):
     assertions = report["scripted"]["assertions"]
     assertions["phaseOrder"] = [r.get("phase") for r in calls] == ["Review", "Apply", "Verify", "Archive"]
     assertions["scriptedSelections"] = all(r["provider"] == "acp-loop-fixture" and r["model"] == "fixture" for r in observed)
+    assertions["ordinaryFullVerdicts"] = rows[0]["args"].get("resultTransport") is None and all(
+        isinstance(call.get("result"), dict) and "checks" in call["result"] and "evidence" in call["result"]
+        and call["result"].get("kind") != "loop-ack" for call in calls if call.get("phase") != "Archive")
+    verified = next(call["result"] for call in calls if call.get("phase") == "Verify")
+    assertions["ordinaryChecksPreserved"] = result["outcome"]["checks"] == verified["checks"]
     report["scripted"]["outputs"] = verify_greeting(instance.checkout, report)
     report["milestone"] = "greeting-outputs-verified"
     native = [e for e in fixture_events(root) if e["action"] == "native-invocation"]
@@ -244,11 +249,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=REPO, help="Loop package source (including local edits)")
     parser.add_argument("--report", type=Path, required=True, help="JSON destination outside disposable root")
-    parser.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
+    mode.add_argument("--revision", choices=["within", "beyond", "delivered"],
+        help="Scripted real-BB accepted Apply revision regression (no paid models)")
+    mode.add_argument("--live-revision", action="store_true", help="Opt in to native-parent accepted Apply revision probe")
+    mode.add_argument("--revision-retry-control", choices=["enabled", "disabled"],
+        help="Exercise native trial setup with deterministic workers and the selected stock retry plugin state")
+    parser.add_argument("--cli-mode", choices=["json", "text"], default="json",
+        help="Parent advance output mode for scripted revision trials")
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
     parser.error("--timeout must be between 10 and 300 seconds") if not 10 <= args.timeout <= 300 else None
-    report = execute(args.source, args.report, args.live, args.timeout)
+    scenario = None
+    if args.revision:
+        from bb_scripted_revision import run_scripted_revision
+        def scenario(instance, report, timeout):
+            return run_scripted_revision(instance, report, timeout,
+                scope="beyond" if args.revision == "beyond" else "within",
+                delivery="delivered" if args.revision == "delivered" else "lost", cli_mode=args.cli_mode)
+    elif args.live_revision:
+        from bb_live_revision import run_live_revision
+        scenario = run_live_revision
+    elif args.revision_retry_control:
+        from bb_native_setup_control import run_control
+        def scenario(instance, report, timeout):
+            return run_control(instance, report, timeout, retry_enabled=args.revision_retry_control == "enabled")
+    native_setup = args.live or args.live_revision or args.revision_retry_control is not None
+    report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario)
     print(json.dumps({"status": report["status"], "report": str(args.report)}))
     return 0 if report["status"] == "passed" else 2 if report["status"] in ("blocked", "inconclusive") else 1
 

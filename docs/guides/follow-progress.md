@@ -22,7 +22,7 @@ New live [worker](../concepts.md#terms) titles use the assigned action and exact
 
 ## Read completion and failure evidence
 
-BB wakes the originating parent with a completion notice. Query Loop status with the notice's run ID. Lead with the [disposition](../concepts.md#terms) and any `inspectionReason`, preserve the full `inspection.differences` when present, and show `checkoutReleased`, any `settlement` blocker, and `stockStatus` separately. Repeated notices can report the same recorded outcome. Unknown or superseded run IDs leave handoffs untouched.
+BB wakes the originating parent with a completion notice. Run `bb openspec-loop advance <completed-stock-run-id> --json` in that parent with the ID from the notice. For an accepted automatic Apply revision, Loop checks writer settlement and reserves at most one successor. Report a launched successor and end the turn for its completion notice. Repeat the same ID while Loop reports a finishing worker within the settlement window. Lead with the [disposition](../concepts.md#terms) and any `inspectionReason`, preserve the full `inspection.differences` when present, and show `checkoutReleased`, any `settlement` blocker, and `stockStatus` separately. Repeated notices can report the same recorded outcome. Unknown or superseded run IDs leave handoffs untouched.
 
 - For the run, read `runPhase`, `runResult` and `stockError`.
 - For the last call, read `callId`, `callPhase`, `callChild`, `callResult` and `callError`.
@@ -32,10 +32,13 @@ BB wakes the originating parent with a completion notice. Query Loop status with
 
 During completion handling or continuous monitoring, use the current `settlement` field for any writer blocker. Stock results such as `awaiting-writer-settlement` and recorded IDs in `processes` are historical evidence. If `disposition` is `inspection` and `settlement` is absent, report the reason and the held checkout and spec root for owner inspection, then end automatic settlement polling. If `settlement` identifies a current blocker, report it and check again after that work settles.
 
+If Loop reports an unresolved automatic retry for a failed request, use `bb provider-retry explain <worker-id> --json` for the latest recorded decision and `bb provider-retry status <worker-id> --json` for pending work. An empty queue alone cannot establish that the request has finished. The stock provider-retry plugin records a decline when it handles an ineligible failure. Disabling it before the failure leaves that evidence unavailable, and enabling it later does not recreate the decision.
+
 See [Status JSON](../reference/status.md) for field presence and [Close out a handoff](close-out.md) for the next action.
 
 ## Spec
 
+- [Completion-driven revision recovery](../../openspec/specs/openspec-change-loop/spec.md#requirement-completion-driven-revision-recovery)
 - [Parent returns after a bound workflow launch](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-returns-after-a-bound-workflow-launch)
 - [Failure attribution in parent status](../../openspec/specs/openspec-change-loop/spec.md#requirement-failure-attribution-in-parent-status)
 - [Owner-visible closeout disposition](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-visible-closeout-disposition)

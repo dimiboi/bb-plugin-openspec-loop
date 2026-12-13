@@ -939,13 +939,32 @@ def run(root, case):
 
         if case in ("apply-drift","apply-drift-limit"):
             limit=case=="apply-drift-limit"
-            report=until(lambda:parent_event("parent-report",notification=workflow),120)
-            calls=calls_for(workflow)
-            phases=[call["phase"] for call in calls]
+            def final_drift_report():
+                for event in events(root):
+                    if event["action"] != "parent-report" or event.get("thread") != parent:
+                        continue
+                    if event.get("stockStatus") in ("failed", "cancelled"):
+                        raise AssertionError(event.get("stockError") or event)
+                    decision=event.get("decision") or {}
+                    if limit and decision.get("planRevision") and not decision.get("answer"):
+                        return event
+                    if not limit and event.get("disposition") == "confirmed-archive" and event.get("checkoutReleased"):
+                        return event
+                return None
+            report=until(final_drift_report,180)
+            runs=bb("workflows","list","--limit","50",context=ctx)
+            ordered=sorted(runs,key=lambda run:run["createdAt"])
+            assert ordered[0]["id"]==workflow
+            assert all(child.get("resumedFromRunId")==parent_run["id"]
+                       for parent_run,child in zip(ordered,ordered[1:])),ordered
+            calls=[calls_for(run["id"]) for run in ordered]
+            assert all(len(batch)==1 for batch in calls[1:]),calls
+            phases=[call["phase"] for batch in calls for call in batch]
             record,_=stored()
-            drifts=[event["verdict"] for event in events(root)
-                    if event.get("runId")==workflow and event["action"] in ("apply-drift","apply-restored")]
-            assert all(v["kind"]=="blocked" and v["reroute"]=="revise" for v in drifts[:2]),drifts
+            drift_events=[event for event in events(root) if event["action"] in ("apply-drift","apply-restored")]
+            assert len(drift_events)==(6 if limit else 2),drift_events
+            first=[event["verdict"] for event in drift_events if event["runId"]==workflow]
+            assert len(first)==2 and all(v["kind"]=="blocked" and v.get("reroute")=="revise" for v in first),first
             decision=record["decision"]
             if limit:
                 # Past two automatic revisions the plan change is an owner decision that lists the earlier ones.
@@ -953,11 +972,19 @@ def run(root, case):
                 assert record["autoRevisions"]==2 and decision["planRevision"] is True,record
                 assert "answer" not in decision and "automatic" not in decision,decision
                 assert "Earlier automatic revisions" in decision["evidence"],decision
-                assert "reroute" not in drifts[-1] and drifts[-1]["kind"]=="blocked",drifts[-1]
-                assert report["runResult"]["kind"]=="blocked",report
+                for run,batch in zip(ordered[1:],calls[1:]):
+                    if batch[0]["phase"] != "Apply":
+                        continue
+                    receipts=[event["verdict"]["workflowResult"] for event in drift_events if event["runId"]==run["id"]]
+                    assert len(receipts)==2 and all(set(r)=={"receipt"} and re.fullmatch(
+                        r"loop-ack-v1:[0-9a-f]{64}",r["receipt"]) for r in receipts),receipts
+                    assert receipts[-1]==batch[0]["result"],batch
+                blocked=record["latest"]["result"]
+                assert blocked["kind"]=="blocked" and "reroute" not in blocked,blocked
+                assert report["runResult"]==calls[-1][0]["result"],report
                 assert (change/"tasks.md").read_bytes()==b"- [ ] Create greeting.txt\n"
             else:
-                # The drift is one automatic revision: Revise, a fresh Review, Apply again and Verify in the same run.
+                # The revised plan passes independent Review before delivery and verified archive.
                 assert phases==["Review","Apply","Revise","Review","Apply","Verify","Archive"],phases
                 assert record["autoRevisions"]==1 and decision["automatic"] is True and decision["answer"],record
                 assert record["reviewedDecision"]==decision["id"]==record["revisedDecision"],record
