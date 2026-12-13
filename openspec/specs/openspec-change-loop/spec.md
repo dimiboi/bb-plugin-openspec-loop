@@ -7,7 +7,7 @@ Let a change owner explore an idea in a BB thread, hand off an agreed scope, and
 ## Requirements
 
 ### Requirement: Explicit handoff from exploration
-The loop SHALL start only on the owner's instruction to run an active change through archive. The change's planning artifacts SHALL carry its agreed scope, acceptance criteria and owner constraints to the workers. When the owner names no change, Loop SHALL use the only active change in the resolved planning root.
+An explicit delivery instruction for an agreed brief SHALL authorize the parent to prepare the intended change and submit it for independent Review through archive. Its artifacts SHALL carry the agreed scope, constraints and acceptance criteria. A bare direct start SHALL select the only active change in the resolved planning root.
 
 #### Scenario: Exploration includes a probe
 - **WHEN** a focused probe returns evidence during exploration and the owner continues discussing scope
@@ -60,6 +60,31 @@ The loop SHALL start only on the owner's instruction to run an active change thr
 - **WHEN** an alias retry has a different owner, host, canonical workspace or other request option, lacks an explicit checkout in either request, or has only partial or failed workspace identity
 - **THEN** the alias retry cannot replay the handoff and the existing ownership rules apply
 - **AND** exact request replay still uses the stored request
+
+#### Scenario: A delivery request reaches an ordinary parent
+- **WHEN** a BB parent receives explicit authorization to deliver an agreed OpenSpec brief
+- **THEN** the installed plugin supplies parent instructions to open the Loop skill and use its preparation or start command before editing
+- **AND** phase workers receive their assigned worker protocol and independent clearance
+
+#### Scenario: An agreed brief has no plan files
+- **WHEN** the owner asks the parent to deliver an agreed outcome with constraints and acceptance criteria
+- **THEN** the parent reserves the selected workspace and named change, reads native create instructions and creates the change through OpenSpec
+- **AND** it prepares the missing artifacts in dependency order, respecting the selected root, schema, lifecycle instructions and existing content
+- **AND** once the agreed scope is on disk it submits the exact change through ordinary admission and independent Review without asking for another delivery instruction
+
+#### Scenario: A captured brief is incomplete
+- **WHEN** the parent can establish that an existing partial plan is the one the owner authorized
+- **THEN** it explicitly selects that plan, preserves its agreed content and completes the missing work in place
+- **AND** if the selection or a material requirement is ambiguous, it asks the owner before changing the plan or submitting a workflow
+
+#### Scenario: An unrelated change is the only active change
+- **WHEN** a clearly distinct brief is authorized and there is one unrelated active change
+- **THEN** the parent preserves the unrelated plan and explicitly prepares and starts the intended change by name
+
+#### Scenario: The owner is exploring or only asks to capture the brief
+- **WHEN** the owner continues discussion or authorizes capture only
+- **THEN** the parent stays within that instruction and creates no delivery reservation or workflow
+- **AND** discussion alone writes no planning files
 
 ### Requirement: Supported planning and implementation locations
 The loop SHALL operate on a pinned implementation checkout and a writable OpenSpec planning root using the built-in `spec-driven` schema contract.
@@ -1919,3 +1944,27 @@ After accepting an automatic Apply revision, Loop SHALL let the owning parent ad
 #### Scenario: The owner stops the run
 - **WHEN** the owner has stopped an attempt or stock has cancelled it
 - **THEN** its completion cannot start a successor automatically
+
+### Requirement: Ownership during brief preparation
+The system SHALL durably reserve the owning parent, pinned host, implementation checkout and named change before a delivery parent writes planning files. A preparation SHALL confer planning authority only. It SHALL be distinct from an admitted workflow and SHALL respect active checkout, change and native archive claims.
+
+#### Scenario: Concurrent parents prepare or start
+- **WHEN** overlapping parents attempt to prepare or start conflicting work
+- **THEN** only the winning owner can proceed and the other receives the conflict before planning writes or stock submission
+- **AND** an archive reservation and conflicting preparation cannot both succeed on the same physical planning root
+
+#### Scenario: The same parent resumes preparation
+- **WHEN** the same parent returns with the same brief after an interruption
+- **THEN** Loop returns the same preparation for its pinned change and allows the parent to finish missing artifacts
+- **AND** a conflicting brief, changed pinned directory identity or foreign owner cannot take over that preparation
+
+#### Scenario: Preparation is promoted
+- **WHEN** the owning parent starts the prepared change
+- **THEN** Loop requires complete native plan admission and atomically promotes the preparation into the ordinary delivery handoff
+- **AND** failed admission preserves the preparation and performs zero submissions
+- **AND** repeated or concurrent starts return the same reservation or bound run with at most one independent Review submission
+
+#### Scenario: The owner abandons preparation
+- **WHEN** its owner releases an unpromoted preparation
+- **THEN** Loop releases its reservation without removing plan files or dispatching a worker
+- **AND** a release cannot close an admitted delivery handoff
