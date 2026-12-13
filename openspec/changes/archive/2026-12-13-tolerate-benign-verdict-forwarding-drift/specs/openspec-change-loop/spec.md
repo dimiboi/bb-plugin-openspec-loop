@@ -159,12 +159,17 @@ A stock `checks` list SHALL count as Loop's recorded list when it has the same l
 
 ### Requirement: Loop annotations are never invented
 
-A worker SHALL NOT add `reroute` or `retryable` that Loop did not record; a worker MAY omit a Loop-recorded annotation. `reroute` outside Apply is inert and ignored. Any invented annotation refuses clearance and names the annotation field.
+A worker SHALL NOT add `reroute` on an Apply result or `retryable` on any result that Loop did not record; a worker MAY omit a Loop-recorded annotation. `reroute` outside Apply is inert and ignored, so an invented `reroute` on a non-Apply result clears. An invented `reroute` on an Apply result or an invented `retryable` refuses clearance and names the annotation field.
 
 #### Scenario: Invented annotation refuses
 
-- **WHEN** a worker's stock result adds `reroute` on a non-Apply phase or adds `retryable` that Loop did not record
+- **WHEN** a worker's stock result adds `reroute` on an Apply result or adds `retryable` that Loop did not record
 - **THEN** clearance refuses and names the annotation field
+
+#### Scenario: Invented reroute outside Apply clears
+
+- **WHEN** a worker's stock result adds `reroute` on a non-Apply result
+- **THEN** the next phase's clearance succeeds and the invented `reroute` is ignored
 
 #### Scenario: Omitted annotation clears
 

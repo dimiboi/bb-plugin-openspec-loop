@@ -82,6 +82,51 @@ const autoRevisionLimit = 2;
 const automaticAnswer = "Route the change through Revise and independent Review within the approved scope.";
 const retryStages = new Set(["Review", "Revise", "Apply", "Verify"]);
 type StockCall = History["calls"][number];
+type VerdictLike = {
+  kind?: unknown; findings?: unknown; checks?: unknown; evidence?: unknown;
+  scope?: unknown; scopeReason?: unknown; reroute?: unknown; retryable?: unknown;
+};
+function asVerdict(value: unknown): VerdictLike | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as VerdictLike : undefined;
+}
+function stripFingerprint(evidence: string, fingerprint: string | undefined) {
+  if (!fingerprint) return evidence;
+  const prefix = fingerprint + " ";
+  return evidence.startsWith(prefix) ? evidence.slice(prefix.length) : evidence;
+}
+// Canonical predecessor equivalence: a stock copy that differs from Loop's record only in benign
+// forwarding drift (fingerprint prefix, abbreviated checks/scopeReason, omittable annotations) clears;
+// any other difference names the differing field.
+function canonicalMismatch(stockValue: unknown, recordedValue: unknown, previousPhase: string,
+  fingerprint: string | undefined): string | undefined {
+  const stock = asVerdict(stockValue);
+  const recorded = asVerdict(recordedValue);
+  if (!stock || !recorded) return "result";
+  if (stock.kind !== recorded.kind) return "kind";
+  if (!isDeepStrictEqual(stock.findings, recorded.findings)) return "findings";
+  if (typeof stock.evidence !== "string" || typeof recorded.evidence !== "string" ||
+      stripFingerprint(stock.evidence, fingerprint) !== stripFingerprint(recorded.evidence, fingerprint))
+    return "evidence";
+  if (stock.scope !== recorded.scope) return "scope";
+  if ((stock.scopeReason === undefined) !== (recorded.scopeReason === undefined)) return "scopeReason";
+  if (stock.scopeReason !== undefined &&
+      (typeof stock.scopeReason !== "string" || typeof recorded.scopeReason !== "string" ||
+        !recorded.scopeReason.includes(stock.scopeReason)))
+    return "scopeReason";
+  if (!Array.isArray(stock.checks) || !Array.isArray(recorded.checks) ||
+      stock.checks.length !== recorded.checks.length)
+    return "checks";
+  for (let i = 0; i < stock.checks.length; i++) {
+    const entry = stock.checks[i];
+    const original = recorded.checks[i];
+    if (typeof entry !== "string" || !entry.trim() || typeof original !== "string" || !original.includes(entry))
+      return "checks[" + i + "]";
+  }
+  if (previousPhase === "Apply" && stock.reroute !== undefined && stock.reroute !== recorded.reroute)
+    return "reroute";
+  if (stock.retryable !== undefined && stock.retryable !== recorded.retryable) return "retryable";
+  return undefined;
+}
 // A call is a retry when the call just before it in the run has the same phase and either
 // failed or carries Loop's accepted retryable block. Nothing the worker reports takes part.
 function retriedCall(calls: StockCall[], index: number, r?: Handoff): StockCall | undefined {
@@ -90,9 +135,13 @@ function retriedCall(calls: StockCall[], index: number, r?: Handoff): StockCall 
   if (!call || !previous || previous.phase !== call.phase || !retryStages.has(call.phase ?? "")) return undefined;
   if (previous.status === "failed") return previous;
   const result = previous.result as { kind?: unknown; retryable?: unknown } | null;
-  if (previous.status === "succeeded" && result?.kind === "blocked" && result.retryable === true &&
-      (!r || (r.latest?.call === previous.id && isDeepStrictEqual(r.latest.result, previous.result)))) return previous;
-  return undefined;
+  if (previous.status !== "succeeded" || result?.kind !== "blocked") return undefined;
+  if (!r) return result?.retryable === true ? previous : undefined;
+  const recorded = r.latest?.result as { retryable?: unknown } | null | undefined;
+  if (r.latest?.call !== previous.id || recorded?.retryable !== true) return undefined;
+  if (canonicalMismatch(previous.result, r.latest.result, previous.phase ?? "", r.latest.fingerprint))
+    return undefined;
+  return previous;
 }
 // Direct Verify attempts run Verify, then optional repair rounds, then Archive. A retry repeats a phase.
 const verifyEntryNext: { [phase: string]: string[] } = {
@@ -1520,13 +1569,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
       if (!correction && (previous.phase === "Review" || previous.phase === "Verify"))
         checkVerdict(previous.phase, verdict.parse(previous.result));
-      if (
-        !correction &&
-        (previous.status !== "succeeded" ||
-          previous.id !== r.latest?.call ||
-          !isDeepStrictEqual(previous.result, r.latest.result))
-      )
-        throw new Error("Stock result differs from the independently recorded phase evidence.");
+      const mismatch = !correction && previous.status === "succeeded" && previous.id === r.latest?.call
+        ? canonicalMismatch(previous.result, r.latest?.result, previous.phase ?? "", r.latest?.fingerprint)
+        : !correction ? "result" : undefined;
+      if (mismatch)
+        throw new Error("Stock result differs from the independently recorded phase evidence at " + mismatch +
+          " (call " + previous.id + ").");
     }
     return { call, index, retry, calls: h.calls, run: h.run };
   }

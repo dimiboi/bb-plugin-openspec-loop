@@ -1280,6 +1280,75 @@ for (const variant of ["original report", "trailing newline", "changed checks", 
     }
   });
 
+for (const variant of ["invented reroute", "abbreviated check", "original submission", "trimmed scopeReason"] as const)
+  test("Benign forwarding drift clears at the next begin with " + variant, async (t) => {
+    const f = harness(t);
+    const id = (await f.api.start("parent", request))!.handoff;
+    const run = await phaseRun(f, id);
+    const review = await run.open("Review");
+    const submitted = variant === "trimmed scopeReason" ? scoped : clean;
+    review.call.result = await review.phase({ action: "result", result: submitted });
+    review.call.status = "succeeded";
+    if (variant === "original submission") review.call.result = submitted;
+    else if (variant === "invented reroute") review.call.result = { ...(review.call.result as object), reroute: "revise" };
+    else if (variant === "abbreviated check") review.call.result = { ...(review.call.result as object), checks: ["full"] };
+    else review.call.result = { ...(review.call.result as object), scopeReason: "Keeps the approved proposal" };
+    await run.open("Apply");
+  });
+
+for (const variant of ["invented retryable", "invented reroute on Apply", "changed evidence", "blank check", "scope mismatch"] as const)
+  test("Invented annotation and changed verdict refuse and name the field with " + variant, async (t) => {
+    const f = harness(t);
+    const id = (await f.api.start("parent", request))!.handoff;
+    const run = await phaseRun(f, id);
+    const review = await run.open("Review");
+    const submitted = variant === "scope mismatch" ? scoped : clean;
+    review.call.result = await review.phase({ action: "result", result: submitted });
+    review.call.status = "succeeded";
+    let field: string;
+    if (variant === "invented retryable") {
+      review.call.result = { ...(review.call.result as object), retryable: true };
+      field = "retryable";
+    } else if (variant === "changed evidence") {
+      review.call.result = { ...(review.call.result as object), evidence: "rewritten evidence" };
+      field = "evidence";
+    } else if (variant === "blank check") {
+      review.call.result = { ...(review.call.result as object), checks: [" "] };
+      field = "checks\\[0\\]";
+    } else if (variant === "scope mismatch") {
+      review.call.result = { ...(review.call.result as object), scope: "beyond-scope" };
+      field = "scope";
+    } else {
+      const apply = await run.open("Apply");
+      apply.call.result = await apply.phase({ action: "result", result: blocked });
+      apply.call.status = "succeeded";
+      apply.call.result = { ...(apply.call.result as object), reroute: "revise" };
+      field = "reroute";
+      await assert.rejects(run.open("Apply"),
+        new RegExp("Stock result differs from the independently recorded phase evidence at " + field + " \\(call "));
+      return;
+    }
+    await assert.rejects(run.open("Apply"),
+      new RegExp("Stock result differs from the independently recorded phase evidence at " + field + " \\(call "));
+  });
+
+test("Retry recognition works with abbreviated checks under a recorded retryable", async (t) => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const run = await phaseRun(f, id);
+  await (await run.begin("Review"))(clean);
+  const apply = await run.open("Apply");
+  const transient = { ...blocked, evidence: "Dependency temporarily unavailable" };
+  apply.call.result = await apply.phase({ action: "result", result: transient });
+  apply.call.status = "succeeded";
+  // The stock copy abbreviates the checks and omits Loop's retryable annotation.
+  apply.call.result = { ...transient, checks: ["full"] };
+  const retry = await run.open("Apply");
+  assert.ok(f.store.get(id).automatic?.some((step) => step.kind === "blocked-retry"));
+  retry.call.result = await retry.phase({ action: "result", result: done });
+  assert.deepEqual(f.store.get(id).applied, domainEvidence);
+});
+
 for (const [kind, reason] of [["findings", "tracked work is incomplete"], ["blocked", "Could not assess archive"]] as const)
   test("Native assessment rewrites clean Verify as " + kind + " before Archive", async (t) => {
     const f = harness(t);

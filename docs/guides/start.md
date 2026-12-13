@@ -41,6 +41,12 @@ Loop reserves once and binds only a verified stock run. If stock's acknowledgeme
 
 Stock validation, paginated history and stop use BB's loopback plugin CLI route with the pinned project and parent context, independently of the server's PATH or `BB_CLI`. Loop surfaces stock failures with the relevant command. Discovery requires proof of retention and listing coverage.
 
+## Recover a handoff blocked by verdict drift
+
+Phase clearance compares the stock verdict against Loop's recorded verdict under [canonical verdict equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-canonical-verdict-equivalence): benign forwarding drift — an abbreviated check, a trimmed scope reason, a fingerprint prefix kept or dropped, an invented `reroute` outside Apply — clears at the next `begin`, while a changed kind, findings, evidence or scope refuses and names the differing field. [Abbreviation equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-abbreviation-equivalence-for-checks-and-scope-reason) and the never-invented annotations rule ([Loop annotations are never invented](../../openspec/specs/openspec-change-loop/spec.md#requirement-loop-annotations-are-never-invented)) define what counts as drift. A worker whose `begin` is refused stops without editing and returns blocked with the exact refusal ([Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)).
+
+A handoff already bricked by a stock/recorded verdict mismatch recovers through ordinary resume, which starts a fresh attempt whose first clearance has no predecessor to compare and whose settlement proof does not compare stock and recorded results — no data migration is needed ([Recovery from an evidence-mismatch block](../../openspec/specs/openspec-change-loop/spec.md#requirement-recovery-from-an-evidence-mismatch-block)). `--verify-only` is available only where its exact Apply checkpoint qualifies; otherwise ordinary resume is the path.
+
 ## Spec
 
 - [Explicit handoff from exploration](../../openspec/specs/openspec-change-loop/spec.md#requirement-explicit-handoff-from-exploration)
@@ -55,3 +61,8 @@ Stock validation, paginated history and stop use BB's loopback plugin CLI route 
 - [Handoff model selection across attempts](../../openspec/specs/openspec-change-loop/spec.md#requirement-handoff-model-selection-across-attempts)
 - [Stock workflow execution](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-workflow-execution)
 - [Stock CLI invocation context and errors](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-cli-invocation-context-and-errors)
+- [Canonical verdict equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-canonical-verdict-equivalence)
+- [Abbreviation equivalence for checks and scope reason](../../openspec/specs/openspec-change-loop/spec.md#requirement-abbreviation-equivalence-for-checks-and-scope-reason)
+- [Loop annotations are never invented](../../openspec/specs/openspec-change-loop/spec.md#requirement-loop-annotations-are-never-invented)
+- [Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)
+- [Recovery from an evidence-mismatch block](../../openspec/specs/openspec-change-loop/spec.md#requirement-recovery-from-an-evidence-mismatch-block)

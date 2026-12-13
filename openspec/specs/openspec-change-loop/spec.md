@@ -231,14 +231,15 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **AND** for a material answer, accepted Revise work and an independent clean Review for the decision are required before Apply can proceed
 
 #### Scenario: Stock Workflows receives the accepted Apply block
-- **WHEN** an Apply or Repair worker forwards Loop's accepted blocked verdict verbatim as its stock result and that verdict is not retryable (Loop forced it from a pending Apply decision or drift, it requests a plan revision that Loop recorded as an owner decision, or it is the block of a retry call)
+- **WHEN** an Apply or Repair worker forwards Loop's accepted blocked verdict as its stock result in a canonically equivalent form and that verdict is not retryable (Loop forced it from a pending Apply decision or drift, it requests a plan revision that Loop recorded as an owner decision, or it is the block of a retry call)
 - **THEN** the workflow stops at that call and dispatches no subsequent Verify for that attempt
 - **AND** a plan-revision block that Loop recorded as an automatic revision does not stop the workflow in an attempt that can run Revise and Review: the workflow reroutes through Revise, independent Review, Apply and Verify in the same attempt, and only a revision past the automatic limit or ruled beyond-scope stops it
 - **AND** a first retryable block instead proceeds to the one fresh retry of that step and dispatches no Verify before it
 
 #### Scenario: Stock completion conflicts with the accepted Apply block
-- **WHEN** a stock-only completion disagrees with Loop's accepted blocked verdict and a Verify worker requests clearance
+- **WHEN** a stock-only completion disagrees with Loop's accepted blocked verdict in kind, findings, or evidence and a Verify worker requests clearance
 - **THEN** Loop rejects that clearance on the conflicting evidence
+- **AND** a stock copy that differs from the accepted verdict only in benign forwarding drift as defined by the canonical equivalence requirement is not a conflict
 
 #### Scenario: Apply retries a transient block
 - **WHEN** Apply reports a transient block that records no owner decision and the blocker clears
@@ -1349,7 +1350,7 @@ Loop SHALL allow an explicit owner resume to start a new independent Verify from
 - **WHEN** the live child of a bound direct Verify attempt requests its first clearance
 - **THEN** Loop revalidates the exact failed predecessor, stock Apply against Loop's accepted result, the current full snapshot and pinned identity, and the same owner answers
 - **AND** conflicting or missing evidence blocks clearance and Archive, preserves the claims, and starts no other route from the worker call
-- **AND** checkpoint revalidation applies only to that first clearance; later calls in the attempt (a Verify retry, a repair Apply, a re-Verify, Archive) get the ordinary predecessor checks
+- **AND** checkpoint revalidation applies only to that first clearance; later calls in the attempt (a Verify retry, a repair Apply, a re-Verify, Archive) get the ordinary predecessor checks, which use the canonical equivalence rather than byte-equality
 
 #### Scenario: A failed Verify retry keeps direct entry
 
@@ -1805,3 +1806,69 @@ Loop SHALL record when each handoff closes and SHALL delete a closed handoff 30 
 - **GIVEN** an archive gate has read the shared spec root's state and a peer then completes a closeout on the same root
 - **WHEN** Loop deletes an older closed handoff with an archive intent on that root before the gate reserves its intent
 - **THEN** the gate still detects the peer closeout and authorizes no native invocation
+
+### Requirement: Canonical verdict equivalence
+
+A stock phase result SHALL count as Loop's recorded verdict when kind, findings and scope match exactly and evidence matches exactly after stripping Loop's fingerprint prefix from either side, only where that exact prefix is present. Any other difference in these fields refuses clearance and names the differing field.
+
+#### Scenario: Evidence forwarded without its prefix clears
+
+- **WHEN** a worker returns its original submission instead of Loop's accepted copy, so stock evidence lacks the fingerprint prefix Loop recorded
+- **THEN** the next phase's clearance succeeds
+
+#### Scenario: Changed verdict still refuses
+
+- **WHEN** a stock result differs from Loop's record in kind, findings, evidence wording, or scope
+- **THEN** clearance refuses and names the differing field
+
+### Requirement: Abbreviation equivalence for checks and scope reason
+
+A stock `checks` list SHALL count as Loop's recorded list when it has the same length and each stock string is nonblank and contained in the recorded string at the same index. A stock `scopeReason` SHALL count when its presence matches the recorded one and the stock string is contained in the recorded string.
+
+#### Scenario: Benign forwarding drift clears
+
+- **WHEN** a worker returns Loop's accepted verdict with an abbreviated check string or trimmed scope reason
+- **THEN** the next phase's clearance succeeds and Loop's own record remains authoritative for Archive
+
+#### Scenario: Rewritten checks still refuse
+
+- **WHEN** a stock check is blank, reordered, dropped, added, or substituted with unrelated text
+- **THEN** clearance refuses and names the differing check
+
+### Requirement: Loop annotations are never invented
+
+A worker SHALL NOT add `reroute` on an Apply result or `retryable` on any result that Loop did not record; a worker MAY omit a Loop-recorded annotation. `reroute` outside Apply is inert and ignored, so an invented `reroute` on a non-Apply result clears. An invented `reroute` on an Apply result or an invented `retryable` refuses clearance and names the annotation field.
+
+#### Scenario: Invented annotation refuses
+
+- **WHEN** a worker's stock result adds `reroute` on an Apply result or adds `retryable` that Loop did not record
+- **THEN** clearance refuses and names the annotation field
+
+#### Scenario: Invented reroute outside Apply clears
+
+- **WHEN** a worker's stock result adds `reroute` on a non-Apply result
+- **THEN** the next phase's clearance succeeds and the invented `reroute` is ignored
+
+#### Scenario: Omitted annotation clears
+
+- **WHEN** a worker returns its original submission without a Loop-recorded `retryable` or `reroute`
+- **THEN** the next phase's clearance succeeds
+
+### Requirement: Worker stops on refused clearance
+
+A worker whose `begin` clearance is refused SHALL stop without editing any file and return blocked with the exact refusal error. Stock Workflows does not enforce this; the instruction is prompt-level and the next clearance still refuses unrecorded work.
+
+#### Scenario: Refused begin ends the call
+
+- **WHEN** a worker's `begin` is refused
+- **THEN** the worker edits nothing, returns blocked quoting the refusal, and the run stops at Archive at the latest
+
+### Requirement: Recovery from an evidence-mismatch block
+
+A handoff blocked at Archive by a stock/recorded verdict mismatch SHALL recover through ordinary resume, which starts a fresh attempt whose first clearance has no predecessor to compare and whose settlement proof does not compare stock and recorded results. `--verify-only` remains available only where its exact Apply checkpoint qualifies; otherwise ordinary resume is the documented path.
+
+#### Scenario: Ordinary resume unsticks a bricked handoff
+
+- **GIVEN** a handoff whose latest recorded verdict is frozen behind unrecorded later calls
+- **WHEN** the owning parent runs ordinary resume after full settlement
+- **THEN** a fresh attempt replays the phases under canonical equivalence and the run can reach Archive without data migration
