@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from bb_brief_delivery import BRIEF, NativeBriefDelivery, plan_scope, run_native_brief, seed_brief
-from bb_live_revision import assess
+from bb_brief_delivery import BRIEF, GUIDANCE_MARKER, NativeBriefDelivery, native_activation_witness, plan_scope, run_native_brief, seed_brief
+from bb_live_revision import PERMISSION_MODE, ROLE_PROVIDERS, PARENT, assess, run_live_revision
 from bb_test_instance import NODE
 from bb_trial import FIXTURE, canonical_greeting_contract, fingerprint
 from test_bb_live_probe import event
@@ -27,6 +27,7 @@ def native_evidence():
         "durableParentPreparationBeforeArtifacts": True, "preparationRecordsAcceptanceScope": True,
         "acceptanceScope": {"plainAcceptance": True, "jsonAcceptance": True, "formatterReuse": True,
                             "noNewDependencies": True, "bothModesTested": True}}}
+    observed["brief"]["activation"] = {"entryInstructionsPresent": True, "skillOpenedBeforePreparation": True}
     parent = observed["parent"]
     prep = command("bb openspec-loop prepare show-greeting --brief 'Agreed acceptance' --json", 6, "turn-fixture-1")
     prep["data"]["item"]["aggregatedOutput"] = json.dumps({
@@ -184,6 +185,108 @@ class BriefDeliveryTests(unittest.TestCase):
             serialized = json.dumps(result)
             self.assertNotIn("private fixture content", serialized)
             self.assertNotIn(str(root), serialized)
+
+    def test_idle_direct_implementation_is_a_definitive_failure_without_waiting(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            checkout = root / "checkout"
+            seed_brief(checkout)
+            instance = SimpleNamespace(root=root, checkout=checkout)
+            observer, evidence = NativeBriefDelivery(), {"parent": "thr_fixture_parent", "runs": [], "calls": []}
+            observer.prepared(instance, evidence, {"roles": {}})
+            database = root / "instance/plugins/openspec-loop/data.db"
+            database.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("CREATE TABLE workflow_preparations(body TEXT)")
+            self.assertFalse(observer.finished_without_workflow(instance, evidence, True))
+            (checkout / "greet.mjs").write_text("// direct implementation\n")
+            self.assertFalse(observer.finished_without_workflow(instance, evidence, False))
+            self.assertTrue(observer.finished_without_workflow(instance, evidence, True))
+            result = observer.assess(evidence, assess(evidence))
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["observedCause"], "direct-implementation-without-loop")
+            self.assertEqual(result["briefDelivery"]["directImplementation"]["changedProductFiles"], ["greet.mjs"])
+            self.assertNotIn(str(root), json.dumps(result))
+
+    def test_native_activation_witness_correlates_instructions_and_full_installed_skill_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            native = "00000000-0000-0000-0000-000000000001"
+            home = root / "native"
+            (home / "sessions").mkdir(parents=True)
+            (home / "sessions" / ("rollout-" + native + ".jsonl")).write_text(json.dumps({
+                "type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{
+                    "text": GUIDANCE_MARKER + "\n- openspec-loop: (file: fixture-skill)"}]}}) + "\n")
+            package = root / "package"
+            skill = package / "skills/openspec-loop/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\nname: openspec-loop\n---\nComplete installed skill body.\n")
+            read = command("bb skill show fixture-loop --json", 5, "turn-fixture-1")
+            read["data"]["item"]["aggregatedOutput"] = json.dumps({"content": skill.read_text()})
+            prepare = command("bb openspec-loop prepare show-greeting --brief scope --json", 8, "turn-fixture-1")
+            prepare["data"]["item"]["aggregatedOutput"] = json.dumps({"preparation": True, "owner": "thr_fixture_parent"})
+            evidence = {"parent": "thr_fixture_parent", "events": {"thr_fixture_parent": [
+                event("thread/identity", 1, providerThreadId=native), read, prepare]}}
+            instance = SimpleNamespace(env={"CODEX_HOME": str(home)}, package=package)
+            result = native_activation_witness(instance, evidence)
+            self.assertTrue(all(result.values()), result)
+            self.assertNotIn(str(root), json.dumps(result))
+            read["createdAt"] = read["seq"] = 10
+            self.assertFalse(native_activation_witness(instance, evidence)["skillOpenedBeforePreparation"])
+
+    def test_driver_settled_direct_edit_stops_without_another_poll_or_message(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            checkout = root / "checkout"
+            seed_brief(checkout)
+            database = root / "instance/plugins/openspec-loop/data.db"
+            database.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("CREATE TABLE workflow_preparations(body TEXT)")
+            parent = "thr_fixture_parent"
+            rows = [event("client/turn/requested", 1, initiator="user", execution={"permissionMode": PERMISSION_MODE}),
+                    event("turn/started", 2), event("item/completed", 3, item={"type": "fileChange", "status": "completed",
+                        "changes": [{"path": str(checkout / "greet.mjs"), "kind": "update"}]}),
+                    event("item/completed", 4, item={"type": "agentMessage", "text": "Implemented and tested."}),
+                    event("turn/completed", 5)]
+            calls, sent = [], False
+            def bb(*args, **kwargs):
+                nonlocal sent
+                calls.append(args)
+                if args[:2] == ("provider", "list"):
+                    return [{"id": provider, "available": True, "capabilities": {"permissionModes": [PERMISSION_MODE]}}
+                            for provider in set(ROLE_PROVIDERS.values())]
+                if args[:2] == ("plugin", "list"):
+                    return [{"id": "provider-retry", "enabled": True, "status": "running"}]
+                if args[:2] == ("environment", "create"):
+                    return {"id": "fixture-environment"}
+                if args[:2] == ("thread", "spawn"):
+                    return {"id": parent}
+                if args[:3] == ("thread", "queue", "list"):
+                    return [] if sent else [{"id": "fixture-assignment"}]
+                if args[:3] == ("thread", "queue", "send"):
+                    sent = True
+                    file = checkout / "greet.mjs"
+                    file.write_text(file.read_text() + "\n// direct edit without Loop\n")
+                if args[:2] == ("workflows", "list"):
+                    return []
+                if args[:2] == ("thread", "list"):
+                    return [{"id": parent, "status": "idle", "queuedWork": "none", "hasPendingInteraction": False}]
+                return {}
+            instance = SimpleNamespace(root=root, checkout=checkout, env={}, project_id="fixture-project",
+                machine={"id": "fixture-machine"}, bb=bb, thread_events=lambda thread: rows)
+            with patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare", return_value="fixture-source"), patch(
+                    "bb_live_revision.effective_selections", return_value=[PARENT.copy()]), patch(
+                    "bb_live_revision.capture_acceptances", return_value={}), patch(
+                    "bb_brief_delivery.native_activation_witness", return_value={}), patch(
+                    "bb_live_revision.time.sleep", side_effect=AssertionError("Unexpected repeat observation")):
+                report = {}
+                run_live_revision(instance, report, timeout=1, delivery=NativeBriefDelivery())
+            self.assertEqual(report["status"], "failed", report)
+            self.assertEqual(report["live"]["stopReason"], "direct-implementation-without-loop")
+            self.assertEqual(sum(call[:2] == ("workflows", "list") for call in calls), 1)
+            self.assertFalse(any(call[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run")) for call in calls))
+            self.assertTrue(report["live"]["terminalEvidence"]["greetingChecks"]["plain"]["passed"])
 
 
 if __name__ == "__main__":

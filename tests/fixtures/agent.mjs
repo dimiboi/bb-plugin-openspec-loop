@@ -28,6 +28,11 @@ const bb = (...args) => JSON.parse(run([...args, "--json"]));
 const id = randomUUID();
 let checkout;
 let mcpServers = [];
+let guidanceInSession = false;
+const guidanceControl = () => {
+  const path = join(root, "brief-guidance-control.json");
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+};
 async function submitStockResult(value, repair = false, phaseInput, runId) {
   if (repair && phaseInput) throw Error("A phase forwarding call cannot also be a result repair probe");
   const bridge = mcpServers.find(server => server.name === "bb-bridge");
@@ -106,6 +111,15 @@ function launchReply(command, launch) {
 }
 async function turn(prompt, update) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
+  const guidance = guidanceControl();
+  if (guidance && (message.includes(guidance.brief) || message.includes("LOOP_GUIDANCE_CHILD_PROBE"))) {
+    // Transport observation only, before any fixture-authored planning/action.
+    log("guidance-observed", { role: message.includes(guidance.brief) ? "parent" : "workflow-child",
+      instructionsPresent: guidanceInSession || message.includes(guidance.marker),
+      receivedNaturalBrief: message.includes(guidance.brief),
+      transport: guidanceInSession ? "session" : "prompt" });
+    return "Guidance transport observed by deterministic fixture.";
+  }
   if (message.includes("Structured result missing or invalid (") && /Corrective turn \d+ of \d+/.test(message))
     log("result-correction");
   const match = /^Assignment (\{[^\n]+\})$/m.exec(message);
@@ -551,6 +565,8 @@ async function request(line) {
   else if (["session/new", "session/load", "session/resume"].includes(m.method)) {
     checkout = m.params.cwd;
     mcpServers = m.params.mcpServers ?? [];
+    const guidance = guidanceControl();
+    guidanceInSession = !!guidance && JSON.stringify(m.params).includes(guidance.marker);
     result = {
       sessionId: m.params.sessionId || id,
       models: { currentModelId: "fixture", availableModels: [{ modelId: "fixture", name: "Fixture" }] },

@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 
-from bb_test_instance import NODE, inventory
+from bb_test_instance import NODE, inventory, until
 from bb_trial import (FIXTURE, configure_greeting_fixture, fingerprint, fixture_events,
                       require, run_scripted)
 
@@ -25,6 +25,55 @@ BRIEF = (
     "Deliver this."
 )
 PLAN_FILES = (".openspec.yaml", "proposal.md", "design.md", "tasks.md", "specs/greeting/spec.md")
+GUIDANCE_MARKER = "For explicit delivery of an agreed OpenSpec Explore brief"
+
+
+def run_guidance_control(instance, report, timeout=180):
+    """Observe installed configuration transport; this proves no native actions."""
+    report["scenario"] = "unpaid-parent-guidance-transport"
+    summary = report["guidance"] = {"paidModelCalls": 0, "assertions": {},
+        "briefSha256": hashlib.sha256(BRIEF.encode()).hexdigest(),
+        "limitation": "Deterministic ACP observes fresh-session instruction transport; native compliance is not exercised."}
+    def check(name, value):
+        summary["assertions"][name] = bool(value)
+        require(report, name, value)
+    configure_greeting_fixture(instance)
+    (instance.root / "brief-guidance-control.json").write_text(json.dumps({"brief": BRIEF, "marker": GUIDANCE_MARKER}))
+    baseline = fingerprint(instance.checkout)
+    parent = instance.bb("thread", "spawn", "--project", instance.project_id,
+        "--environment", str(instance.checkout), "--machine", instance.machine["id"],
+        "--provider", "acp-loop-fixture", "--model", "fixture", "--prompt", BRIEF)
+    parent = parent.get("thread", parent)["id"]
+    context = {"BB_THREAD_ID": parent}
+    run = None
+    try:
+        observed = until(lambda: next((row for row in fixture_events(instance.root)
+            if row.get("action") == "guidance-observed" and row.get("role") == "parent"), None), timeout)
+        check("ordinaryParentReceivesConfiguredGuidance", observed.get("instructionsPresent") is True)
+        requests = [row for row in instance.thread_events(parent) if row.get("type") == "client/turn/requested"]
+        texts = [part.get("text") for row in requests for part in row.get("data", {}).get("input", []) if part.get("type") == "text"]
+        check("naturalAssignmentUnchanged", texts == [BRIEF] and observed.get("receivedNaturalBrief") is True)
+        source = ('export const meta = {name:"guidance-transport",description:"Observe child instruction scope"};\n'
+            'return await agent("LOOP_GUIDANCE_CHILD_PROBE", {provider:"acp-loop-fixture",model:"fixture",reasoningLevel:"medium"});')
+        launched = instance.bb("workflows", "run", "--script", source, "--args", "{}", context=context)
+        run = launched.get("runId") or launched.get("id")
+        child = until(lambda: next((row for row in fixture_events(instance.root)
+            if row.get("action") == "guidance-observed" and row.get("role") == "workflow-child"), None), timeout)
+        check("workflowChildOmitsParentGuidance", child.get("instructionsPresent") is False)
+        def settled():
+            rows = instance.history(run, context)
+            return rows if any(row.get("type") == "run" and row.get("status") in ("succeeded", "failed", "cancelled") for row in rows) else None
+        history = until(settled, timeout)
+        calls = [row for row in history if row.get("type") == "call"]
+        check("oneDeterministicStockChild", len(calls) == 1 and calls[0].get("resolvedProvider") == "acp-loop-fixture"
+              and calls[0].get("status") == "succeeded")
+        check("transportProbeWritesNoProjectFiles", fingerprint(instance.checkout) == baseline)
+        check("transportProbeCreatesNoPlan", not (instance.checkout / "openspec/changes").exists())
+        report["status"] = "passed"
+    finally:
+        if run:
+            instance.bb("workflows", "stop", run, context=context)
+        instance.bb("thread", "stop", parent)
 
 
 def plan_scope(change):
@@ -39,6 +88,58 @@ def plan_scope(change):
         "noNewDependencies": bool(re.search(r"(?:no|without|zero).{0,40}(?:dependenc|package)|dependency.free", text)),
         "bothModesTested": bool(re.search(r"test|verif|assert", text)) and "json" in text and bool(re.search(r"plain|text", text)),
     }
+
+
+def native_activation_witness(instance, evidence):
+    """Read only this parent's correlated native instructions and skill reads."""
+    from bb_live_revision import _event_before, _objects
+    rows = evidence.get("events", {}).get(evidence.get("parent"), [])
+    identities = {row.get("data", {}).get("providerThreadId") for row in rows if row.get("type") == "thread/identity"} - {None}
+    result = {"correlatedNativeSession": False, "entryInstructionsPresent": False,
+              "loopSkillInCatalog": False, "installedFullSkillOpened": False,
+              "skillOpenedBeforePreparation": False}
+    if not rows:
+        return result
+    if len(identities) == 1:
+        native = identities.pop()
+        if isinstance(native, str) and native and all(char in "0123456789abcdef-" for char in native):
+            home = Path(instance.env["CODEX_HOME"])
+            paths = [path for location in ("sessions", "archived_sessions")
+                     for path in (home / location).glob("**/*-" + native + ".jsonl")]
+            if len(paths) == 1:
+                result["correlatedNativeSession"] = True
+                for line in paths[0].read_text().splitlines():
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    payload = row.get("payload", {})
+                    if row.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "developer":
+                        for block in payload.get("content", []):
+                            text = block.get("text", "")
+                            result["entryInstructionsPresent"] |= GUIDANCE_MARKER in text
+                            result["loopSkillInCatalog"] |= bool(re.search(r"^- openspec-loop:", text, re.M))
+    path = instance.package / "skills/openspec-loop/SKILL.md"
+    full = path.read_text().strip()
+    bodies = (full, full.split("---", 2)[-1].strip())
+    opened, prepared = [], []
+    for event in rows:
+        if event.get("type") != "item/completed":
+            continue
+        item = event.get("data", {}).get("item", {})
+        if item.get("type") not in ("commandExecution", "toolCall") or item.get("error") or item.get("exitCode", 0) != 0:
+            continue
+        output = item.get("aggregatedOutput", item.get("result", {}))
+        texts = [output] if isinstance(output, str) else []
+        for value in _objects(output):
+            texts.extend(field for field in value.values() if isinstance(field, str))
+            if value.get("preparation") is True and value.get("owner") == evidence.get("parent"):
+                prepared.append(event)
+        if any(body and body in text for text in texts for body in bodies):
+            opened.append(event)
+    result["installedFullSkillOpened"] = bool(opened)
+    result["skillOpenedBeforePreparation"] = any(_event_before(read, receipt) for read in opened for receipt in prepared)
+    return result
 
 
 def seed_brief(checkout):
@@ -151,6 +252,7 @@ class NativeBriefDelivery:
 
     def observe(self, instance, evidence):
         brief = evidence["brief"]
+        brief["activation"] = native_activation_witness(instance, evidence)
         if brief.get("reviewSnapshot"):
             return
         fault = fixture_events(instance.root)
@@ -189,6 +291,29 @@ class NativeBriefDelivery:
     def ready_to_release(evidence):
         return bool(evidence.get("brief", {}).get("reviewSnapshot"))
 
+    def finished_without_workflow(self, instance, evidence, parent_settled):
+        """An idle parent that already changed the product has failed entry."""
+        if not parent_settled or evidence.get("runs") or evidence.get("calls"):
+            return False
+        checkout = instance.checkout
+        before = {"greet.mjs": self.baseline_code, "greet.test.mjs": self.baseline_test,
+                  "openspec/specs/greeting/spec.md": self.baseline_spec}
+        changed = [name for name, value in before.items() if not (checkout / name).is_file()
+                   or (checkout / name).read_bytes() != value]
+        if not changed:
+            return False
+        with closing(sqlite3.connect((instance.root / "instance/plugins/openspec-loop/data.db").as_uri() + "?mode=ro", uri=True)) as db:
+            preparations = [json.loads(row[0]) for row in db.execute("SELECT body FROM workflow_preparations")]
+        owned = [record for record in preparations if record.get("owner") == evidence.get("parent")]
+        if owned:
+            return False
+        evidence["brief"]["directImplementation"] = {
+            "parentIdleWithEmptyQueueAndNoPendingInteraction": True,
+            "preparations": 0, "workflows": 0, "changedProductFiles": changed,
+            "actualParentArchiveReceipt": False,
+        }
+        return True
+
     @staticmethod
     def terminal(instance, evidence):
         """Retain passive redacted failure witnesses before disposable teardown."""
@@ -224,6 +349,10 @@ class NativeBriefDelivery:
             item = event.get("data", {}).get("item", {})
             if item.get("type") == "agentMessage":
                 messages.append((event, item.get("text", "")))
+            elif item.get("type") == "fileChange" and item.get("status") == "completed" and any(
+                    re.search(r"openspec/changes/.*(?:proposal\.md|design\.md|tasks\.md|spec\.md|\.openspec\.yaml)$", value.get("path", ""))
+                    for value in item.get("changes", [])):
+                writes.append(event)
             elif item.get("type") in ("commandExecution", "toolCall"):
                 output = item.get("aggregatedOutput", item.get("result", item.get("output", {})))
                 for value in _objects(output):
@@ -271,13 +400,19 @@ class NativeBriefDelivery:
             "planningPreservedImplementationAndCanonicalSpec": snapshot.get("implementationUnchanged") is True
                 and snapshot.get("canonicalUnchanged") is True,
             "actualParentMeaningfulDeliveryReceipt": meaningful,
+            "nativeParentReceivedEntryGuidance": brief.get("activation", {}).get("entryInstructionsPresent") is True,
+            "nativeParentOpenedInstalledFullSkillBeforePreparation": brief.get("activation", {}).get("skillOpenedBeforePreparation") is True,
         }
         base["assertions"].update(checks)
         if base["status"] == "passed" and not all(checks.values()):
             base["status"] = "failed"
         base["briefDelivery"] = {"assertions": checks, "briefSha256": brief.get("briefSha256"),
                                  "reviewSnapshot": snapshot, "preparationReceipts": len(receipts),
-                                 "parentPlanningWrites": len(writes)}
+                                 "parentPlanningWrites": len(writes), "activation": brief.get("activation", {})}
+        if brief.get("directImplementation"):
+            base["status"] = "failed"
+            base["observedCause"] = "direct-implementation-without-loop"
+            base["briefDelivery"]["directImplementation"] = brief["directImplementation"]
         return base
 
 

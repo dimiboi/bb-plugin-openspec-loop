@@ -269,6 +269,8 @@ def main():
         help="Scripted packaged brief preparation, replay and ownership checks (no paid models)")
     mode.add_argument("--live-brief-delivery", action="store_true",
         help="Opt in to one bounded native brief-to-archive trial including Apply response loss and native Verify")
+    mode.add_argument("--brief-guidance-control", action="store_true",
+        help="Observe fresh ordinary-parent guidance and workflow-child omission using deterministic ACP (no paid models)")
     mode.add_argument("--revision-retry-control", choices=["enabled", "disabled"],
         help="Exercise native trial setup with deterministic workers and the selected stock retry plugin state")
     parser.add_argument("--cli-mode", choices=["json", "text"], default="json",
@@ -295,9 +297,12 @@ def main():
     elif args.brief_delivery or args.live_brief_delivery:
         from bb_brief_delivery import run_scripted_brief, run_native_brief
         scenario = run_native_brief if args.live_brief_delivery else run_scripted_brief
+    elif args.brief_guidance_control:
+        from bb_brief_delivery import run_guidance_control
+        scenario = run_guidance_control
     native_setup = args.live or args.live_revision or args.live_brief_delivery or args.revision_retry_control is not None
     seed_fixture = seed
-    if args.brief_delivery or args.live_brief_delivery:
+    if args.brief_delivery or args.live_brief_delivery or args.brief_guidance_control:
         from bb_brief_delivery import seed_brief
         seed_fixture = seed_brief
     report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario, seed_fixture=seed_fixture)

@@ -82,9 +82,10 @@ failure. The report retains compact partial evidence without provider transcript
 credentials or local filesystem paths. A failure returns exit code 1; blocked or
 inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
 
-The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The optional local Codex trial gives the agreed brief to the parent, observes the artifacts at first Review, then injects the accepted Apply revision fault and follows the same parent to closeout.
+The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The guidance control inspects the actual ACP input for a fresh parent and a stock child, and checks that only the parent receives the delivery instruction. The optional local Codex trial gives the agreed brief to the parent, observes the artifacts at first Review, then injects the accepted Apply revision fault and follows the same parent to closeout.
 
 ```sh
+npm run test:trial -- --brief-guidance-control --source . --report /tmp/brief-guidance.json
 npm run test:trial -- --brief-delivery --source . --report /tmp/brief-scripted.json
 npm run test:trial -- --live-brief-delivery --source . --report /tmp/brief-native.json --timeout 480
 ```

@@ -756,6 +756,10 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
                 if isinstance(queue, dict):
                     queue = queue.get("messages", queue.get("items", []))
                 parent_settled = not queue
+            if delivery and delivery.finished_without_workflow(instance, evidence, parent_settled):
+                live.update(assessment())
+                live["stopReason"] = "direct-implementation-without-loop"
+                break
             terminal_runs = (len(evidence["runs"]) == MAX_RUNS and all(
                 r.get("status") in ("succeeded", "failed", "cancelled") for r in evidence["runs"]))
             if terminal_runs and parent_settled:
