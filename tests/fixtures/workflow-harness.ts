@@ -190,6 +190,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
               return "admitted";
             case "review":
             case "processes":
+            case "detached":
               return [];
             case "writable":
               return true;

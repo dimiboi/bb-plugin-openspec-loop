@@ -60,13 +60,14 @@ A run can end before its reporting worker's turn does. A worker whose turn has s
 
 ## Automatic steps
 
-`automaticSteps` lists each retry or re-route Loop made without asking the owner, as `{ kind, reason, run, call, worker, at }`.
+`automaticSteps` lists each retry or re-route Loop made without asking the owner, as `{ kind, reason, run, call, worker, at }`. A `stale-release` step has `{ kind, reason, released, at }` instead, with the released handoff or preparation ID in `released`.
 
 | `kind` | Meaning |
 | --- | --- |
 | `failed-call-retry` | A fresh worker took over after a Review, Revise, Apply, Repair or Verify call failed in stock. |
 | `blocked-retry` | A fresh worker took over after a first Apply, Repair or Verify block that had no pending decision, drift or plan revision. |
 | `verify-repair` | Direct Verify findings were routed to Apply repair and an independent re-Verify. |
+| `stale-release` | A start released another stale handoff or preparation before creating this handoff. `released` names it and `reason` says why it was stale. |
 | `plan-revision` | A plan revision, proposed by Apply or Repair or found as drift in the planning content or main specs, was routed through Revise and a fresh independent Review with no owner decision. Its `reason` is the finding. At most two per handoff. |
 
 Each call gets one retry. A second failure or block reaches the owner. Report these steps as progress and do not ask the owner to act on them. A plan revision past the limit, or one that Review rules beyond-scope, is a `decision` instead, and the beyond-scope decision quotes Review's reason. An automatic revision is not reported as `decision` and needs no answer.
@@ -80,6 +81,7 @@ Each call gets one retry. A second failure or block reaches the owner. Report th
 | `confirmed-archive` | Loop confirmed the move and main-spec result. Use `checkoutReleased` to see whether writer settlement also allowed release. |
 | `owner-resolved` | The owner accepted the observed archive-intent state and released the claims. |
 | `owner-closed` | The owner closed a settled handoff or explicitly abandoned an eligible initial submission. |
+| `stale-released` | A start by another parent, or the same parent, released this handoff because its run expired from Workflows or its owner was deleted. `staleRelease` gives the reason, releasing parent and time; the recorded phase, result and evidence stay. |
 
 An `awaiting-writer-settlement` value in `callResult` or `runResult` describes stock execution history. For `inspection` with no current `settlement` blocker, report the inspection reason and held resources for owner action and end automatic settlement polling. A current blocker can also accompany `confirmed-archive` while the checkout and archive hold await release.
 
@@ -93,7 +95,7 @@ With stock history, `stockStatus` passes through the run's status string unchang
 | `submission-pending` | The open attempt has no verified stock binding. |
 | `submission-outcome-unknown` | An unbound initial submission was closed without proving the stock outcome. |
 
-`state` ordinarily inherits `stockStatus`, whether that value came from stock or Loop. Loop overrides it with `owner-closed` for recorded owner closure, `archived` for a closed confirmed archive, or `resolved` for a closed owner resolution.
+`state` ordinarily inherits `stockStatus`, whether that value came from stock or Loop. Loop overrides it with `stale-released` for a stale release, `owner-closed` for recorded owner closure, `archived` for a closed confirmed archive, or `resolved` for a closed owner resolution.
 
 ## Recovery
 
@@ -110,4 +112,5 @@ See [Review, repair and resume](../guides/review-repair-resume.md) for what to d
 ## Spec
 
 - [Settling reported as progress](../../openspec/specs/openspec-change-loop/spec.md#requirement-settling-reported-as-progress)
+- [Durable stale-released reporting](../../openspec/specs/openspec-change-loop/spec.md#requirement-durable-stale-released-reporting)
 - [Automatic recovery steps in status](../../openspec/specs/openspec-change-loop/spec.md#requirement-automatic-recovery-steps-in-status)

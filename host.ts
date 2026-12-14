@@ -1,5 +1,6 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { basename } from "node:path";
+import { detached } from "./src/host-detached.ts";
 import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
 import { snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
@@ -39,6 +40,7 @@ export default experimental_defineHostEntry({
     gate: (intent) => checkGate(intent),
     observe: ({ intent }) => reconcile(intent),
     writable: ({ workspace, roots, unrestricted }) => confirmWritable(workspace, roots, unrestricted),
+    detached: ({ roots, since }) => detached(roots, since),
     processes: (pids) =>
       pids.filter((pid) => {
         try {

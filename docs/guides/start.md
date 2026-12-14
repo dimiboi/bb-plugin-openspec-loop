@@ -47,6 +47,12 @@ Loop reserves once and binds only a verified stock run. If stock's acknowledgeme
 
 Stock validation, paginated history and stop use BB's loopback plugin CLI route with the pinned project and parent context, independently of the server's PATH or `BB_CLI`. Loop surfaces stock failures with the relevant command. Discovery requires proof of retention and listing coverage.
 
+## Release a stale claim
+
+When another open handoff's claim refuses a start, Loop first checks whether that blocker is stale: Workflows reports a run in its resume chain as unknown, or its owning parent thread was deleted. If so, and the [history-free settlement proof](close-out.md#a-run-expired-from-workflows) passes, Loop closes the blocker as `stale-released`, releases its claims and continues the start. The new handoff lists each release as a `stale-release` automatic step. If the proof fails, the start is refused with the blocking worker, terminal, process or coverage gap, and the blocker keeps its claims. A blocker with an archive intent or spec-root hold is never released this way; use the archive inspection route. An archived owner is not stale: the conflict tells you to unarchive that parent and close or resume the handoff there. See [Release of stale claims at start](../../openspec/specs/openspec-change-loop/spec.md#requirement-release-of-stale-claims-at-start).
+
+A brief preparation is stale only when its owning parent thread was deleted. After the detached-process scan finds nothing in its checkout and change directory, Loop releases it, keeps its plan files and continues. A preparation whose owner is live or archived keeps the conflict: release it from that parent, unarchiving it first if needed. An admitted handoff is never closed by this path. See [Release of stale preparations](../../openspec/specs/openspec-change-loop/spec.md#requirement-release-of-stale-preparations).
+
 ## Recover a handoff blocked by verdict drift
 
 Phase clearance compares the stock verdict against Loop's recorded verdict under [canonical verdict equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-canonical-verdict-equivalence): benign forwarding drift — an abbreviated check, a trimmed scope reason, a fingerprint prefix kept or dropped, an invented `reroute` outside Apply — clears at the next `begin`, while a changed kind, findings, evidence or scope refuses and names the differing field. [Abbreviation equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-abbreviation-equivalence-for-checks-and-scope-reason) and the never-invented annotations rule ([Loop annotations are never invented](../../openspec/specs/openspec-change-loop/spec.md#requirement-loop-annotations-are-never-invented)) define what counts as drift. A worker whose `begin` is refused stops without editing and returns blocked with the exact refusal ([Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)).
@@ -55,6 +61,8 @@ A handoff already bricked by a stock/recorded verdict mismatch recovers through 
 
 ## Spec
 
+- [Release of stale claims at start](../../openspec/specs/openspec-change-loop/spec.md#requirement-release-of-stale-claims-at-start)
+- [Release of stale preparations](../../openspec/specs/openspec-change-loop/spec.md#requirement-release-of-stale-preparations)
 - [Ownership during brief preparation](../../openspec/specs/openspec-change-loop/spec.md#requirement-ownership-during-brief-preparation)
 - [Explicit handoff from exploration](../../openspec/specs/openspec-change-loop/spec.md#requirement-explicit-handoff-from-exploration)
 - [Supported planning and implementation locations](../../openspec/specs/openspec-change-loop/spec.md#requirement-supported-planning-and-implementation-locations)

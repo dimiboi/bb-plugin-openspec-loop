@@ -19,9 +19,10 @@ import {
   type OwnerDecision,
   type Submission,
   type Preparation,
+  ClaimConflict,
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
-import { stockCli, type History } from "./stock.ts";
+import { isUnknownRun, stockCli, type History } from "./stock.ts";
 import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleWitnesses, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
 import { workflowSource } from "./workflow.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
@@ -643,6 +644,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     return preparationReport(p);
   }
   async function prepare(owner: string, request: Request, brief: string, existingPlan = false) {
+    return withStaleRelease(owner, released => prepareOnce(owner, request, brief, existingPlan, released));
+  }
+  async function prepareOnce(owner: string, request: Request, brief: string, existingPlan: boolean, released: AutomaticStep[]) {
     if (!brief.trim()) throw new Error("Preparation requires the agreed brief.");
     const pending = records.activePreparation(owner);
     if (pending && pending.brief !== brief)
@@ -676,9 +680,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     return preparationReport(records.prepare({
       owner, projectId: parent.projectId, environmentId: env.id, hostId: env.hostId,
       workspace: planning.workspace, request, brief, planIdentity: planning.identity,
-    }, generation, pending));
+    }, generation, pending, released));
   }
   async function start(owner: string, named: Partial<Request>) {
+    return withStaleRelease(owner, released => startOnce(owner, named, released));
+  }
+  async function startOnce(owner: string, named: Partial<Request>, released: AutomaticStep[]) {
     // A bare start has no change to replay until the host resolves the only active one.
     if (named.change) {
       const existing = records.existing(owner, named as Request);
@@ -740,8 +747,88 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       phaseModels,
       1,
       pending,
+      released,
     );
     return created.submit ? launch(created.record) : status(owner, created.record.id);
+  }
+  // threads.get answers a deleted thread with HTTP 404 "Thread not found" (code thread_not_found) and the SDK
+  // thread carries deletedAt. Any other lookup error leaves the owner's state unknown, which is never stale.
+  async function ownerState(owner: string): Promise<"live" | "archived" | "deleted" | "unknown"> {
+    try {
+      const thread = await bb.sdk.threads.get({ threadId: owner });
+      return thread.deletedAt != null ? "deleted" : thread.archivedAt ? "archived" : "live";
+    } catch (error) {
+      return /thread[_ ]not[_ ]found/i.test(String(error)) ? "deleted" : "unknown";
+    }
+  }
+  // Releases the blocker of a refused claim when it is stale and provably settled. Returns the recorded step,
+  // "gone" when the blocker vanished and a retry can succeed, or undefined when the conflict stands.
+  async function releaseStale(c: ClaimConflict, caller: string): Promise<AutomaticStep | "gone" | undefined> {
+    if (c.kind === "preparation") {
+      const p = records.preparation(c.id);
+      if (!p || p.released || p.promoted) return "gone";
+      if (await ownerState(p.owner) !== "deleted") return;
+      await detachedScan(p.hostId, p.workspace, p.reservedAt);
+      const reason = "owning parent thread " + p.owner + " was deleted";
+      try { records.staleReleasePreparation(p, caller, reason); } catch { return; }
+      return { kind: "stale-release", reason, released: p.id, at: Date.now() };
+    }
+    let b: Handoff;
+    try { b = records.get(c.id); } catch { return "gone"; }
+    if (b.closed) return "gone";
+    if (b.intent || records.archiveHold(b.hostId, b.workspace.planningRoot)?.handoff === b.id) return;
+    const state = await ownerState(b.owner);
+    let reason: string;
+    let scope: "partial" | "deleted";
+    if (state === "deleted") {
+      reason = "owning parent thread " + b.owner + " was deleted";
+      scope = "deleted";
+    } else if (state === "live" && b.workflowId) {
+      // Read only each run's header, stopping at the first unknown run. Anything else is not stale.
+      const client = stockFor(b);
+      const seen = new Set<string>();
+      let unknown: string | undefined;
+      for (let id: string | null = b.workflowId; id && !seen.has(id);) {
+        const run: string = id;
+        seen.add(run);
+        try { id = (await client.history(run)).run.resumedFromRunId; } catch (error) {
+          if (isUnknownRun(error)) unknown = run;
+          break;
+        }
+      }
+      if (!unknown) return;
+      reason = "Workflows no longer has run " + unknown + " of the handoff's resume chain";
+      scope = "partial";
+    } else return;
+    try {
+      await releaseProof(b, undefined, b.workflowId, scope);
+    } catch (error) {
+      throw new Error(c.message + " The handoff is stale (" + reason + ") but cannot be proven settled: " + error, { cause: error });
+    }
+    try { records.staleRelease(b, caller, reason); } catch { return; }
+    return { kind: "stale-release", reason, released: b.id, at: Date.now() };
+  }
+  // A refused claim is released first when its holder is stale. The loop ends at the first blocker it cannot release.
+  async function withStaleRelease<T>(caller: string, attempt: (released: AutomaticStep[]) => Promise<T>): Promise<T> {
+    const released: AutomaticStep[] = [];
+    for (let tries = 0; ; tries++) {
+      try {
+        return await attempt(released);
+      } catch (error) {
+        if (!(error instanceof ClaimConflict) || tries >= 16) throw error;
+        const step = await releaseStale(error, caller);
+        if (!step) {
+          const owner = error.kind === "handoff" ? records.get(error.id).owner : records.preparation(error.id)?.owner;
+          const hint = owner && await ownerState(owner) === "archived"
+            ? error.kind === "handoff"
+              ? " The owning parent is archived. Unarchive it and close or resume the handoff there."
+              : " The owning parent is archived. Unarchive it and release the preparation there."
+            : "";
+          throw hint ? new ClaimConflict(error.message + hint, error.kind, error.id) : error;
+        }
+        if (step !== "gone") released.push(step);
+      }
+    }
   }
   // A stock run hint cannot establish retention coverage for discovery.
   async function status(owner: string, id?: string, _hint?: string) {
@@ -812,7 +899,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function report(r: Handoff, failure?: unknown, inspectSettlement = false) {
     let settlement = failure === undefined ? undefined : String(failure);
     let settling: { run: string; call?: string; worker?: string; since: number } | undefined;
-    const h = r.workflowId ? await stockFor(r).history(r.workflowId).catch(() => undefined) : undefined;
+    // A stale-released handoff's runs may be gone and its owner deleted, so status keeps the recorded summary.
+    const h = r.workflowId && !r.staleRelease ? await stockFor(r).history(r.workflowId).catch(() => undefined) : undefined;
     let recovery: Awaited<ReturnType<typeof assessVerifyRecovery>> | { kind: "resume" | "advance"; command: string; instruction: string } | undefined;
     if (inspectSettlement && !r.closed && h && terminal(h.run.status)) {
       const failed = failedLiveCall(r, h);
@@ -858,7 +946,17 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         pendingRevision(r)?.id === r.decision.id)
       recovery = { kind: "resume", command: "bb openspec-loop resume " + r.id + " --json",
         instruction: "Plan revision recorded automatically. An ordinary resume routes it through Revise, Review, Apply and Verify. There is no decision to answer." };
-    const execution = r.ownerClosure ?? {
+    const stale = r.staleRelease;
+    const execution = r.ownerClosure ?? (stale && {
+      phase: stale.phase ?? null,
+      stockResult: r.latest?.result,
+      stockError: undefined,
+      callId: r.latest?.call,
+      callPhase: r.latest?.phase,
+      child: r.latest?.child,
+      callResult: r.latest?.result,
+      callError: undefined,
+    }) ?? {
       phase: h?.run.phase,
       stockResult: h?.run.result,
       stockError: h?.run.error,
@@ -871,6 +969,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const stockStatus = h?.run.status ?? (r.workflowId ? "unavailable" : r.closed ? "submission-outcome-unknown" : "submission-pending");
     const inspection = r.inspection;
     const disposition = r.outcome ? "confirmed-archive"
+      : r.staleRelease ? "stale-released"
       : r.ownerClosure ? "owner-closed"
       : r.closed ? "owner-resolved"
       : inspection ? "inspection"
@@ -896,10 +995,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       ...(r.workflowId || r.closed ? {} : {
         submissionBlocker: "Stock cannot prove retention coverage for this pending submission. Inspect the owning handoff.",
       }),
-      state: r.ownerClosure ? "owner-closed" : r.closed ? (r.outcome ? "archived" : "resolved") : stockStatus,
-      phase: r.ownerClosure ? r.ownerClosure.phase : h?.run.phase ?? call?.phase,
-      child: r.ownerClosure ? r.ownerClosure.child : call?.childThreadId,
-      stockResult: r.ownerClosure ? r.ownerClosure.stockResult : h?.run.result ?? call?.result,
+      state: r.staleRelease ? "stale-released" : r.ownerClosure ? "owner-closed" : r.closed ? (r.outcome ? "archived" : "resolved") : stockStatus,
+      phase: r.ownerClosure ? r.ownerClosure.phase : stale ? execution.phase : h?.run.phase ?? call?.phase,
+      child: r.ownerClosure ? r.ownerClosure.child : stale ? execution.child : call?.childThreadId,
+      stockResult: r.ownerClosure ? r.ownerClosure.stockResult : stale ? execution.stockResult : h?.run.result ?? call?.result,
       runPhase: execution.phase,
       runResult: execution.stockResult,
       stockError: execution.stockError,
@@ -911,6 +1010,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       providerCause,
       failedDispatch,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }),
+      ...(stale && { staleRelease: stale }),
       latest: r.latest,
       decision: r.decision?.automatic ? undefined : r.decision,
       outcome: r.outcome,
@@ -931,6 +1031,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!cause || !terminal(h.run.status) || typeof since !== "number" || Date.now() - since > retryWindow) return undefined;
     return { call: cause.detail?.call, worker: cause.detail?.worker, since };
   }
+  // The SDK takes a boolean `archived` filter and has no include-archived option (checked against its types).
+  // On the BB version checked, omitting it still returned archived threads, but coverage must not depend on
+  // that default, so live and archived threads are each listed and proven complete on their own.
   async function listWorkers(r: Handoff) {
     const pageSize = 200;
     const detected = await detectedVersion();
@@ -940,35 +1043,46 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         throw new Error("Worker inventory coverage unavailable: effective thread list limit is unknown. " +
           versionMismatch(detected) + heldClaims(r));
     };
-    const page = (limit: number, offset: number) => bb.sdk.threads.list({
-      projectId: r.projectId, originPluginId: "workflows", includeHidden: true, limit, offset,
+    const page = (archived: boolean, limit: number, offset: number) => bb.sdk.threads.list({
+      projectId: r.projectId, originPluginId: "workflows", includeHidden: true, archived, limit, offset,
     }).catch(error => {
       throw new Error("Worker inventory coverage unavailable: thread list at offset " + offset + ", limit " + limit + ": " + error);
     });
-    const first = await page(pageSize, 0);
-    const ids = new Set(first.map(worker => worker.id));
-    if (first.length > pageSize || ids.size !== first.length)
-      throw new Error("Worker inventory coverage unavailable: conflicting thread list at offset 0");
-    if (first.length < pageSize) {
-      proveShort();
-      return first;
-    }
-    for (let offset = pageSize; ; offset += pageSize) {
-      const batch = await page(pageSize, offset);
-      if (batch.length > pageSize)
-        throw new Error("Worker inventory coverage unavailable: oversized thread page at offset " + offset);
-      for (const { id } of batch) {
-        if (ids.has(id)) throw new Error("Worker inventory coverage unavailable: duplicate thread " + id + " at offset " + offset);
-        ids.add(id);
+    const side = async (archived: boolean) => {
+      const first = await page(archived, pageSize, 0);
+      const ids = new Set(first.map(worker => worker.id));
+      if (first.length > pageSize || ids.size !== first.length)
+        throw new Error("Worker inventory coverage unavailable: conflicting thread list at offset 0");
+      let last = first.length;
+      for (let offset = pageSize; last === pageSize; offset += pageSize) {
+        const batch = await page(archived, pageSize, offset);
+        if (batch.length > pageSize)
+          throw new Error("Worker inventory coverage unavailable: oversized thread page at offset " + offset);
+        for (const { id } of batch) {
+          if (ids.has(id)) throw new Error("Worker inventory coverage unavailable: duplicate thread " + id + " at offset " + offset);
+          ids.add(id);
+        }
+        last = batch.length;
       }
-      if (batch.length < pageSize) break;
-    }
-    const witness = await page(ids.size + 1, 0);
-    if (witness.length !== ids.size || new Set(witness.map(worker => worker.id)).size !== ids.size ||
-        witness.some(worker => !ids.has(worker.id)))
-      throw new Error("Worker inventory coverage unavailable: membership witness differs from paged discovery");
+      // A page cap would also end the listing on a short page. The next page must be empty.
+      if (last > 0) {
+        const rest = await page(archived, pageSize, ids.size);
+        if (rest.length) throw new Error("Worker inventory coverage unavailable: more threads follow offset " + ids.size);
+      }
+      if (ids.size >= pageSize) {
+        const witness = await page(archived, ids.size + 1, 0);
+        if (witness.length !== ids.size || new Set(witness.map(worker => worker.id)).size !== ids.size ||
+            witness.some(worker => !ids.has(worker.id)))
+          throw new Error("Worker inventory coverage unavailable: membership witness differs from paged discovery");
+        return witness;
+      }
+      return first;
+    };
+    const listed = [...await side(false), ...await side(true)];
+    if (new Set(listed.map(worker => worker.id)).size !== listed.length)
+      throw new Error("Worker inventory coverage unavailable: a thread is listed as both live and archived");
     proveShort();
-    return witness;
+    return listed;
   }
   async function checkBackgroundTasks(threadId: string, activity: BackgroundActivity[] = []) {
     let tasks: { itemId: string; taskType: string; description: string }[];
@@ -1001,7 +1115,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         ": " + additional.map(describe).join(", "));
     if (diagnostics.length) throw new Error(diagnostics.join("; "));
   }
-  async function settlementChain(r: Handoff, boundId: string) {
+  // With `partial`, the walk stops at the first run Workflows reports as unknown: its header is gone,
+  // so no run behind it can be found.
+  async function settlementChain(r: Handoff, boundId: string, partial = false) {
     const stock = stockFor(r);
     const chain: { history: History; args: SettlementArgs }[] = [];
     const runIds = new Set<string>();
@@ -1013,9 +1129,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (!runId) throw new Error("Missing predecessor ID for run " + chain.at(-1)?.history.run.id);
       if (runIds.has(runId)) throw new Error("Cycle in stock resume chain at run " + runId);
       runIds.add(runId);
-      const history: History = await stock.history(runId, true).catch(error => {
-        throw new Error("Cannot verify stock history for " + runId + ": " + error);
+      const read: History | undefined = await stock.history(runId, true).catch(error => {
+        if (partial && isUnknownRun(error)) return undefined;
+        throw new Error("Cannot verify stock history for " + runId + ": " + error, { cause: error });
       });
+      if (!read) break;
+      const history: History = read;
       const { run } = history;
       let args: SettlementArgs;
       if (runId === r.workflowId) {
@@ -1051,10 +1170,47 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     return { chain, callRuns, childCalls };
   }
+  type ListedWorker = Awaited<ReturnType<typeof listWorkers>>[number];
+  // The per-worker state checks that inventory and the history-free proof share. The caller decides
+  // whether a worker whose turn ended in error is acceptable.
+  async function checkListedWorker(r: Handoff, worker: ListedWorker, call: string, acceptError: () => Promise<boolean>,
+    exception?: MissingExitEvidence) {
+    const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction, archivedAt } = worker;
+    if (worker.lifecycleOwnerThreadId !== r.owner)
+      throw new Error("Conflicting lifecycle owner for worker " + id + " in call " + call);
+    if (environmentId !== r.environmentId)
+      throw new Error("Worker " + id + " for call " + call + " is in environment " +
+        environmentId + ", expected " + r.environmentId);
+    const workerLabel = "Worker " + id + " for call " + call;
+    const counts: (Omit<BackgroundActivity, "count"> & { count: number | undefined })[] = [
+      { label: "Unsettled background commands for worker " + id + " in call " + call + ", count ",
+        count: activity?.activeBackgroundCommandCount, matches: type => type === "local_bash" },
+      { label: workerLabel + " has background agent count ",
+        count: activity?.activeBackgroundAgentCount, matches: isBackgroundAgentTaskType },
+      { label: workerLabel + " has active workflow count ",
+        count: activity?.activeWorkflowCount, matches: type => type === "local_workflow" },
+    ];
+    const active = counts.filter((item): item is BackgroundActivity => item.count !== undefined && item.count > 0);
+    if (active.length) await checkBackgroundTasks(id, active);
+    const unknown = counts.find(({ count }) => count !== 0);
+    if (unknown) throw new Error("Background task coverage unavailable: " + unknown.label + unknown.count);
+    const failed = await acceptError();
+    if (!settledWorker(status, runtime?.displayStatus, archivedAt, exception, failed)) {
+      const message = "Worker " + id + " for call " + call + " is not settled (" + status + "/" + runtime?.displayStatus + ")";
+      throw activeWorker(status, runtime?.displayStatus) ? new Settling(message, { call, worker: id }) : new Error(message);
+    }
+    if (hasPendingInteraction !== false)
+      throw new Error("Worker " + id + " for call " + call + " has pending interaction status " +
+        (hasPendingInteraction ?? "unknown"));
+    if (queuedWork !== "none")
+      throw new Error("Worker " + id + " for call " + call + " has queue state " + queuedWork);
+  }
   // Restart recovery can replace the stock call's child without counting a provider retry.
   // Stock seeds each worker with its run and call at spawn, before attaching it to the call.
   async function workerInventory(r: Handoff, inventories: Map<string, Map<string, string>>,
-    callRuns: Map<string, string>, childCalls: Map<string, string>, failedCalls: Map<string, StockCall>, recovery?: MissingExitEvidence) {
+    callRuns: Map<string, string>, childCalls: Map<string, string>, failedCalls: Map<string, StockCall>, recovery?: MissingExitEvidence,
+    // History-free proof: every other worker the owner owns is state-checked, and an errored turn is acceptable.
+    owned?: string[]) {
     const listed = await listWorkers(r);
     for (let offset = 0; offset < listed.length; offset += 200) {
       const batch = listed.slice(offset, offset + 200);
@@ -1064,7 +1220,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (byId.size !== threads.length)
         throw new Error("Conflicting stock worker metadata for threads " + threadIds.join(", "));
       for (const worker of batch) {
-        const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction, archivedAt } = worker;
+        const { id, status, runtime } = worker;
         const m = byId.get(id);
         const recordedCall = childCalls.get(id);
         const runId = typeof m?.runId === "string" ? m.runId : "";
@@ -1074,6 +1230,16 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
             ": expected " + callRun + ", found " + (runId || "(unknown)"));
         const workers = inventories.get(runId);
         if (!workers && !recordedCall && worker.lifecycleOwnerThreadId !== r.owner) continue;
+        if (owned && !workers && worker.lifecycleOwnerThreadId === r.owner) {
+          try {
+            await checkListedWorker(r, worker, typeof m?.callId === "string" && m.callId ? m.callId : "(unknown)",
+              async () => status === "error" && runtime?.displayStatus === "error");
+          } catch (error) {
+            throw new Error("Cannot verify worker inventory for owner " + r.owner + ": " + error, { cause: error });
+          }
+          owned.push(id);
+          continue;
+        }
         if (m?.workflowWorker !== 1 || m.originThreadId !== r.owner || !runId ||
             typeof m.callId !== "string" || !m.callId ||
             (recordedCall && recordedCall !== m.callId))
@@ -1082,34 +1248,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
             " for call " + (recordedCall ?? m?.callId ?? "(unknown)"));
         if (!workers) continue;
         try {
-          if (worker.lifecycleOwnerThreadId !== r.owner)
-            throw new Error("Conflicting lifecycle owner for worker " + id + " in call " + m.callId);
-          if (environmentId !== r.environmentId)
-            throw new Error("Worker " + id + " for call " + m.callId + " is in environment " +
-              environmentId + ", expected " + r.environmentId);
-          const workerLabel = "Worker " + id + " for call " + m.callId;
-          const counts: (Omit<BackgroundActivity, "count"> & { count: number | undefined })[] = [
-            { label: "Unsettled background commands for worker " + id + " in call " + m.callId + ", count ",
-              count: activity?.activeBackgroundCommandCount, matches: type => type === "local_bash" },
-            { label: workerLabel + " has background agent count ",
-              count: activity?.activeBackgroundAgentCount, matches: isBackgroundAgentTaskType },
-            { label: workerLabel + " has active workflow count ",
-              count: activity?.activeWorkflowCount, matches: type => type === "local_workflow" },
-          ];
-          const active = counts.filter((item): item is BackgroundActivity => item.count !== undefined && item.count > 0);
-          if (active.length) await checkBackgroundTasks(id, active);
-          const unknown = counts.find(({ count }) => count !== 0);
-          if (unknown) throw new Error("Background task coverage unavailable: " + unknown.label + unknown.count);
-          const failed = await terminalWorkerFailure(r, failedCalls.get(m.callId), id, status, runtime?.displayStatus);
-          if (!settledWorker(status, runtime?.displayStatus, archivedAt, exceptionForWorker(recovery, runId, m.callId, id), failed)) {
-            const message = "Worker " + id + " for call " + m.callId + " is not settled (" + status + "/" + runtime?.displayStatus + ")";
-            throw activeWorker(status, runtime?.displayStatus) ? new Settling(message, { call: m.callId, worker: id }) : new Error(message);
-          }
-          if (hasPendingInteraction !== false)
-            throw new Error("Worker " + id + " for call " + m.callId + " has pending interaction status " +
-              (hasPendingInteraction ?? "unknown"));
-          if (queuedWork !== "none")
-            throw new Error("Worker " + id + " for call " + m.callId + " has queue state " + queuedWork);
+          const callId = m.callId;
+          await checkListedWorker(r, worker, callId, async () =>
+            !!(await terminalWorkerFailure(r, failedCalls.get(callId), id, status, runtime?.displayStatus)),
+            exceptionForWorker(recovery, runId, callId, id));
           workers.set(id, m.callId);
         } catch (error) {
           throw new Error("Cannot verify worker inventory for run " + runId + ": " + error, { cause: error });
@@ -1271,7 +1413,20 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const r = records.owner(owner, id);
     if (r.closed) return report(r);
     if (r.intent) throw new Error("Inspect unresolved archive intent " + r.intent.id + " at " + r.workspace.planningRoot);
-    const [{ history: h }] = await releaseProof(r);
+    let proof: Awaited<ReturnType<typeof releaseProof>>;
+    try {
+      proof = await releaseProof(r);
+    } catch (error) {
+      if (!isUnknownRun(error)) throw error;
+      await releaseProof(r, undefined, r.workflowId, "partial");
+      records.close(r, owner, {
+        reason: "A run in the handoff's resume chain expired from Workflows. Closed on the history-free settlement proof.",
+        phase: null,
+        child: null,
+      });
+      return report(records.get(r.id));
+    }
+    const [{ history: h }] = proof;
     const last = h.calls.at(-1);
     records.close(r, owner, {
       phase: h.run.phase,
@@ -1291,10 +1446,25 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         recovery.owner !== r.owner || env.hostLifecycle !== "active")
       throw new Error("Missing-exit exception requires the original owner, active BB host and environment.");
   }
-  async function releaseProof(r: Handoff, recovery: MissingExitEvidence | undefined = r.missingExitException, boundId = r.workflowId) {
-    if (!boundId) throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
+  // Why the exemption below is safe (checked against the packaged stock plugin and a disposable server):
+  // stock deletes only terminal runs whose notification was sent, together with their calls, and keeps every
+  // predecessor of a retained run. A held corrective send, retry or restart continuation lives on the worker
+  // thread (queue, events, background tasks), which the owner-wide worker check covers, never on the run row.
+  // Loop submits a successor only after the shared proof settled the whole chain, so a run with a successor
+  // holds none. Deleting the owner thread does not delete its finished runs, but it ends a non-terminal run (cancelled or failed)
+  // and deletes its workers (stock case stale-release), so no run of a deleted owner can dispatch a corrective
+  // send, retry or restart continuation. A deleted owner's release therefore reads no run.
+  // `scope` "partial" proves settlement for a handoff whose chain reaches a run Workflows no longer knows: runs
+  // before the first unknown run keep every history-based check, and every worker the owner owns must be settled.
+  // "deleted" is the same proof for a deleted owner, whose non-terminal runs BB ended, so no run is read.
+  async function releaseProof(r: Handoff, recovery: MissingExitEvidence | undefined = r.missingExitException, boundId = r.workflowId,
+    scope: "full" | "partial" | "deleted" = "full") {
+    if (!boundId && scope !== "deleted") throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
+    if (scope !== "full") recovery = undefined;
     if (recovery) await checkExceptionHost(r, recovery);
-    const { chain, callRuns, childCalls } = await settlementChain(r, boundId);
+    const { chain, callRuns, childCalls } = scope === "deleted"
+      ? { chain: [], callRuns: new Map<string, string>(), childCalls: new Map<string, string>() }
+      : await settlementChain(r, boundId!, scope === "partial");
     if (recovery) {
       const historical = chain.find(({ history }) => history.run.id === recovery.run)?.history;
       if (!historical) throw new Error("Missing-exit exception is outside this handoff's stock history.");
@@ -1302,11 +1472,14 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     const inventories = new Map(chain.map(({ history }) => [history.run.id, new Map<string, string>()]));
     const failedCalls = new Map(chain.flatMap(({ history }) => history.calls.filter(call => call.status === "failed").map(call => [call.id, call] as const)));
-    await workerInventory(r, inventories, callRuns, childCalls, failedCalls, recovery).catch(error => {
+    const owned: string[] | undefined = scope === "full" ? undefined : [];
+    await workerInventory(r, inventories, callRuns, childCalls, failedCalls, recovery, owned).catch(error => {
       throw new Error("Cannot verify workers for handoff " + r.id + ": " + error, { cause: error });
     });
     for (const writer of r.writerEvidence.grants) {
       if (boundId !== r.workflowId && writer.run === r.workflowId) continue;
+      // A writer's run behind the first unknown run cannot be reached, and a deleted owner's proof reads no run (its runs may outlive it but cannot dispatch, see the exemption comment above).
+      if (scope !== "full" && !chain.some(({ history }) => history.run.id === writer.run)) continue;
       if (!chain.some(({ history, args }) => history.run.id === writer.run && args.attempt === writer.attempt))
         throw new Error("Missing run " + writer.run + " for authorized writer " + writer.child);
     }
@@ -1324,6 +1497,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     await checkProcesses(r);
     for (const inventory of inventories.values())
       for (const threadId of inventory.keys()) await checkTerminals(threadId);
+    for (const threadId of owned ?? []) await checkTerminals(threadId);
     return chain;
   }
   function reportedProcesses(r: Handoff) {
@@ -1357,6 +1531,20 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
       if (live.length) throw new Error("Earlier process requires settlement on " + r.hostId + ": " + describe(live));
     }
+    await detachedScan(r.hostId, r.workspace, r.reservedAt);
+  }
+  // A process adopted by init after its parent exited keeps no PID record. The scan looks for one that
+  // started after the reservation and works inside the checkout or the change directory.
+  async function detachedScan(hostId: string, w: Handoff["workspace"], since: number) {
+    let found: { pid: number; command: string; path: string }[];
+    try {
+      found = await host.call("detached", { roots: [...new Set([w.checkout, w.changeDir])], since }, { hostId });
+    } catch (error) {
+      throw new Error("Cannot scan for detached processes on " + hostId + ": " + error);
+    }
+    if (found.length)
+      throw new Error("Detached process requires settlement on " + hostId + ": " +
+        found.map(p => "pid:" + p.pid + " " + p.command + " in " + p.path).join(", "));
   }
   function scopeChange(r: Handoff, current: Evidence) {
     if (

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { stockCli } from "../src/stock.ts";
+import { isUnknownRun, stockCli, UnknownRun } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
 
 const validation = ["workflows", "validate", "--script", workflowSource, "--json"];
@@ -110,4 +110,32 @@ test("the loopback POST accepts only the complete exact stock resume rejection",
     await assert.rejects(cli.launch(script, args, predecessor));
   }
   assert.equal(requests, 6);
+});
+
+test("only the exact unknown-run envelope for the requested history raises UnknownRun", async t => {
+  const failure = (code: string, message: string) =>
+    Response.json({ exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code, message } }), stderr: message });
+  let response = failure("command_failed", "bb workflows failed: Unknown workflow run wfr_gone");
+  t.mock.method(globalThis, "fetch", async () => response);
+  const cli = stockCli("http://127.0.0.1:42", "project", "owner");
+  const error = await cli.history("wfr_gone").catch(e => e);
+  assert.ok(error instanceof UnknownRun);
+  assert.equal(error.run, "wfr_gone");
+  assert.equal(error.message, "Stock BB Workflows history failed. bb workflows failed: Unknown workflow run wfr_gone");
+  assert.ok(isUnknownRun(new Error("wrapped", { cause: error })));
+  for (const other of [
+    failure("command_failed", "bb workflows failed: Unknown workflow run wfr_other"),
+    failure("command_failed", "bb workflows failed: Unknown workflow run wfr_gone."),
+    failure("command_failed", "Unknown workflow run wfr_gone"),
+    failure("unknown_error", "bb workflows failed: Unknown workflow run wfr_gone"),
+    failure("command_failed", "bb workflows failed: request timed out"),
+  ]) {
+    response = other;
+    const failed = await cli.history("wfr_gone").catch(e => e);
+    assert.ok(failed instanceof Error && !isUnknownRun(failed), failed.message);
+    assert.match(failed.message, /^Stock BB Workflows history failed\. /);
+  }
+  // Only history reads can mark a run unknown.
+  response = failure("command_failed", "bb workflows failed: Unknown workflow run wfr_gone");
+  assert.ok(!isUnknownRun(await cli.stop("wfr_gone").catch(e => e)));
 });

@@ -166,6 +166,7 @@ function settledLoop(
       call: (method: string, input: { intent: typeof f.intent; }) => {
         if (method === "processes") return processes(input as unknown as number[]);
         if (method === "observe") return reconcile(input.intent);
+        if (method === "detached") return [];
         throw Error(method);
       },
     }) },
@@ -173,7 +174,7 @@ function settledLoop(
       system: { version: async () => ({ currentVersion: "0.52.0" }) },
       terminals: { list: async () => ({ sessions: [] }) },
       threads: {
-        list: async () => [worker],
+        list: async ({ archived, offset = 0 }: { archived?: boolean; offset?: number }) => archived || offset ? [] : [worker],
         get: async () => worker,
         experimental_listPluginMetadata: async () => ({ threads: [{
           threadId: worker.id, metadata: { workflowWorker: 1, originThreadId: r.owner, runId: id, callId: "call" },

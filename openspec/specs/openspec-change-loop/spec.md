@@ -964,8 +964,15 @@ The owning parent SHALL be able to issue `bb openspec-loop close <handoff-or-run
 
 #### Scenario: Predecessor settlement evidence is unavailable or conflicts
 
-- **WHEN** close encounters a missing, incomplete, nonterminal, cyclic, or conflicting predecessor chain or insufficient predecessor worker evidence
+- **WHEN** close encounters a missing, incomplete, nonterminal, cyclic, or conflicting predecessor chain or insufficient predecessor worker evidence, other than a run that Workflows reports as unknown
 - **THEN** close identifies the unavailable or conflicting evidence and relevant run, call, or worker when known and retains the claims
+
+#### Scenario: A run in the chain expired from Workflows
+
+- **GIVEN** the bound run or a predecessor finished and Workflows now reports it as unknown in the handoff's project
+- **WHEN** the owning parent requests close
+- **THEN** close uses the history-free settlement proof in place of stock history and, if it passes, records `owner-closed` and releases the claims
+- **AND** if the proof fails, close names the blocker and retains the claims
 
 #### Scenario: An unresolved archive intent requires inspection
 
@@ -1968,3 +1975,171 @@ The system SHALL durably reserve the owning parent, pinned host, implementation 
 - **WHEN** its owner releases an unpromoted preparation
 - **THEN** Loop releases its reservation without removing plan files or dispatching a worker
 - **AND** a release cannot close an admitted delivery handoff
+
+### Requirement: Release of stale claims at start
+
+When another open handoff's claim refuses a start or preparation, Loop SHALL first check whether that blocker is stale. A blocker is stale only when Workflows reports a run in its resume chain as unknown in the handoff's project, or when its owning parent thread has been deleted. Loop SHALL release a stale blocker only when the history-free settlement proof passes, and SHALL then continue the request. No other operation SHALL release another parent's handoff.
+
+#### Scenario: The blocker's run expired from Workflows
+
+- **GIVEN** an open handoff claims a checkout, its bound run finished, and Workflows has since deleted that run
+- **WHEN** another parent starts a change in that checkout and the history-free settlement proof passes
+- **THEN** Loop closes the blocker as `stale-released`, releases its claims, and the start proceeds under its usual checks
+
+#### Scenario: The blocker's owner was deleted
+
+- **GIVEN** an open handoff whose owning parent thread has been deleted, so that every worker it owned is deleted or settled; its runs may still exist
+- **WHEN** any parent starts a change that the handoff's claim refuses and the history-free settlement proof passes
+- **THEN** Loop closes the blocker as `stale-released` and the start proceeds
+
+#### Scenario: The caller's own handoff is stale
+
+- **GIVEN** the starting parent's own open handoff has a run that Workflows reports as unknown
+- **WHEN** that parent starts a different change and the history-free settlement proof passes
+- **THEN** Loop releases its earlier handoff as `stale-released` and the new start proceeds
+
+#### Scenario: A blocker with an archived owner is not stale
+
+- **GIVEN** an open handoff whose owning parent is archived and whose runs Workflows still reports
+- **WHEN** another parent starts a change that the handoff's claim refuses
+- **THEN** Loop refuses the start, keeps the claim, and tells the caller to unarchive that parent and close or resume the handoff there
+
+#### Scenario: A stale blocker cannot be proven settled
+
+- **WHEN** a blocker is stale but the history-free settlement proof fails
+- **THEN** Loop refuses the start, names the blocking worker, terminal, process or coverage gap, and keeps the blocker and its claims unchanged
+
+#### Scenario: A stale blocker has an archive intent
+
+- **WHEN** a stale blocker has a recorded archive intent or holds a spec root
+- **THEN** Loop does not release it, keeps the claim and hold, and directs the caller to the archive inspection route
+
+#### Scenario: Only a definite unknown-run answer makes a run stale
+
+- **WHEN** reading a run's stock history fails for any reason other than Workflows reporting that run as unknown, such as a timeout or an unavailable server
+- **THEN** Loop treats the blocker as not stale and refuses the start with the ordinary conflict
+
+#### Scenario: The blocker changes while the proof runs
+
+- **WHEN** the blocker is resumed, bound, closed or given an archive intent after the proof starts and before the release commits
+- **THEN** the release fails, the blocker keeps its newer state, and the start reports the current conflict
+
+#### Scenario: Several stale blockers
+
+- **WHEN** releasing one stale blocker reveals another stale blocker for the same start
+- **THEN** Loop applies the same rule to each blocker in turn and stops at the first one it cannot release
+
+### Requirement: Release of stale preparations
+
+When an unpromoted brief preparation refuses a start or preparation, Loop SHALL treat it as stale only when its owning parent thread has been deleted. Loop SHALL release a stale preparation only after the detached-process scan finds nothing for its checkout and change directory, and SHALL then continue the request. Releasing it SHALL leave plan files in place and SHALL never close an admitted handoff.
+
+#### Scenario: The preparing parent was deleted
+
+- **GIVEN** an unpromoted preparation whose owning parent thread has been deleted
+- **WHEN** another parent starts or prepares work that the preparation's claim refuses, and the detached-process scan finds nothing
+- **THEN** Loop records the preparation as released with the stale reason, keeps its plan files, and the request proceeds
+
+#### Scenario: A preparation with an archived or live owner
+
+- **WHEN** the refusing preparation's owner still exists, archived or not
+- **THEN** Loop refuses the request, keeps the preparation, and tells the caller to release it from its owning parent, unarchiving that parent first if needed
+
+#### Scenario: A detached process is still working on the prepared change
+
+- **WHEN** the preparation's owner was deleted but the detached-process scan reports a process or cannot complete
+- **THEN** Loop keeps the preparation and refuses the request with the process or coverage blocker
+
+### Requirement: Scope of history-based settlement coverage
+
+The settlement requirements for the shared proof, including writer settlement and stock dispatch, corrective-send, automatic-retry and restart-continuation coverage, SHALL apply to every run Loop reaches by following `resumedFromRunId` from the bound run, up to the first run Workflows reports as unknown. The history-free settlement proof SHALL exempt only that run, the runs behind it, and every run of a handoff whose owner was deleted.
+
+#### Scenario: Stock history no longer exists for a run
+
+- **WHEN** Workflows reports one run in the handoff's resume chain as unknown, or the owner was deleted, and the history-free settlement proof passes
+- **THEN** checkout release does not require stock dispatch, corrective-send, retry or restart-continuation evidence for that run, for any run behind it, or for the runs of a deleted owner, because their history cannot be read or reached and their pending work was removed, handed to a successor, or can no longer dispatch because its owner was deleted
+
+#### Scenario: A run behind an unknown middle run is exempt because it has a successor
+
+- **GIVEN** the owner exists, the chain is A <- B <- C with C bound, B is unknown, and A's history can still be read because Workflows pruned B before A
+- **WHEN** the history-free settlement proof runs
+- **THEN** C passes its history-based checks, B and A are exempt because A cannot be reached through B and a run that has a successor holds no corrective send, automatic retry or restart continuation that can still dispatch, and every worker the owner owns must still be settled
+
+#### Scenario: An expired predecessor does not exempt a readable run
+
+- **GIVEN** the owner exists, a predecessor run is unknown, and the bound run's history, or that of a run between the bound run and the unknown one, can still be read
+- **WHEN** the history-free settlement proof runs
+- **THEN** the bound run must still pass writer settlement and dispatch, corrective-send, retry and restart-continuation coverage from its history, and a gap there fails the proof
+
+### Requirement: History-free settlement proof
+
+For a handoff with an unknown run in its chain or a deleted owner, Loop SHALL prove settlement from current state instead of stock history. The proof SHALL cover every Workflows worker the owner owns, hidden and archived included, their terminals and recorded processes, and SHALL keep every claim when any check fails. It SHALL apply the history-based checks to each run reached before the first unknown run, and SHALL NOT read runs for a deleted owner.
+
+#### Scenario: Every worker is settled
+
+- **WHEN** each listed worker is idle, or ended its turn in error, with no queued work, pending interaction or active background task, every terminal on those workers has exited, no recorded process is live, and the detached-process scan finds nothing
+- **THEN** the proof passes
+
+#### Scenario: A deleted worker counts as finished
+
+- **WHEN** a worker recorded for the handoff can no longer be found because its thread was deleted
+- **THEN** the proof treats that worker as finished and checks the remaining workers
+
+#### Scenario: A worker is still working
+
+- **WHEN** any listed worker is running, starting, stopping, has queued work, a pending interaction or an active background task, or reports an uncertain status
+- **THEN** the proof fails and names that worker and its state
+
+#### Scenario: The owner was deleted
+
+- **WHEN** the handoff's owner has been deleted and no worker listing, terminal or process check fails
+- **THEN** the proof passes without reading any run, because a run can outlive its deleted owner but no such run, finished or non-terminal, can dispatch a corrective send, retry or restart continuation once the owner is deleted (confirmed on a stock server), so a failure to read a run cannot block it
+
+#### Scenario: A run Workflows still knows is not settled
+
+- **WHEN** the owner exists and any run the walk reaches before the first unknown run is not terminal or fails the history-based settlement checks
+- **THEN** the proof fails and names that run and the unmet check
+
+#### Scenario: Worker discovery is incomplete
+
+- **WHEN** Loop cannot list every worker the owner owns, including archived workers, or the listing changes in a way that could hide a worker
+- **THEN** the proof fails with a coverage blocker
+
+### Requirement: Detached process detection in settlement
+
+Every settlement proof that releases a checkout SHALL also look for a detached process on the pinned host: one adopted by the host's init process or session manager after its parent exited, that started after the handoff was reserved, and whose working directory or an open file is inside the pinned checkout or the handoff's change directory. A detached process SHALL block release until it exits.
+
+#### Scenario: A worker left a process running
+
+- **GIVEN** a worker started a command with nohup or disown inside the checkout and the worker has since gone idle
+- **WHEN** the owner closes the handoff or a start tries to release it as stale
+- **THEN** Loop keeps the claim and reports the process ID, its command and the path that ties it to the checkout
+- **AND** once that process exits, a repeated close or start can release the claim
+
+#### Scenario: An unrelated process is ignored
+
+- **WHEN** a process started before the reservation, or outside the checkout and change directory, or still has its original parent
+- **THEN** the scan does not report it
+
+#### Scenario: The scan cannot complete
+
+- **WHEN** the pinned host cannot list processes or their open files
+- **THEN** Loop keeps the claim and reports a process coverage blocker
+
+### Requirement: Durable stale-released reporting
+
+Loop SHALL report `stale-released` as a distinct closeout disposition for a handoff that a start released as stale, together with the reason, the releasing parent and the time. The handoff that start creates SHALL record each release as an automatic step. Retention of closed handoffs SHALL apply to a stale-released handoff.
+
+#### Scenario: Inspect a stale-released handoff
+
+- **WHEN** a parent that may inspect the released handoff asks for its status
+- **THEN** status leads with `stale-released`, distinguishes it from `owner-closed`, `owner-resolved` and `confirmed-archive`, and keeps the original change, attempt, last recorded phase and evidence for 30 days after release
+
+#### Scenario: The new handoff explains the release
+
+- **WHEN** a start released one or more stale blockers before creating its handoff
+- **THEN** the new handoff's automatic steps name each released handoff and the reason it was stale
+
+#### Scenario: Late work for a released handoff
+
+- **WHEN** a launch acknowledgement, assignment, clearance request, worker result, answer, resume or archive authorization arrives for a stale-released handoff
+- **THEN** none can obtain write authority, change the handoff or submit work

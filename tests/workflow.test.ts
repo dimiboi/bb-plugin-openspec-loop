@@ -8,7 +8,7 @@ import Database from "better-sqlite3";
 import { Worker } from "node:worker_threads";
 import { openHandoffs, matches, type Rechecks, type Request, type Submission } from "../src/handoffs.ts";
 import { assertLive, checkVerdict, phaseInput, supportedBbVersion, verdict } from "../src/loop.ts";
-import { readHistory, type History } from "../src/stock.ts";
+import { readHistory, UnknownRun, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
 import { phases, type Phase } from "../src/phases.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
@@ -2303,19 +2303,22 @@ test("earlier retries and background work, including replaced workers, retain th
 
 test("full pages require a complete membership witness and include archived predecessor replacements", async t => {
   const { api, r, original, hooks, workers, reject } = await resumedCloseFixture(t);
-  while (workers.size < 200) workers.set("filler-" + workers.size, { runId: "unrelated", callId: "other" });
+  while (workers.size < 202) workers.set("filler-" + workers.size, { runId: "unrelated", callId: "other" });
   const pages: number[][] = [];
   hooks.page = ({ listed, offset, limit }) => {
     pages.push([offset, limit]);
     return listed.slice(offset, offset + limit);
   };
   assert.equal((await api.status(r.owner, r.id))?.settlement, undefined);
-  assert.deepEqual(pages, [[0, 200], [200, 200], [0, 201]]);
+  // Live threads are listed and proven first, then archived ones, whose short page needs an empty page after it.
+  assert.deepEqual(pages, [[0, 200], [200, 200], [0, 201], [0, 200], [2, 200]]);
   workers.set("retired-worker", { runId: original.run.id, callId: "original-call", archived: true });
   hooks.commands = id => id === "retired-worker" ? 1 : 0;
   hooks.backgroundTasks = () => ({ backgroundTasks: [{ itemId: "task-1", taskType: "local_bash", description: "Compile predecessor" }] });
   await reject(new RegExp(original.run.id + ".*retired-worker.*original-call.*task-1.*Compile predecessor"));
 
+  // A live thread beyond the first full page is what a truncating route would hide.
+  workers.set("filler-extra", { runId: "unrelated", callId: "other" });
   hooks.page = ({ listed, offset, limit }) => offset ? [] : listed.slice(0, limit);
   await reject(/inventory coverage.*membership witness/);
   hooks.page = ({ listed, offset, limit }) => offset ? listed.slice(0, 1) : listed.slice(0, limit);
@@ -2377,15 +2380,16 @@ for (const action of ["close", "confirm", "release", "resolve"] as const) {
       pages.push([offset, limit]);
       return listed.slice(offset, offset + Math.min(limit, 100));
     };
-    await reject(/inventory coverage.*effective thread list limit is unknown/);
-    assert.deepEqual(pages.splice(0), [[0, 200]]);
+    // A short first page under a cap is no proof: the page after it must be empty.
+    await reject(/inventory coverage.*more threads follow offset 100/);
+    assert.deepEqual(pages.splice(0), [[0, 200], [100, 200]]);
     hooks.page = ({ listed, limit, offset }) => {
       pages.push([offset, limit]);
       if (offset) return [];
       return listed.slice(0, Math.min(limit, 200));
     };
     await reject(/inventory coverage.*effective thread list limit is unknown/);
-    assert.deepEqual(pages, [[0, 200], [200, 200], [0, 201]]);
+    assert.deepEqual(pages, [[0, 200], [200, 200], [0, 201], [0, 200]]);
     delete hooks.version;
     delete hooks.page;
 
@@ -2774,7 +2778,8 @@ test("old IDs retain the owner's disposition, blocked phase and evidence across 
     const key = phase === "Archive" ? h.run.id : r.id;
     const [closed, simultaneous] = await Promise.all([api.close(r.owner, key), api.close(r.owner, key)]);
     assert.deepEqual(simultaneous, closed);
-    assert.deepEqual(reads, []);
+    // Settlement scans for detached processes and makes no other host call.
+    assert.deepEqual(reads.filter(method => method !== "detached"), []);
     assert.deepEqual(store.get(r.id), { ...original, closed: true, closedAt: store.get(r.id).closedAt, ownerClosure: closed.ownerClosure });
     assert.ok(store.get(r.id).closedAt! <= Date.now());
     assert.equal(closed.phase, phase);
@@ -6312,4 +6317,288 @@ test("an uncommitted preparation defeats both prepare and start through a physic
     assert.equal(f.store.preparations().length, 1);
     assert.equal(f.store.rows().length, 0);
   });
+});
+
+// Stale release at start and the history-free settlement proof.
+const unknownRun = (id: string) =>
+  new UnknownRun(id, "Stock BB Workflows history failed. bb workflows failed: Unknown workflow run " + id);
+function expire(stock: { history: (id: string, complete?: boolean) => Promise<History> }, ids: string[]) {
+  const read = stock.history;
+  stock.history = async (id, complete) => {
+    if (ids.includes(id)) throw unknownRun(id);
+    return read(id, complete);
+  };
+}
+// The blocker's owner is "parent". The caller of a start is another parent.
+const deleteOwner = (hooks: { thread?: (id: string) => unknown }) => {
+  hooks.thread = id => id === "parent" ? { deletedAt: 1 } : undefined;
+};
+const startOther = (api: { start: (owner: string, request: { change: string }) => Promise<any> }) =>
+  api.start("caller", { change: "other" });
+
+test("a start releases a handoff whose run expired and the released handoff reads stale-released", async t => {
+  const { api, store, stock, hooks, r, h, dispatches } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  const started = await startOther(api);
+  assert.equal(dispatches.length, 1);
+  const [step] = started.automaticSteps;
+  assert.deepEqual([step.kind, step.released], ["stale-release", r.id]);
+  assert.match(step.reason, new RegExp(h.run.id));
+  assert.deepEqual(store.get(started.handoff).automatic, [step]);
+  const row = store.get(r.id);
+  assert.equal(row.closed, true);
+  assert.equal(row.staleRelease?.by, "caller");
+  assert.equal(row.ownerClosure, undefined);
+  const report = await api.status("parent", r.id);
+  assert.equal(report?.disposition, "stale-released");
+  assert.equal(report?.state, "stale-released");
+  assert.equal(report?.checkoutReleased, true);
+  assert.equal(report?.phase, "Apply");
+  assert.equal(report?.attempt, r.args.attempt);
+  assert.deepEqual(report?.latest, r.latest);
+  // Late controls behave as on any closed handoff.
+  const before = store.get(r.id);
+  assert.equal((await api.close("parent", r.id)).disposition, "stale-released");
+  assert.equal((await api.resume("parent", r.id))?.disposition, "stale-released");
+  await assert.rejects(api.phase("child", { handoff: r.id, attempt: r.args.attempt, phase: "Apply", action: "begin" }));
+  assert.deepEqual(store.get(r.id), before);
+  assert.equal(dispatches.length, 1);
+  assert.equal(hooks.thread, undefined);
+});
+
+test("a start releases a handoff whose owner was deleted without reading any run", async t => {
+  const { api, store, stock, hooks, r, dispatches } = closeFixture(t, "Apply");
+  deleteOwner(hooks);
+  stock.history = async () => { throw Error("a deleted owner's runs must not be read"); };
+  const started = await startOther(api);
+  assert.equal(dispatches.length, 1);
+  assert.match(started.automaticSteps[0].reason, /owning parent thread parent was deleted/);
+  assert.equal(store.get(r.id).staleRelease?.by, "caller");
+});
+
+test("the caller's own expired handoff is released by its next start", async t => {
+  const { api, store, stock, r, h } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  const started = await startOther({ start: (_owner, input) => api.start("parent", input) });
+  assert.equal(started.automaticSteps[0].released, r.id);
+  assert.equal(store.get(r.id).staleRelease?.by, "parent");
+});
+
+test("a blocker with an intent, an archived owner or a history timeout is not stale", async t => {
+  const { api, store, stock, hooks, r, h } = closeFixture(t, "Apply");
+  const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
+  expire(stock, [h.run.id]);
+  store.reserve(r, intent, 4321, store.rootGeneration(r));
+  await assert.rejects(startOther(api), /Checkout \/fixture is claimed by/);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.ok(store.archiveHold(r.hostId, r.workspace.planningRoot));
+
+  const second = closeFixture(t, "Apply");
+  const read = second.stock.history;
+  second.stock.history = async (id, complete) => {
+    if (complete === undefined) throw Error("history request timed out");
+    return read(id, complete);
+  };
+  await assert.rejects(startOther(second.api), /Checkout \/fixture is claimed by/);
+  assert.equal(second.store.get(second.r.id).closed, undefined);
+
+  const third = closeFixture(t, "Apply");
+  expire(third.stock, [third.h.run.id]);
+  third.hooks.thread = id => id === "parent" ? { archivedAt: 1 } : undefined;
+  await assert.rejects(startOther(third.api), /claimed by .*Unarchive it and close or resume the handoff there/);
+  assert.equal(third.store.get(third.r.id).closed, undefined);
+  assert.equal(hooks.thread, undefined);
+});
+
+test("a stale blocker that cannot be proven settled keeps its claim and names the blocker", async t => {
+  const { api, store, stock, hooks, r, h } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  const before = store.get(r.id);
+  for (const [fields, pattern] of [
+    [{ status: "running", runtime: { displayStatus: "running" } }, /Worker child for call .* is not settled \(running\/running\)/],
+    [{ queuedWork: "queued" }, /Worker child for call .* has queue state queued/],
+    [{ hasPendingInteraction: true }, /Worker child for call .* has pending interaction/],
+  ] as const) {
+    hooks.listed = id => id === "child" ? fields : undefined;
+    await assert.rejects(startOther(api), new RegExp("stale .*cannot be proven settled.*" + pattern.source));
+    assert.deepEqual(store.get(r.id), before);
+  }
+  delete hooks.listed;
+  hooks.terminals = id => id === "child" ? [{ id: "live-terminal", status: "running" }] : [];
+  await assert.rejects(startOther(api), /cannot be proven settled.*live-terminal/);
+  delete hooks.terminals;
+  assert.deepEqual(store.get(r.id), before);
+});
+
+test("an errored worker passes the history-free proof and a deleted worker counts as finished", async t => {
+  const { api, store, stock, hooks, r, h, workers } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  hooks.listed = id => id === "child" ? { status: "error", runtime: { displayStatus: "error" } } : undefined;
+  // Recorded worker that no longer exists is not listed and is not required.
+  store.update(r, row => { row.writerEvidence.grants.push({ run: h.run.id, attempt: r.args.attempt, phase: "Apply", child: "deleted-worker", call: "gone" }); });
+  assert.equal(workers.has("deleted-worker"), false);
+  const started = await startOther(api);
+  assert.equal(started.automaticSteps[0].released, r.id);
+});
+
+test("a row that changes during the proof keeps its newer state and the start reports the conflict", async t => {
+  const { api, store, stock, hooks, r, h } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  let changed = false;
+  hooks.listed = () => {
+    if (!changed) { changed = true; store.update(store.get(r.id), row => { row.checks = ["changed during proof"]; }); }
+    return undefined;
+  };
+  await assert.rejects(startOther(api), /Checkout \/fixture is claimed by/);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.deepEqual(store.get(r.id).checks, ["changed during proof"]);
+});
+
+test("a detached process blocks release at start until it is gone", async t => {
+  const { api, store, stock, hooks, r, h } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  let live = true;
+  hooks.detached = (input: { roots: string[]; since: number }) => {
+    assert.deepEqual(input.roots.sort(), [r.workspace.changeDir, r.workspace.checkout].sort());
+    assert.equal(input.since, r.reservedAt);
+    return live ? [{ pid: 4242, command: "sleep 600", path: r.workspace.checkout }] : [];
+  };
+  await assert.rejects(startOther(api), /Detached process requires settlement on host: pid:4242 sleep 600 in \/fixture/);
+  assert.equal(store.get(r.id).closed, undefined);
+  hooks.detached = () => { throw Error("lsof unavailable"); };
+  await assert.rejects(startOther(api), /Cannot scan for detached processes on host: .*lsof unavailable/);
+  assert.equal(store.get(r.id).closed, undefined);
+  live = false;
+  hooks.detached = () => [];
+  assert.equal((await startOther(api)).automaticSteps[0].released, r.id);
+});
+
+test("ordinary close keeps the claim while a detached process works in the checkout", async t => {
+  const { api, store, hooks, r } = closeFixture(t, "Apply");
+  hooks.detached = () => [{ pid: 4242, command: "nohup build", path: r.workspace.changeDir }];
+  await assert.rejects(api.close("parent", r.id), /Detached process requires settlement on host: pid:4242 nohup build/);
+  assert.equal(store.get(r.id).closed, undefined);
+  hooks.detached = () => [];
+  assert.equal((await api.close("parent", r.id)).disposition, "owner-closed");
+});
+
+test("two stale blockers in a row are released by one start, and the first unreleasable one stops it", async t => {
+  const { api, store, hooks, r } = closeFixture(t, "Apply");
+  // A second handoff in another checkout claims the change directory that the start needs.
+  const changeDir = "/fixture/openspec/changes/other";
+  const second = store.create({ ...target, owner: "parent-two", workspace: { checkout: "/other", planningRoot: "/other", changeDir } },
+    { change: "other" }).record;
+  hooks.preflight = () => ({ checkout: "/fixture", planningRoot: "/fixture", changeDir });
+  hooks.thread = id => id === "parent" || id === "parent-two" ? { deletedAt: 1 } : undefined;
+  hooks.detached = ({ roots }: { roots: string[] }) =>
+    roots.includes("/other") ? [{ pid: 9, command: "hold", path: "/other" }] : [];
+  await assert.rejects(startOther(api), /Detached process requires settlement on host: pid:9/);
+  assert.equal(store.get(second.id).closed, undefined);
+  hooks.detached = () => [];
+  const started = await startOther(api);
+  assert.deepEqual(started.automaticSteps.map((step: { kind: string }) => step.kind), ["stale-release", "stale-release"]);
+  assert.deepEqual(started.automaticSteps.map((step: { released: string }) => step.released).sort(), [r.id, second.id].sort());
+  assert.equal(store.get(r.id).closed, true);
+  assert.equal(store.get(second.id).closed, true);
+});
+
+test("a stale preparation is released only for a deleted owner and a clean detached scan", async t => {
+  const f = harness(t);
+  const { api, store, hooks } = f;
+  const prep = (await api.prepare("parent", request, "agreed brief")) as { id: string };
+  hooks.thread = id => id === "parent" ? { archivedAt: 1 } : undefined;
+  await assert.rejects(startOther(api), /claimed by .*Unarchive it and release the preparation there/);
+  hooks.thread = () => undefined;
+  await assert.rejects(startOther(api), /claimed by/);
+  assert.equal(store.preparation(prep.id)?.released, undefined);
+  deleteOwner(hooks);
+  hooks.detached = () => [{ pid: 7, command: "worker", path: "/fixture" }];
+  await assert.rejects(startOther(api), /Detached process requires settlement on host: pid:7/);
+  assert.equal(store.preparation(prep.id)?.released, undefined);
+  hooks.detached = () => [];
+  const started = await startOther(api);
+  assert.deepEqual([started.automaticSteps[0].kind, started.automaticSteps[0].released], ["stale-release", prep.id]);
+  const released = store.preparation(prep.id)!;
+  assert.equal(released.released, true);
+  assert.equal(released.staleRelease?.by, "caller");
+});
+
+test("an unbound handoff of a live owner is never stale", async t => {
+  const f = harness(t);
+  f.store.create(target, request);
+  await assert.rejects(startOther(f.api), /claimed by/);
+});
+
+test("close of a handoff whose bound run expired uses the history-free proof", async t => {
+  const { api, store, stock, hooks, r, h } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  hooks.listed = id => id === "child" ? { status: "running", runtime: { displayStatus: "running" } } : undefined;
+  await assert.rejects(api.close("parent", r.id), /Worker child for call .* is not settled/);
+  assert.equal(store.get(r.id).closed, undefined);
+  delete hooks.listed;
+  const closed = await api.close("parent", r.id);
+  assert.equal(closed.disposition, "owner-closed");
+  assert.equal(closed.ownerClosure?.phase, null);
+  assert.match(closed.ownerClosure?.reason ?? "", /expired from Workflows/);
+  assert.equal(store.get(r.id).staleRelease, undefined);
+});
+
+test("an expired predecessor still checks the bound run, and a run behind an unknown middle run is exempt", async t => {
+  const { api, store, stock, r, original, middle, bound, historyReads } = await resumedCloseFixture(t);
+  const read = stock.history;
+  const ids = (h: History) => h.run.id;
+  // The bound run is readable behind an unknown predecessor, so its corrective-send and retry coverage still applies.
+  expire(stock, [ids(original)]);
+  bound.calls[0].providerRetryAttempts = 1;
+  await assert.rejects(api.close(r.owner, r.id), /Cannot verify settlement history for run .*Cannot account for every worker or retry/);
+  assert.equal(store.get(r.id).closed, undefined);
+  bound.calls[0].providerRetryAttempts = 0;
+  historyReads.length = 0;
+  stock.history = read;
+  // An unknown middle run exempts the readable run behind it, which the walk cannot reach.
+  expire(stock, [ids(middle)]);
+  historyReads.length = 0;
+  const closed = await api.close(r.owner, r.id);
+  assert.equal(closed.disposition, "owner-closed");
+  assert.ok(!historyReads.includes(ids(original)));
+});
+
+test("an expired predecessor lets a settled bound run close", async t => {
+  const { api, stock, r, original } = await resumedCloseFixture(t);
+  expire(stock, [original.run.id]);
+  assert.equal((await api.close(r.owner, r.id)).disposition, "owner-closed");
+});
+
+test("a non-terminal run Workflows still knows fails the history-free proof", async t => {
+  const { api, store, stock, r, original, bound } = await resumedCloseFixture(t);
+  expire(stock, [original.run.id]);
+  bound.run.status = "running";
+  await assert.rejects(api.close(r.owner, r.id), /Stock run .* is running/);
+  assert.equal(store.get(r.id).closed, undefined);
+});
+
+test("the history-free proof lists archived workers and a running one blocks release", async t => {
+  const { api, store, stock, hooks, r, h, workers } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  workers.set("archived-worker", { runId: "unrelated", callId: "other", archived: true });
+  hooks.listed = id => id === "archived-worker" ? { status: "running", runtime: { displayStatus: "running" } } : undefined;
+  await assert.rejects(startOther(api), /cannot be proven settled.*Worker archived-worker for call other is not settled \(running\/running\)/);
+  assert.equal(store.get(r.id).closed, undefined);
+  hooks.listed = id => id === "archived-worker" ? { activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activeWorkflowCount: 0 } } : undefined;
+  hooks.backgroundTasks = () => ({ backgroundTasks: [{ itemId: "t1", taskType: "local_bash", description: "Watch build" }] });
+  await assert.rejects(startOther(api), /archived-worker.*t1 \(Watch build\)/);
+});
+
+test("a stale-released handoff is retained for 30 days and then deleted", async t => {
+  const { api, store, db, stock, r, h } = closeFixture(t, "Apply");
+  expire(stock, [h.run.id]);
+  await startOther(api);
+  const closedAt = store.get(r.id).closedAt!;
+  assert.ok(closedAt > 0);
+  const age = (days: number) => db.prepare("UPDATE workflow_handoffs SET body=json_set(body,'$.closedAt',?) WHERE id=?")
+    .run(Date.now() - days * 24 * 60 * 60 * 1000, r.id);
+  age(29);
+  assert.equal(openHandoffs(db).get(r.id).staleRelease?.by, "caller");
+  age(31);
+  assert.throws(() => openHandoffs(db).get(r.id), /Unknown Loop handoff/);
 });

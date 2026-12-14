@@ -27,6 +27,27 @@ export interface Preparation {
   released?: boolean;
   releasedAt?: number;
   promoted?: boolean;
+  staleRelease?: StaleRelease;
+  // Stale releases that cleared this preparation's way, carried onto the handoff it becomes.
+  automatic?: AutomaticStep[];
+}
+export interface StaleRelease {
+  reason: string;
+  by: string;
+  at: number;
+  // The last recorded phase, kept for status once stock history is gone.
+  phase?: string | null;
+}
+// A stale claim that a start released before it could continue.
+export class ClaimConflict extends Error {
+  kind: "handoff" | "preparation";
+  id: string;
+  constructor(message: string, kind: "handoff" | "preparation", id: string) {
+    super(message);
+    this.name = "ClaimConflict";
+    this.kind = kind;
+    this.id = id;
+  }
 }
 export type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
@@ -53,7 +74,20 @@ export interface EvidenceEntry {
   full: string;
 }
 export type EvidenceRecord = { [phase: string]: EvidenceEntry };
-export interface AutomaticStep {
+export type AutomaticStep = RunStep | ReleaseStep;
+export interface ReleaseStep {
+  kind: "stale-release";
+  reason: string;
+  // The handoff or preparation that was released.
+  released: string;
+  at: number;
+  // Release steps have no stock run, call or worker.
+  run?: undefined;
+  call?: undefined;
+  worker?: undefined;
+  verdict?: undefined;
+}
+export interface RunStep {
   kind: "failed-call-retry" | "blocked-retry" | "verify-repair" | "plan-revision";
   reason: string;
   run: string;
@@ -155,6 +189,7 @@ export interface Record {
   outcome?: Outcome;
   closed?: boolean;
   closedAt?: number;
+  staleRelease?: StaleRelease;
   ownerClosure?: {
     reason?: string;
     phase: string | null;
@@ -279,9 +314,9 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
   const archiveHold = (host: string, root: string) =>
     db.prepare("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?")
       .get(host, root) as { handoff: string; intent: string } | undefined;
-  function conflict(resource: string, id: string, owner: string): never {
-    throw new Error(resource + " is claimed by " + id + ", owning parent " + owner +
-      ". In that parent, run bb openspec-loop status " + id + " --json.");
+  function conflict(resource: string, id: string, owner: string, kind: "handoff" | "preparation" = "handoff"): never {
+    throw new ClaimConflict(resource + " is claimed by " + id + ", owning parent " + owner +
+      ". In that parent, run bb openspec-loop status " + id + " --json.", kind, id);
   }
   function peer(host: string, root: string, id?: string) {
     const hold = archiveHold(host, root);
@@ -319,13 +354,13 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     for (const p of activePreparations()) {
       if (p.owner === owner) {
         if (sameOptions(p.request, request) && (!workspace || (p.hostId === host && sameWorkspace(p.workspace, workspace)))) continue;
-        conflict("Parent " + owner, p.id, p.owner);
+        conflict("Parent " + owner, p.id, p.owner, "preparation");
       }
       if (p.hostId !== host) continue;
       if (keys.checkout && keys.checkout === p.workspace.checkout)
-        conflict("Checkout " + keys.checkout, p.id, p.owner);
+        conflict("Checkout " + keys.checkout, p.id, p.owner, "preparation");
       if (keys.changeDir && keys.changeDir === p.workspace.changeDir)
-        conflict("Active change " + keys.changeDir, p.id, p.owner);
+        conflict("Active change " + keys.changeDir, p.id, p.owner, "preparation");
     }
     if (host && keys.planningRoot) peer(host, keys.planningRoot);
   }
@@ -339,6 +374,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       phaseModels: PhasePreferences,
       coordinatorVersion?: 1,
       expectedPreparation?: Preparation,
+      released: AutomaticStep[] = [],
     ) => {
       prune();
       const previous = existing(target.owner, request, target);
@@ -352,6 +388,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
           throw new Error("Planning preparation changed during admission. Retry start from the pinned parent.");
       }
       const id = pending?.id ?? randomUUID();
+      const steps = [...(pending?.automatic ?? []), ...released];
       const r: Record = {
         ...target,
         id,
@@ -360,6 +397,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
         reservedAt: Date.now(),
         predecessor: null,
         writerEvidence: { grants: [] },
+        ...(steps.length && { automatic: steps }),
         args: {
           handoff: id,
           attempt: randomUUID(),
@@ -405,7 +443,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     preparation,
     preparations,
     activePreparation: (owner: string) => activePreparations().find(p => p.owner === owner),
-    prepare: db.transaction((target: Omit<Preparation, "id" | "reservedAt">, generation: number, expected?: Preparation) => {
+    prepare: db.transaction((target: Omit<Preparation, "id" | "reservedAt">, generation: number, expected?: Preparation,
+        released: AutomaticStep[] = []) => {
       prune();
       existing(target.owner, target.request, target);
       const pending = activePreparations().find(p => p.owner === target.owner);
@@ -426,7 +465,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       if (handoff) conflict("Parent " + target.owner, handoff.id, handoff.owner);
       if (rootGeneration(target) !== generation)
         throw new Error("Shared spec root changed during preparation. Retry prepare.");
-      const p: Preparation = { ...target, id: randomUUID(), reservedAt: Date.now() };
+      const p: Preparation = { ...target, id: randomUUID(), reservedAt: Date.now(),
+        ...(released.length && { automatic: released }) };
       savePreparation(p);
       advance(p);
       return p;
@@ -441,6 +481,30 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
         savePreparation(p);
         advance(p);
       }
+      return p;
+    }).immediate,
+    // Closes another parent's handoff after a history-free proof. No closeout happened, so the root generation stays.
+    staleRelease: db.transaction((expected: Record, by: string, reason: string) => {
+      const row = get(expected.id);
+      current(expected, row);
+      if (row.closed || row.intent || archiveHold(row.hostId, row.workspace.planningRoot)?.handoff === row.id)
+        throw new Error("Handoff is no longer eligible for stale release: " + row.id);
+      row.closed = true;
+      row.closedAt = Date.now();
+      row.staleRelease = { reason, by, at: row.closedAt, phase: row.latest?.phase ?? null };
+      save(row);
+      return row;
+    }).immediate,
+    // Only a preparation whose owner was deleted. Plan files stay in place.
+    staleReleasePreparation: db.transaction((expected: Preparation, by: string, reason: string) => {
+      const p = preparation(expected.id);
+      if (!p || p.promoted || p.released || !isDeepStrictEqual(p, expected))
+        throw new Error("Preparation is no longer eligible for stale release: " + expected.id);
+      p.released = true;
+      p.releasedAt = Date.now();
+      p.staleRelease = { reason, by, at: p.releasedAt };
+      savePreparation(p);
+      advance(p);
       return p;
     }).immediate,
     completed(id: string) {
@@ -506,7 +570,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       return update(expected, (r) => {
         if (r.closed || r.intent || r.outcome) throw new Error("Archive handoff is closed or already has an intent.");
         const planning = activePreparations().find(p => p.hostId === r.hostId && p.workspace.planningRoot === r.workspace.planningRoot);
-        if (planning) conflict("Planning preparation at " + r.workspace.planningRoot, planning.id, planning.owner);
+        if (planning) conflict("Planning preparation at " + r.workspace.planningRoot, planning.id, planning.owner, "preparation");
         if (rootGeneration(r) !== generation)
           throw new Error("Peer closeout changed the shared spec root during the archive gate.");
         db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)").run(

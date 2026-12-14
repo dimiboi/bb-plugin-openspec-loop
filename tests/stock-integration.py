@@ -80,7 +80,7 @@ def fixture_package(root, launch_control=False, case=None):
         anchor="      throw new Error(\"Worker inventory coverage unavailable: thread list at offset \" + offset + \", limit \" + limit + \": \" + error);\n    });"
         assert source.count(anchor)==1
         source=source.replace(anchor, anchor[:-1]+'.then(rows => {\n'
-            '      appendFileSync(fixturePath("inventory.jsonl"), JSON.stringify({ limit, offset, rows: rows.map(r => [r.id, r.activity]) }) + "\\n");\n'
+            '      appendFileSync(fixturePath("inventory.jsonl"), JSON.stringify({ archived, limit, offset, rows: rows.map(r => [r.id, r.activity]) }) + "\\n");\n'
             '      return offset && existsSync(fixturePath("drop-inventory-tail")) ? [] : rows;\n'
             '    });')
         anchor="    const listed = await listWorkers(r);"
@@ -189,6 +189,9 @@ def write_worker_skills(workspace):
         path.write_text("---\nname: openspec-"+name+"\ndescription: Fixture skill.\n---\nRecord the evidence word fixture-"+name+".\n")
 
 def run(root, case):
+    # The stale-release case settles a handoff exactly as close-apply does, then deletes its owner.
+    stale = case == "stale-release"
+    if stale: case = "close-apply"
     instance = DisposableBB(root)
     server, daemon, url, env = instance.server, instance.daemon, instance.url, instance.env
     node_free=case=="node-free-path"
@@ -1008,6 +1011,52 @@ def run(root, case):
                 assert "answer" not in record["decision"] and (checkout/"partial.txt").exists()
             write_greeting_plan(root_spec/"changes"/"next-change","Next greeting","next")
             before=inventory(checkout)
+            if stale:
+                other=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
+                         "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","Ready",context=base)
+                other_id=other.get("thread",other)["id"]
+                bb("thread","wait",other_id,"--status","idle","--timeout","30s",context=base)
+                other_ctx={**base,"BB_THREAD_ID":other_id}
+                def cli(*argv, context):
+                    return subprocess.run([CLI,*argv,"--json"],cwd=checkout,env={**env,**context},
+                                          capture_output=True,text=True,timeout=120)
+                # While the owner exists and Workflows knows the run, the claim holds.
+                refused=cli("openspec-loop","start","next-change",context=other_ctx)
+                assert refused.returncode and "is claimed by" in refused.stdout+refused.stderr,refused
+                assert stored()[0].get("closed") is None
+                # A second run of the same owner stays non-terminal: its worker holds its turn open.
+                (root/"hold-worker").touch()
+                held_script='export const meta = { name: "held-run", description: "Hold a worker" };\n'+\
+                    'return await agent("LOOP_FIXTURE_HOLD");'
+                held=bb("workflows","run","--script",held_script,context=ctx)["runId"]
+                held_rows=until(lambda:(rows if (rows:=history_for(held)) and any(r["type"]=="call" for r in rows) else None),90)
+                bb("thread","delete",parent,"--yes","--confirm-child-threads",context=base)
+                # Deleting the owner ends the non-terminal run at once (stock records cancelled or failed) and it stays terminal, so it dispatches nothing more.
+                def held_state():
+                    out=cli("workflows","history",held,"--limit","100",context=other_ctx)
+                    rows=[json.loads(line) for line in out.stdout.splitlines()] if out.returncode==0 else []
+                    return rows[0]["status"],[r.get("status") for r in rows if r["type"]=="call"]
+                until(lambda:held_state()[0] in ("cancelled","failed"),120)
+                settled=held_state()
+                time.sleep(10)
+                assert held_state()==settled and settled[0] in ("cancelled","failed") and "running" not in settled[1],settled
+                (root/"hold-worker").unlink()
+                # Finished runs outlive their deleted owner. A non-terminal run is ended with it (checked above).
+                # Workflows answers an unknown run with the exact envelope Loop pins for expiry.
+                missing="wfr_00000000-0000-4000-8000-000000000000"
+                gone=cli("workflows","history",missing,context=other_ctx)
+                assert gone.returncode and json.loads(gone.stdout)["error"]==dict(
+                    code="command_failed",message="bb workflows failed: Unknown workflow run "+missing),gone
+                new=bb("openspec-loop","start","next-change",context=other_ctx)
+                assert new["workflowId"] and new["handoff"]!=submission["handoff"],new
+                step,=new["automaticSteps"]
+                assert step["kind"]=="stale-release" and step["released"]==submission["handoff"],step
+                saved,hold=stored()
+                assert saved["closed"] is True and saved["staleRelease"]["by"]==other_id and hold is None,saved
+                assert "ownerClosure" not in saved and saved["latest"]==record["latest"]
+                assert inventory(checkout)==before
+                print(json.dumps(dict(case="stale-release",released=step["released"],reason=step["reason"])))
+                return
             key=workflow if phase=="Archive" else submission["handoff"]
             closing=int(time.time()*1000)
             status=bb("openspec-loop","close",key,context=ctx)
@@ -1096,10 +1145,15 @@ def run(root, case):
             try:
                 bb("thread","tell",parent,pending["notice"],context=ctx)
                 until((root/"inventory-ready").exists)
-                first,tail,witness=pages()[page_start:]
+                # Live threads are listed and proven first. Archived ones follow on their own pages.
+                seen=pages()[page_start:]
+                first,tail,rest,witness=[page for page in seen if not page["archived"]]
                 assert (first["offset"],first["limit"],len(first["rows"]))==(0,200,200)
-                assert tail["offset"]==200 and retired in [row[0] for row in tail["rows"]]
-                quiet=dict(witness["rows"])[retired]
+                assert tail["offset"]==200 and tail["rows"] and retired not in [row[0] for row in tail["rows"]]
+                assert rest["offset"]==200+len(tail["rows"]) and not rest["rows"]
+                archived_page,=[page for page in seen if page["archived"] and page["rows"]]
+                assert retired in [row[0] for row in archived_page["rows"]]
+                quiet=dict(archived_page["rows"])[retired]
                 assert witness["limit"]==len(witness["rows"])+1
                 assert quiet["activeWorkflowCount"]==quiet["activeBackgroundAgentCount"]==quiet["activeBackgroundCommandCount"]==0
                 stock_background_event(root,retired,task_id,description)
@@ -1137,8 +1191,8 @@ def run(root, case):
             try:
                 bb("thread","tell",parent,pending["notice"],context=ctx)
                 until((root/"inventory-ready").exists)
-                _,_,witness=pages()[page_start:]
-                activity=dict(witness["rows"])[retired]
+                archived_page,=[page for page in pages()[page_start:] if page["archived"] and page["rows"]]
+                activity=dict(archived_page["rows"])[retired]
                 assert activity["activeWorkflowCount"]==1 and activity["activeBackgroundCommandCount"]==0,activity
                 stock_background_event(root,retired,task_id,description,completed=True)
                 stock_background_event(root,retired,command_id,command_description,task_type="local_bash")
@@ -1803,7 +1857,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit"]
+    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","stale-release","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "node-free-path"])
     selected=parser.parse_args().case

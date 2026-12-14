@@ -39,6 +39,21 @@ const stockCall = z.object({
   error: z.string().nullable().optional(),
   result: z.unknown(),
 });
+// Workflows reports a deleted or expired run with this exact envelope (checked on BB 0.52.0).
+// Any other failure, including a reworded message, is an ordinary error and never marks a run unknown.
+export class UnknownRun extends Error {
+  run: string;
+  constructor(run: string, message: string) {
+    super(message);
+    this.name = "UnknownRun";
+    this.run = run;
+  }
+}
+export function isUnknownRun(error: unknown): boolean {
+  for (let e = error, depth = 0; e instanceof Error && depth < 8; e = e.cause, depth++)
+    if (e instanceof UnknownRun) return true;
+  return false;
+}
 export type History = { run: z.infer<typeof stockRun>; calls: z.infer<typeof stockCall>[] };
 export function stockCli(serverUrl: string, projectId: string, threadId: string) {
   async function post(argv: string[], signal?: AbortSignal) {
@@ -61,13 +76,17 @@ export function stockCli(serverUrl: string, projectId: string, threadId: string)
     });
     if (exitCode !== 0) {
       let detail = stderr || stdout;
+      let unknown = false;
       try {
-        const message = JSON.parse(stdout)?.error?.message;
-        if (typeof message === "string") detail = message;
+        const error = JSON.parse(stdout)?.error;
+        if (typeof error?.message === "string") detail = error.message;
+        unknown = args[0] === "history" && error?.code === "command_failed" &&
+          error.message === "bb workflows failed: Unknown workflow run " + args[1];
       } catch {
         // Keep the text diagnostic for non-JSON responses.
       }
-      throw failure(detail);
+      const error = failure(detail);
+      throw unknown ? new UnknownRun(args[1], error.message) : error;
     }
     return stdout;
   }

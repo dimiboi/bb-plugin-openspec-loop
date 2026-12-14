@@ -50,6 +50,14 @@ bb openspec-loop close <handoff> --abandon-unbound <attempt> --json
 
 Loop records `owner-closed` with submission outcome unknown. A delayed launch cannot bind or obtain clearance after abandonment. An unbound resume stays on the inspection path.
 
+### A run expired from Workflows
+
+Workflows deletes a finished run after its retention period. When close finds a run of the handoff's resume chain reported as unknown, it proves settlement from current state instead of stock history, and records `owner-closed` with the stock fields unavailable. The proof lists every worker the owner owns, archived ones included, and requires each to be idle or to have ended its turn in error, with no queued work, pending interaction, background task or live terminal. Recorded processes must be gone. Every run the walk reaches before the first unknown run still passes the full history-based checks; that run and the runs behind it are exempt. See [History-free settlement proof](../../openspec/specs/openspec-change-loop/spec.md#requirement-history-free-settlement-proof) and [Scope of history-based settlement coverage](../../openspec/specs/openspec-change-loop/spec.md#requirement-scope-of-history-based-settlement-coverage). A failing check names the blocker and keeps the claim. Any other history failure keeps its ordinary refusal.
+
+### A detached process
+
+Every settlement proof that releases a checkout, whether ordinary close, confirmed archive release, inspected resolution or a stale release at start, also scans the pinned host for a detached process: one adopted by init after its parent exited, started after the handoff was reserved, with its working directory or an open file inside the checkout or change directory. Close names the process ID, command and path and keeps the claim until it exits. If the host cannot list processes, the refusal names that coverage gap. See [Detached process detection in settlement](../../openspec/specs/openspec-change-loop/spec.md#requirement-detached-process-detection-in-settlement).
+
 Report `owner-closed` with the original change and attempt, last phase, blocked result or error, and any unanswered decision. Show `stockStatus` separately. For a failure between phases, read `ownerClosure.phase` and `ownerClosure.stockError` for the failed dispatch, and `callPhase`, `child` and `callResult` in the closure record for the last worker. The original handoff and bound run IDs retain the evidence after a new start. Repeated close and ordinary closed resume read status with `submit: false`.
 
 ## Spec
@@ -62,4 +70,7 @@ Report `owner-closed` with the original change and attempt, last phase, blocked 
 - [Owner closure of a settled handoff](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-closure-of-a-settled-handoff)
 - [Durable owner-closed reporting](../../openspec/specs/openspec-change-loop/spec.md#requirement-durable-owner-closed-reporting)
 - [Retention of closed handoffs](../../openspec/specs/openspec-change-loop/spec.md#requirement-retention-of-closed-handoffs)
+- [History-free settlement proof](../../openspec/specs/openspec-change-loop/spec.md#requirement-history-free-settlement-proof)
+- [Scope of history-based settlement coverage](../../openspec/specs/openspec-change-loop/spec.md#requirement-scope-of-history-based-settlement-coverage)
+- [Detached process detection in settlement](../../openspec/specs/openspec-change-loop/spec.md#requirement-detached-process-detection-in-settlement)
 - [Exact abandonment of an unbound initial submission](../../openspec/specs/openspec-change-loop/spec.md#requirement-exact-abandonment-of-an-unbound-initial-submission)

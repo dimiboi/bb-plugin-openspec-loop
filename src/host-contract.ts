@@ -126,4 +126,8 @@ export const hostContract = defineRpcContract({
     output: z.literal(true),
   },
   processes: { input: z.array(z.number().int().min(2)), output: z.array(z.number()) },
+  detached: {
+    input: z.object({ roots: z.array(z.string()), since: z.number() }),
+    output: z.array(z.object({ pid: z.number(), command: z.string(), path: z.string() })),
+  },
 });

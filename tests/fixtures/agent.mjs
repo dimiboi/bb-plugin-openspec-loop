@@ -600,6 +600,12 @@ async function request(line) {
       } });
       return;
     }
+    if (probeText.includes("LOOP_FIXTURE_HOLD")) {
+      // Hold a worker turn open so a stock run stays non-terminal until the flag is removed.
+      while (existsSync(join(root, "hold-worker"))) await delay(50);
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (existsSync(join(root, "fail-verify")) &&
         m.params.prompt.some(part => part.text?.includes("\nVerify show-greeting\n"))) {
       // The flag holds the number of refusals left: Loop retries a failed Verify call once, so a failed Verify
