@@ -1084,16 +1084,19 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     proveShort();
     return listed;
   }
+  async function listBackgroundTasks(threadId: string) {
+    const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });
+    if (!Array.isArray(backgroundTasks) || backgroundTasks.some(task =>
+      !task || typeof task.itemId !== "string" || !task.itemId || typeof task.description !== "string" ||
+      typeof task.taskType !== "string" || !task.taskType) ||
+      new Set(backgroundTasks.map(task => task.itemId)).size !== backgroundTasks.length)
+      throw new Error("incomplete or conflicting task list");
+    return backgroundTasks as { itemId: string; taskType: string; description: string }[];
+  }
   async function checkBackgroundTasks(threadId: string, activity: BackgroundActivity[] = []) {
-    let tasks: { itemId: string; taskType: string; description: string }[];
+    let tasks: Awaited<ReturnType<typeof listBackgroundTasks>>;
     try {
-      const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });
-      if (!Array.isArray(backgroundTasks) || backgroundTasks.some(task =>
-        !task || typeof task.itemId !== "string" || !task.itemId || typeof task.description !== "string" ||
-        typeof task.taskType !== "string" || !task.taskType) ||
-        new Set(backgroundTasks.map(task => task.itemId)).size !== backgroundTasks.length)
-        throw new Error("incomplete or conflicting task list");
-      tasks = backgroundTasks;
+      tasks = await listBackgroundTasks(threadId);
     } catch (error) {
       const observed = activity.map(({ label, count }) => label + count).join(", ");
       throw new Error((observed ? observed + "; task details unavailable" : "Background task coverage unavailable") + ": " + error);
@@ -2262,6 +2265,17 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
     }
     if (action !== "result" || !input.result) throw new Error("Unexpected phase operation.");
+    // A worker that reports while its own background work runs would record a verdict on unfinished checks.
+    // A failed listing is accepted here: writer settlement still fails closed on it before release.
+    const running = await listBackgroundTasks(thread).catch(() => []);
+    if (running.length) {
+      records.current(r);
+      return { accepted: false, correction: {
+        action: "result" as const,
+        tasks: running.map(({ itemId, description }) => ({ id: itemId, description })),
+        instruction: "Your background tasks are still running, so no result was recorded. Wait for them to exit inside this call, or stop them, then submit action result again in this same worker and call. If you stopped a task you could not wait for, report blocked and name it.",
+      } };
+    }
     let result = input.result;
     checkVerdict(stage, result);
     const after = await host.call("snapshot", r.workspace, opts);

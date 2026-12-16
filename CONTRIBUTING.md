@@ -42,6 +42,8 @@ npm run test:stock
 
 The `fresh` case exercises packaged prompt delivery and the clean lifecycle. Select a different case when it better matches the change. The stock harness uses a disposable BB server and host with separate storage and a deterministic ACP provider. It exercises the installed parent skill, CLI, worker skill reads, stock history and native closeout. Set `BB_APP_PACKAGE` to the local bb-app package directory if the harness cannot infer it from `BB_CLI`.
 
+When the full stock matrix runs longer than an agent's foreground command limit, run each case in the foreground with `npm run test:stock -- --case <name>`. `npm run test:stock -- --help` lists the cases.
+
 Run and record all agreed acceptance checks on the final candidate. The development checks are listed below.
 
 ```sh

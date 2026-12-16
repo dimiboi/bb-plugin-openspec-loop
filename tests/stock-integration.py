@@ -90,10 +90,10 @@ def fixture_package(root, launch_control=False, case=None):
             '      writeFileSync(fixturePath("inventory-ready"), "");\n'
             '      while (existsSync(fixturePath("pause-after-inventory"))) await delay(50);\n'
             '    }')
-        anchor="      const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });"
+        anchor="    const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });"
         assert source.count(anchor)==1
         source=source.replace(anchor,
-            '      if (existsSync(fixturePath("fail-task-detail"))) throw Error("Fixture task detail read failed");\n'+anchor)
+            '    if (existsSync(fixturePath("fail-task-detail"))) throw Error("Fixture task detail read failed");\n'+anchor)
         anchor="  const records = openHandoffs(bb.storage.database());"
         assert source.count(anchor)==1
         source=source.replace(anchor, anchor+'\n'
@@ -109,14 +109,14 @@ def fixture_package(root, launch_control=False, case=None):
         source=loop.read_text()
         anchor="  const records = openHandoffs(bb.storage.database());"
         assert source.count(anchor)==1
-        task_read="      const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });"
+        task_read="    const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });"
         assert source.count(task_read)==1
         source=source.replace(task_read,task_read+'\n'
-            '      const flag = join(process.env.LOOP_LAUNCH_CONTROL, "pause-after-task-read");\n'
-            '      if (existsSync(flag) && readFileSync(flag, "utf8") === threadId) {\n'
-            '        writeFileSync(flag + ".ready", JSON.stringify(backgroundTasks));\n'
-            '        while (existsSync(flag)) await wait(30);\n'
-            '      }')
+            '    const flag = join(process.env.LOOP_LAUNCH_CONTROL, "pause-after-task-read");\n'
+            '    if (existsSync(flag) && readFileSync(flag, "utf8") === threadId) {\n'
+            '      writeFileSync(flag + ".ready", JSON.stringify(backgroundTasks));\n'
+            '      while (existsSync(flag)) await wait(30);\n'
+            '    }')
         loop.write_text('import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";\n'
             'import { setTimeout as wait } from "node:timers/promises";\n'
             'import { join } from "node:path";\n'+source.replace(anchor,anchor+'\n'

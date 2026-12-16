@@ -4324,6 +4324,16 @@ test("every prompt carries the evidence record and the phase rules reach the rig
     if (stage === "Apply" || stage === "Verify") assert.match(prompt, archived);
     else assert.doesNotMatch(prompt, archived);
   }
+  const waits = /Never end a turn before submitting the workflow result[^\n]*Split a command that cannot finish within the foreground limit[^\n]*Stop a command you cannot wait for, then report blocked and name it[^\n]*follow it and submit again in this same call/;
+  const everyStage = [...review.calls, ...(await trace("review", [clean, done, finding, done, clean, done])).calls];
+  assert.deepEqual([...new Set(everyStage.map(({ title }) => title.split(":")[0]))].sort(), ["Apply", "Archive", "Repair", "Review", "Revise", "Verify"]);
+  for (const { stage, prompt } of [...everyStage, ...(await trace("reconcile", [done])).calls]) {
+    if (stage === "Archive") {
+      assert.doesNotMatch(prompt, /Never end a turn before submitting the workflow result/);
+      assert.match(prompt, /run it in the foreground with nextAction\.handoff/);
+    } else assert.match(prompt, waits);
+    assert.match(prompt, /Run commands in the foreground\. Report any uncertain process\./);
+  }
   const reviewPrompt = review.calls.find(({ stage }) => stage === "Review")!.prompt;
   assert.match(reviewPrompt, /tracked task that requires Apply to edit planning artifacts[^\n]*beyond marking its checkbox complete[^\n]*Apply reports the result in its phase result/);
   assert.match(reviewPrompt, /tracked task whose acceptance needs the change to be archived first[^\n]*sequence the work so the check passes before archive or move it to the plan's workflow follow-up/);
@@ -6601,4 +6611,66 @@ test("a stale-released handoff is retained for 30 days and then deleted", async 
   assert.equal(openHandoffs(db).get(r.id).staleRelease?.by, "caller");
   age(31);
   assert.throws(() => openHandoffs(db).get(r.id), /Unknown Loop handoff/);
+});
+
+const liveTask = { itemId: "suite", taskType: "local_bash", description: "Full unit suite" };
+
+test("a result is refused while the worker's own background tasks run, and recorded once they exit", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const run = await phaseRun(f, id);
+  await (await run.begin("Review"))(clean);
+  const { phase, thread } = await run.open("Apply");
+  let tasks = [liveTask];
+  f.hooks.backgroundTasks = worker => ({ backgroundTasks: worker === thread ? tasks : [] });
+  const refusal = await phase({ action: "result", result: blocked });
+  assert.deepEqual(refusal, { accepted: false, correction: {
+    action: "result", tasks: [{ id: "suite", description: "Full unit suite" }], instruction: (refusal as any).correction.instruction } });
+  assert.match((refusal as any).correction.instruction, /Wait for them to exit inside this call, or stop them/);
+  assert.equal(f.store.get(id).decision, undefined);
+  assert.equal(f.store.get(id).applied, undefined);
+  tasks = [];
+  await phase({ action: "result", result: done });
+  assert.deepEqual(f.store.get(id).applied, domainEvidence);
+});
+
+test("a blocked result after the worker's tasks are gone is retried once as before", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const run = await phaseRun(f, id);
+  await (await run.begin("Review"))(clean);
+  const { phase, thread } = await run.open("Apply");
+  f.hooks.backgroundTasks = worker => ({ backgroundTasks: worker === thread ? [liveTask] : [] });
+  assert.equal((await phase({ action: "result", result: blocked }) as any).accepted, false);
+  f.hooks.backgroundTasks = () => ({ backgroundTasks: [] });
+  const transient = { ...blocked, evidence: "Dependency temporarily unavailable" };
+  assert.deepEqual(await phase({ action: "result", result: transient }), {
+    ...transient, evidence: domainEvidence.full + " " + transient.evidence, retryable: true,
+  });
+});
+
+test("a live background agent refuses a Review clean result", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const run = await phaseRun(f, id);
+  const { phase, thread } = await run.open("Review");
+  f.hooks.backgroundTasks = worker => ({ backgroundTasks: worker === thread
+    ? [{ itemId: "agent", taskType: "local_agent", description: "Check results" }] : [] });
+  const refusal = await phase({ action: "result", result: clean }) as any;
+  assert.equal(refusal.accepted, false);
+  assert.deepEqual(refusal.correction.tasks, [{ id: "agent", description: "Check results" }]);
+  f.hooks.backgroundTasks = () => ({ backgroundTasks: [] });
+  assert.equal((await phase({ action: "result", result: clean }) as any).kind, "clean");
+});
+
+test("a failed task listing accepts the result as before", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const run = await phaseRun(f, id);
+  await (await run.begin("Review"))(clean);
+  const { phase, call } = await run.open("Apply");
+  f.hooks.backgroundTasks = () => { throw Error("list failed"); };
+  call.result = stockPhaseResult(await phase({ action: "result", result: done }));
+  call.status = "succeeded";
+  assert.deepEqual(f.store.get(id).applied, domainEvidence);
 });

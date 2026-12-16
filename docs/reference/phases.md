@@ -24,6 +24,7 @@ Loop keeps the latest accepted result of each phase on the handoff across all at
 
 - **Failed call.** A failed or refused Review, Revise, Apply, Repair or Verify call gets one fresh worker with the same assignment and the stock error. Archive and Inspect calls are not retried.
 - **First block.** A blocked Apply, Repair or Verify result gets one fresh worker with the blocked report, unless a decision or drift is pending or it requests a plan revision. Loop records no decision for that first block. If the retry blocks, Loop records the retry's requested decision, else the first block's, with both reports as evidence. If the retry fails in stock, Loop records the first block's decision, if any, with its report and the stock error. Loop reads retries from stock history and never trusts what the worker says it retries.
+- **Results wait for background work.** Review, Revise, Apply, Repair and Verify workers never end a turn before submitting their result. They split a command that cannot finish within the foreground limit, or wait for it inside the call, and stop a command they cannot wait for before reporting blocked. If the worker's thread still has live background tasks when it submits a phase `result`, Loop refuses it with a correction naming each task. It records no verdict, retry or decision, and the worker submits again in the same call. If BB cannot list the tasks, Loop accepts the result and settlement still checks them.
 - **Settlement.** Loop clears a retry only after it proves the earlier worker settled. Clearance is pending while the earlier worker settles and denied 10 minutes after the failed call ended, or after Loop accepted the blocked verdict.
 - **Record.** Each step appears in [status](status.md#automatic-steps).
 
@@ -64,6 +65,8 @@ Review and Verify each have an eight-round limit in the ordinary loop. Invalid c
 
 - [Automatic retry of a failed worker call](../../openspec/specs/openspec-change-loop/spec.md#requirement-automatic-retry-of-a-failed-worker-call)
 - [One fresh retry before a block reaches the owner](../../openspec/specs/openspec-change-loop/spec.md#requirement-one-fresh-retry-before-a-block-reaches-the-owner)
+- [Workers report only after their own commands exit](../../openspec/specs/openspec-change-loop/spec.md#requirement-workers-report-only-after-their-own-commands-exit)
+- [Phase results wait for the worker's background work](../../openspec/specs/openspec-change-loop/spec.md#requirement-phase-results-wait-for-the-workers-background-work)
 - [Isolated live checks](../../openspec/specs/openspec-change-loop/spec.md#requirement-isolated-live-checks)
 - [Accepted evidence across steps and attempts](../../openspec/specs/openspec-change-loop/spec.md#requirement-accepted-evidence-across-steps-and-attempts)
 - [Review checks the plan against phase rules](../../openspec/specs/openspec-change-loop/spec.md#requirement-review-checks-the-plan-against-phase-rules)
