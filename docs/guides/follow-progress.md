@@ -20,6 +20,20 @@ bb workflows history <run-id> --cursor 0 --limit 10
 
 New live [worker](../concepts.md#terms) titles use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair and `Inspect` labels an archive reconciliation call.
 
+## Glance at the closeout card
+
+While a parent thread owns an open handoff or an active preparation, BB shows an OpenSpec Loop card above that thread's composer. It lists each change with one reason it is held, in this order of precedence:
+
+1. an owner decision is waiting, shown with its question;
+2. archive is confirmed and the checkout is held for writer settlement;
+3. inspection is required, shown with the first recorded difference;
+4. an archive hold;
+5. a submission not yet proven bound to a stock run;
+6. stopped by the owner;
+7. the checkout held for delivery.
+
+A preparation is listed as held for plan preparation. The card disappears when the thread owns nothing open, and it refreshes whenever Loop saves one of the owner's records, including an owner answer, a phase worker's report and a checkout release. It follows the thread's composer, so BB hides it on an archived thread or one whose environment was removed. It has no actions: answer, resume, stop and close with the commands in this guide. It never replaces status, which reports stock execution and the full disposition.
+
 ## Read completion and failure evidence
 
 BB wakes the originating parent with a completion notice. Run `bb openspec-loop advance <completed-stock-run-id> --json` in that parent with the ID from the notice. For an accepted automatic Apply revision, Loop checks writer settlement and reserves at most one successor. Report a launched successor and end the turn for its completion notice. Repeat the same ID while Loop reports a finishing worker within the settlement window. Lead with the [disposition](../concepts.md#terms) and any `inspectionReason`, preserve the full `inspection.differences` when present, and show `checkoutReleased`, any `settlement` blocker, and `stockStatus` separately. Repeated notices can report the same recorded outcome. Unknown or superseded run IDs leave handoffs untouched.
@@ -42,4 +56,6 @@ See [Status JSON](../reference/status.md) for field presence and [Close out a ha
 - [Parent returns after a bound workflow launch](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-returns-after-a-bound-workflow-launch)
 - [Failure attribution in parent status](../../openspec/specs/openspec-change-loop/spec.md#requirement-failure-attribution-in-parent-status)
 - [Owner-visible closeout disposition](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-visible-closeout-disposition)
+- [Owner closeout card](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-closeout-card)
+- [Closeout card refresh](../../openspec/specs/openspec-change-loop/spec.md#requirement-closeout-card-refresh)
 - [Worker thread titles at creation](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-thread-titles-at-creation)

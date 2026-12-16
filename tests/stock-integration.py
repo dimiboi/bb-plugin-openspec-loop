@@ -94,12 +94,12 @@ def fixture_package(root, launch_control=False, case=None):
         assert source.count(anchor)==1
         source=source.replace(anchor,
             '    if (existsSync(fixturePath("fail-task-detail"))) throw Error("Fixture task detail read failed");\n'+anchor)
-        anchor="  const records = openHandoffs(bb.storage.database());"
+        anchor="  const host = bb.hosts.experimental_client({ contract: hostContract });"
         assert source.count(anchor)==1
-        source=source.replace(anchor, anchor+'\n'
+        source=source.replace(anchor,
             '  const tasks = bb.sdk.threads.experimental_backgroundTasks;\n'
             '  const stop = tasks.stop.bind(tasks);\n'
-            '  tasks.stop = args => { appendFileSync(fixturePath("unexpected-stop"), JSON.stringify(args)); return stop(args); };')
+            '  tasks.stop = args => { appendFileSync(fixturePath("unexpected-stop"), JSON.stringify(args)); return stop(args); };\n'+anchor)
         loop.write_text('import { appendFileSync, existsSync, writeFileSync } from "node:fs";\n'
             'import { join } from "node:path";\n'
             'import { setTimeout as delay } from "node:timers/promises";\n'
@@ -107,7 +107,7 @@ def fixture_package(root, launch_control=False, case=None):
     if case=="verify-settlement":
         loop=package/"src/loop.ts"
         source=loop.read_text()
-        anchor="  const records = openHandoffs(bb.storage.database());"
+        anchor="  const host = bb.hosts.experimental_client({ contract: hostContract });"
         assert source.count(anchor)==1
         task_read="    const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });"
         assert source.count(task_read)==1
@@ -119,7 +119,7 @@ def fixture_package(root, launch_control=False, case=None):
             '    }')
         loop.write_text('import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";\n'
             'import { setTimeout as wait } from "node:timers/promises";\n'
-            'import { join } from "node:path";\n'+source.replace(anchor,anchor+'\n'
+            'import { join } from "node:path";\n'+source.replace(anchor,
             '  function audit(area, methods) {\n'
             '    for (const method of methods) {\n'
             '      const original = area[method].bind(area);\n'
@@ -130,7 +130,7 @@ def fixture_package(root, launch_control=False, case=None):
             '    }\n'
             '  }\n'
             '  audit(bb.sdk.threads, ["stop", "archive", "unarchive", "send", "retry"]);\n'
-            '  audit(bb.sdk.threads.experimental_backgroundTasks, ["stop"]);'))
+            '  audit(bb.sdk.threads.experimental_backgroundTasks, ["stop"]);\n'+anchor))
         server=package/"server.ts"
         source=server.read_text()
         anchor="  const api = loop(bb, undefined, choices);"

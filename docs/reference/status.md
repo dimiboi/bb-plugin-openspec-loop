@@ -109,8 +109,31 @@ With stock history, `stockStatus` passes through the run's status string unchang
 
 See [Review, repair and resume](../guides/review-repair-resume.md) for what to do with the advice.
 
+## Closeout card
+
+The closeout card above a parent thread's composer reads only Loop's saved handoff and preparation records. It calls no stock Workflows, workspace host or workspace, so it still lists a handoff when those do not respond. `bb openspec-loop status` stays the authoritative report, including `stockStatus`. The card offers no actions.
+
+Each card reason maps to saved fields. The first row that applies wins.
+
+| Card reason | Saved field | Related status |
+| --- | --- | --- |
+| Waiting for an owner decision | A `decision` with no answer that Loop did not pre-answer automatically. An automatic plan revision is progress and is not shown. | `decision` |
+| Archive confirmed, settling | `outcome` on an open handoff | `disposition: confirmed-archive`, with `settlement` while a writer is unsettled |
+| Inspection required | `inspection`, shown with its first difference | `disposition: inspection`, `inspectionReason` |
+| Archive hold | An archive `intent` | Held archive intent |
+| Submission not proven | No `workflowId` | `submissionBlocker`, `submissionDiagnostic` |
+| Stopped by the owner | `ownerStopped` | `stockStatus` |
+| Checkout held for delivery | None of the above | `disposition: pending` |
+| Held for plan preparation | An active preparation | `preparation: true` |
+
+Closed handoffs (archived, `owner-resolved`, `owner-closed` and `stale-released`) and released or promoted preparations are not listed. When a record fits more than one reason, the card names only the first and status shows the full picture.
+
+BB does not tell a plugin which thread made a request. The card asks about the thread BB renders it for and the read returns only records whose owner is that thread. A local client such as the BB app, `bb plugin rpc call` or an agent's CLI can name another thread and read that thread's card content. The data stays on the same BB server and the read changes nothing. Loop accepts this limit, as stock Workflows does for its own card.
+
 ## Spec
 
 - [Settling reported as progress](../../openspec/specs/openspec-change-loop/spec.md#requirement-settling-reported-as-progress)
 - [Durable stale-released reporting](../../openspec/specs/openspec-change-loop/spec.md#requirement-durable-stale-released-reporting)
 - [Automatic recovery steps in status](../../openspec/specs/openspec-change-loop/spec.md#requirement-automatic-recovery-steps-in-status)
+- [Closeout card built from saved records only](../../openspec/specs/openspec-change-loop/spec.md#requirement-closeout-card-built-from-saved-records-only)
+- [Closeout card limited to the owning thread](../../openspec/specs/openspec-change-loop/spec.md#requirement-closeout-card-limited-to-the-owning-thread)

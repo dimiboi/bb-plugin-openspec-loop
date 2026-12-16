@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
+  experimental_CollapsibleStackCard as CollapsibleStackCard,
   experimental_ProviderModelPicker as ProviderModelPicker,
+  experimental_useRpcQuery as useRpcQuery,
+  useComposer,
   useRpc,
   useSdk,
   type ExperimentalProviderModelPickerValue,
@@ -13,6 +16,7 @@ import {
   SettingsListMessage,
 } from "./components/ui/settings-section";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
+import { closeoutContract, type CloseoutRow } from "./src/closeout.ts";
 import type { preferencesContract, PreferenceSettings, SavedPreference } from "./src/phase-preferences.ts";
 import { sameRecord } from "./src/preference-equality.ts";
 import { createPickGuard } from "./src/pick-guard.ts";
@@ -197,7 +201,50 @@ function PhaseSettings() {
   </SettingsList>;
 }
 
+const reasonLabels: Record<CloseoutRow["reason"], string> = {
+  decision: "Waiting for your decision",
+  "archive-settling": "Archive confirmed, settling the checkout",
+  inspection: "Inspection required",
+  "archive-hold": "Holding for archive",
+  "submission-unproven": "Submission not yet bound to a run",
+  "owner-stopped": "Stopped by you",
+  delivery: "Checkout held for delivery",
+  preparation: "Held for plan preparation",
+};
+
+// Passive view of saved Loop records. Status stays authoritative, and any action goes through the CLI.
+function CloseoutBanner() {
+  const scope = useComposer().scope;
+  const threadId = "threadId" in scope ? scope.threadId : undefined;
+  const query = useRpcQuery<typeof closeoutContract, "closeout">({ contract: closeoutContract, method: "closeout", input: { threadId: threadId ?? "" }, enabled: !!threadId });
+  const rows = query.data?.rows;
+  if (!threadId || query.error || !rows?.length) return null;
+  return (
+    <CollapsibleStackCard
+      label="OpenSpec Loop"
+      icon="GitPullRequest"
+      title={rows.length === 1 ? "1 open change" : rows.length + " open changes"}
+      isActive={rows.some(row => row.reason === "decision")}
+    >
+      <ul className="m-0 list-none space-y-1 p-0 text-sm">
+        {rows.map(row => (
+          <li key={row.id}>
+            <span className="font-medium">{row.change}</span>
+            {" · "}{reasonLabels[row.reason]}
+            {row.detail ? <div className="text-muted-foreground">{row.detail}</div> : null}
+          </li>
+        ))}
+      </ul>
+    </CollapsibleStackCard>
+  );
+}
+
 export default definePluginApp(app => {
+  app.composer.customize({
+    id: "openspec-loop-closeout",
+    scopes: ["thread"],
+    banners: [{ id: "closeout", chrome: "bare", component: CloseoutBanner }],
+  });
   app.slots.settingsSection({
     id: "phase-models",
     title: "Phase models",

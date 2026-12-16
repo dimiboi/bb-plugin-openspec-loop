@@ -260,7 +260,7 @@ export const matches = (r: Record, h: History["run"]) =>
   isDeepStrictEqual(h.args, JSON.parse(JSON.stringify(r.args)));
 export const terminal = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
 export type Store = ReturnType<typeof openHandoffs>;
-export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>) {
+export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>, onChange?: (owner: string) => void) {
   db.exec(`CREATE TABLE IF NOT EXISTS workflow_handoffs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workflow_preparations (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workflow_archive_holds (host TEXT, root TEXT, handoff TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(host,root));
@@ -278,9 +278,16 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     const row = db.prepare("SELECT body FROM workflow_preparations WHERE id=?").get(id) as { body: string } | undefined;
     return row ? JSON.parse(row.body) as Preparation : undefined;
   };
-  const savePreparation = (p: Preparation) => db.prepare(
-    "INSERT INTO workflow_preparations VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body"
-  ).run(p.id, JSON.stringify(p));
+  // Every write of a row goes through here, so the owner's card refreshes whichever path saved it.
+  const write = (table: "workflow_handoffs" | "workflow_preparations", id: string, owner: string, body: string) => {
+    const before = db.prepare(`SELECT json_extract(body,'$.owner') AS owner FROM ${table} WHERE id=?`).get(id) as
+      { owner: string } | undefined;
+    const result = db.prepare(`INSERT INTO ${table} VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(id, body);
+    if (before && before.owner !== owner) onChange?.(before.owner);
+    onChange?.(owner);
+    return result;
+  };
+  const savePreparation = (p: Preparation) => write("workflow_preparations", p.id, p.owner, JSON.stringify(p));
   const latest = (owner: string) => {
     const row = db.prepare("SELECT body FROM workflow_handoffs WHERE json_extract(body,'$.owner')=? ORDER BY rowid DESC LIMIT 1")
       .get(owner) as { body: string } | undefined;
@@ -307,10 +314,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
     if (!row) throw new Error("Unknown Loop handoff " + id);
     return JSON.parse(row.body) as Record;
   };
-  const save = (record: Record) =>
-    db
-      .prepare("INSERT INTO workflow_handoffs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body")
-      .run(record.id, JSON.stringify(record));
+  const save = (record: Record) => write("workflow_handoffs", record.id, record.owner, JSON.stringify(record));
   const archiveHold = (host: string, root: string) =>
     db.prepare("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?")
       .get(host, root) as { handoff: string; intent: string } | undefined;
@@ -513,6 +517,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>)
       return row && parse(row);
     },
     open: openRows,
+    // What one owner still holds: its open handoffs and active preparations.
+    held: (owner: string) => ({
+      handoffs: openRows().filter(r => r.owner === owner),
+      preparations: activePreparations().filter(p => p.owner === owner),
+    }),
     latest,
     submission: db.transaction((expected: Record, change: (r: Record) => Record | void) => {
       const row = get(expected.id);

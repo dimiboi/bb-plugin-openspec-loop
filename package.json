@@ -17,13 +17,13 @@
     "app": "./app.tsx"
   },
   "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
     "@lezer/markdown": "^1.8.1",
+    "@radix-ui/react-slot": "^1.5.0",
     "yaml": "^2.9.1",
-    "zod": "^4.6.5",
-    "@radix-ui/react-slot": "^1.5.0"
+    "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.255",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "@types/react": "^19.3.3",

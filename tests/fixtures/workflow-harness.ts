@@ -65,8 +65,13 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     stop: async () => ({}),
   };
   const kv = new Map<string, unknown>();
+  const invalidated: string[][] = [];
   const mock = {
     pluginId: "openspec-loop",
+    rpc: { experimental_invalidate: async (tags: string[]) => {
+      invalidated.push(tags);
+      return hooks.invalidate?.(tags);
+    } },
     storage: { database: () => db, kv: {
       get: async <T>(key: string) => kv.get(key) as T | undefined,
       set: async (key: string, value: unknown) => { kv.set(key, value); },
@@ -250,7 +255,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       store.submission(row, (r) => { r.workflowId = history!.run.id; });
     }
   }
-  return { api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches };
+  return { api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches, invalidated };
 }
 
 export function lifecycleEvents(threadId: string, requestId = "spawn", status = "completed", offset = 0) {

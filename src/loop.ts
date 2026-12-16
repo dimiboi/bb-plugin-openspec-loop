@@ -27,6 +27,7 @@ import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleW
 import { workflowSource } from "./workflow.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phases } from "./phases.ts";
+import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
 
 const location = z.string().trim().min(1);
@@ -495,7 +496,10 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
 }
 
 export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb.storage.kv, bb.sdk)) {
-  const records = openHandoffs(bb.storage.database());
+  // A failed refresh must never fail the write that caused it.
+  const records = openHandoffs(bb.storage.database(), owner => {
+    try { void Promise.resolve(bb.rpc.experimental_invalidate(["loop-closeout:" + owner])).catch(() => {}); } catch { /* ignored */ }
+  });
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const options = (r: Handoff) => ({ hostId: r.hostId });
   const stockFor = (r: Handoff) => stock(bb.server.loopbackBaseUrl, r.projectId, r.owner);
@@ -2485,6 +2489,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     advance,
     close,
     phase,
+    closeout(threadId: string) {
+      if (!threadId) throw new Error("A thread ID is required.");
+      const held = records.held(threadId);
+      return { rows: closeoutRows(held.handoffs, held.preparations) };
+    },
     async stop(owner: string, id: string) {
       const r = records.owner(owner, id);
       records.update(r, v => { v.ownerStopped = true; });
