@@ -1774,10 +1774,11 @@ test("owner status reports the settled Apply checkpoint and discards advice afte
 test("resume routes preserve durable receipts and apply only the requested side effects", async t => {
   const staleApproval = { run: "recorded-predecessor", command: "missing-exit", riskAcceptance: "Accept this one missing exit." };
   const cases = [
+    // A launch also writes its dispatch and acknowledgement transactions.
     { state: "open archive intent", strict: /without an archive intent/, writes: 4, observations: 1, submissions: 0 },
     { state: "closed archive", strict: /open bound handoff/, writes: 0, observations: 0, submissions: 0 },
-    { state: "changed inputs", strict: /Checkout differs/, writes: 3, observations: 0, submissions: 1 },
-    { state: "accepted Verify findings", strict: /no later accepted verdict/, writes: 2, observations: 0, submissions: 1 },
+    { state: "changed inputs", strict: /Checkout differs/, writes: 5, observations: 0, submissions: 1 },
+    { state: "accepted Verify findings", strict: /no later accepted verdict/, writes: 4, observations: 0, submissions: 1 },
   ];
   for (const { state, strict, writes, observations, submissions } of cases) {
     for (const mode of ["strict", "ordinary", "replay", "conflict", "new approval"]) {
@@ -4575,6 +4576,48 @@ test("retry clearance is pending while the earlier worker settles and then grant
   assert.deepEqual(f.store.get(id).applied, domainEvidence);
 });
 
+test("retry clearance waits for a replaced earlier worker of the failed call with queued work", async t => {
+  const { f, id, run } = await startedRun(t);
+  await (await run.begin("Review"))(clean);
+  const first = await run.open("Apply");
+  run.fail(first.call, "worker crashed");
+  f.workers.set("earlier", { callId: first.call.id, runId: run.history.run.id, archived: true });
+  f.hooks.queue = worker => worker === "earlier" ? [{ kind: "retry" }] : [];
+  const retry = run.spawn("Apply");
+  const before = f.store.get(id);
+  const waiting = await retry.phase({ action: "begin", roots: [workspace.checkout] });
+  assert.ok("pending" in waiting && waiting.pending);
+  assert.match(waiting.reason, new RegExp(`${run.history.run.id}[\\s\\S]*checking worker earlier for call ${first.call.id}`));
+  assert.deepEqual(f.store.get(id), before);
+  f.hooks.queue = () => [];
+  const granted = await retry.phase({ action: "begin", roots: [workspace.checkout] });
+  assert.ok("clearance" in granted && granted.clearance);
+});
+
+test("retry clearance is denied for a replaced earlier worker with queued work past 10 minutes", async t => {
+  const { f, id, run } = await startedRun(t);
+  await (await run.begin("Review"))(clean);
+  const first = await run.open("Apply");
+  run.fail(first.call, "worker crashed", Date.now() - 11 * 60_000);
+  f.workers.set("earlier", { callId: first.call.id, runId: run.history.run.id, archived: true });
+  f.hooks.queue = worker => worker === "earlier" ? [{ kind: "retry" }] : [];
+  const retry = run.spawn("Apply");
+  const before = f.store.get(id);
+  await assert.rejects(retry.phase({ action: "begin", roots: [workspace.checkout] }),
+    new RegExp(`Retry clearance denied[\\s\\S]*${run.history.run.id}[\\s\\S]*checking worker earlier for call ${first.call.id}`));
+  assert.deepEqual(f.store.get(id), before);
+});
+
+test("retry clearance is granted when a replaced earlier worker has an empty queue", async t => {
+  const { f, run } = await startedRun(t);
+  await (await run.begin("Review"))(clean);
+  const first = await run.open("Apply");
+  run.fail(first.call, "worker crashed");
+  f.workers.set("earlier", { callId: first.call.id, runId: run.history.run.id, archived: true });
+  const granted = await run.spawn("Apply").phase({ action: "begin", roots: [workspace.checkout] });
+  assert.ok("clearance" in granted && granted.clearance);
+});
+
 test("retry clearance is denied once the earlier worker is unsettled past 10 minutes", async t => {
   const { f, id, run } = await startedRun(t);
   await (await run.begin("Review"))(clean);
@@ -5537,6 +5580,7 @@ test("stopping an ambiguous reserved successor prevents late-bound writers and f
   Object.assign(late.run, { status: "failed", error: "No worker dispatched" });
   const stopped = await f.reload().advance("parent", late.run.id);
   assert.equal(stopped.workflowId, late.run.id);
+  assert.equal(f.store.get(id).submission?.state, "bound");
   assert.equal(f.dispatches.length, 2);
   const successor = await phaseRun(f, id);
   await assert.rejects(successor.open("Revise"), /Wait read-only/);
@@ -6818,4 +6862,309 @@ test("a handoff saved before this change settles a proven terminal failure witho
   assert.deepEqual({ ...afterRest.continuation, runs: [] }, { ...savedRest.continuation, runs: [] });
   assert.equal(after.continuation?.accepted, undefined);
   assert.equal(afterArgs.coordinatorVersion, savedArgs.coordinatorVersion);
+});
+
+// Submission journal: store reopening and crash injection.
+test("a database written before the submission journal reads back unchanged and is never rewritten", t => {
+  const { db, store } = harness(t);
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  const legacy = (id: string, owner: string, extra: object) => ({
+    id, owner, projectId: "project", environmentId: "environment", hostId: "host",
+    workspace: { ...workspace, checkout: "/" + id, changeDir: "/" + id + "/change" }, request,
+    skills: {}, sourceHash: "old", reservedAt: now, predecessor: null, admitted: target.admitted,
+    writerEvidence: { grants: [] },
+    args: { handoff: id, attempt: "attempt-" + id, change: "feature", workspace, skills: {}, phaseModels: fixturePhaseModels, entry: "review" },
+    ...extra,
+  });
+  const rows = [
+    legacy("open-bound", "owner-a", { workflowId: "run-a", claims: undefined, decision: { id: "d", question: "q", evidence: "e", consequence: "c", planRevision: false } }),
+    legacy("closed-inside", "owner-b", { workflowId: "run-b", closed: true, closedAt: now - 29 * day, ownerClosure: { phase: null, child: null, reason: "kept" } }),
+    legacy("closed-outside", "owner-c", { workflowId: "run-c", closed: true, closedAt: now - 31 * day }),
+    legacy("unbound", "owner-d", { submissionDiagnostic: "Stock submission acknowledgement unavailable: Error: lost" }),
+  ].map(row => JSON.parse(JSON.stringify(row)));
+  const preparation = { id: "prep", owner: "owner-e", projectId: "project", environmentId: "environment", hostId: "host",
+    workspace, request, brief: "brief", reservedAt: now, planIdentity: null };
+  for (const row of rows) db.prepare("INSERT INTO workflow_handoffs VALUES (?,?)").run(row.id, JSON.stringify(row));
+  db.prepare("INSERT INTO workflow_preparations VALUES (?,?)").run("prep", JSON.stringify(preparation));
+  const raw = () => db.prepare("SELECT id, body FROM workflow_handoffs ORDER BY id").all();
+  const before = raw();
+  const reopened = openHandoffs(db);
+  assert.deepEqual(raw().map((row: any) => row.id), ["closed-inside", "open-bound", "unbound"]);
+  for (const id of ["open-bound", "closed-inside", "unbound"]) {
+    assert.deepEqual(reopened.get(id), rows.find(row => row.id === id));
+    assert.equal(reopened.get(id).submission, undefined);
+  }
+  assert.deepEqual(reopened.preparation("prep"), preparation);
+  assert.deepEqual(raw(), before.filter((row: any) => row.id !== "closed-outside"));
+  assert.equal(store.open().length, 2);
+});
+
+test("a new reservation journals its predecessor and binds with the same journal", async t => {
+  const f = closeFixture(t);
+  f.stock.launch = async () => { throw Error("Lost resume acknowledgement"); };
+  await f.api.resume(f.r.owner, f.r.id);
+  const pending = f.store.get(f.r.id);
+  assert.equal(pending.submission?.state, "dispatching");
+  assert.equal(pending.submission?.reason, "resume");
+  assert.equal(pending.submission?.predecessor?.workflowId, f.r.workflowId);
+  assert.equal(pending.predecessor, f.r.workflowId);
+});
+
+for (const point of ["before dispatch", "after dispatch", "after launch", "after acknowledge"] as const) {
+  test("a crash " + point + " during start never resends", async t => {
+    const f = harness(t);
+    const crash = f.injectCrash(point);
+    const original = f.api.start(target.owner, request);
+    original.catch(() => undefined);
+    await crash.reached;
+    crash.restore();
+    const id = f.store.rows()[0].id;
+    const saved = f.store.get(id);
+    const expected = { "before dispatch": ["reserved", 0], "after dispatch": ["dispatching", 0],
+      "after launch": ["dispatching", 1], "after acknowledge": ["acknowledged", 1] }[point];
+    assert.deepEqual([saved.submission?.state, f.dispatches.length], expected);
+    if (point === "after acknowledge") assert.equal(saved.submission?.runId, "stock-" + saved.args.attempt);
+    // A replay, in a fresh process, inspects only.
+    for (let i = 0; i < 2; i++) {
+      const replay = await f.reload().start(target.owner, request);
+      assert.equal(replay?.handoff, id);
+      assert.equal(replay?.workflowId, undefined);
+    }
+    f.expireLease(id);
+    assert.equal((await f.reload().start(target.owner, request))?.workflowId, undefined);
+    assert.equal(f.dispatches.length, expected[1]);
+    const resumed = await f.reload().resume(target.owner, id);
+    if (point === "before dispatch" || point === "after acknowledge") {
+      assert.equal(resumed?.workflowId, "stock-" + saved.args.attempt);
+      assert.equal(f.store.get(id).submission?.state, "bound");
+      assert.equal(f.dispatches.length, point === "before dispatch" ? 1 : 1);
+    } else {
+      // Dispatch may have begun, so the reservation stays held and is reported.
+      assert.equal(resumed?.workflowId, undefined);
+      assert.match(resumed?.submissionDiagnostic ?? "", /acknowledgement unavailable|no acknowledgement was saved/);
+      assert.equal(f.dispatches.length, expected[1]);
+      assert.equal(f.store.get(id).submission?.state, "dispatching");
+    }
+  });
+}
+
+for (const point of ["before dispatch", "after dispatch", "after launch", "after acknowledge"] as const) {
+  test("a crash " + point + " during resume keeps the predecessor and never resends", async t => {
+    const f = closeFixture(t);
+    const crash = f.injectCrash(point);
+    const original = f.api.resume(f.r.owner, f.r.id);
+    original.catch(() => undefined);
+    await crash.reached;
+    crash.restore();
+    const saved = f.store.get(f.r.id);
+    assert.equal(saved.submission?.predecessor?.workflowId, f.r.workflowId);
+    assert.equal(saved.predecessor, f.r.workflowId);
+    const launches = f.dispatches.length;
+    // A live reserver or a held dispatch is only inspected, in both resume forms and in status.
+    assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
+    await assert.rejects(f.reload().resume(f.r.owner, f.r.id, true), /open bound handoff/);
+    assert.equal(f.dispatches.length, launches);
+    f.expireLease(f.r.id);
+    // A mismatched form never completes it.
+    await assert.rejects(f.reload().resume(f.r.owner, f.r.id, true), /open bound handoff/);
+    assert.equal(f.dispatches.length, launches);
+    const done = await f.reload().resume(f.r.owner, f.r.id);
+    if (point === "before dispatch" || point === "after acknowledge") {
+      assert.equal(done?.workflowId, "stock-" + saved.args.attempt);
+      assert.equal(f.store.get(f.r.id).submission?.predecessor, undefined);
+      assert.equal(f.dispatches.length, 1);
+    } else {
+      assert.equal(done?.workflowId, undefined);
+      assert.equal(f.store.get(f.r.id).submission?.predecessor?.workflowId, f.r.workflowId);
+      assert.equal(f.dispatches.length, launches);
+    }
+  });
+}
+
+test("a stalled reserver and a recovering resume race: exactly one launch", async t => {
+  const f = closeFixture(t);
+  const crash = f.injectCrash("before dispatch");
+  f.api.resume(f.r.owner, f.r.id).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  const reserved = f.store.get(f.r.id);
+  f.expireLease(f.r.id);
+  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, "stock-" + reserved.args.attempt);
+  assert.equal(f.store.dispatch(reserved), undefined);
+  assert.equal(f.dispatches.length, 1);
+  // A live lease refuses a recovering dispatch.
+  const live = closeFixture(t);
+  const second = live.injectCrash("before dispatch");
+  live.api.resume(live.r.owner, live.r.id).catch(() => undefined);
+  await second.reached;
+  second.restore();
+  assert.equal(live.store.dispatch(live.store.get(live.r.id), true), undefined);
+  assert.equal(live.store.dispatch(live.store.get(live.r.id))?.submission?.state, "dispatching");
+});
+
+test("a failed revalidation leaves an expired reservation held and a start replay or advance never completes it", async t => {
+  const f = closeFixture(t);
+  const crash = f.injectCrash("before dispatch");
+  f.api.resume(f.r.owner, f.r.id).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  f.expireLease(f.r.id);
+  const reserved = f.store.get(f.r.id);
+  f.hooks.identity = () => "changed";
+  await assert.rejects(f.reload().resume(f.r.owner, f.r.id), /Cannot complete the reserved submission/);
+  assert.deepEqual(f.store.get(f.r.id), reserved);
+  delete f.hooks.identity;
+  assert.equal((await f.reload().start(f.r.owner, request))?.workflowId, undefined);
+  assert.equal(f.dispatches.length, 0);
+  assert.deepEqual(f.store.get(f.r.id), reserved);
+});
+
+test("a verify-only reservation is completed only by a verify-only resume", async t => {
+  const f = closeFixture(t);
+  const crash = f.injectCrash("before dispatch");
+  f.api.resume(f.r.owner, f.r.id).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  f.store.update(f.store.get(f.r.id), r => { r.submission!.reason = "verify-only"; });
+  f.expireLease(f.r.id);
+  // Ordinary resume must not complete a verify-only reservation.
+  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
+  assert.equal(f.dispatches.length, 0);
+  const done = await f.reload().resume(f.r.owner, f.r.id, true);
+  assert.equal(done?.workflowId, "stock-" + f.store.get(f.r.id).args.attempt);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("an acknowledged run binds only under the original identity checks", async t => {
+  const f = closeFixture(t);
+  const crash = f.injectCrash("after acknowledge");
+  f.api.resume(f.r.owner, f.r.id).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  const acknowledged = f.store.get(f.r.id);
+  // The live reserver is still verifying, so another resume only inspects.
+  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
+  f.expireLease(f.r.id);
+  const history = f.stock.history;
+  // History that disagrees confers nothing.
+  f.stock.history = async (...args) => {
+    const h = await history(...args);
+    return { ...h, run: { ...h.run, environmentId: "moved" } };
+  };
+  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
+  assert.match(f.store.get(f.r.id).submissionDiagnostic ?? "", /observed moved/);
+  f.stock.history = history;
+  // An acknowledgement from an older attempt confers nothing.
+  f.store.update(f.store.get(f.r.id), r => { r.submission!.attempt = "older"; });
+  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
+  f.store.update(f.store.get(f.r.id), r => { r.submission!.attempt = acknowledged.args.attempt; });
+  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, "stock-" + acknowledged.args.attempt);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("an exact completion notice binds a dispatching reservation without resubmitting", async t => {
+  const f = harness(t);
+  const crash = f.injectCrash("after launch");
+  f.api.start(target.owner, request).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  const id = f.store.rows()[0].id;
+  const held = f.store.get(id);
+  assert.equal(held.submission?.state, "dispatching");
+  const run = await f.stock.history("stock-" + held.args.attempt);
+  run.run.status = "succeeded";
+  await f.reload().advance(target.owner, run.run.id);
+  const bound = f.store.get(id);
+  assert.equal(bound.workflowId, run.run.id);
+  assert.equal(bound.submission?.state, "bound");
+  assert.equal(f.dispatches.length, 1);
+});
+
+async function crashedAdvance(t: TestContext, point: "before dispatch" | "after dispatch" | "after launch" | "after acknowledge") {
+  const fixture = await acceptedRevision(t);
+  completedRun(fixture.run);
+  const initial = fixture.run.history.run.id;
+  const crash = fixture.f.injectCrash(point);
+  fixture.f.api.advance("parent", initial).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  return { ...fixture, initial, launches: fixture.f.dispatches.length };
+}
+
+for (const point of ["before dispatch", "after dispatch", "after launch", "after acknowledge"] as const) {
+  test("a crash " + point + " during advance never resends and only the owner's resume completes it", async t => {
+    const { f, id, initial, launches } = await crashedAdvance(t, point);
+    const held = f.store.get(id);
+    assert.equal(held.submission?.reason, "advance");
+    // A live lease, an exact alias replay and a second advance only inspect.
+    await f.reload().advance("parent", initial);
+    assert.equal(f.dispatches.length, launches);
+    f.expireLease(id);
+    // An expired reservation is not completed by advance.
+    await f.reload().advance("parent", initial);
+    assert.equal(f.dispatches.length, launches);
+    assert.equal(f.store.get(id).workflowId, held.workflowId);
+    const done = await f.reload().resume("parent", id);
+    if (point === "before dispatch" || point === "after acknowledge") {
+      assert.equal(done?.workflowId, "stock-" + held.args.attempt);
+      assert.equal(f.store.get(id).submission?.state, "bound");
+    } else {
+      assert.equal(done?.workflowId, undefined);
+      assert.equal(f.store.get(id).submission?.state, "dispatching");
+    }
+  });
+}
+
+test("an expired advance reservation stays held when the inputs changed after the accepted phase", async t => {
+  const { f, id, launches } = await crashedAdvance(t, "before dispatch");
+  f.expireLease(id);
+  const reserved = f.store.get(id);
+  f.snapshots.value = { ...f.snapshots.value, full: "edited" };
+  await assert.rejects(f.reload().resume("parent", id), /Cannot complete the reserved submission.*inputs changed/);
+  assert.deepEqual(f.store.get(id), reserved);
+  assert.equal(f.dispatches.length, launches);
+});
+
+test("an expired verify-only reservation stays held when the checkout left its checkpoint", async t => {
+  const f = failedVerifyFixture(t);
+  const crash = f.injectCrash("before dispatch");
+  f.api.resume(f.r.owner, f.r.id, true).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  assert.equal(f.store.get(f.r.id).submission?.reason, "verify-only");
+  assert.ok(f.store.get(f.r.id).args.verifyCheckpoint);
+  f.expireLease(f.r.id);
+  const reserved = f.store.get(f.r.id);
+  const launches = f.dispatches.length;
+  f.snapshots.value = { ...f.snapshots.value, full: "edited" };
+  await assert.rejects(f.reload().resume(f.r.owner, f.r.id, true), /Cannot complete the reserved submission.*Checkout differs/);
+  assert.deepEqual(f.store.get(f.r.id), reserved);
+  assert.equal(f.dispatches.length, launches);
+});
+
+test("an untrusted run ID hint confers nothing on a reserved handoff", async t => {
+  const f = harness(t);
+  const crash = f.injectCrash("before dispatch");
+  f.api.start(target.owner, request).catch(() => undefined);
+  await crash.reached;
+  crash.restore();
+  const id = f.store.rows()[0].id;
+  const held = f.store.get(id);
+  await f.reload().advance(target.owner, "stock-" + held.args.attempt).catch(() => undefined);
+  f.expireLease(id);
+  await f.reload().advance(target.owner, "stock-guessed").catch(() => undefined);
+  assert.equal(f.store.get(id).workflowId, undefined);
+  assert.equal(f.store.get(id).submission?.state, "reserved");
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("a crash after bind is an exact replay: the bound handoff is returned and nothing is resent", async t => {
+  const f = harness(t);
+  const first = (await f.api.start(target.owner, request))!;
+  assert.equal(f.store.get(first.handoff).submission?.state, "bound");
+  const replay = await f.reload().start(target.owner, request);
+  assert.equal(replay?.handoff, first.handoff);
+  assert.equal(replay?.workflowId, first.workflowId);
+  assert.equal(f.dispatches.length, 1);
 });

@@ -120,6 +120,43 @@ export interface Submission {
   evidence?: EvidenceRecord;
   intent?: string;
 }
+// The durable journal of one launch. Only the transaction that moves `reserved` to `dispatching` may send.
+// A rejected resume restores the retained predecessor record, which carries its own journal.
+export interface SubmissionJournal {
+  version: 1;
+  state: "reserved" | "dispatching" | "acknowledged" | "bound";
+  attempt: string;
+  sourceHash: string;
+  reason: "start" | "resume" | "verify-only" | "advance";
+  // Retained until the run is bound, so a crash cannot lose the previous binding.
+  predecessor?: Record;
+  checkpoint?: VerifyCheckpoint;
+  token: string;
+  leaseUntil: number;
+  // The trusted run ID from the launch reply.
+  runId?: string;
+}
+// How long the reserving invocation alone may dispatch.
+export const reservationLease = 60_000;
+export function reservation(r: Pick<Record, "args" | "sourceHash">, reason: SubmissionJournal["reason"],
+    predecessor?: Record): SubmissionJournal {
+  return {
+    version: 1, state: "reserved", attempt: r.args.attempt, sourceHash: r.sourceHash, reason,
+    ...(predecessor && { predecessor: JSON.parse(JSON.stringify(predecessor)) }),
+    ...(r.args.verifyCheckpoint && { checkpoint: r.args.verifyCheckpoint }),
+    token: randomUUID(), leaseUntil: Date.now() + reservationLease,
+  };
+}
+// The shared bind step: a verified run, or an exact completion notice, binds the unbound reservation.
+export function bind(v: Record, runId: string) {
+  v.workflowId = runId;
+  delete v.submissionDiagnostic;
+  if (v.submission) {
+    v.submission.state = "bound";
+    v.submission.runId = runId;
+    delete v.submission.predecessor;
+  }
+}
 export interface Writer {
   run: string;
   attempt: string;
@@ -176,6 +213,8 @@ export interface Record {
   predecessor: string | null;
   workflowId?: string;
   submissionDiagnostic?: string;
+  // Absent on a record written before the journal existed. It is read as it always was.
+  submission?: SubmissionJournal;
   rejectedResume?: { attempt: string; diagnostic: string };
   admitted: Handoff;
   revisedDecision?: string;
@@ -413,6 +452,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           ...(coordinatorVersion && { coordinatorVersion }),
         },
       };
+      r.submission = reservation(r, "start");
       save(r);
       if (pending) savePreparation({ ...pending, promoted: true });
       return { record: r, submit: true };
@@ -530,6 +570,27 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       const next = change(row) ?? row;
       save(next);
       return next;
+    }).immediate,
+    // The one transaction that may lead to a launch. Only the exact reserved record moves to dispatching.
+    // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
+    dispatch: db.transaction((expected: Record, expired = false) => {
+      const row = get(expected.id);
+      if (row.closed || row.workflowId || row.submission?.state !== "reserved" ||
+          !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected))) ||
+          (expired && row.submission.leaseUntil > Date.now())) return undefined;
+      row.submission.state = "dispatching";
+      save(row);
+      return row;
+    }).immediate,
+    // Saves the trusted launch reply before any history read.
+    acknowledge: db.transaction((expected: Record, runId: string) => {
+      const row = get(expected.id);
+      if (row.closed || row.workflowId || row.submission?.state !== "dispatching" ||
+          !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected)))) return row;
+      row.submission.state = "acknowledged";
+      row.submission.runId = runId;
+      save(row);
+      return row;
     }).immediate,
     abandon: db.transaction((id: string, owner: string, attempt: string) => {
       const row = get(id);

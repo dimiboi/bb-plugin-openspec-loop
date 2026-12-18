@@ -659,6 +659,28 @@ Loop SHALL submit to stock BB Workflows in the originating owner and project con
 - **AND** that rule applies when settlement is blocked, when status confirms the archive and when status reports inspection
 - **AND** an Archive worker already assigned to the intent remains observe-only
 
+#### Scenario: A live reserver holds a reservation
+
+- **GIVEN** a `reserved` record whose reserving invocation's lease is unexpired
+- **WHEN** a duplicate start, an exact alias replay, advance or resume runs
+- **THEN** only the reserving invocation dispatches, and the others inspect the pending handoff with zero submissions and no revalidation
+
+#### Scenario: A crash separates reservation from launch
+
+- **GIVEN** a `reserved` record whose reserving invocation's lease has expired and which is proven never to have entered dispatch
+- **WHEN** the owner resumes, using the same form as the reservation's reason, where `--verify-only` completes only a verify-only reservation and ordinary resume only a non-verify-only one
+- **THEN** Loop revalidates the owner, inputs and any predecessor, and completes that launch exactly once with the retained predecessor and checkpoint
+- **AND** a failed revalidation or a mismatched resume form leaves the reservation held for the owner
+- **AND** a start replay or advance only inspects and never completes an expired reservation
+- **AND** if dispatch may have begun, absence from a recent run list or elapsed time never authorizes another launch or restoration of the predecessor, and the reservation stays held for the owner
+
+#### Scenario: The run ID was acknowledged but validation was interrupted
+
+- **WHEN** Loop has durably saved the original launch acknowledgement for the same attempt and can read matching authoritative stock history
+- **THEN** it completes binding under the original identity checks without another launch
+- **AND** an untrusted ID hint, conflicting evidence or a stale acknowledgement confers no clearance
+- **AND** an exact completion notice for a `dispatching` reservation still binds it through the same bind step without resubmitting
+
 ### Requirement: Native verified archive
 
 Loop SHALL authorize native OpenSpec to merge deltas and archive the named change in one live command only after all tracked tasks are complete and independent Verify has cleared current inputs. Before invocation it SHALL record the verification checks, verified inputs, expected archive path and expected main-spec result. Loop SHALL run the standalone OpenSpec binary resolved by the BB host from a private copy whose digest it records before the authorized process runs it.
@@ -1625,6 +1647,13 @@ For a failed or refused Review, Revise, Apply, Repair or Verify call, Loop SHALL
 - **WHEN** the fresh worker's call also fails
 - **THEN** the attempt stops for the owner with both stock errors and any attributed provider causes
 - **AND** Loop starts no further automatic retry for that call
+
+#### Scenario: A replaced earlier worker still has queued work
+- **GIVEN** a failed or refused call whose recorded worker is settled, and an earlier archived or hidden worker of the same call that a stock restart replaced, with no provider retry attempts counted
+- **WHEN** the retry worker requests clearance while that earlier worker has a queued retry or is otherwise not proven settled
+- **THEN** clearance is pending within the 10-minute window and denied after it, the diagnostic names the run, call and unsettled worker, and no write starts
+- **WHEN** every worker stock attributes to the earlier call is proven settled
+- **THEN** the retry worker receives clearance
 
 ### Requirement: One fresh retry before a block reaches the owner
 When Apply, Repair or Verify reports blocked and Loop has no pending decision, drift or requested plan revision, Loop SHALL give that call one fresh worker before recording an owner decision, identifying a retry only from stock history. If the retry blocks, Loop SHALL record the retry's requested decision, else the first block's. If the retry fails in stock, Loop SHALL record the first block's requested decision, if any. Both reports, or the first report and the stock error, are evidence.

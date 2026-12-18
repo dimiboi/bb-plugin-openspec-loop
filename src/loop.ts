@@ -20,6 +20,8 @@ import {
   type Submission,
   type Preparation,
   ClaimConflict,
+  bind,
+  reservation,
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { isUnknownRun, stockCli, type History } from "./stock.ts";
@@ -573,10 +575,16 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       throw new Error("Loop submission refused. " + versionMismatch(detected) +
         (r ? heldClaims(r) : " This request acquired no reservation."));
   }
-  async function launch(r: Handoff, predecessor?: Handoff) {
+  // Reserve has already happened. Only the transaction that moves the exact reserved record to dispatching may send.
+  async function launch(r: Handoff, expired = false) {
     const saved = records.get(r.id);
     if (saved.ownerStopped || saved.closed) return report(saved);
     const client = stockFor(r);
+    const dispatching = r.submission ? records.dispatch(r, expired) : undefined;
+    // A duplicate, a replay or a stalled reserver that lost the race inspects the pending handoff.
+    if (!dispatching) return report(records.get(r.id));
+    r = dispatching;
+    const predecessor = r.submission?.predecessor;
     let run: History["run"] | undefined;
     let acknowledgedRunId: string | undefined;
     let rejection: string | undefined;
@@ -593,24 +601,71 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         }
       } else {
         acknowledgedRunId = acknowledgement.runId;
-        const observed = (await client.history(acknowledgedRunId)).run;
-        if (observed.id === acknowledgedRunId && matches(r, observed)) run = observed;
-        diagnostic = "Stock run " + acknowledgedRunId + " differs from the reserved identity. Expected environment " +
-          r.environmentId + ", observed " + observed.environmentId + ".";
+        r = records.acknowledge(r, acknowledgedRunId);
+        // The reservation changed under the launch (stop, close): nothing may bind.
+        if (r.submission?.state !== "acknowledged" || r.submission.runId !== acknowledgedRunId) return report(r);
+        diagnostic = await verifyAcknowledged(r, acknowledgedRunId, (v) => { run = v; });
       }
     } catch (error) {
       diagnostic = acknowledgedRunId === undefined
         ? "Stock submission acknowledgement unavailable: " + String(error)
         : `Cannot verify acknowledged stock run ${acknowledgedRunId}: ${error}`;
     }
-    const current = records.submission(r, (v) => {
+    return report(settle(r, run, diagnostic, rejection));
+  }
+  // Binds a verified run, restores the retained predecessor on a proven rejection, or records why it stays unbound.
+  function settle(r: Handoff, run: History["run"] | undefined, diagnostic: string, rejection?: string) {
+    const predecessor = r.submission?.predecessor;
+    return records.submission(r, (v) => {
       if (rejection && predecessor) return {
         ...predecessor, missingExitException: r.missingExitException, rejectedResume: { attempt: r.args.attempt, diagnostic: rejection },
       };
-      if (run) v.workflowId = run.id;
+      if (run) bind(v, run.id);
       else v.submissionDiagnostic = diagnostic;
     });
-    return report(current);
+  }
+  // Reads the acknowledged run and hands it to `found` when it matches the reserved identity.
+  async function verifyAcknowledged(r: Handoff, runId: string, found: (run: History["run"]) => void) {
+    const observed = (await stockFor(r).history(runId)).run;
+    if (observed.id === runId && matches(r, observed)) found(observed);
+    return "Stock run " + runId + " differs from the reserved identity. Expected environment " +
+      r.environmentId + ", observed " + observed.environmentId + ".";
+  }
+  // An owner resume finishes a launch the original invocation could not. Undefined means ordinary resume rules apply.
+  async function completeUnbound(r: Handoff, verifyOnly: boolean) {
+    const j = r.submission;
+    if (!j || r.workflowId || r.closed || r.intent || (j.reason === "verify-only") !== verifyOnly) return;
+    if (j.state === "acknowledged" && j.runId && j.attempt === r.args.attempt) {
+      if (j.leaseUntil > Date.now()) return;
+      let run: History["run"] | undefined;
+      let diagnostic: string;
+      try { diagnostic = await verifyAcknowledged(r, j.runId, v => { run = v; }); }
+      catch (error) { diagnostic = `Cannot verify acknowledged stock run ${j.runId}: ${error}`; }
+      return report(settle(r, run, diagnostic));
+    }
+    if (j.state !== "reserved" || j.leaseUntil > Date.now()) return;
+    await qualifySubmission(r);
+    await host.call("openspec", {}, options(r));
+    const fail = (why: string) => new Error("Cannot complete the reserved submission for handoff " + r.id + ": " + why + heldClaims(r));
+    if (j.sourceHash !== createHash("sha256").update(workflowSource).digest("hex")) throw fail("the workflow source changed.");
+    const parent = await bb.sdk.threads.get({ threadId: r.owner });
+    if (parent.environmentId !== r.environmentId || parent.archivedAt || parent.deletedAt)
+      throw fail("the owning parent environment changed.");
+    if (await resumeIdentity(r) !== r.admitted.identity) throw fail("the pinned change directory is missing or changed.");
+    const before = j.predecessor;
+    if (before) {
+      const prior = await stockFor(r).history(before.workflowId!).catch(() => undefined);
+      if (!prior || prior.run.id !== before.workflowId || !matches(before, prior.run) || !terminal(prior.run.status))
+        throw fail("the predecessor run is not settled.");
+    }
+    // Re-run the input gate of the operation that reserved: advance compares the accepted fingerprint, a Verify checkpoint its own.
+    const current = await host.call("snapshot", r.workspace, options(r));
+    if (j.reason === "advance" && current.full !== r.latest?.fingerprint)
+      throw fail("inputs changed after the accepted phase.");
+    if (r.args.verifyCheckpoint)
+      try { verifyRetryInputs(r, current, r.args.verifyCheckpoint.fingerprint); }
+      catch (error) { throw fail(String(error instanceof Error ? error.message : error)); }
+    return launch(r, true);
   }
   async function identifyStart(owner: string, request: Partial<Request>) {
     const parent = await bb.sdk.threads.get({ threadId: owner });
@@ -992,7 +1047,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       change: r.request.change,
       attempt: r.args.attempt,
       submit: false,
-      submissionDiagnostic: r.submissionDiagnostic,
+      submissionDiagnostic: r.submissionDiagnostic ?? (r.workflowId || r.closed || r.submission?.state !== "dispatching" ? undefined :
+        "Stock submission acknowledgement unavailable: dispatch began and no acknowledgement was saved. " +
+        "The reservation stays held and is never resent." + heldClaims(r)),
       rejectedResume: r.rejectedResume,
       missingExitException: r.missingExitException,
       ...(recovery && { recovery }),
@@ -1774,6 +1831,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         throw new Error("A missing-exit exception already exists. Only the exact request may be replayed.");
       return report(r);
     }
+    if (!approval && !r.workflowId) {
+      const completed = await completeUnbound(r, verifyOnly);
+      if (completed) return completed;
+    }
     if (!r.workflowId || r.closed || r.intent) {
       if (approval) throw new Error("A missing-exit exception requires an open bound handoff before archive.");
       if (verifyOnly) throw new Error("Verify-only resume requires an open bound handoff without an archive intent.");
@@ -1855,9 +1916,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       };
       delete v.verified;
       delete v.assessed;
+      v.submission = reservation(v, verifyOnly ? "verify-only" : "resume", r);
       return v;
     });
-    return launch(next, r);
+    return launch(next);
   }
   // Completion notices authorize no work by themselves. Bind the exact reservation,
   // prove every predecessor settled, then atomically consume this run's notice.
@@ -1879,7 +1941,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     if (!terminal(history.run.status)) return report(r);
     if (!r.workflowId && !r.closed) {
-      r = records.submission(r, v => { v.workflowId = runId; delete v.submissionDiagnostic; });
+      r = records.submission(r, v => bind(v, runId));
       if (r.workflowId !== runId) return report(r);
     }
     if (r.closed || r.ownerStopped || history.run.status === "cancelled")
@@ -1977,6 +2039,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
             finding: { question: revision.question, evidence: revision.evidence, consequence: revision.consequence } } : undefined,
           rechecks: outstandingRechecks(r, history), evidence: v.evidence, verifyCheckpoint: undefined,
         };
+        v.submission = reservation(v, "advance", r);
         return v;
       });
     } catch (error) {
@@ -1984,7 +2047,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (latest.continuation?.runs.includes(runId) || latest.ownerStopped || latest.closed) return report(latest);
       throw error;
     }
-    return launch(next, r);
+    return launch(next);
   }
   async function live(r: Handoff, thread: string, input: Input) {
     if (r.args.attempt !== input.attempt || !r.workflowId || r.closed || r.outcome || r.ownerStopped)
@@ -2042,16 +2105,31 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function retryGate(r: Handoff, history: Pick<History, "run" | "calls">, earlier: StockCall) {
     try {
       if (!earlier.childThreadId) throw new Error("Earlier call " + earlier.id + " has no recorded worker");
-      await checkWorkers(r, { run: history.run, calls: [earlier] }, new Map([[earlier.childThreadId, earlier.id]]));
+      // A restart can replace the call's worker, so every worker stock attributes to the call must be settled.
+      const inventory = new Map([[earlier.childThreadId, earlier.id]]);
+      const listed = await listWorkers(r);
+      for (let offset = 0; offset < listed.length; offset += 200) {
+        const threadIds = listed.slice(offset, offset + 200).map(t => t.id);
+        const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "workflows", threadIds });
+        if (new Set(threads.map(t => t.threadId)).size !== threads.length)
+          throw new Error("Conflicting stock worker metadata for threads " + threadIds.join(", "));
+        for (const { threadId, metadata: m } of threads)
+          if (m?.callId === earlier.id) {
+            if (m.runId !== history.run.id || m.workflowWorker !== 1 || m.originThreadId !== r.owner)
+              throw new Error("Missing or conflicting stock identity for worker " + threadId + " in call " + earlier.id);
+            inventory.set(threadId, earlier.id);
+          }
+      }
+      await checkWorkers(r, { run: history.run, calls: [earlier] }, inventory);
       await checkProcesses(r);
       return undefined;
     } catch (error) {
       const anchor = earlier.status === "failed" ? earlier.finishedAt : r.latest?.at;
       const failure = earlier.status === "failed" ? " Earlier call error: " + (earlier.error ?? "none recorded") : "";
       if (typeof anchor === "number" && Date.now() - anchor <= retryWindow)
-        return { pending: true as const, reason: "Earlier worker " + earlier.childThreadId + " is not yet proven settled: " + error + failure };
-      throw new Error("Retry clearance denied. Earlier worker " + earlier.childThreadId + " for call " + earlier.id +
-        " was not proven settled within 10 minutes: " + error + failure);
+        return { pending: true as const, reason: "Workers of earlier call " + earlier.id + " are not yet proven settled: " + error + failure };
+      throw new Error("Retry clearance denied. Workers of earlier call " + earlier.id +
+        " were not proven settled within 10 minutes: " + error + failure);
     }
   }
   function evidenceView(r: Handoff, current: Evidence) {

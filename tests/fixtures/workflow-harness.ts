@@ -206,7 +206,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       }),
     },
   };
-  const reload = () => loop(mock as unknown as BbPluginApi, () => stock);
+  const reload = () => loop(mock as unknown as BbPluginApi, () => { hooks.stockAccess?.(null); return stock; });
   const api = reload();
   const durable = openHandoffs(db);
   // Test-only: every stored handoff, closed or not, newest first.
@@ -255,7 +255,28 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       store.submission(row, (r) => { r.workflowId = history!.run.id; });
     }
   }
-  return { api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches, invalidated };
+  // Simulates a process death at a named point of one launch: the invocation never continues, and the
+  // test reloads the store from the same database to repeat the operation. Reserved rows are read from the store.
+  const never = () => new Promise<never>(() => {});
+  function injectCrash(point: "before dispatch" | "after dispatch" | "after launch" | "after acknowledge") {
+    const { launch, history: read } = stock;
+    let reach!: () => void;
+    const reached = new Promise<void>(resolve => { reach = resolve; });
+    if (point === "before dispatch") hooks.stockAccess = () => {
+      if (rows().some(row => row.submission?.state === "reserved" && !row.workflowId)) { reach(); throw new Error("crash before dispatch"); }
+    };
+    if (point === "after dispatch") stock.launch = async () => { reach(); return never(); };
+    if (point === "after launch") stock.launch = async (...args) => { await launch(...args); reach(); return never(); };
+    if (point === "after acknowledge") stock.history = async (...args) => {
+      if (!rows().some(row => row.submission?.state === "acknowledged" && !row.workflowId)) return read(...args);
+      reach();
+      return never();
+    };
+    return { reached, restore() { Object.assign(stock, { launch, history: read }); delete hooks.stockAccess; } };
+  }
+  // Ends the reserving invocation's lease, as if its time had passed.
+  const expireLease = (id: string) => db.prepare("UPDATE workflow_handoffs SET body=json_set(body,'$.submission.leaseUntil',0) WHERE id=?").run(id);
+  return { injectCrash, expireLease, api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches, invalidated };
 }
 
 export function lifecycleEvents(threadId: string, requestId = "spawn", status = "completed", offset = 0) {
