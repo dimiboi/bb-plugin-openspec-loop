@@ -366,12 +366,28 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 - **AND** Loop preserves the failure, invents no verdict and sends no worker message, retry, stop, archive or unarchive command to establish settlement
 - **AND** a missing, conflicting or changing witness, an unresolved earlier or replacement worker or a possible later dispatch still blocks
 
+#### Scenario: Recovery continues after sleep or restart
+- **GIVEN** a delivery with a pinned recovery policy whose parent receives no usable completion notice
+- **WHEN** the plugin loads, a scheduled check runs after missed checks or a worker or parent lifecycle event arrives
+- **THEN** Loop reconciles the current attempt with stock and the pinned host without waiting for a parent turn, through the same advance and status paths the parent uses
+- **AND** missed intervals coalesce into one pass, overlapping triggers share one pass, and queued, running or retrying stock work gets no concurrent successor
+- **AND** after settlement Loop advances a qualifying saved revision, starts a due infrastructure recovery under the retry budget or reconciles archive intent using its existing proof
+- **AND** an unavailable host, stock read or transport, or an operation that exceeds its bounded time, leaves a visible reason and next check, keeps all claims, and makes no paid probe, workspace mutation or release
+- **AND** a pass skips handoffs whose next check is not yet due and rotates the remaining due handoffs so every one is eventually checked, and a recorded reason or its removal applies only to the attempt and run the pass observed
+
+#### Scenario: Recovery authority is absent or withdrawn
+- **WHEN** a preparation, a handoff without the pinned recovery policy, a stopped or cancelled run, an archived, deleted or unverifiable owning parent, an unresolved decision, an incompatible frozen selection, changed scope or a non-transient failure is observed in the background
+- **THEN** Loop issues no background delivery submission for it, and status keeps naming the applicable owner action
+- **AND** existing accepted revision and explicit owner recovery paths remain available under their own guards
+- **AND** an upgrade alone grants no new execution authority and a read never accepts a risk exception
+
 #### Scenario: A stop competes with recovery
 - **WHEN** the owner stops during a check, submission or outage, even with a peer archive hold
 - **THEN** Loop persists the stop before requesting cancellation, blocks further clearance and automatic launches and reconciles outstanding cancellation when stock is reachable
 - **AND** a late binding is recorded for inspection and cancellation only, and only explicit eligible owner resume can restart delivery
 - **AND** a cancellation that fails or cannot reach stock leaves the stop in force, is recorded with its error and the command that retries it, and is cleared once stock shows the run cancelled or terminal
 - **AND** a cancellation request is recorded as pending under a bounded claim before it is sent and as acknowledged only when stock answers, so a request interrupted by a crash, hang or reload is rechecked against stock after its claim expires and re-sent only for the same still-running run of the stopped handoff, concurrent checks send it at most once, an acknowledged request is not resent, and a late response cannot overwrite newer state
+- **AND** the claim and clear transactions recheck the stopped state, the target run and attempt and the cancellation record observed before the stock read, so a delayed stale read never re-sends a cancellation to an earlier run, replaces a newer run's cancellation or deletes it
 - **AND** status reports the cancellation as pending or acknowledged and offers the retry command only while the request is pending without an active claim
 
 #### Scenario: Work stopped partway through edits
@@ -585,6 +601,13 @@ Loop SHALL submit to stock BB Workflows in the originating owner and project con
 - **WHEN** the rejection is lost or the response cannot prove that stock created no run
 - **THEN** Loop keeps that resume unbound on the inspection path with no restoration, abandonment or resubmission
 
+#### Scenario: The owning parent or pinned environment changes before dispatch
+
+- **WHEN** a launch is about to enter dispatch, whether from start, resume, advance, an infrastructure recovery, a background pass or the completion of an expired reservation, and the owning parent is archived, deleted or no longer in the pinned project and environment, or the pinned environment is not ready, belongs to another project or runs on another host
+- **THEN** Loop dispatches nothing and charges no recovery slot, keeps the reservation and claims with a diagnostic naming the cause, and a recovery reservation restores its predecessor without the slot
+- **AND** a lookup that fails transiently has the same effect: a kept non-recovery reservation completes only through an eligible owner resume after its lease expires, and a restored recovery reservation can be re-reserved by a later trigger when due
+- **AND** late acknowledgement reconciliation and cancellation of an already dispatched run remain available
+
 #### Scenario: An accepted payload exceeds process argument limits
 
 - **WHEN** a resume carries supported quote-heavy saved evidence or owner answers large enough to exceed a process argument limit
@@ -712,7 +735,7 @@ Loop SHALL submit to stock BB Workflows in the originating owner and project con
 
 #### Scenario: Multiple triggers see a completed attempt
 
-- **WHEN** completion replay, a repeated advance and a manual resume overlap
+- **WHEN** completion replay, a repeated advance, a manual resume, the background schedule and a lifecycle event overlap
 - **THEN** at most one successor is reserved and dispatched for that transition, and a delayed trigger cannot advance a newer run or overwrite its evidence
 
 #### Scenario: A never-dispatched reservation meets unsettled predecessor work
@@ -1146,13 +1169,14 @@ Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected
 
 ### Requirement: Parent returns after a bound workflow launch
 
-After start or owner-authorized resume returns a bound active run, the originating parent SHALL report its launch and explain the BB completion wake-up. The parent SHALL end the turn by default, including when the owner asks for the final outcome. On completion the parent SHALL advance an eligible accepted revision and report its successor. Other terminal runs and unproven bindings use existing status and recovery paths.
+After start or owner-authorized resume returns a bound active run, the originating parent SHALL report its launch and explain the BB completion wake-up. The parent SHALL end the turn by default, including when the owner asks for the final outcome. On completion the parent SHALL advance or recognize an already advanced eligible revision or recovery and report its successor. Other terminal runs and unproven bindings use existing status and recovery paths.
 
 #### Scenario: An active run is bound
 
 - **WHEN** start or owner-authorized resume returns an exactly bound stock run that is queued or running
 - **THEN** the parent promptly reports the workflow run ID, stock status and observed phase, or says that the phase is pending when no phase is recorded
 - **AND** the receipt says that BB will wake the originating thread when the workflow finishes and that the parent will report archive confirmation and checkout release or the blocker shown by Loop
+- **AND** for a delivery with the pinned recovery policy, the receipt says that Loop may start up to three automatic infrastructure successors and advance saved revisions in the background within the approved scope, and that the owner can stop it
 - **AND** the parent surfaces the stock preview for that run when available
 - **AND** by default the parent ends its turn without waiting for a phase or routinely polling while Workflows continues independently
 
@@ -1181,6 +1205,11 @@ After start or owner-authorized resume returns a bound active run, the originati
 - **WHEN** start or owner-authorized resume leaves the submission pending, including after a lost acknowledgement
 - **THEN** the parent inspects the same handoff using existing recovery and reports its concrete binding blocker if it remains unproven
 - **AND** the parent performs no resubmission or launch receipt for an unbound run
+
+#### Scenario: An automatic successor overtakes the notice
+
+- **WHEN** a completion arrives after Loop has already recovered or advanced that attempt in the background
+- **THEN** the parent reports the saved successor or final disposition, keeps original failures attributable and makes no additional launch
 
 ### Requirement: Supported BB runtime
 
@@ -2053,10 +2082,10 @@ A handoff blocked at Archive by a stock/recorded verdict mismatch SHALL recover 
 
 ### Requirement: Completion-driven revision recovery
 
-After accepting an automatic Apply revision, Loop SHALL let the owning parent advance the bound stock run using its saved decision once writers settle. Each subsequent revision phase SHALL have its own stock run. Replaying a completion SHALL produce at most one successor for that run. Handoffs created under earlier protocols SHALL retain their available inspection and recovery paths.
+After accepting an automatic Apply revision, Loop SHALL let the owning parent or the server coordinator advance the bound stock run using its saved decision once writers settle. Each subsequent revision phase SHALL have its own stock run. Replays and overlapping triggers SHALL produce at most one successor per run. Handoffs created under earlier protocols SHALL retain their available inspection and recovery paths.
 
 #### Scenario: An accepted revision loses its stock response
-- **WHEN** Apply records a revision within the automatic limit, its final stock response is lost, and the owning parent receives completion
+- **WHEN** Apply records a revision within the automatic limit, its final stock response is lost, and the owning parent receives completion or the coordinator observes the completed run
 - **THEN** after confirming settlement Loop sends the saved revision to one Revise worker, then an independent Review worker
 - **AND** a within-scope revision returns to Apply and independent Verify, reaches one verified native archive and releases the checkout without a human message or approval
 
@@ -2087,11 +2116,17 @@ After accepting an automatic Apply revision, Loop SHALL let the owning parent ad
 #### Scenario: Writers cannot yet be proven settled
 - **WHEN** a completion arrives before settlement or a required observation is unavailable
 - **THEN** the checkout stays held and no successor starts until settlement is proven
-- **AND** if bounded observation ends with the blocker still present, the parent reports the affected run and blocker for inspection
+- **AND** if bounded observation ends with the blocker still present, the blocker appears in status, and the parent reports the affected run and blocker for inspection whenever it next acts
 
 #### Scenario: The owner stops the run
 - **WHEN** the owner has stopped an attempt or stock has cancelled it
 - **THEN** its completion cannot start a successor automatically
+
+#### Scenario: The coordinator advances without a parent completion
+- **WHEN** an accepted revision's run has completed, writers are proven settled and no parent has handled the completion, including after sleep or restart
+- **THEN** the server coordinator advances the saved revision with the same transition, keyed by the completed run, and records at most one successor
+- **AND** a parent completion that arrives later recognizes the saved successor and starts nothing more
+- **AND** a settlement blocker found during background observation leaves the claims held and is shown in status by its live settlement inspection with no parent report required
 
 ### Requirement: Ownership during brief preparation
 The system SHALL durably reserve the owning parent, pinned host, implementation checkout and named change before a delivery parent writes planning files. A preparation SHALL confer planning authority only. It SHALL be distinct from an admitted workflow and SHALL respect active checkout, change and native archive claims.

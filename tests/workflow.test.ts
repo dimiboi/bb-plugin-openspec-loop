@@ -8888,6 +8888,42 @@ test("a late response from a superseded stop request cannot change the newer rec
   assert.deepEqual(f.store.get(id).cancellation, newer);
 });
 
+// A delayed stock read of an earlier stopped run must not re-send, replace or clear a newer run's cancellation.
+for (const stale of ["running", "cancelled"] as const) test(`a delayed ${stale} read of an earlier stopped run leaves the newer run's cancellation unchanged`, async t => {
+  const { f, id, run } = await startedRun(t, true);
+  const a = run.history.run.id;
+  const stops: string[] = [];
+  f.stock.stop = async (runId: string) => { stops.push(runId); return {}; };
+  await f.api.stop("parent", id);
+  const history = f.stock.history;
+  const entered = gate();
+  const barrier = gate();
+  let held = false;
+  f.stock.history = async (runId, complete) => {
+    if (runId !== a || held) return history(runId, complete);
+    held = true;
+    const snapshot = structuredClone(await history(runId, complete));
+    snapshot.run.status = stale;
+    entered.open();
+    await barrier.wait;
+    return snapshot;
+  };
+  const reading = f.reload().status("parent", id);
+  await entered.wait;
+  run.cancel();
+  const resumed = await f.api.resume("parent", id);
+  const b = resumed!.workflowId!;
+  assert.notEqual(b, a);
+  await f.api.stop("parent", id);
+  const newer = f.store.get(id).cancellation;
+  assert.equal(newer?.runId, b);
+  assert.equal(newer?.state, "acknowledged");
+  barrier.open();
+  await reading;
+  assert.deepEqual(f.store.get(id).cancellation, newer);
+  assert.deepEqual(stops, [a, b]);
+});
+
 test("external cancellation starts no successor, and explicit resume after a stop clears the stop and its cancellation", async t => {
   const { f, id, runId, failedAt } = await deferredApply(t);
   await f.api.status("parent", id);
@@ -8910,4 +8946,577 @@ test("external cancellation starts no successor, and explicit resume after a sto
   assert.equal(saved.ownerStopped, undefined);
   assert.equal(saved.cancellation, undefined);
   assert.equal(again.f.dispatches.length, 2);
+});
+
+// Background coordinator: the same guarded transitions as the owning parent, without a parent turn.
+type Row = ReturnType<ReturnType<typeof harness>["store"]["get"]>;
+test("a due deferred outage launches exactly one successor with no parent advance", async t => {
+  const { f, id, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 59_999);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 1);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  await f.api.reconcile();
+  await f.reload().reconcile();
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("an accepted revision's completed run advances once in the background and a later parent advance starts nothing", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  const successor = f.store.get(id);
+  assert.equal(successor.args.step, "Revise");
+  await f.api.reconcile();
+  await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).args.attempt, successor.args.attempt);
+});
+
+test("a parent advance after a background revision reports the saved successor without a launch", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  const saved = f.store.get(id);
+  const receipt = await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(receipt.workflowId, saved.workflowId);
+  assert.notEqual(receipt.workflowId, run.history.run.id);
+  const status = (await f.api.status("parent", id))!;
+  assert.equal(receipt.stockStatus, status.stockStatus);
+  assert.equal(receipt.phase, status.phase);
+});
+
+test("a parent advance after a background recovery reports the saved successor without a launch", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  const saved = f.store.get(id);
+  const receipt = await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(receipt.workflowId, saved.workflowId);
+  assert.notEqual(receipt.workflowId, runId);
+  const status = (await f.api.status("parent", id))!;
+  assert.equal(receipt.stockStatus, status.stockStatus);
+  assert.equal(receipt.phase, status.phase);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+});
+
+test("a scheduled recovery says background reconciliation starts it once due", async t => {
+  const { f, runId } = await deferredApply(t);
+  const early = await f.api.advance("parent", runId);
+  assert.equal(early.recovery?.kind, "scheduled");
+  assert.match(early.recovery!.instruction, /Background reconciliation starts it once due; the owning parent may also run this command then\. No owner action is required before then\.$/);
+  assert.doesNotMatch(early.recovery!.instruction, /Run this command once it is due/);
+});
+
+test("a running run gets nothing from the background pass", async t => {
+  const { f, id } = await startedRun(t, true);
+  const before = f.store.get(id);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 1);
+  assert.deepEqual(f.store.get(id), before);
+});
+
+test("an archived, deleted or unknown owner gets no background submission and a visible reason", async t => {
+  const owners = { archived: () => ({ archivedAt: 1 }), deleted: () => ({ deletedAt: 1 }),
+    unknown: () => { throw Error("connect ECONNREFUSED"); } };
+  for (const [state, hook] of Object.entries(owners)) {
+    const { f, id, run } = await acceptedRevision(t);
+    completedRun(run);
+    f.hooks.thread = thread => thread === "parent" ? hook() : undefined;
+    await f.api.reconcile();
+    assert.equal(f.dispatches.length, 1, state);
+    const saved = f.store.get(id).reconciliation;
+    assert.match(saved!.reason, new RegExp("owning parent thread is " + state), state);
+    assert.equal(saved!.nextCheckAt, saved!.at + 60_000);
+    assert.equal((await f.api.status("parent", id))?.reconciliation?.reason, saved!.reason);
+  }
+});
+
+test("a stopped, closed, pending-decision and no-policy handoff each get no background submission", async t => {
+  for (const mutate of [
+    (v: Row) => { v.ownerStopped = true; },
+    (v: Row) => { v.closed = true; },
+    (v: Row) => { v.decision = { id: "d", question: "q", evidence: "e", consequence: "c", planRevision: false }; },
+    (v: Row) => { delete v.args.recovery; },
+  ]) {
+    const { f, id, failedAt } = await deferredApply(t);
+    await f.api.status("parent", id);
+    t.mock.timers.setTime(failedAt + 60_000);
+    f.store.update(f.store.get(id), mutate);
+    await f.api.reconcile();
+    assert.equal(f.dispatches.length, 1);
+  }
+});
+
+test("a stopped handoff with an outstanding cancellation is re-requested exactly once", async t => {
+  const { f, id, run } = await startedRun(t, true);
+  const runId = run.history.run.id;
+  const stops: string[] = [];
+  let reachable = false;
+  f.stock.stop = async (stopped: string) => { stops.push(stopped); if (!reachable) throw Error("connect ECONNREFUSED"); return {}; };
+  await f.api.stop("parent", id);
+  assert.match(f.store.get(id).cancellation!.error!, /ECONNREFUSED/);
+  reachable = true;
+  await f.api.reconcile();
+  await f.api.reconcile();
+  assert.deepEqual(stops, [runId, runId]);
+  assert.equal(f.store.get(id).cancellation?.state, "acknowledged");
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("a bound terminal Archive run with an archive intent is reconciled through the intent path without submissions", async t => {
+  const { api, store, r, hooks, dispatches, reads } = closeFixture(t, "Archive");
+  const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
+  store.reserve(r, intent, 4321, store.rootGeneration(r));
+  hooks.observe = () => archiveOutcome(store.get(r.id), "success");
+  await api.reconcile();
+  assert.equal(dispatches.length, 0);
+  assert.equal(reads.filter(method => method === "observe").length, 1);
+  assert.ok(!reads.includes("archive"));
+  assert.ok(store.get(r.id).outcome);
+});
+
+test("a stock-cancelled run, changed scope and a non-transient failure get no background submission", async t => {
+  const accepted = await acceptedRevision(t);
+  completedRun(accepted.run);
+  Object.assign(accepted.run.history.run, { status: "cancelled" });
+  await accepted.f.api.reconcile();
+  assert.equal(accepted.f.dispatches.length, 1);
+  const scope = await deferredApply(t);
+  await scope.f.api.status("parent", scope.id);
+  t.mock.timers.setTime(scope.failedAt + 60_000);
+  scope.f.hooks.snapshot = () => scope.f.dispatches.length === 1 && scope.f.store.get(scope.id).submission?.reason === "recovery"
+    ? { ...domainEvidence, full: "changed after reserve" } : scope.f.snapshots.value;
+  await scope.f.api.reconcile();
+  assert.equal(scope.f.dispatches.length, 1);
+  assert.equal(scope.f.store.get(scope.id).recoveryBudget, undefined);
+  assert.equal((await scope.f.api.status("parent", scope.id))?.recovery?.kind, "advance");
+  const failure = await deferredApply(t, "tool output: getaddrinfo ENOTFOUND api.example.com", null);
+  t.mock.timers.setTime(failure.failedAt + 365 * 24 * 3_600_000);
+  await failure.f.api.reconcile();
+  assert.equal(failure.f.dispatches.length, 1);
+  assert.equal(failure.f.store.get(failure.id).recoveryBudget, undefined);
+});
+
+test("an incompatible frozen model selection gets no background submission and charges no slot", async t => {
+  const { f, id, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  f.hooks.models = () => { throw Error("the pinned model is retired"); };
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).recoveryBudget, undefined);
+  delete f.hooks.models;
+  t.mock.timers.setTime(failedAt + 120_000);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+});
+
+// Races: each transition dispatches at most once and a newer run is never changed.
+test("overlapping reconcile calls share one pass and dispatch once", async t => {
+  const { f, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const entered = gate();
+  const release = gate();
+  const launch = f.stock.launch;
+  f.stock.launch = async (...args) => { entered.open(); await release.wait; return launch(...args); };
+  const first = f.api.reconcile();
+  await entered.wait;
+  const second = f.api.reconcile();
+  release.open();
+  await Promise.all([first, second]);
+  assert.equal(f.dispatches.length, 2);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("reconcile overlapping a parent advance of the same run starts one successor", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const runId = run.history.run.id;
+  const entered = gate();
+  const release = gate();
+  let held = false;
+  f.hooks.snapshot = async () => {
+    if (!held) { held = true; entered.open(); await release.wait; }
+    return f.snapshots.value;
+  };
+  const parent = f.api.advance("parent", runId).catch(() => undefined);
+  await entered.wait;
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  const successor = f.store.get(id);
+  release.open();
+  await parent;
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).args.attempt, successor.args.attempt);
+});
+
+test("reconcile overlapping a manual resume dispatches at most one successor", async t => {
+  const { f, id, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const entered = gate();
+  const release = gate();
+  let held = false;
+  f.hooks.snapshot = async () => {
+    if (!held) { held = true; entered.open(); await release.wait; }
+    return f.snapshots.value;
+  };
+  const resuming = f.api.resume("parent", id).catch(() => undefined);
+  await entered.wait;
+  await f.api.reconcile();
+  release.open();
+  await resuming;
+  assert.equal(f.dispatches.length, 2);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("a delayed advance notice for the older run after the coordinator launched the successor changes nothing", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  await f.api.reconcile();
+  const successor = f.store.get(id);
+  assert.equal(f.dispatches.length, 2);
+  await f.api.advance("parent", run.history.run.id);
+  await f.reload().advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 2);
+  assert.deepEqual(f.store.get(id), successor);
+  const due = await deferredApply(t);
+  await due.f.api.status("parent", due.id);
+  t.mock.timers.setTime(due.failedAt + 60_000);
+  await due.f.api.reconcile();
+  const launched = due.f.store.get(due.id);
+  await due.f.api.advance("parent", due.runId);
+  assert.equal(due.f.dispatches.length, 2);
+  assert.deepEqual(due.f.store.get(due.id), launched);
+});
+
+// Failure handling: a pass records why it could not reconcile, keeps every claim and retries later.
+const flush = () => new Promise(resolve => setImmediate(resolve));
+async function drain(t: TestContext, pass: Promise<void>) {
+  let done = false;
+  void pass.then(() => { done = true; }, () => { done = true; });
+  while (!done) { await flush(); t.mock.timers.tick(120_000); }
+  await pass;
+}
+test("a throwing stock history read records a reason and next check, keeps claims, and a later pass retries and clears it", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const history = f.stock.history;
+  f.stock.history = async () => { throw Error("connect ECONNREFUSED"); };
+  const before = f.store.get(id);
+  await f.api.reconcile();
+  const saved = f.store.get(id);
+  assert.match(saved.reconciliation!.reason, /ECONNREFUSED/);
+  assert.equal(saved.reconciliation!.nextCheckAt, saved.reconciliation!.at + 60_000);
+  assert.deepEqual({ ...saved, reconciliation: undefined }, { ...before, reconciliation: undefined });
+  assert.equal(f.dispatches.length, 1);
+  assert.equal((await f.api.status("parent", id))?.reconciliation?.reason, saved.reconciliation!.reason);
+  f.stock.history = history;
+  t.mock.timers.setTime(saved.reconciliation!.nextCheckAt);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).reconciliation, undefined);
+  assert.equal(f.store.get(id).workflowId === runId, false);
+});
+
+test("a never-resolving read is bounded at 120 seconds, skipped while unsettled, and retried once it settles", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: failedAt + 60_000 });
+  const history = f.stock.history;
+  const hold = gate();
+  let reads = 0;
+  f.stock.history = async (run, complete) => {
+    if (run === runId) { reads++; await hold.wait; }
+    return history(run, complete);
+  };
+  await drain(t, f.api.reconcile());
+  assert.equal(reads, 1);
+  const first = f.store.get(id).reconciliation!;
+  assert.match(first.reason, /exceeded 120 seconds/);
+  assert.equal(first.nextCheckAt, first.at + 60_000);
+  assert.equal(f.dispatches.length, 1);
+  await drain(t, f.api.reconcile());
+  assert.equal(reads, 1);
+  assert.deepEqual(f.store.get(id).reconciliation, first);
+  assert.equal(f.dispatches.length, 1);
+  hold.open();
+  await flush();
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).reconciliation, undefined);
+});
+
+test("ten unsettled handoffs never occupy the batch, so a due handoff is still reconciled", async t => {
+  const { f, id, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  const hung = Array.from({ length: 10 }, (_, i) => {
+    const { record } = f.store.create({ ...target, owner: "hung-" + i, workspace: { ...workspace, checkout: "/hung-" + i, changeDir: "/hung-" + i + "/change" } }, request);
+    f.store.update(record, row => { row.workflowId = "hung-run-" + i; });
+    f.store.reconciliation(record.id, { at: 1, reason: "earlier", nextCheckAt: 1 });
+    return record.id;
+  });
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: failedAt + 60_000 });
+  const history = f.stock.history;
+  const hold = gate();
+  f.stock.history = async (run, complete) => {
+    if (run.startsWith("hung-run-")) await hold.wait;
+    return history(run, complete);
+  };
+  await drain(t, f.api.reconcile());
+  assert.equal(f.dispatches.length, 1);
+  for (const hungId of hung) assert.match(f.store.get(hungId).reconciliation!.reason, /exceeded 120 seconds/);
+  await drain(t, f.api.reconcile());
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  hold.open();
+});
+
+test("an unsettled writer submits nothing, keeps claims and any record, shows the blocker in status, and one pass advances after settlement", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  f.store.reconciliation(id, { at: 1, reason: "earlier", nextCheckAt: 2 });
+  f.hooks.thread = worker => worker.startsWith("worker-") ? { status: "running", runtime: { displayStatus: "running" } } : {};
+  const held = f.store.get(id);
+  await f.api.reconcile();
+  assert.deepEqual(f.store.get(id), held);
+  assert.equal(f.dispatches.length, 1);
+  const shown = await f.api.status("parent", id);
+  assert.ok(shown?.settlement || shown?.settling);
+  delete f.hooks.thread;
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).reconciliation, undefined);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("a two-hour clock jump followed by one pass gives the same outcome as an on-time pass", async t => {
+  const onTime = await deferredApply(t);
+  await onTime.f.api.status("parent", onTime.id);
+  t.mock.timers.setTime(onTime.failedAt + 60_000);
+  await onTime.f.api.reconcile();
+  const jumped = await deferredApply(t);
+  await jumped.f.api.status("parent", jumped.id);
+  t.mock.timers.setTime(jumped.failedAt + 2 * 3_600_000);
+  await jumped.f.api.reconcile();
+  for (const { f, id } of [onTime, jumped]) {
+    assert.equal(f.dispatches.length, 2);
+    assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+    assert.equal(f.store.get(id).recoveryBudget?.slots.length, 1);
+    assert.equal(f.store.get(id).submission?.reason, "recovery");
+  }
+});
+
+// Launch gate: every dispatch re-establishes that the delivery still belongs where it was admitted.
+const gateVariants = [
+  { label: "an archived parent", set: (f: Awaited<ReturnType<typeof acceptedRevision>>["f"]) => { f.hooks.thread = x => x === "parent" ? { archivedAt: 123 } : {}; }, cause: /archived|owning parent/i },
+  { label: "a deleted parent", set: (f: Awaited<ReturnType<typeof acceptedRevision>>["f"]) => { f.hooks.thread = x => x === "parent" ? { deletedAt: 456 } : {}; }, cause: /deleted|owning parent/i },
+  { label: "a parent moved to another environment", set: (f: Awaited<ReturnType<typeof acceptedRevision>>["f"]) => { f.hooks.thread = x => x === "parent" ? { environmentId: "elsewhere" } : {}; }, cause: /environment/i, control: true },
+  { label: "an environment on another host", set: (f: Awaited<ReturnType<typeof acceptedRevision>>["f"]) => { f.hooks.environment = () => ({ hostId: "other-host" }); }, cause: /host/i },
+  { label: "an environment that is not ready", set: (f: Awaited<ReturnType<typeof acceptedRevision>>["f"]) => { f.hooks.environment = () => ({ status: "creating" }); }, cause: /ready/i },
+  { label: "an environment with an inactive host", set: (f: Awaited<ReturnType<typeof acceptedRevision>>["f"]) => { f.hooks.environment = () => ({ hostLifecycle: "draining" }); }, cause: /host/i },
+];
+for (const variant of gateVariants) test(`advance dispatches nothing for ${variant.label} and keeps the reservation with a diagnostic`, async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  variant.set(f);
+  await f.api.advance("parent", run.history.run.id).catch(() => {});
+  assert.equal(f.dispatches.length, 1);
+  const held = f.store.get(id);
+  // A moved parent is only a control: the reads before the reservation already refuse it.
+  if ("control" in variant) return assert.notEqual(held.submission?.state, "dispatching");
+  assert.equal(held.submission?.state, "reserved");
+  assert.match(held.submissionDiagnostic ?? "", variant.cause);
+});
+test("a healthy parent and environment dispatch the advance once", async t => {
+  const { f, run } = await acceptedRevision(t);
+  completedRun(run);
+  await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 2);
+});
+const otherHost = () => ({ hostId: "other-host" });
+function throwOnce(f: Awaited<ReturnType<typeof acceptedRevision>>["f"]) {
+  let calls = 0;
+  f.hooks.environment = () => { if (calls++ === 0) throw new Error("environment lookup failed"); return {}; };
+}
+async function reservedAdvance(t: TestContext) {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const crash = f.injectCrash("before dispatch");
+  void f.api.advance("parent", run.history.run.id).catch(() => {});
+  await crash.reached;
+  crash.restore();
+  assert.equal(f.store.get(id).submission?.state, "reserved");
+  return { f, id, run };
+}
+
+test("a background pass on a moved host dispatches nothing", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  f.hooks.environment = otherHost;
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 1);
+  assert.notEqual(f.store.get(id).submission?.state, "dispatching");
+});
+
+test("a due deferred recovery on a moved host dispatches nothing, charges no slot and restores the predecessor", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const before = f.store.get(id);
+  f.hooks.environment = otherHost;
+  const refused = await f.api.advance("parent", runId);
+  assert.match(refused.submissionDiagnostic ?? "", /host/i);
+  assert.equal(f.dispatches.length, 1);
+  const after = f.store.get(id);
+  assert.equal(after.workflowId, runId);
+  assert.equal(after.recoveryBudget, undefined);
+  assert.equal(after.submission?.state, before.submission?.state);
+  delete f.hooks.environment;
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+});
+
+test("an expired reservation completed by plain resume is refused on a moved host and dispatches once when healthy", async t => {
+  const { f, id } = await reservedAdvance(t);
+  f.expireLease(id);
+  for (const env of [otherHost, () => ({ status: "creating" }), () => ({ hostLifecycle: "draining" })]) {
+    f.hooks.environment = env;
+    await f.reload().resume("parent", id).catch(() => {});
+    assert.equal(f.dispatches.length, 1);
+    assert.equal(f.store.get(id).submission?.state, "reserved");
+    assert.ok(f.store.get(id).submissionDiagnostic);
+  }
+  delete f.hooks.environment;
+  await f.reload().resume("parent", id);
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("a failed environment lookup keeps an advance reservation, and plain resume then dispatches it once", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  throwOnce(f);
+  await f.api.advance("parent", run.history.run.id).catch(() => {});
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).submission?.state, "reserved");
+  assert.match(f.store.get(id).submissionDiagnostic ?? "", /environment lookup failed/);
+  f.expireLease(id);
+  await f.reload().resume("parent", id);
+  assert.equal(f.dispatches.length, 2);
+  await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("a failed environment lookup on a due recovery restores the predecessor, and a later pass dispatches it once", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  throwOnce(f);
+  const refused = await f.api.advance("parent", runId);
+  assert.match(refused.submissionDiagnostic ?? "", /environment lookup failed/);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).recoveryBudget, undefined);
+  assert.equal(f.store.get(id).workflowId, runId);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  await f.api.reconcile();
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("a stop after dispatch still cancels when the environment has since moved", async t => {
+  const { f, id } = await startedRun(t);
+  const stops: string[] = [];
+  f.stock.stop = async (runId: string) => { stops.push(runId); return {}; };
+  f.hooks.environment = otherHost;
+  await f.api.stop("parent", id);
+  assert.deepEqual(stops, [f.store.get(id).workflowId]);
+});
+
+// Coordinator scheduling.
+async function manyOpen(t: TestContext, count: number) {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const f = harness(t);
+  const ids = Array.from({ length: count }, (_, i) => {
+    const root = "/open-" + i;
+    const { record } = f.store.create({ ...target, owner: "owner-" + i,
+      workspace: { checkout: root, planningRoot: root, changeDir: root + "/openspec/changes/feature" } }, request);
+    f.publish(record.id, "Review");
+    f.bindFixture(record.id);
+    return record.id;
+  });
+  const read = new Set<string>();
+  const history = f.stock.history;
+  f.stock.history = async (run, complete) => { read.add(run); return history(run, complete); };
+  return { f, ids, read };
+}
+test("more than ten open handoffs are all observed within two passes", async t => {
+  const { f, read, ids } = await manyOpen(t, 12);
+  await f.api.reconcile();
+  t.mock.timers.setTime(clock + 60_000);
+  await f.api.reconcile();
+  assert.equal(new Set(ids.map(id => "stock-" + f.store.get(id).args.attempt).filter(run => read.has(run))).size, 12);
+});
+test("a handoff whose next check is in the future is not read", async t => {
+  const { f, read, ids } = await manyOpen(t, 2);
+  f.store.reconciliation(ids[0], { at: clock, reason: "earlier", nextCheckAt: clock + 100_000 });
+  await f.api.reconcile();
+  assert.ok(!read.has("stock-" + f.store.get(ids[0]).args.attempt));
+  assert.ok(read.has("stock-" + f.store.get(ids[1]).args.attempt));
+  t.mock.timers.setTime(clock + 100_000);
+  await f.api.reconcile();
+  assert.ok(read.has("stock-" + f.store.get(ids[0]).args.attempt));
+});
+
+test("a delayed failure about an old run leaves no reason on the successor attempt", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const oldId = run.history.run.id;
+  const read = f.stock.history;
+  let entered!: () => void;
+  const held = new Promise<void>(resolve => { entered = resolve; });
+  let fail!: (error: Error) => void;
+  let first = true;
+  f.stock.history = async (runId, complete) => {
+    if (first && runId === oldId) {
+      first = false;
+      entered();
+      await new Promise<never>((_, reject) => { fail = reject; });
+    }
+    return read(runId, complete);
+  };
+  const pass = f.api.reconcile();
+  await held;
+  await f.reload().advance("parent", oldId);
+  assert.equal(f.dispatches.length, 2);
+  const successor = f.store.get(id).args.attempt;
+  fail(new Error("only about old run"));
+  await pass;
+  assert.equal(f.store.get(id).args.attempt, successor);
+  assert.equal(f.store.get(id).reconciliation, undefined);
+});
+test("the same failure while the attempt is unchanged is recorded", async t => {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  f.stock.history = async () => { throw new Error("only about this run"); };
+  await f.api.reconcile();
+  assert.match(f.store.get(id).reconciliation?.reason ?? "", /only about this run/);
 });

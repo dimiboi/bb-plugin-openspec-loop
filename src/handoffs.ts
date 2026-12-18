@@ -322,6 +322,8 @@ export interface Record {
     limit?: string;
   };
   ownerStopped?: boolean;
+  // Why the background pass could not reconcile this handoff, and when it next tries. Written alone, never compared.
+  reconciliation?: { at: number; reason: string; nextCheckAt: number };
   // Stock cancellation Loop requested for a stopped handoff's run. A pending request holds a bounded claim (`leaseUntil`)
   // while it is sent and becomes acknowledged when stock answers. `error` marks a failed request outstanding.
   cancellation?: { runId: string; requestedAt: number; state?: "pending" | "acknowledged"; token?: string; leaseUntil?: number; error?: string };
@@ -518,8 +520,17 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return { record: r, submit: true };
     },
   );
+  // Whole-row comparison that ignores the background reconciliation record, which a pass writes between reads and writes.
+  function sameRow(row: Record, expected: Record) {
+    const bare = (r: Record) => {
+      const c = JSON.parse(JSON.stringify(r)) as Record;
+      delete c.reconciliation;
+      return c;
+    };
+    return isDeepStrictEqual(bare(row), bare(expected));
+  }
   function current(expected: Record, r = get(expected.id)) {
-    if (!isDeepStrictEqual(r, JSON.parse(JSON.stringify(expected))))
+    if (!sameRow(r, expected))
       throw new Error("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
     return r;
   }
@@ -529,6 +540,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       const c = JSON.parse(JSON.stringify(r)) as Record;
       delete c.ownerStopped;
       delete c.cancellation;
+      delete c.reconciliation;
       return c;
     };
     return isDeepStrictEqual(bare(row), bare(expected));
@@ -637,7 +649,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     submission: db.transaction((expected: Record, change: (r: Record) => Record | void, lenient = false) => {
       const row = get(expected.id);
       if (row.closed || row.workflowId || row.args.attempt !== expected.args.attempt ||
-          !(lenient ? sameBesidesStop(row, expected) : isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected))))) return row;
+          !(lenient ? sameBesidesStop(row, expected) : sameRow(row, expected))) return row;
       const next = change(row) ?? row;
       save(next);
       return next;
@@ -647,7 +659,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     dispatch: db.transaction((expected: Record, expired = false) => {
       const row = get(expected.id);
       if (row.closed || row.ownerStopped || row.workflowId || row.submission?.state !== "reserved" ||
-          !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected))) ||
+          !sameRow(row, expected) ||
           (expired && row.submission.leaseUntil > Date.now())) return undefined;
       row.submission.state = "dispatching";
       const budget = row.recoveryBudget;
@@ -682,6 +694,16 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     cancel: db.transaction((id: string, change: (r: Record) => void) => {
       const row = get(id);
       change(row);
+      save(row);
+      return row;
+    }).immediate,
+    // Writes only the background reconciliation record of an open handoff; undefined removes it. With `expected`, the
+    // write applies only while the row still has the attempt and run the caller observed.
+    reconciliation: db.transaction((id: string, value: Record["reconciliation"], expected?: { attempt: string; run?: string }) => {
+      const row = get(id);
+      if (row.closed) return row;
+      if (expected && (row.args.attempt !== expected.attempt || row.workflowId !== expected.run)) return row;
+      if (value) row.reconciliation = value; else delete row.reconciliation;
       save(row);
       return row;
     }).immediate,

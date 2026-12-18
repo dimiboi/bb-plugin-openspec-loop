@@ -14,6 +14,22 @@ export const agentConfiguration: Parameters<BbPluginApi["agents"]["configure"]>[
     ? { instructions: parentDeliveryInstructions } : {}),
 });
 
+// Background coordinator triggers: a pass at start, every minute, and when a Loop parent or its worker settles.
+// The SDK aborts the service and drops the schedule and listener when the plugin reloads.
+export function registerBackground(bb: BbPluginApi, api: Pick<ReturnType<typeof loop>, "reconcile" | "involves">) {
+  const run = () => api.reconcile().catch(() => {});
+  bb.background.service("openspec-loop-reconcile", {
+    start(signal) {
+      void run();
+      return new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    },
+  });
+  bb.background.schedule("reconcile", "* * * * *", run);
+  bb.events.on("experimental_thread.settled", ({ thread }) => {
+    if (api.involves(thread.id, thread.parentThreadId, thread.lifecycleOwnerThreadId)) void run();
+  });
+}
+
 export default function plugin(bb: BbPluginApi) {
   const choices = preferences(bb.storage.kv, bb.sdk);
   bb.rpc.register(preferencesContract, { readSettings: choices.readSettings, savePreferences: choices.savePreferences });
@@ -34,4 +50,5 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
   bb.agents.configure(agentConfiguration);
+  registerBackground(bb, api);
 }

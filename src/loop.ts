@@ -208,6 +208,9 @@ function verifyEntryPhases(phases: (string | null)[]) {
 }
 // Waits before the first, second and third automatic infrastructure successor.
 const recoveryDelays = [60_000, 5 * 60_000, 30 * 60_000];
+const reconcileBatch = 10;
+const reconcileTimeout = 120_000;
+const reconcileRetry = 60_000;
 // A failed Verify and its automatic retry count as one failed Verify disposition.
 function failedVerifyTail(calls: StockCall[]) {
   const failed = (call: StockCall | undefined) => call?.phase === "Verify" && call.status === "failed";
@@ -632,6 +635,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       const why = await recoveryRefusal(r);
       if (why) return { ...await report(refuseRecovery(r), undefined, true), submissionDiagnostic: why };
     }
+    // Every trigger passes this gate immediately before the dispatch transaction, so a refusal sends nothing and charges no slot.
+    if (r.submission) {
+      const why = await launchGate(r);
+      if (why) {
+        if (r.submission.reason === "recovery") return { ...await report(refuseRecovery(r), undefined, true), submissionDiagnostic: why };
+        const kept = records.submission(r, v => { v.submissionDiagnostic = why; }, true);
+        return { ...await report(kept), submissionDiagnostic: why };
+      }
+    }
     const dispatching = r.submission ? records.dispatch(r, expired) : undefined;
     // A duplicate, a replay or a stalled reserver that lost the race inspects the pending handoff.
     if (!dispatching) return report(records.get(r.id));
@@ -667,12 +679,29 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (acknowledgedRunId && records.get(r.id).ownerStopped) await cancelRun(r.id, acknowledgedRunId);
     return report(settle(r, run, diagnostic, rejection));
   }
+  // Fresh check that the delivery still belongs where it was admitted. Returns the refusal cause, or undefined to proceed.
+  async function launchGate(r: Handoff) {
+    try {
+      const parent = await bb.sdk.threads.get({ threadId: r.owner });
+      if (parent.deletedAt != null || parent.archivedAt) return "The owning parent thread is " + (parent.deletedAt != null ? "deleted" : "archived") + ". Nothing is dispatched.";
+      if (parent.environmentId !== r.environmentId || parent.projectId !== r.projectId)
+        return "The owning parent is no longer in the pinned project and environment. Nothing is dispatched.";
+      const env = await bb.sdk.environments.get({ environmentId: r.environmentId });
+      if (env.status !== "ready") return "The pinned environment is not ready. Nothing is dispatched.";
+      if (env.projectId !== r.projectId) return "The pinned environment belongs to another project. Nothing is dispatched.";
+      if (env.hostId !== r.hostId) return "The pinned environment now runs on another host. Nothing is dispatched.";
+      if (env.hostLifecycle !== "active") return "The pinned environment's host is not active. Nothing is dispatched.";
+    } catch (error) {
+      return "The owning parent or pinned environment cannot be checked: " + String(error instanceof Error ? error.message : error) + ". Nothing is dispatched.";
+    }
+  }
   // Requests stock cancellation of a stopped handoff's run and records it. A pending request under an unexpired claim and an
   // acknowledged request send nothing. Otherwise the claim is saved before the request, so a concurrent path sees it, and
   // stock's answer settles it only while the record still holds this request's token. A failed request keeps its error.
-  async function cancelRun(id: string, runId: string) {
+  async function cancelRun(id: string, runId: string, seen?: Handoff) {
     const token = randomUUID();
     const r = records.cancel(id, v => {
+      if (seen && !sameStop(v, seen)) return;
       const c = v.cancellation;
       if (c?.runId === runId && (c.state === "acknowledged" || (c.state === "pending" && !c.error && (c.leaseUntil ?? 0) > Date.now()))) return;
       v.cancellation = { runId, requestedAt: Date.now(), state: "pending", token, leaseUntil: Date.now() + reservationLease };
@@ -700,17 +729,21 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     c.state !== "acknowledged" && (c.error !== undefined || (c.leaseUntil ?? 0) <= Date.now());
   // The run an owner stop has to cancel: the bound run, or one stock acknowledged before it was bound.
   const stoppedRun = (r: Handoff) => r.workflowId ?? (r.submission?.state === "acknowledged" ? r.submission.runId : undefined);
+  // The row still holds the stop and cancellation record a delayed stock read was based on: same attempt, same stopped run.
+  const sameStop = (v: Handoff, seen: Handoff) => !!v.ownerStopped && v.args.attempt === seen.args.attempt
+    && (v.cancellation?.runId ?? stoppedRun(v)) === (seen.cancellation?.runId ?? stoppedRun(seen))
+    && JSON.stringify(v.cancellation) === JSON.stringify(seen.cancellation);
   // Re-requests an outstanding cancellation and clears the record once stock shows its run terminal. Reads stock only.
   async function reconcileCancellation(r: Handoff): Promise<Handoff> {
     const runId = r.cancellation?.runId ?? stoppedRun(r);
     if (!r.ownerStopped || r.staleRelease || !runId) return r;
     try {
       if (terminal((await stockFor(r).history(runId)).run.status))
-        return r.cancellation ? records.cancel(r.id, v => { delete v.cancellation; }) : r;
+        return r.cancellation ? records.cancel(r.id, v => { if (sameStop(v, r)) delete v.cancellation; }) : r;
     } catch {
       return r;
     }
-    return cancelRun(r.id, runId);
+    return cancelRun(r.id, runId, r);
   }
   // Binds a verified run, restores the retained predecessor on a proven rejection, or records why it stays unbound.
   function settle(r: Handoff, run: History["run"] | undefined, diagnostic: string, rejection?: string) {
@@ -1325,7 +1358,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         const command = "bb openspec-loop advance " + h.run.id + " --json";
         if (advice.kind === "scheduled")
           recovery = { kind: "scheduled", dueAt: advice.dueAt, command,
-            instruction: "Automatic recovery is scheduled for " + new Date(advice.dueAt).toISOString() + ". Run this command once it is due. No owner action is required before then." };
+            instruction: "Automatic recovery is scheduled for " + new Date(advice.dueAt).toISOString() + ". Background reconciliation starts it once due; the owning parent may also run this command then. No owner action is required before then." };
         else if (advice.kind === "eligible")
           recovery = { kind: "advance", command, instruction: "Automatic recovery is due. The owning parent runs this command to start the successor." };
         else recovery = { kind: "resume", command: resumeCommand, instruction: advice.kind === "exhausted"
@@ -1389,6 +1422,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         "Stock submission acknowledgement unavailable: dispatch began and no acknowledgement was saved. " +
         "The reservation stays held and is never resent." + heldClaims(r)),
       rejectedResume: r.rejectedResume,
+      ...(r.reconciliation && !r.closed && { reconciliation: r.reconciliation }),
       ...(r.cancellation && { cancellation: { ...r.cancellation,
         state: r.cancellation.state ?? "pending",
         ...(cancellationRetryable(r.cancellation) && { retry: "bb openspec-loop stop " + r.id + " --json" }) } }),
@@ -2303,6 +2337,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         v.sourceHash = createHash("sha256").update(workflowSource).digest("hex");
         v.predecessor = v.workflowId!;
         delete v.workflowId;
+        // A background reason belongs to the attempt it was recorded for.
+        delete v.reconciliation;
         delete v.submissionDiagnostic;
         delete v.clearance;
         delete v.ownerStopped;
@@ -2471,6 +2507,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         v.sourceHash = createHash("sha256").update(workflowSource).digest("hex");
         v.predecessor = runId;
         delete v.workflowId;
+        // A background reason belongs to the attempt it was recorded for.
+        delete v.reconciliation;
         delete v.submissionDiagnostic;
         delete v.clearance;
         v.skills = skills;
@@ -3021,8 +3059,74 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         reason: "Direct Verify findings were routed to repair and an independent re-Verify" }, ids);
     return undefined;
   }
+  // Background coordinator: one single-flight pass over open handoffs with the recovery policy. It runs the same
+  // advance and status transitions the owning parent uses and never submits for a handoff those guards refuse.
+  const unsettled = new Map<string, Promise<unknown>>();
+  let pass: Promise<void> | undefined;
+  let rerun = false;
+  function reconcile(): Promise<void> {
+    if (pass) { rerun = true; return pass; }
+    pass = (async () => {
+      try { do { rerun = false; await reconcilePass(); } while (rerun); } finally { pass = undefined; }
+    })();
+    return pass;
+  }
+  const reconcileDue = (r: Handoff, now: number) => r.reconciliation?.nextCheckAt
+    ?? r.automatic?.find(s => s.kind === "deferral" && s.run === r.workflowId)?.dueAt ?? now;
+  // When each handoff was last attempted. Lost on reload, which only restarts the rotation.
+  const lastChecked = new Map<string, number>();
+  async function reconcilePass() {
+    const now = Date.now();
+    const open = records.open();
+    for (const id of lastChecked.keys()) if (!open.some(r => r.id === id)) lastChecked.delete(id);
+    // Handoffs not yet due are skipped, and the rest go least recently checked first, so more than a batch cannot starve.
+    const selected = open
+      .filter(r => r.args.recovery && !r.staleRelease && !unsettled.has(r.id) && reconcileDue(r, now) <= now &&
+        !(r.decision && !r.decision.answer && !r.decision.automatic && !r.ownerStopped))
+      .sort((a, b) => (lastChecked.get(a.id) ?? 0) - (lastChecked.get(b.id) ?? 0) || reconcileDue(a, now) - reconcileDue(b, now))
+      .slice(0, reconcileBatch);
+    for (const r of selected) { lastChecked.set(r.id, now); await reconcileOne(r); }
+  }
+  function noteReconciliation(r: Handoff, reason: string) {
+    try {
+      records.reconciliation(r.id, { at: Date.now(), reason: reason.slice(0, 300), nextCheckAt: Date.now() + reconcileRetry },
+        { attempt: r.args.attempt, run: r.workflowId });
+    } catch { /* the handoff is gone */ }
+  }
+  async function reconcileOne(r: Handoff) {
+    const operation = (async () => {
+      const owner = await ownerState(r.owner);
+      if (owner !== "live") return { reason: "The owning parent thread is " + owner + ". Nothing is submitted in the background." };
+      if (r.workflowId && !r.ownerStopped) {
+        const h = await stockFor(r).history(r.workflowId);
+        return terminal(h.run.status) ? { result: await advance(r.owner, r.workflowId) } : {};
+      }
+      return { result: await status(r.owner, r.id) };
+    })();
+    const settled = operation.finally(() => { unsettled.delete(r.id); });
+    unsettled.set(r.id, settled);
+    settled.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), reconcileTimeout); });
+    try {
+      const outcome = await Promise.race([settled, timeout]);
+      if (outcome === "timeout") return noteReconciliation(r, "The background operation exceeded " + reconcileTimeout / 1000 + " seconds.");
+      if (outcome.reason) return noteReconciliation(r, outcome.reason);
+      // A settlement blocker is neither error nor success: claims and any record stay, and status shows it live.
+      const result = outcome.result as { settlement?: unknown; settling?: unknown } | null | undefined;
+      if (result && (result.settlement || result.settling)) return;
+      if (records.get(r.id).reconciliation) records.reconciliation(r.id, undefined, { attempt: r.args.attempt, run: r.workflowId });
+    } catch (error) {
+      noteReconciliation(r, String(error instanceof Error ? error.message : error));
+    } finally { clearTimeout(timer); }
+  }
   return {
+    reconcile,
+    // True when a thread is the owning parent of an open recovery handoff, or a worker that parent owns.
+    involves: (...threads: (string | null | undefined)[]) =>
+      records.open().some(r => r.args.recovery && threads.includes(r.owner)),
     start,
+
     prepare,
     preparationStatus,
     release(owner: string, id: string) {
@@ -3042,7 +3146,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       const r = records.stop(owner, id);
       const runId = stoppedRun(r);
       // A repeated stop rechecks the run in stock like status does; the first stop sends directly so its error is recorded.
-      return report(r.cancellation ? await reconcileCancellation(r) : runId ? await cancelRun(r.id, runId) : records.get(r.id));
+      return report(r.cancellation ? await reconcileCancellation(r) : runId ? await cancelRun(r.id, runId, r) : records.get(r.id));
     },
     answer(owner: string, id: string, attempt: string, decisionId: string, answer: string) {
       const r = records.owner(owner, id);

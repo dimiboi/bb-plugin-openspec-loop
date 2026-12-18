@@ -73,7 +73,7 @@ A run can end before its reporting worker's turn does. A worker whose turn has s
 | `stale-release` | A start released another stale handoff or preparation before creating this handoff. `released` names it and `reason` says why it was stale. |
 | `plan-revision` | A plan revision, proposed by Apply or Repair or found as drift in the planning content or main specs, was routed through Revise and a fresh independent Review with no owner decision. Its `reason` is the finding. At most two per handoff. |
 
-Each call gets one retry, except that under a pinned recovery policy a classified transport failure is deferred: no fresh worker starts and the attempt stops. A second failure or block reaches the owner. The owning parent can run `advance` for the completed run once the deferral is due, and Loop then starts one recovery successor (see [Recovery](#recovery)). The owner can also resume a deferred attempt ordinarily at any time, and the disposition is unchanged. Loop pins the policy on new deliveries only and never adds it to an existing handoff. Report these steps as progress and do not ask the owner to act on them. A plan revision past the limit, or one that Review rules beyond-scope, is a `decision` instead, and the beyond-scope decision quotes Review's reason. An automatic revision is not reported as `decision` and needs no answer.
+Each call gets one retry, except that under a pinned recovery policy a classified transport failure is deferred: no fresh worker starts and the attempt stops. A second failure or block reaches the owner. Background reconciliation starts one recovery successor once the deferral is due, and the owning parent can also run `advance` for the completed run then (see [Recovery](#recovery)). The owner can also resume a deferred attempt ordinarily at any time, and the disposition is unchanged. Loop pins the policy on new deliveries only and never adds it to an existing handoff. Report these steps as progress and do not ask the owner to act on them. A plan revision past the limit, or one that Review rules beyond-scope, is a `decision` instead, and the beyond-scope decision quotes Review's reason. An automatic revision is not reported as `decision` and needs no answer.
 
 ## Retry dispatches
 
@@ -99,6 +99,10 @@ A `stock-replacement` or `loop-retry` entry also has an automatic step. Loop add
 ## Cancellation
 
 `cancellation` appears after an owner stop asked stock to cancel a run, as `{ runId, requestedAt, state, error?, retry? }`. `runId` is the bound run, or a run stock acknowledged before Loop bound it. `state` is `pending` while the request is not yet answered and `acknowledged` once stock has answered. Loop saves a pending request under a claim of one minute before it sends it, so concurrent checks send nothing more while the claim is live. After the claim expires, or after a restart, `stop`, `status`, `advance` and `resume` recheck the run in stock: a cancelled or finished run removes `cancellation`, and the same still-running run of the stopped handoff gets exactly one new request. An acknowledged request is never resent, and a late answer from a superseded request changes nothing. `retry` is the exact `bb openspec-loop stop <handoff> --json` command that repeats the request, shown only while it is pending without an active claim, for example after stock was unreachable (`error` then holds the reason). The stop itself stays in force throughout: Loop grants no worker clearance and starts no successor until an explicit `resume`.
+
+## Reconciliation
+
+`reconciliation` appears when the background coordinator could not reconcile an open handoff, as `{ at, reason, nextCheckAt }`. `reason` is bounded text: the owning parent thread is archived, deleted or unverifiable, a host, stock read or transport was unavailable, or the operation ran past its 120-second bound. `nextCheckAt` is one minute after `at`. The record changes no claim, reservation or run, and a later pass that completes or finds nothing to do removes it. A settlement blocker found in the background is not recorded here: `status` shows it live as `settlement` or `settling`, and the record the pass left earlier stays as it was.
 
 ## Disposition
 
@@ -133,7 +137,7 @@ With stock history, `stockStatus` passes through the run's status string unchang
 | `missing-exit` | One missing exit is the sole qualifying settlement gap. Includes the witness, instructions and a command template requiring an explicit owner rationale. |
 | `blocked` | The assessment found a blocker. Includes the diagnostic and available writer details. |
 | `advance` | Completion-driven revision recovery. The owning parent uses the completed stock run ID from the notice and reports the successor or settlement evidence. |
-| `scheduled` | A deferred infrastructure failure will get an automatic successor. Includes `dueAt`, the time it is due, and the exact `advance` command for the completed run. Nothing launches before then and no owner action is required. Once it is due, status shows `advance` with the same command. |
+| `scheduled` | A deferred infrastructure failure will get an automatic successor. Includes `dueAt`, the time it is due, and the exact `advance` command for the completed run. Nothing launches before then and no owner action is required. Once it is due, background reconciliation starts the successor, and the owning parent may also run the command. Status shows `advance` with the same command until then. |
 | `resume` | An attempt stopped on an automatic plan revision that it could not route itself, such as a direct Verify attempt. Includes the exact ordinary `resume` command. No decision is waiting. The resume enters at Revise, then Review, Apply and Verify. |
 
 `resume` is also the advice when automatic recovery is exhausted (three successors have been dispatched for the handoff) or no longer applies, and when a recovery reservation was never dispatched. A dispatched successor slot is never refunded or replenished: a reload, a repeated `advance`, an explicit resume and progress do not reset it, and an ambiguous launch still charges one slot. Observation, including status, spends nothing.
@@ -168,3 +172,9 @@ BB does not tell a plugin which thread made a request. The card asks about the t
 - [Automatic recovery steps in status](../../openspec/specs/openspec-change-loop/spec.md#requirement-automatic-recovery-steps-in-status)
 - [Closeout card built from saved records only](../../openspec/specs/openspec-change-loop/spec.md#requirement-closeout-card-built-from-saved-records-only)
 - [Closeout card limited to the owning thread](../../openspec/specs/openspec-change-loop/spec.md#requirement-closeout-card-limited-to-the-owning-thread)
+
+## Launch gate
+
+Immediately before every dispatch (start, resume, advance, infrastructure recovery, a background pass and the completion of an expired reservation), Loop rereads the owning parent thread and the pinned environment. The parent must be neither archived nor deleted and still in the pinned project and environment. The environment must be ready, in the pinned project and on the pinned host, with an active host lifecycle.
+
+When a check fails, or a lookup fails transiently, Loop dispatches nothing and charges no recovery slot, and `submissionDiagnostic` names the cause. A recovery reservation restores its predecessor, and a later background pass, `advance` or owner resume can reserve it again when due. Any other reservation stays `reserved` with its claims, and only an eligible owner resume of the matching form completes it after its lease expires, which runs the gate again. Late acknowledgement reconciliation and cancellation of an already dispatched run never pass through the gate.
