@@ -15,6 +15,8 @@ type Turn = {
   runtimeFailed?: boolean;
   errors: Map<string, number>;
   stockErrors: Map<string, number>;
+  // Terminal provider errors with their structured metadata, in event order.
+  providerErrors: { cause: string; errorInfo?: { category?: unknown; httpStatusCode?: number | null; providerCode?: string | null; retryAfterMs?: unknown } | null; createdAt: number }[];
 };
 // A started turn with no terminal outcome is still finishing, which differs from conflicting evidence.
 export class Settling extends Error {
@@ -111,7 +113,7 @@ export function workerLifecycle(events: Event[]) {
     const session = "providerThreadId" in event.data ? event.data.providerThreadId : undefined;
     let turn = turns.get(turnId);
     if (!turn) {
-      turn = { session: "", accepted: 0, errors: new Map(), stockErrors: new Map() };
+      turn = { session: "", accepted: 0, errors: new Map(), stockErrors: new Map(), providerErrors: [] };
       turns.set(turnId, turn);
     }
     if (session) {
@@ -142,6 +144,7 @@ export function workerLifecycle(events: Event[]) {
       const cause = event.data.detail || event.data.message;
       if (cause && !turn.errors.has(cause)) turn.errors.set(cause, event.createdAt);
       const { errorInfo } = event.data;
+      if (cause) turn.providerErrors.push({ cause, errorInfo, createdAt: event.createdAt });
       const facts = errorInfo && [errorInfo.category,
         errorInfo.httpStatusCode === null ? null : "HTTP " + errorInfo.httpStatusCode, errorInfo.providerCode]
         .filter(fact => fact !== null);
@@ -328,7 +331,7 @@ export function failedCallTurn(events: Event[], call: History["calls"][number]) 
       (outcome.data.error?.message !== call.error && (turn.stockErrors.get(call.error) ?? Infinity) > call.finishedAt &&
         !(reopened && call.error === "Workflow worker failed while its retry was handed off"))) return undefined;
   checkRetryLineage(requests, outcome.seq);
-  return { outcome, errors: turn.errors, finishedAt: call.finishedAt };
+  return { outcome, errors: turn.errors, providerErrors: turn.providerErrors, finishedAt: call.finishedAt };
 }
 
 export function failureCause(events: Event[], call: History["calls"][number]) {
@@ -337,4 +340,29 @@ export function failureCause(events: Event[], call: History["calls"][number]) {
   const { outcome, errors, finishedAt } = failed;
   const causes = [...errors].filter(([, createdAt]) => createdAt <= finishedAt);
   return causes.length === 1 ? causes[0][0] : outcome.data.error?.message;
+}
+
+// Temporary infrastructure signals. ETIMEDOUT and other ambiguous timeouts are deliberately absent.
+const transportCodes = ["ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED"];
+// delayMs is the provider's own structured retry delay, when the error carries one.
+export type Classification = { kind: "infrastructure"; signal: string; delayMs?: number } | { kind: "other" };
+const other: Classification = { kind: "other" };
+const refusal = /authentication failed|unauthori[sz]ed|forbidden|permission denied/i;
+// Reads only the worker's matched terminal provider error, never tool output or model text.
+export function classifyFailure(failed: ReturnType<typeof failedCallTurn>): Classification {
+  if (!failed) return other;
+  const errors = failed.providerErrors.filter(error => error.createdAt <= failed.finishedAt);
+  if (errors.length !== 1) return other;
+  const { cause, errorInfo } = errors[0];
+  const status = errorInfo?.httpStatusCode ?? null, code = errorInfo?.providerCode ?? null;
+  // An explicit authentication or permission refusal overrides incidental transport tokens and structured facts.
+  if (status === 401 || status === 403 || /auth|permission/i.test(String(errorInfo?.category ?? "")) || refusal.test(cause)) return other;
+  // Structured metadata decides alone; the category never qualifies by itself.
+  if (status !== null || code !== null) {
+    const delay = typeof errorInfo?.retryAfterMs === "number" && errorInfo.retryAfterMs > 0 ? { delayMs: errorInfo.retryAfterMs } : {};
+    if (status === 429) return { kind: "infrastructure", signal: "HTTP 429", ...delay };
+    return code && transportCodes.includes(code) && (status === null) ? { kind: "infrastructure", signal: code, ...delay } : other;
+  }
+  const tokens = transportCodes.filter(token => new RegExp("(?<![A-Za-z0-9_])" + token + "(?![A-Za-z0-9_])").test(cause));
+  return tokens.length === 1 ? { kind: "infrastructure", signal: tokens[0] } : other;
 }

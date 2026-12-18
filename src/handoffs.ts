@@ -88,9 +88,13 @@ export interface ReleaseStep {
   request?: undefined;
   missing?: undefined;
   verdict?: undefined;
+  signal?: undefined;
+  confirmed?: undefined;
+  unconfirmed?: undefined;
+  dueAt?: undefined;
 }
 export interface RunStep {
-  kind: "failed-call-retry" | "blocked-retry" | "verify-repair" | "plan-revision";
+  kind: "failed-call-retry" | "blocked-retry" | "verify-repair" | "plan-revision" | "deferral";
   reason: string;
   // Identifiers that were never observed are omitted and named in `missing`.
   run?: string;
@@ -102,6 +106,12 @@ export interface RunStep {
   at: number;
   // The clean Review verdict that cleared a plan revision.
   verdict?: string;
+  // A deferral's classified signal, whether the coordinator reconfirmed it, and why not when it could not.
+  signal?: string;
+  confirmed?: boolean;
+  unconfirmed?: string;
+  // A deferral's absolute due time for its recovery successor.
+  dueAt?: number;
 }
 // One observed retry dispatch, recorded whether or not its worker ever obtained clearance.
 export interface Dispatch {
@@ -136,6 +146,8 @@ export interface Submission {
   attempt: string;
   entry: "review" | "reconcile" | "revise" | "verify";
   coordinatorVersion?: 1;
+  // Pinned on new admissions only; an absent field keeps recovery owner-controlled.
+  recovery?: { version: 1 };
   // After an automatic revision, the parent advances one settled phase at a time.
   step?: "Review" | "Revise" | "Apply" | "Verify" | "Archive";
   resultTransport?: "ack-v1";
@@ -162,7 +174,9 @@ export interface SubmissionJournal {
   state: "reserved" | "dispatching" | "acknowledged" | "bound";
   attempt: string;
   sourceHash: string;
-  reason: "start" | "resume" | "verify-only" | "advance";
+  reason: "start" | "resume" | "verify-only" | "advance" | "recovery";
+  // The inputs at the time a recovery was reserved. The dispatch step refuses if they changed.
+  inputs?: Evidence;
   // Retained until the run is bound, so a crash cannot lose the previous binding.
   predecessor?: Record;
   checkpoint?: VerifyCheckpoint;
@@ -295,6 +309,8 @@ export interface Record {
   evidence?: EvidenceRecord;
   automatic?: AutomaticStep[];
   dispatches?: Dispatch[];
+  // Automatic recovery successors: a slot is claimed at reservation and counts as used once dispatched.
+  recoveryBudget?: { used: number; slots: { attempt: string; run: string; reservedAt: number; dispatchedAt?: number }[] };
   autoRevisions?: number;
   continuation?: {
     version: 1;
@@ -490,6 +506,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           phaseModels,
           entry: "review",
           ...(coordinatorVersion && { coordinatorVersion }),
+          recovery: { version: 1 },
         },
       };
       r.submission = reservation(r, "start");
@@ -619,6 +636,12 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected))) ||
           (expired && row.submission.leaseUntil > Date.now())) return undefined;
       row.submission.state = "dispatching";
+      const budget = row.recoveryBudget;
+      const slot = row.submission.reason === "recovery" ? budget?.slots.find(s => s.attempt === row.submission!.attempt) : undefined;
+      if (budget && slot) {
+        slot.dispatchedAt = Date.now();
+        budget.used = budget.slots.filter(s => s.dispatchedAt !== undefined).length;
+      }
       save(row);
       return row;
     }).immediate,

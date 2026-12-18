@@ -83,6 +83,13 @@ const rechecks = { ...savedRechecks };
 let revised = false;
 const retried = { Review: true, Revise: true, Apply: true, Verify: true };
 const reason = error => String((error && error.message) || error);
+// A pinned recovery policy defers a failed call whose stock error names exactly one transport token.
+// ETIMEDOUT and unexplained timeouts never qualify. Loop reconfirms the attribution from the worker's events.
+function transportSignal(message) {
+  if (!args.recovery || /^(Structured output failed|Could not handle worker result)/.test(message)) return undefined;
+  const found = ["ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED"].filter(token => new RegExp("(?<![A-Za-z0-9_])" + token + "(?![A-Za-z0-9_])").test(message));
+  return found.length === 1 ? found[0] : undefined;
+}
 async function call(stage, prior) {
   phase(stage);
   if (stage === "Revise") revised = true;
@@ -130,6 +137,9 @@ async function call(stage, prior) {
     first = await agent(prompt(), options);
   } catch (error) {
     const earlier = reason(error);
+    const signal = transportSignal(earlier);
+    if (signal) return { kind: "blocked", findings: [], checks: [], infrastructure: { signal, stage: action },
+      evidence: "Infrastructure failure deferred under the recovery policy: the " + action + " call failed in stock with " + signal + ". No retry worker started. Stock error: " + earlier };
     try {
       return await agent(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which failed in stock with: " + earlier +
         ". Redo the call with a fresh start. Check the workspace for partial changes from the failed worker before you rely on it."), options);

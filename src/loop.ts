@@ -28,7 +28,7 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { isUnknownRun, stockCli, type History } from "./stock.ts";
-import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleWitnesses, recheckDeclines, Settling, settlingCause, workerEvents, workerLifecycle } from "./worker-settlement.ts";
+import { checkDispatches, checkRepairs, classifyFailure, failedCallTurn, failureCause, lifecycleWitnesses, recheckDeclines, Settling, settlingCause, workerEvents, workerLifecycle } from "./worker-settlement.ts";
 import { workflowSource } from "./workflow.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phases } from "./phases.ts";
@@ -205,6 +205,8 @@ function verifyEntryPhases(phases: (string | null)[]) {
   }
   return true;
 }
+// Waits before the first, second and third automatic infrastructure successor.
+const recoveryDelays = [60_000, 5 * 60_000, 30 * 60_000];
 // A failed Verify and its automatic retry count as one failed Verify disposition.
 function failedVerifyTail(calls: StockCall[]) {
   const failed = (call: StockCall | undefined) => call?.phase === "Verify" && call.status === "failed";
@@ -451,7 +453,10 @@ function verifyRetryCheckpoint(r: Handoff, chain: { history: History; args: Sett
       historyDigest = evidenceDigest([historyDigest, history]);
       continue;
     }
-    if (history.run.status !== "failed" || history.run.phase !== "Verify" || last?.phase !== "Verify" ||
+    // A confirmed deferral ends its stock run succeeded with a blocked result, so its failed Verify call qualifies too.
+    const deferred = history.run.status === "succeeded" &&
+      !!r.automatic?.some(step => step.kind === "deferral" && step.confirmed && step.run === history.run.id);
+    if ((history.run.status !== "failed" && !deferred) || (!deferred && history.run.phase !== "Verify") || last?.phase !== "Verify" ||
         last.status !== "failed" || last.source !== "live" || !last.childThreadId || last.result != null)
       throw new Error("Verify-only resume requires a failed live Verify call.");
     if (index === appliedIndex && (args.entry === "verify" || args.entry === "reconcile"))
@@ -621,6 +626,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const saved = records.get(r.id);
     if (saved.ownerStopped || saved.closed) return report(saved);
     const client = stockFor(r);
+    // A recovery reservation is rechecked just before the dispatch transaction. The expired path rechecked in completeUnbound.
+    if (!expired && r.submission?.reason === "recovery" && r.submission.state === "reserved") {
+      const why = await recoveryRefusal(r);
+      if (why) return { ...await report(refuseRecovery(r), undefined, true), submissionDiagnostic: why };
+    }
     const dispatching = r.submission ? records.dispatch(r, expired) : undefined;
     // A duplicate, a replay or a stalled reserver that lost the race inspects the pending handoff.
     if (!dispatching) return report(records.get(r.id));
@@ -658,12 +668,88 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   function settle(r: Handoff, run: History["run"] | undefined, diagnostic: string, rejection?: string) {
     const predecessor = r.submission?.predecessor;
     return records.submission(r, (v) => {
+      // A dispatched recovery slot is never refunded: the restored record keeps the current budget.
       if (rejection && predecessor) return {
         ...predecessor, missingExitException: r.missingExitException, rejectedResume: { attempt: r.args.attempt, diagnostic: rejection },
+        ...(r.recoveryBudget && { recoveryBudget: r.recoveryBudget }),
       };
       if (run) bind(v, run.id);
       else v.submissionDiagnostic = diagnostic;
     });
+  }
+  // The shared dispatch-time recheck of a recovery reservation: fresh eligibility of the retained predecessor, and the
+  // inputs the reservation recorded. Undefined means the dispatch may proceed.
+  async function recoveryRefusal(r: Handoff) {
+    const before = r.submission?.predecessor;
+    if (r.submission?.reason !== "recovery" || !before?.workflowId) return "A recovery reservation has no predecessor run.";
+    try {
+      const prior = await stockFor(r).history(before.workflowId, true);
+      const now = await recoveryEligibility(before, prior, Date.now());
+      if (now.kind !== "eligible")
+        return "Recovery is no longer eligible: " + (now.kind === "ineligible" ? now.reason : "it is " + now.kind) + ".";
+      const current = await host.call("snapshot", r.workspace, options(r));
+      if (r.args.entry === "verify") verifyRetryInputs(r, current, r.args.verifyCheckpoint?.fingerprint);
+      else if (r.submission.inputs && current.full !== r.submission.inputs.full)
+        return "Inputs changed after the recovery was reserved.";
+    } catch (error) {
+      return "Recovery cannot be rechecked: " + String(error instanceof Error ? error.message : error);
+    }
+  }
+  // Before the dispatch transaction a refusal restores the predecessor exactly, without the claimed budget slot.
+  const refuseRecovery = (r: Handoff) => records.submission(r, v => ({ ...v.submission!.predecessor! }));
+  // The one eligibility decision, always evaluated fresh from the exact worker, call and failed turn.
+  async function recoveryEligibility(r: Handoff, h: History, now: number): Promise<
+      { kind: "ineligible"; reason: string } | { kind: "scheduled"; dueAt: number } | { kind: "exhausted" } | { kind: "eligible"; dueAt: number }> {
+    const no = (reason: string) => ({ kind: "ineligible" as const, reason });
+    if (!r.args.recovery) return no("The handoff has no recovery policy");
+    if (r.closed || r.staleRelease || r.ownerStopped || r.intent || r.outcome) return no("The handoff is closed, stopped or archiving");
+    if (r.decision && !r.decision.answer) return no("A decision is pending");
+    if (!r.workflowId || h.run.id !== r.workflowId || !matches(r, h.run) || h.run.status !== "succeeded")
+      return no("The bound run is not a completed run of this reservation");
+    // A dispatched slot naming the bound run is only left there by stock's definitive rejection of its successor.
+    if (r.recoveryBudget?.slots.some(s => s.dispatchedAt && s.run === h.run.id))
+      return no("Stock rejected the automatic recovery of this run" +
+        (r.rejectedResume?.diagnostic ? " (" + r.rejectedResume.diagnostic + ")" : ""));
+    const call = h.calls.at(-1);
+    const step = r.automatic?.find(s => s.kind === "deferral" && s.run === h.run.id);
+    if (!step || call?.status !== "failed" || call.runId !== h.run.id || call.source !== "live" || !call.childThreadId ||
+        call.finishedAt == null || step.call !== call.id || step.worker !== call.childThreadId)
+      return no("No deferral matches the failed live call");
+    let fresh: ReturnType<typeof classifyFailure>;
+    try {
+      if (!supportedBbVersion(await detectedVersion()) || !await stockWorkerIdentity(r, h.run.id, call.id, call.childThreadId))
+        return no("The worker's identity could not be verified");
+      fresh = classifyFailure(failedCallTurn(await workerEvents(bb.sdk, call.childThreadId), call));
+    } catch (error) {
+      return no("The worker's events could not be read consistently: " + String(error).slice(0, 200));
+    }
+    if (fresh.kind !== "infrastructure" || fresh.signal !== step.signal)
+      return no("The worker's terminal failure no longer attributes to the deferred infrastructure signal");
+    const used = r.recoveryBudget?.used ?? 0;
+    if (used >= recoveryDelays.length) return { kind: "exhausted" };
+    const dueAt = step.dueAt ?? call.finishedAt + Math.max(recoveryDelays[used], fresh.delayMs ?? 0);
+    if (now < dueAt) return { kind: "scheduled", dueAt };
+    try { await releaseProof(r); } catch (error) {
+      return no("Settlement is not proven: " + String(error instanceof Error ? error.message : error).slice(0, 300));
+    }
+    return { kind: "eligible", dueAt };
+  }
+  // A due recovery reserves one successor through resume's shared transition, then dispatches it once.
+  async function recover(owner: string, r: Handoff, history: History) {
+    r = await syncDeferral(r, history).catch(() => r);
+    const decision = await recoveryEligibility(r, history, Date.now());
+    if (decision.kind === "scheduled" || decision.kind === "exhausted") return report(r, undefined, true);
+    if (decision.kind !== "eligible") return undefined;
+    const confirmed = r.automatic!.find(s => s.kind === "deferral" && s.run === history.run.id)!;
+    if (!confirmed.confirmed)
+      r = records.update(r, v => {
+        const step = v.automatic!.find(s => s.kind === "deferral" && s.run === history.run.id)!;
+        step.confirmed = true;
+        delete step.unconfirmed;
+        step.dueAt ??= decision.dueAt;
+        return v;
+      });
+    return resume(owner, r.id, false, undefined, true);
   }
   // Reads the acknowledged run and hands it to `found` when it matches the reserved identity.
   async function verifyAcknowledged(r: Handoff, runId: string, found: (run: History["run"]) => void) {
@@ -675,7 +761,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   // An owner resume finishes a launch the original invocation could not. Undefined means ordinary resume rules apply.
   async function completeUnbound(r: Handoff, verifyOnly: boolean) {
     const j = r.submission;
-    if (!j || r.workflowId || r.closed || r.intent || (j.reason === "verify-only") !== verifyOnly) return;
+    if (!j || r.workflowId || r.closed || r.intent) return;
+    // A recovery reservation completes by plain resume, or by --verify-only when it entered at Verify.
+    if (j.reason === "recovery") {
+      if (verifyOnly && r.args.entry !== "verify") {
+        if (j.state === "reserved" && j.leaseUntil <= Date.now())
+          throw new Error("Cannot complete the recovery reservation for handoff " + r.id + " with --verify-only: it enters at Apply. Use plain resume." + heldClaims(r));
+        return;
+      }
+    } else if ((j.reason === "verify-only") !== verifyOnly) return;
     if (j.state === "acknowledged" && j.runId && j.attempt === r.args.attempt) {
       if (j.leaseUntil > Date.now()) return;
       let run: History["run"] | undefined;
@@ -706,9 +800,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const current = await host.call("snapshot", r.workspace, options(r));
     if (j.reason === "advance" && current.full !== r.latest?.fingerprint)
       throw fail("inputs changed after the accepted phase.");
-    if (r.args.verifyCheckpoint)
+    // A recovery reservation leaves its Verify checkpoint to recoveryRefusal, which restores the predecessor on refusal.
+    if (r.args.verifyCheckpoint && j.reason !== "recovery")
       try { verifyRetryInputs(r, current, r.args.verifyCheckpoint.fingerprint); }
       catch (error) { throw fail(String(error instanceof Error ? error.message : error)); }
+    // The shared recheck of a recovery reservation. A refusal restores the predecessor and resume continues from it.
+    if (j.reason === "recovery" && await recoveryRefusal(r)) { refuseRecovery(r); return; }
     return launch(r, true);
   }
   async function identifyStart(owner: string, request: Partial<Request>) {
@@ -1069,13 +1166,59 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return r;
     }
   }
+  // The workflow's deferral of a transport failure becomes one step per run. Only a step the coordinator
+  // reconfirmed from the worker's own failed turn is confirmed; later recovery never relies on the rest.
+  async function syncDeferral(r: Handoff, h: History) {
+    // The script's blocked value nests the marked result under applied, repair, prior or verdict.
+    const find = (value: unknown, depth = 0): unknown => {
+      if (!value || typeof value !== "object" || depth > 4) return undefined;
+      const { infrastructure, ...rest } = value as { infrastructure?: { signal?: unknown } };
+      if (typeof infrastructure?.signal === "string") return infrastructure.signal;
+      for (const item of Object.values(rest)) if (find(item, depth + 1)) return find(item, depth + 1);
+    };
+    const signal = find(h.run.result);
+    if (r.closed || r.staleRelease || !r.args.recovery || typeof signal !== "string" || h.run.id !== r.workflowId ||
+        !matches(r, h.run) || h.run.status !== "succeeded" || r.automatic?.some(step => step.kind === "deferral" && step.run === h.run.id))
+      return r;
+    const call = h.calls.at(-1);
+    let unconfirmed: string | undefined;
+    let dueAt: number | undefined;
+    if (call?.status !== "failed" || call.runId !== h.run.id || call.source !== "live" || !call.childThreadId)
+      unconfirmed = "The run has no failed live call with a recorded worker";
+    else try {
+      if (!supportedBbVersion(await detectedVersion()) ||
+          !await stockWorkerIdentity(r, h.run.id, call.id, call.childThreadId)) unconfirmed = "The worker's identity could not be verified";
+      else {
+        const classified = classifyFailure(failedCallTurn(await workerEvents(bb.sdk, call.childThreadId), call));
+        if (classified.kind !== "infrastructure") unconfirmed = "The worker's terminal failure does not attribute to infrastructure";
+        else if (classified.signal !== signal) unconfirmed = "The worker's terminal failure shows " + classified.signal + ", not " + signal;
+        else if (call.finishedAt != null && (r.recoveryBudget?.used ?? 0) < recoveryDelays.length)
+          dueAt = call.finishedAt + Math.max(recoveryDelays[r.recoveryBudget?.used ?? 0], classified.delayMs ?? 0);
+      }
+    } catch (error) {
+      unconfirmed = "The worker's events could not be read consistently: " + String(error).slice(0, 200);
+    }
+    const step = runStep({ at: Date.now(), kind: "deferral", signal, confirmed: !unconfirmed,
+      ...(unconfirmed && { unconfirmed }), ...(dueAt !== undefined && { dueAt }),
+      reason: "Retry deferred for " + signal + (call?.error ? ". Stock error: " + call.error : "") },
+    { run: h.run.id, call: call?.status === "failed" ? call.id : undefined, worker: call?.childThreadId ?? undefined });
+    try {
+      return records.update(r, v => {
+        (v.automatic ??= []).push(step);
+        return v;
+      });
+    } catch {
+      return r;
+    }
+  }
   async function report(r: Handoff, failure?: unknown, inspectSettlement = false) {
     let settlement = failure === undefined ? undefined : String(failure);
     let settling: { run: string; call?: string; worker?: string; since: number } | undefined;
     // A stale-released handoff's runs may be gone and its owner deleted, so status keeps the recorded summary.
     const h = r.workflowId && !r.staleRelease ? await stockFor(r).history(r.workflowId).catch(() => undefined) : undefined;
     if (h) r = await syncDispatches(r, h);
-    let recovery: Awaited<ReturnType<typeof assessVerifyRecovery>> | { kind: "resume" | "advance"; command: string; instruction: string } | undefined;
+    if (h) r = await syncDeferral(r, h).catch(() => r);
+    let recovery: Awaited<ReturnType<typeof assessVerifyRecovery>> | { kind: "resume" | "advance" | "scheduled"; command: string; instruction: string; dueAt?: number } | undefined;
     if (inspectSettlement && !r.closed && h && terminal(h.run.status)) {
       const failed = failedLiveCall(r, h);
       const eligible = failed?.phase === "Verify" && failed.result == null && !r.intent && !r.outcome &&
@@ -1120,6 +1263,24 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         pendingRevision(r)?.id === r.decision.id)
       recovery = { kind: "resume", command: "bb openspec-loop resume " + r.id + " --json",
         instruction: "Plan revision recorded automatically. An ordinary resume routes it through Revise, Review, Apply and Verify. There is no decision to answer." };
+    if (!recovery && inspectSettlement && !r.closed && r.args.recovery) {
+      const resumeCommand = "bb openspec-loop resume " + r.id + " --json";
+      if (!r.workflowId && r.submission?.reason === "recovery" && r.submission.state === "reserved")
+        recovery = { kind: "resume", command: resumeCommand,
+          instruction: "A recovery reservation was never dispatched. Plain resume completes it after its lease, or ordinary routing continues if the recheck refuses." };
+      else if (h && r.workflowId === h.run.id && r.automatic?.some(step => step.kind === "deferral" && step.confirmed && step.run === h.run.id)) {
+        const advice = await recoveryEligibility(r, h, Date.now());
+        const command = "bb openspec-loop advance " + h.run.id + " --json";
+        if (advice.kind === "scheduled")
+          recovery = { kind: "scheduled", dueAt: advice.dueAt, command,
+            instruction: "Automatic recovery is scheduled for " + new Date(advice.dueAt).toISOString() + ". Run this command once it is due. No owner action is required before then." };
+        else if (advice.kind === "eligible")
+          recovery = { kind: "advance", command, instruction: "Automatic recovery is due. The owning parent runs this command to start the successor." };
+        else recovery = { kind: "resume", command: resumeCommand, instruction: advice.kind === "exhausted"
+          ? "Automatic recovery is exhausted after " + recoveryDelays.length + " successors. Resume explicitly once the cause is fixed."
+          : "Automatic recovery does not apply (" + advice.reason + "). Resume explicitly when the cause is fixed." };
+      }
+    }
     const stale = r.staleRelease;
     const execution = r.ownerClosure ?? (stale && {
       phase: stale.phase ?? null,
@@ -1947,7 +2108,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
   }
   async function resume(owner: string, id: string, verifyOnly = false,
-    approval?: Pick<MissingExitException, "run" | "command" | "riskAcceptance">) {
+    approval?: Pick<MissingExitException, "run" | "command" | "riskAcceptance">, recovering = false) {
     let r = records.owner(owner, id);
     if (approval && !verifyOnly) throw new Error("A missing-exit exception requires Verify-only resume.");
     if (approval && r.missingExitException) {
@@ -1960,6 +2121,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!approval && !r.workflowId) {
       const completed = await completeUnbound(r, verifyOnly);
       if (completed) return completed;
+      // A refused recovery reservation restored the bound predecessor: ordinary routing continues from it.
+      r = records.owner(owner, id);
     }
     if (!r.workflowId || r.closed || r.intent) {
       if (approval) throw new Error("A missing-exit exception requires an open bound handoff before archive.");
@@ -1989,7 +2152,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const identity = await resumeIdentity(r);
     const rechecks = outstandingRechecks(r, history);
     let checkpoint: VerifyCheckpoint | undefined;
-    if (verifyOnly || (history.run.status === "failed" && history.run.phase === "Verify" && r.latest?.phase === "Apply")) {
+    if (verifyOnly || (history.run.status === "failed" && history.run.phase === "Verify" && r.latest?.phase === "Apply") ||
+        (recovering && history.calls.at(-1)?.phase === "Verify" && r.latest?.phase === "Apply")) {
       try {
         checkpoint = await strictVerifyCheckpoint(r, chain, identity, rechecks);
       } catch (error) {
@@ -2071,8 +2235,14 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const skills = await selections(r.projectId, r.environmentId, r.hostId, r.workspace.checkout, phaseModels,
       applicable, r);
     let next: Handoff;
+    const attempt = randomUUID(), completedRun = r.workflowId!;
+    const inputs = recovering ? await liveInputs() : undefined;
     try {
       next = records.update(r, (v) => {
+        if (recovering) {
+          (v.recoveryBudget ??= { used: 0, slots: [] }).slots.push({ attempt, run: completedRun, reservedAt: Date.now() });
+          v.continuation?.runs.push(completedRun);
+        }
         if (recovery) v.missingExitException = recovery;
         v.reservedAt = Date.now();
         v.sourceHash = createHash("sha256").update(workflowSource).digest("hex");
@@ -2089,7 +2259,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           ...v.args,
           skills,
           phaseModels,
-          attempt: randomUUID(),
+          attempt,
           entry,
           prior: v.latest?.result,
           decision: answers.at(-1),
@@ -2107,7 +2277,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         };
         delete v.verified;
         delete v.assessed;
-        v.submission = reservation(v, verifyOnly ? "verify-only" : "resume", r);
+        v.submission = recovering ? { ...reservation(v, "recovery", r), inputs } : reservation(v, verifyOnly ? "verify-only" : "resume", r);
         return v;
       });
     } catch (error) {
@@ -2156,6 +2326,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     if (r.closed || r.ownerStopped || history.run.status === "cancelled")
       return report(r);
+    // A deferred infrastructure failure may be due for an automatic successor. It needs no continuation or accepted result.
+    if (r.args.recovery && r.workflowId === runId) {
+      const recovered = await recover(owner, r, history);
+      if (recovered) return recovered;
+      r = records.get(r.id);
+    }
     if (!r.continuation?.active) return (await status(owner, r.id))!;
     if (r.continuation.limit) return report(r);
     if (r.workflowId !== runId) return report(r);

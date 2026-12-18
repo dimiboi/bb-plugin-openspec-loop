@@ -24,7 +24,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `submit` | Receipt flag serialized as `false` on reports. Check `workflowId` for binding. | Always | No |
 | `submissionDiagnostic` | Recorded diagnostic from an unverified submission. | When recorded | No |
 | `submissionHold` | A launch that was dispatched but has no trusted acknowledgement, with the evidence still missing. See below. | While held | No |
-| `rejectedResume` | Attempt ID and diagnostic for a rejected resume that restored the predecessor. | When recorded | No |
+| `rejectedResume` | Attempt ID and diagnostic for a rejected resume that restored the predecessor. After a rejected automatic recovery, that run gets no further automatic dispatch: status shows `recovery.kind: "resume"` with this diagnostic, and replays spend no slot. | When recorded | No |
 | `missingExitException` | The single accepted missing-exit audit, including the witness and owner rationale. | When recorded | No |
 | `recovery` | The available continuation or recovery action for this handoff. See below. | When assessed and still current | No |
 | `submissionBlocker` | Stock cannot prove retention coverage for this pending submission. | When open and unbound | No |
@@ -62,17 +62,18 @@ A run can end before its reporting worker's turn does. A worker whose turn has s
 
 ## Automatic steps
 
-`automaticSteps` lists each retry or re-route Loop made without asking the owner, as `{ kind, reason, run, call, worker, request, missing, at }`. `kind`, `reason` and `at` are always present. `run`, `call` and `worker` are present only when Loop observed them, and `missing` lists the ones it did not. For example, a plan revision recorded on owner resume has no live call or worker, so it omits both and lists `call` and `worker` in `missing`. `request` appears when the step was backfilled from a [dispatch](#retry-dispatches) that has one. A `stale-release` step has `{ kind, reason, released, at }` instead, with the released handoff or preparation ID in `released`.
+`automaticSteps` lists each retry or re-route Loop made without asking the owner, as `{ kind, reason, run, call, worker, request, missing, at }`. `kind`, `reason` and `at` are always present. `run`, `call` and `worker` are present only when Loop observed them, and `missing` lists the ones it did not. For example, a plan revision recorded on owner resume has no live call or worker, so it omits both and lists `call` and `worker` in `missing`. `request` appears when the step was backfilled from a [dispatch](#retry-dispatches) that has one. A `stale-release` step has `{ kind, reason, released, at }` instead, with the released handoff or preparation ID in `released`. A `deferral` step adds `signal`, `confirmed`, `dueAt` and, when unconfirmed, `unconfirmed`.
 
 | `kind` | Meaning |
 | --- | --- |
 | `failed-call-retry` | A fresh worker took over after a Review, Revise, Apply, Repair or Verify call failed in stock. |
 | `blocked-retry` | A fresh worker took over after a first Apply, Repair or Verify block that had no pending decision, drift or plan revision. |
+| `deferral` | A delivery with a pinned recovery policy had a call fail with a temporary transport failure, so Loop started no retry worker and the attempt stopped. `signal` is always one of `ENOTFOUND`, `EAI_AGAIN`, `ECONNRESET` or `ECONNREFUSED`, as named in the failed call's stock error. An HTTP 429 is not deferred in this increment and gets the ordinary single retry. `confirmed` is `true` when the worker's terminal provider error classifies to the same signal, from a structured transport `providerCode` or the token in the message. An explicit authentication or permission refusal never qualifies, whatever transport tokens the message also contains. Otherwise `confirmed` is `false` and `unconfirmed` says why. Nothing relies on an unconfirmed step until a fresh check confirms it from the exact worker, call and failed turn. That check updates the one step in place and never adds a second entry for the run. `dueAt` is the absolute time (milliseconds since the epoch) at which the recovery successor is due: the failed call's finish time plus 1, 5 or 30 minutes for the first, second or third successor, or a longer retry delay the provider reported. |
 | `verify-repair` | Direct Verify findings were routed to Apply repair and an independent re-Verify. |
 | `stale-release` | A start released another stale handoff or preparation before creating this handoff. `released` names it and `reason` says why it was stale. |
 | `plan-revision` | A plan revision, proposed by Apply or Repair or found as drift in the planning content or main specs, was routed through Revise and a fresh independent Review with no owner decision. Its `reason` is the finding. At most two per handoff. |
 
-Each call gets one retry. A second failure or block reaches the owner. Report these steps as progress and do not ask the owner to act on them. A plan revision past the limit, or one that Review rules beyond-scope, is a `decision` instead, and the beyond-scope decision quotes Review's reason. An automatic revision is not reported as `decision` and needs no answer.
+Each call gets one retry, except that under a pinned recovery policy a classified transport failure is deferred: no fresh worker starts and the attempt stops. A second failure or block reaches the owner. The owning parent can run `advance` for the completed run once the deferral is due, and Loop then starts one recovery successor (see [Recovery](#recovery)). The owner can also resume a deferred attempt ordinarily at any time, and the disposition is unchanged. Loop pins the policy on new deliveries only and never adds it to an existing handoff. Report these steps as progress and do not ask the owner to act on them. A plan revision past the limit, or one that Review rules beyond-scope, is a `decision` instead, and the beyond-scope decision quotes Review's reason. An automatic revision is not reported as `decision` and needs no answer.
 
 ## Retry dispatches
 
@@ -128,7 +129,10 @@ With stock history, `stockStatus` passes through the run's status string unchang
 | `missing-exit` | One missing exit is the sole qualifying settlement gap. Includes the witness, instructions and a command template requiring an explicit owner rationale. |
 | `blocked` | The assessment found a blocker. Includes the diagnostic and available writer details. |
 | `advance` | Completion-driven revision recovery. The owning parent uses the completed stock run ID from the notice and reports the successor or settlement evidence. |
+| `scheduled` | A deferred infrastructure failure will get an automatic successor. Includes `dueAt`, the time it is due, and the exact `advance` command for the completed run. Nothing launches before then and no owner action is required. Once it is due, status shows `advance` with the same command. |
 | `resume` | An attempt stopped on an automatic plan revision that it could not route itself, such as a direct Verify attempt. Includes the exact ordinary `resume` command. No decision is waiting. The resume enters at Revise, then Review, Apply and Verify. |
+
+`resume` is also the advice when automatic recovery is exhausted (three successors have been dispatched for the handoff) or no longer applies, and when a recovery reservation was never dispatched. A dispatched successor slot is never refunded or replenished: a reload, a repeated `advance`, an explicit resume and progress do not reset it, and an ambiguous launch still charges one slot. Observation, including status, spends nothing.
 
 See [Review, repair and resume](../guides/review-repair-resume.md) for what to do with the advice.
 

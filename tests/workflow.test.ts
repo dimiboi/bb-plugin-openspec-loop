@@ -10,6 +10,7 @@ import { openHandoffs, matches, type Rechecks, type Request, type Submission } f
 import { assertLive, checkVerdict, phaseInput, supportedBbVersion, verdict } from "../src/loop.ts";
 import { readHistory, UnknownRun, type History } from "../src/stock.ts";
 import { workflowSource } from "../src/workflow.ts";
+import { classifyFailure, failedCallTurn } from "../src/worker-settlement.ts";
 import { phases, type Phase } from "../src/phases.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
 import { loopCommand } from "../src/cli.ts";
@@ -4298,12 +4299,13 @@ test("restart work can be outstanding after a successful turn with no provider r
 const question = { question: "Use the fixture?", evidence: "Existing fixture", consequence: "Use the selected input", planRevision: false };
 const archiveBlock = { ...clean, kind: "blocked" as const, evidence: "Archive pending" };
 
-async function startedRun(t: TestContext, versioned = false) {
+async function startedRun(t: TestContext, versioned = false, legacy = false) {
   const f = harness(t);
   f.hooks.prepare = () => ({ id: "prepared", destination: "archive", verified: domainEvidence });
   const id = (await f.api.start("parent", request))!.handoff;
   // These existing scenarios also specify compatibility with already saved handoffs.
   if (!versioned) f.store.update(f.store.get(id), v => { delete v.args.coordinatorVersion; });
+  if (legacy) f.store.update(f.store.get(id), v => { delete v.args.recovery; });
   return { f, id, run: await phaseRun(f, id) };
 }
 const proceed = (stage: TestStage): RunResult =>
@@ -4499,6 +4501,647 @@ test("a block in a later repair round gets its own retry after an earlier retry"
   });
   assert.deepEqual(stages, ["Review", "Apply", "Apply", "Verify", "Apply", "Apply", "Verify", "Archive"]);
   assert.deepEqual((await f.api.status("parent", id))!.automaticSteps.map(step => step.kind), ["failed-call-retry", "blocked-retry"]);
+});
+
+// Recovery policy and infrastructure classification.
+test("a new start pins the recovery policy and a legacy record never gains it", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  assert.deepEqual(f.store.get(id).args.recovery, { version: 1 });
+  f.store.update(f.store.get(id), v => { delete v.args.recovery; });
+  const legacy = f.store.get(id);
+  await f.api.status("parent", id);
+  await f.reload().status("parent", id);
+  assert.deepEqual(f.store.get(id), legacy);
+  assert.equal("recovery" in f.store.get(id).args, false);
+});
+
+for (const pinned of [true, false])
+  test("a resume successor " + (pinned ? "copies the pinned recovery policy" : "of a legacy record adds none"), async t => {
+    const { api, r, h, store, snapshots, dispatches } = failedVerifyFixture(t);
+    if (!pinned) {
+      store.update(r, record => { delete record.args.recovery; });
+      delete (h.run.args as { recovery?: unknown }).recovery;
+    }
+    snapshots.value = { ...domainEvidence, full: "plan changed", meaning: "new scope" };
+    await api.resume(r.owner, r.id);
+    assert.deepEqual(store.get(r.id).args.recovery, pinned ? { version: 1 } : undefined);
+    assert.deepEqual(dispatches[0].recovery, pinned ? { version: 1 } : undefined);
+  });
+
+function failedTurnOf(providers: object[], status = "failed", error = "boom") {
+  const events = lifecycleEvents("w", "spawn", status);
+  const outcome = events.at(-1)!;
+  Object.assign(outcome.data, { error: { message: error } });
+  const extra = providers.map((data, index) => ({ ...outcome, type: (data as { type?: string }).type ?? "provider/error", id: "extra-" + index,
+    data: (data as { data?: object }).data ?? data }));
+  const rows = [...events.slice(0, -1), ...extra, outcome].map((event, index) => ({ ...event, seq: index + 1, createdAt: index + 1 })) as never[];
+  const call = { type: "call", id: "c", status: "failed", phase: "Apply", source: "live", childThreadId: "w", runId: "r",
+    startedAt: 1, lastActivityAt: 1, finishedAt: 100, error, result: null, repairAttempts: 0 } as never;
+  return failedCallTurn(rows, call);
+}
+const providerError = (detail: string, errorInfo?: object) => ({ providerThreadId: "w-session", detail, ...(errorInfo && { errorInfo }) });
+
+test("failure classification admits only structured transport facts or a narrow signature in the terminal provider error", () => {
+  const info = (category: string, httpStatusCode: number | null, providerCode: string | null) => ({ category, httpStatusCode, providerCode });
+  const infrastructure = (signal: string) => ({ kind: "infrastructure", signal });
+  assert.deepEqual(classifyFailure(failedTurnOf([providerError("socket hang up", info("network", null, "ECONNRESET"))])), infrastructure("ECONNRESET"));
+  assert.deepEqual(classifyFailure(failedTurnOf([providerError("slow down", info("rate_limit", 429, null))])), infrastructure("HTTP 429"));
+  assert.deepEqual(classifyFailure(failedTurnOf([providerError("getaddrinfo ENOTFOUND api.example.com")])), infrastructure("ENOTFOUND"));
+  // The real-outage shape: the stock error is the provider detail, earlier provider errors will retry, one terminal error has the signature.
+  const outage = failedTurnOf([
+    { type: "provider/error", data: { providerThreadId: "w-session", detail: "Reconnecting 1/5", willRetry: true } },
+    providerError("stream error: getaddrinfo ENOTFOUND api.example.com")], "failed", "stream error: getaddrinfo ENOTFOUND api.example.com");
+  assert.deepEqual(classifyFailure(outage), infrastructure("ENOTFOUND"));
+  const other = { kind: "other" };
+  for (const [label, turn] of [
+    ["HTTP 500 even with a token in the message", failedTurnOf([providerError("ENOTFOUND upstream", info("server", 500, null))])],
+    ["authentication category with HTTP 401", failedTurnOf([providerError("denied", info("authentication", 401, null))])],
+    ["authentication category without codes", failedTurnOf([providerError("ENOTFOUND", info("authentication", null, null))])],
+    ["ETIMEDOUT", failedTurnOf([providerError("connect ETIMEDOUT 1.2.3.4:443")])],
+    ["an unexplained timeout", failedTurnOf([providerError("request timed out")])],
+    ["an authentication refusal", failedTurnOf([providerError("401 Unauthorized: invalid API key")])],
+    ["an unstructured authentication refusal with a transport token", failedTurnOf([providerError("Authentication failed (401 Unauthorized): ENOTFOUND")])],
+    ["a permission refusal with a transport token", failedTurnOf([providerError("Permission denied while resolving ECONNRESET")])],
+    ["HTTP 403 with a transport code", failedTurnOf([providerError("blocked", info("server", 403, "ECONNRESET"))])],
+    ["an authentication category with a transport token", failedTurnOf([providerError("ECONNRESET", info("permission_denied", null, "ECONNRESET"))])],
+    ["a transport code with a conflicting HTTP status", failedTurnOf([providerError("reset", info("network", 502, "ECONNRESET"))])],
+    ["a transport token only on a retried event before a terminal authentication refusal", failedTurnOf([
+      { type: "provider/error", data: { providerThreadId: "w-session", detail: "getaddrinfo ENOTFOUND api.example.com", willRetry: true } },
+      providerError("Authentication failed: invalid key")])],
+    ["two different tokens", failedTurnOf([providerError("ENOTFOUND then ECONNRESET")])],
+    ["a token inside a longer word", failedTurnOf([providerError("XENOTFOUNDY")])],
+    ["owner cancellation", failedTurnOf([providerError("ENOTFOUND")], "interrupted")],
+    ["a structured-output failure", failedTurnOf([providerError("ENOTFOUND")], "failed", "Structured output failed after 2 corrective turns: ENOTFOUND")],
+    ["a token only in tool output or model text", failedTurnOf([{ type: "item/completed", data: { item: { text: "ENOTFOUND api.example.com" } } }])],
+    ["two candidate failed turns", (() => {
+      const first = lifecycleEvents("w", "spawn", "failed"), second = lifecycleEvents("w", "retry", "failed", 4);
+      const rows = [...first, ...second].map((event, index) => ({ ...event, seq: index + 1, createdAt: index + 1 })) as never[];
+      return failedCallTurn(rows, { type: "call", id: "c", status: "failed", source: "live", startedAt: 1, lastActivityAt: 1,
+        finishedAt: 100, error: "boom", result: null, repairAttempts: 0 } as never);
+    })()],
+  ] as const) assert.deepEqual(classifyFailure(turn), other, label);
+});
+
+function defer(run: Awaited<ReturnType<typeof phaseRun>>, f: ReturnType<typeof harness>, error: string, providers: object[] | null) {
+  f.hooks.lifecycle = worker => {
+    if (!worker.startsWith("worker-") || !run.history.calls.some(call => call.childThreadId === worker && call.status === "failed")) return undefined;
+    const events = lifecycleEvents(worker, "spawn", "failed");
+    const outcome = events.at(-1)!;
+    Object.assign(outcome.data, { error: { message: error } });
+    const extra = (providers ?? []).map((data, index) => ({ ...outcome, type: "provider/error", id: "pe-" + index, data: { ...data, providerThreadId: worker + "-session" } }));
+    return [...events.slice(0, -1), ...extra, outcome].map((event, index) => ({ ...event, seq: index + 1, createdAt: index + 1 }));
+  };
+}
+
+test("under the policy a transport failure ends the attempt with a reconfirmed deferral and no retry worker", async t => {
+  const { f, id, run } = await startedRun(t);
+  const stages: string[] = [];
+  const error = "getaddrinfo ENOTFOUND api.example.com";
+  defer(run, f, error, [providerError(error)]);
+  const before = f.store.get(id);
+  const outcome = await run.execute(stage => {
+    stages.push(stage);
+    return stage === "Apply" ? { fail: error } : proceed(stage);
+  });
+  assert.deepEqual(stages, ["Review", "Apply"]);
+  assert.equal((outcome as { kind: string }).kind === "blocked" || "applied" in (outcome as object), true);
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  const status = (await f.reload().status("parent", id))!;
+  const [step, ...others] = status.automaticSteps;
+  assert.equal(others.length, 0);
+  const failed = run.history.calls.at(-1)!;
+  assert.deepEqual({ ...step, at: undefined, reason: undefined, dueAt: undefined }, { kind: "deferral", signal: "ENOTFOUND", confirmed: true,
+    run: run.history.run.id, call: failed.id, worker: failed.childThreadId, at: undefined, reason: undefined, dueAt: undefined });
+  // The first successor is due one minute after the failed call finished, stored as an absolute time.
+  assert.equal(step.dueAt, failed.finishedAt! + 60_000);
+  assert.match(step.reason, /ENOTFOUND/);
+  const after = f.store.get(id);
+  assert.equal(after.decision, undefined);
+  assert.equal(after.autoRevisions, before.autoRevisions);
+  assert.deepEqual(after.answers, before.answers);
+  // A repeat read records nothing more.
+  assert.equal((await f.reload().status("parent", id))!.automaticSteps.length, 1);
+});
+
+test("without the policy the same failure gets the existing single retry", async t => {
+  const { run } = await startedRun(t, false, true);
+  const stages: string[] = [];
+  let applies = 0;
+  await run.execute(stage => {
+    stages.push(stage);
+    return stage === "Apply" && ++applies === 1 ? { fail: "getaddrinfo ENOTFOUND api.example.com" } : proceed(stage);
+  });
+  assert.deepEqual(stages, ["Review", "Apply", "Apply", "Verify", "Archive"]);
+});
+
+test("under the policy a non-transport failure and a structured-output failure containing the token get the existing retry", async t => {
+  for (const error of ["provider refused", "connect ETIMEDOUT 1.2.3.4:443", "Structured output failed after 2 corrective turns: ENOTFOUND"]) {
+    const { run } = await startedRun(t);
+    const stages: string[] = [];
+    let applies = 0;
+    await run.execute(stage => {
+      stages.push(stage);
+      return stage === "Apply" && ++applies === 1 ? { fail: error } : proceed(stage);
+    });
+    assert.deepEqual(stages, ["Review", "Apply", "Apply", "Verify", "Archive"], error);
+  }
+});
+
+test("a deferral the coordinator cannot attribute is recorded unconfirmed and relies on nothing", async t => {
+  const { f, id, run } = await startedRun(t);
+  const error = "tool output: getaddrinfo ENOTFOUND api.example.com";
+  // The failed turn carries no provider error: the token came from a system error or tool output.
+  defer(run, f, error, null);
+  const outcome = await run.execute(stage => stage === "Apply" ? { fail: error } : proceed(stage));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  const status = (await f.reload().status("parent", id))!;
+  const [step] = status.automaticSteps;
+  assert.deepEqual([step.kind, step.signal, step.confirmed], ["deferral", "ENOTFOUND", false]);
+  assert.match(step.unconfirmed!, /does not attribute to infrastructure/);
+  assert.match(step.reason, /ENOTFOUND/);
+  assert.equal(status.state, "succeeded");
+  assert.equal(status.recovery, undefined);
+});
+
+test("the deferral step is a status field only: the packaged script marks its blocked result with the signal", async () => {
+  const stopped = await trace("review", [clean, new Error("read ECONNRESET")], undefined, { recovery: { version: 1 } });
+  assert.deepEqual(stopped.calls.map(({ stage }) => stage), ["Review", "Apply"]);
+  const applied = (stopped.outcome as { applied: { kind: string; infrastructure: unknown; evidence: string } }).applied;
+  assert.equal(applied.kind, "blocked");
+  assert.deepEqual(applied.infrastructure, { signal: "ECONNRESET", stage: "Apply" });
+  assert.match(applied.evidence, /ECONNRESET/);
+  const checker = await trace("verify", [new Error("connect ECONNREFUSED 127.0.0.1:1")], undefined, { recovery: { version: 1 } });
+  assert.deepEqual(checker.calls.map(({ stage }) => stage), ["Verify"]);
+  assert.equal((checker.outcome as { kind: string }).kind, "blocked");
+});
+
+// Bounded infrastructure recovery.
+const outageError = "getaddrinfo ENOTFOUND api.example.com";
+const clock = 1_700_000_000_000;
+async function deferredApply(t: TestContext, error = outageError, providers: object[] | null = [providerError(error)]) {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { f, id, run } = await startedRun(t);
+  defer(run, f, error, providers);
+  const outcome = await run.execute(stage => stage === "Apply" ? { fail: error } : proceed(stage));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  return { f, id, run, runId: run.history.run.id, failedAt: run.history.calls.at(-1)!.finishedAt! };
+}
+test("a deferred outage is scheduled, then launches exactly one recovery successor once due", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  const before = f.store.get(id);
+  const early = await f.api.advance("parent", runId);
+  assert.deepEqual(early.recovery, { kind: "scheduled", dueAt: failedAt + 60_000, command: "bb openspec-loop advance " + runId + " --json",
+    instruction: early.recovery!.instruction });
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).recoveryBudget, undefined);
+  assert.equal(f.store.get(id).args.attempt, before.args.attempt);
+  t.mock.timers.setTime(failedAt + 59_999);
+  assert.equal((await f.api.advance("parent", runId)).recovery?.kind, "scheduled");
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  const after = f.store.get(id);
+  assert.equal(after.submission?.reason, "recovery");
+  assert.equal(after.predecessor, runId);
+  assert.equal(after.continuation, undefined);
+  assert.equal(after.args.step, undefined);
+  assert.equal(after.recoveryBudget?.used, 1);
+  assert.equal(after.recoveryBudget?.slots.length, 1);
+  assert.equal(after.automatic!.filter(step => step.kind === "deferral").length, 1);
+  // Replay, a reload and status reads launch nothing and spend nothing.
+  await f.api.advance("parent", runId);
+  await f.reload().advance("parent", runId);
+  await f.reload().status("parent", id);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+});
+
+test("a failed Apply with partial edits recovers with the interrupted-writer reassessment", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  f.snapshots.value = { ...domainEvidence, full: "partial edits", implementation: "partial" };
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.dispatches[1].interrupted?.phase, "Apply");
+  assert.equal(f.store.get(id).submission?.reason, "recovery");
+});
+
+test("recovery refuses an input change between reserve and dispatch with zero launches and no slot charged", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const before = f.store.get(id);
+  // The dispatch step reads the snapshot after the reserving transaction.
+  f.hooks.snapshot = () => (f.dispatches.length === 1 && f.store.get(id).submission?.reason === "recovery" ? { ...domainEvidence, full: "changed after reserve" } : f.snapshots.value);
+  const refused = await f.api.advance("parent", runId);
+
+  assert.match(refused.submissionDiagnostic!, /Inputs changed after the recovery was reserved/);
+  assert.equal(f.dispatches.length, 1);
+  const after = f.store.get(id);
+  assert.equal(after.workflowId, runId);
+  assert.equal(after.predecessor, before.predecessor);
+  assert.equal(after.recoveryBudget, undefined);
+  assert.equal(after.submission?.state, before.submission?.state);
+  delete f.hooks.snapshot;
+  // A later advance of the same run evaluates fresh eligibility and launches.
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+});
+
+test("recovery refuses a dispatch whose evidence changed mid-way, restores the predecessor and keeps resume available", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const before = f.store.get(id);
+  const lifecycle = f.hooks.lifecycle;
+  // The eligibility read before the reservation sees the outage; from the reservation on, the evidence shows a different failure.
+  let changed = false;
+  f.hooks.lifecycle = worker => {
+    const events = lifecycle(worker) as ReturnType<typeof lifecycleEvents> | undefined;
+    if (f.store.get(id).submission?.reason === "recovery") changed = true;
+    if (!events || !worker.startsWith("worker-") || !changed) return events;
+    return events.map(event => event.type === "provider/error" ? { ...event, data: { ...event.data, detail: "disk full" } } : event);
+  };
+  const refused = await f.api.advance("parent", runId);
+  assert.match(refused.submissionDiagnostic!, /no longer eligible/);
+  assert.equal(f.dispatches.length, 1);
+  const after = f.store.get(id);
+  assert.deepEqual({ ...after, submission: undefined }, { ...before, submission: undefined });
+  assert.equal(after.recoveryBudget, undefined);
+  assert.equal(after.automatic!.filter(step => step.kind === "deferral").length, 1);
+  assert.equal(refused.recovery?.kind, "resume");
+});
+
+test("an expired recovery reservation completes by plain resume once, charging the slot only at dispatch", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const crash = f.injectCrash("before dispatch");
+  void f.api.advance("parent", runId).catch(() => {});
+  await crash.reached;
+  crash.restore();
+  const reserved = f.store.get(id);
+  assert.equal(reserved.submission?.reason, "recovery");
+  assert.equal(reserved.submission?.state, "reserved");
+  assert.equal(reserved.recoveryBudget?.used, 0);
+  assert.equal(f.dispatches.length, 1);
+  // Before the lease ends nothing completes it.
+  assert.equal((await f.reload().status("parent", id))!.recovery?.kind, "resume");
+  f.expireLease(id);
+  await assert.rejects(f.reload().resume("parent", id, true), /enters at Apply\. Use plain resume/);
+  assert.equal(f.dispatches.length, 1);
+  await f.reload().resume("parent", id);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  await f.reload().advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("an expired recovery reservation whose recheck refuses lets resume continue with ordinary routing", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const crash = f.injectCrash("before dispatch");
+  void f.api.advance("parent", runId).catch(() => {});
+  await crash.reached;
+  crash.restore();
+  f.expireLease(id);
+  f.snapshots.value = { ...domainEvidence, full: "changed while crashed" };
+  await f.reload().resume("parent", id);
+  assert.equal(f.dispatches.length, 2);
+  const after = f.store.get(id);
+  assert.equal(after.submission?.reason, "resume");
+  assert.equal(after.recoveryBudget, undefined);
+});
+
+test("three dispatched slots exhaust recovery, a rejected resume keeps its slot charged and nothing replenishes it", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  const delays = [60_000, 300_000, 1_800_000];
+  let previous = runId, finished = failedAt;
+  for (const [index, delay] of delays.entries()) {
+    t.mock.timers.setTime(finished + delay - 1);
+    assert.equal((await f.api.advance("parent", previous)).recovery?.kind, "scheduled", "slot " + index);
+    t.mock.timers.setTime(finished + delay);
+    await f.api.advance("parent", previous);
+    assert.equal(f.dispatches.length, index + 2);
+    assert.equal(f.store.get(id).recoveryBudget?.used, index + 1);
+    // The successor fails the same way and ends its attempt.
+    const run = await phaseRun(f, id);
+    defer(run, f, outageError, [providerError(outageError)]);
+    const outcome = await run.execute(stage => stage === "Review" ? scoped : stage === "Apply" ? { fail: outageError } : proceed(stage));
+    Object.assign(run.history.run, { status: "succeeded", result: outcome });
+    previous = run.history.run.id;
+    finished = run.history.calls.at(-1)!.finishedAt!;
+    await f.reload().status("parent", id);
+  }
+  t.mock.timers.setTime(finished + 365 * 24 * 3_600_000);
+  const exhausted = await f.api.advance("parent", previous);
+  assert.equal(exhausted.recovery?.kind, "resume");
+  assert.match(exhausted.recovery!.instruction, /exhausted/);
+  assert.equal(f.dispatches.length, 4);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 3);
+  await f.reload().advance("parent", previous);
+  assert.equal(f.dispatches.length, 4);
+});
+
+test("a rejected stock resume after dispatch restores the predecessor and keeps the slot charged", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const launch = f.stock.launch;
+  f.stock.launch = async () => ({ rejectedResume: "stock rejected the resume" });
+  await f.api.advance("parent", runId);
+  f.stock.launch = launch;
+  const after = f.store.get(id);
+  assert.equal(after.workflowId, runId);
+  assert.equal(after.rejectedResume?.diagnostic, "stock rejected the resume");
+  assert.equal(after.recoveryBudget?.used, 1);
+  assert.equal(after.recoveryBudget?.slots.length, 1);
+  assert.ok(after.recoveryBudget?.slots[0].dispatchedAt);
+});
+
+test("a rejected dispatched recovery is held: replays, reloads and later advances launch nothing and charge no slot", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const launch = f.stock.launch;
+  let launches = 0;
+  f.stock.launch = async () => { launches++; return { rejectedResume: "stock rejected the resume" }; };
+  await f.api.advance("parent", runId);
+  const again = await f.reload().advance("parent", runId);
+  assert.equal(launches, 1);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  assert.equal(f.store.get(id).recoveryBudget?.slots.length, 1);
+  assert.equal(again.recovery?.kind, "resume");
+  assert.match(again.recovery!.instruction, /stock rejected the resume/);
+  t.mock.timers.setTime(failedAt + 365 * 24 * 3_600_000);
+  const later = await f.reload().advance("parent", runId);
+  assert.equal(launches, 1);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  assert.equal(f.store.get(id).recoveryBudget?.slots.length, 1);
+  assert.equal(later.recovery?.kind, "resume");
+  assert.match(later.recovery!.instruction, /stock rejected the resume/);
+  f.stock.launch = launch;
+});
+
+// Drives a successor run that binds, then ends its own Apply attempt on a deferred outage. Returns the run id and failure time.
+async function failSuccessor(f: ReturnType<typeof harness>, id: string) {
+  const run = await phaseRun(f, id);
+  defer(run, f, outageError, [providerError(outageError)]);
+  const outcome = await run.execute(stage => stage === "Review" ? scoped : stage === "Apply" ? { fail: outageError } : proceed(stage));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  await f.reload().status("parent", id);
+  return { run: run.history.run.id, finished: run.history.calls.at(-1)!.finishedAt! };
+}
+
+test("after a rejected recovery an explicit resume dispatches once without charging the budget, and its successor keeps its own deadline and the remaining budget", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const launch = f.stock.launch;
+  f.stock.launch = async () => ({ rejectedResume: "stock rejected the resume" });
+  await f.api.advance("parent", runId);
+  f.stock.launch = launch;
+  assert.equal(f.dispatches.length, 1);
+  await f.reload().resume("parent", id);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).submission?.reason, "resume");
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  // The explicit-resume successor binds and ends on its own deferred outage.
+  const successor = await failSuccessor(f, id);
+  t.mock.timers.setTime(successor.finished + 300_000 - 1);
+  assert.equal((await f.api.advance("parent", successor.run)).recovery?.kind, "scheduled");
+  assert.equal(f.dispatches.length, 2);
+  t.mock.timers.setTime(successor.finished + 300_000);
+  await f.api.advance("parent", successor.run);
+  assert.equal(f.dispatches.length, 3);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 2);
+  // Replaying the earlier, already-recovered run launches nothing.
+  await f.reload().advance("parent", runId);
+  assert.equal(f.dispatches.length, 3);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 2);
+});
+
+test("without a rejection a recovery successor's own deferred failure is scheduled one five-minute delay after it and dispatches one more successor", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  const successor = await failSuccessor(f, id);
+  t.mock.timers.setTime(successor.finished + 300_000 - 1);
+  assert.equal((await f.api.advance("parent", successor.run)).recovery?.kind, "scheduled");
+  t.mock.timers.setTime(successor.finished + 300_000);
+  await f.api.advance("parent", successor.run);
+  assert.equal(f.dispatches.length, 3);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 2);
+});
+
+test("elapsed time alone never makes an unconfirmed or non-infrastructure failure eligible", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t, "tool output: getaddrinfo ENOTFOUND api.example.com", null);
+  t.mock.timers.setTime(failedAt + 365 * 24 * 3_600_000);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).recoveryBudget, undefined);
+});
+
+test("evidence unavailable at first and restored after a reload yields exactly one eligible recovery", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const lifecycle = f.hooks.lifecycle;
+  f.hooks.lifecycle = () => { throw new Error("events unavailable"); };
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 1);
+  const [unconfirmed, ...others] = f.store.get(id).automatic!.filter(step => step.kind === "deferral");
+  assert.equal(others.length, 0);
+  assert.equal(unconfirmed.confirmed, false);
+  f.hooks.lifecycle = lifecycle;
+  await f.reload().advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  const [confirmed, ...rest] = f.store.get(id).automatic!.filter(step => step.kind === "deferral");
+  assert.equal(rest.length, 0);
+  assert.equal(confirmed.confirmed, true);
+  assert.equal(confirmed.unconfirmed, undefined);
+  await f.reload().advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("evidence that changes after a confirmed deferral gives no launch and keeps one audit entry", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const lifecycle = f.hooks.lifecycle;
+  f.hooks.lifecycle = worker => (lifecycle(worker) as ReturnType<typeof lifecycleEvents>).map(event =>
+    event.type === "provider/error" ? { ...event, data: { ...event.data, detail: "getaddrinfo ECONNRESET" } } : event);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).automatic!.filter(step => step.kind === "deferral").length, 1);
+});
+
+test("a stop, a closed handoff, a pending decision and a handoff without the policy get no recovery successor", async t => {
+  for (const mutate of [
+    (v: ReturnType<ReturnType<typeof harness>["store"]["get"]>) => { v.ownerStopped = true; },
+    (v: ReturnType<ReturnType<typeof harness>["store"]["get"]>) => { v.closed = true; },
+    (v: ReturnType<ReturnType<typeof harness>["store"]["get"]>) => { v.decision = { id: "d", question: "q", evidence: "e", consequence: "c", planRevision: false }; },
+    (v: ReturnType<ReturnType<typeof harness>["store"]["get"]>) => { delete v.args.recovery; },
+    (v: ReturnType<ReturnType<typeof harness>["store"]["get"]>) => { v.intent = { id: "archive-intent" } as never; },
+  ]) {
+    const { f, id, runId, failedAt } = await deferredApply(t);
+    await f.api.status("parent", id);
+    t.mock.timers.setTime(failedAt + 60_000);
+    f.store.update(f.store.get(id), mutate);
+    await f.api.advance("parent", runId).catch(() => {});
+    assert.equal(f.dispatches.length, 1);
+  }
+});
+
+test("a recovery whose handoff has an active automatic-revision step run takes a full-attempt successor", async t => {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { f, id } = await advanceRevision(t);
+  assert.equal(f.store.get(id).args.step, "Revise");
+  assert.equal(f.store.get(id).continuation?.active, true);
+  const run = await phaseRun(f, id);
+  defer(run, f, outageError, [providerError(outageError)]);
+  const outcome = await run.execute(() => ({ fail: outageError }));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  const runId = run.history.run.id, failedAt = run.history.calls.at(-1)!.finishedAt!;
+  await f.api.status("parent", id);
+  const count = f.dispatches.length;
+  t.mock.timers.setTime(failedAt + 59_999);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, count);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId);
+  const after = f.store.get(id);
+  assert.equal(after.submission?.reason, "recovery");
+  assert.equal(f.dispatches.length, count + 1);
+  assert.equal(f.dispatches.at(-1)!.step, undefined);
+  assert.equal(after.args.step, undefined);
+  assert.equal(after.continuation?.active, false);
+  assert.ok(after.continuation?.runs.includes(runId));
+  await f.reload().advance("parent", runId);
+  assert.equal(f.dispatches.length, count + 1);
+  // The successor's live calls get ordinary clearance for every phase.
+  const successor = await phaseRun(f, id);
+  assert.equal(f.dispatches.at(-1)!.entry, "revise");
+  assert.ok("clearance" in (await successor.open("Revise")).cleared);
+});
+
+test("a refused recovery on an active automatic-revision handoff restores its step, continuation and budget", async t => {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { f, id } = await advanceRevision(t);
+  const run = await phaseRun(f, id);
+  defer(run, f, outageError, [providerError(outageError)]);
+  const outcome = await run.execute(() => ({ fail: outageError }));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  const runId = run.history.run.id, failedAt = run.history.calls.at(-1)!.finishedAt!;
+  await f.api.status("parent", id);
+  const before = f.store.get(id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  f.hooks.snapshot = () => f.store.get(id).submission?.reason === "recovery" ? { ...domainEvidence, full: "changed after reserve" } : f.snapshots.value;
+  const count = f.dispatches.length;
+  await f.api.advance("parent", runId);
+  delete f.hooks.snapshot;
+  assert.equal(f.dispatches.length, count);
+  const after = f.store.get(id);
+  assert.equal(after.args.step, before.args.step);
+  assert.equal(after.continuation?.active, true);
+  assert.deepEqual(after.continuation?.runs, before.continuation?.runs);
+  assert.equal(after.recoveryBudget, undefined);
+  assert.equal(after.workflowId, runId);
+});
+
+async function deferredVerify(t: TestContext) {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { f, id, run } = await startedRun(t);
+  defer(run, f, outageError, [providerError(outageError)]);
+  const outcome = await run.execute(stage => stage === "Verify" ? { fail: outageError } : proceed(stage));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  return { f, id, runId: run.history.run.id, failedAt: run.history.calls.at(-1)!.finishedAt! };
+}
+
+test("a Verify deferral with an unchanged accepted Apply recovers into a fresh Verify under the strict checkpoint", async t => {
+  const { f, id, runId, failedAt } = await deferredVerify(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  const successor = f.dispatches[1];
+  assert.equal(successor.entry, "verify");
+  assert.ok(successor.verifyCheckpoint);
+  const after = f.store.get(id);
+  assert.equal(after.submission?.reason, "recovery");
+  assert.equal(after.recoveryBudget?.used, 1);
+  // Its first Verify clearance is granted, and its findings reach repair and re-verification.
+  const run = await phaseRun(f, id);
+  const verified = await run.begin("Verify");
+  await verified(finding);
+  await (await run.begin("Apply"))(done);
+  await (await run.begin("Verify"))(clean);
+});
+
+test("an ambiguous recovery dispatch charges one slot and never a second", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const crash = f.injectCrash("after dispatch");
+  void f.api.advance("parent", runId).catch(() => {});
+  await crash.reached;
+  crash.restore();
+  const held = f.store.get(id);
+  assert.equal(held.submission?.state, "dispatching");
+  assert.equal(held.recoveryBudget?.used, 1);
+  await f.reload().advance("parent", runId);
+  await f.reload().resume("parent", id).catch(() => {});
+  await f.reload().status("parent", id);
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+  assert.equal(f.store.get(id).recoveryBudget?.slots.length, 1);
+});
+
+test("an expired Verify-entry recovery reservation completes by --verify-only", async t => {
+  const { f, id, runId, failedAt } = await deferredVerify(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const crash = f.injectCrash("before dispatch");
+  void f.api.advance("parent", runId).catch(() => {});
+  await crash.reached;
+  crash.restore();
+  assert.equal(f.store.get(id).args.entry, "verify");
+  f.expireLease(id);
+  await f.reload().resume("parent", id, true);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.dispatches[1].entry, "verify");
+  assert.equal(f.store.get(id).recoveryBudget?.used, 1);
+});
+
+test("an expired Verify-entry recovery reservation whose inputs changed lets plain resume continue with ordinary routing", async t => {
+  const { f, id, runId, failedAt } = await deferredVerify(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const crash = f.injectCrash("before dispatch");
+  void f.api.advance("parent", runId).catch(() => {});
+  await crash.reached;
+  crash.restore();
+  f.expireLease(id);
+  f.snapshots.value = { ...domainEvidence, full: "edited while crashed" };
+  await f.reload().resume("parent", id);
+  assert.equal(f.dispatches.length, 2);
+  assert.notEqual(f.dispatches[1].entry, "verify");
+  assert.equal(f.store.get(id).recoveryBudget, undefined);
+});
+
+test("a recovery Verify refuses direct entry at first clearance when inputs changed", async t => {
+  const { f, id, runId, failedAt } = await deferredVerify(t);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches[1].entry, "verify");
+  f.snapshots.value = { ...domainEvidence, full: "edited after the failed Verify" };
+  const run = await phaseRun(f, id);
+  await assert.rejects(run.open("Verify"), /Checkout differs from the accepted Apply checkpoint|checkpoint/);
+});
+
+test("changed inputs after a Verify deferral recover through ordinary routing, not direct Verify", async t => {
+  const { f, runId, failedAt } = await deferredVerify(t);
+  f.snapshots.value = { ...domainEvidence, full: "edited after the failed Verify", meaning: "plan" };
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId).catch(() => {});
+  if (f.dispatches.length > 1) assert.notEqual(f.dispatches[1].entry, "verify");
 });
 
 const unsettledTask = { itemId: "task-1", taskType: "local_bash", description: "sleep 600" };
