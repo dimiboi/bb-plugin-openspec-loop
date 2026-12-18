@@ -1155,6 +1155,15 @@ Within a single BB plugin database and host, Loop SHALL use its durable handoff 
 - **AND** exact evidence that arrives later binds or restores through the existing reconciliation and is recorded as restored proof without reactivating delivery, and only an explicit owner resume with restored proof reactivates it
 - **AND** every exact restoration records restored proof and keeps the quarantine, whether a verified late acknowledgement or exact completion notice binds the run or a definitive stock rejection restores the predecessor
 - **AND** the quarantine stays through failed or ineligible explicit resumes and is removed only in the transaction that commits an eligible explicit resume
+- **AND** the same parent can prepare or start one unrelated delivery only on a proven independent canonical checkout, change directory and physical planning root
+- **AND** aliasing, nesting, overlap or missing identity denies the new admission, and an exact replay still identifies the quarantined handoff
+- **AND** independence compares whole path segments in both directions and requires every compared path to be absolute, nonblank and canonical, so a name that only begins with two dots is not outside and a blank or relative path denies
+- **AND** an exact prepare replay of the quarantined handoff's promoted request and agreed brief identifies it even while the same parent has an unrelated active preparation, which stays unchanged and still refuses a different brief
+
+#### Scenario: The parent has multiple open records
+- **WHEN** the parent requests status without an identifier and multiple records are open, counting an active preparation
+- **THEN** Loop identifies each record and its state without rechecking or selecting an arbitrary recovery target
+- **AND** controls require the exact target, rechecking cannot itself submit, and explicit resume of a quarantined handoff requires restored proof and no competing active delivery or preparation by the same parent
 
 ### Requirement: Exact abandonment of an unbound initial submission
 

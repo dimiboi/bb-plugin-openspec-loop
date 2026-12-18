@@ -947,6 +947,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       released: !!p.released, checkoutReleased: !!p.released };
   }
   function preparationStatus(owner: string, id?: string) {
+    // Without an ID an owner that also holds an open handoff gets the record list from status.
+    if (!id && records.held(owner).handoffs.length) return null;
     const p = id ? records.preparation(id) : records.activePreparation(owner);
     if (!p || p.promoted) return null;
     if (p.owner !== owner) throw new Error("Only the owning parent may inspect this preparation.");
@@ -957,13 +959,13 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   async function prepareOnce(owner: string, request: Request, brief: string, existingPlan: boolean, released: AutomaticStep[]) {
     if (!brief.trim()) throw new Error("Preparation requires the agreed brief.");
-    const pending = records.activePreparation(owner);
-    if (pending && pending.brief !== brief)
-      throw new Error("The owning parent's preparation pins a different brief.");
     const promoted = records.preparations().find(p => p.owner === owner && p.promoted &&
       p.brief === brief && isDeepStrictEqual(p.request, JSON.parse(JSON.stringify(request))) &&
       records.open().some(r => r.id === p.id));
-    if (!pending && promoted) return status(owner, promoted.id);
+    if (promoted) return status(owner, promoted.id);
+    const pending = records.activePreparation(owner);
+    if (pending && pending.brief !== brief)
+      throw new Error("The owning parent's preparation pins a different brief.");
     const { parent, env, input, opts, identity } = await identifyStart(owner, request);
     records.existing(owner, request, "error" in identity
       ? { ...opts, keys: identity.keys } : { ...opts, workspace: identity.workspace });
@@ -1154,7 +1156,22 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   // A stock run hint cannot establish retention coverage for discovery.
   // Only a caller that names the handoff and sets `inspect` may use the history-free proof for an expired run.
+  // Several open records: list them from stored rows only. Nothing is rechecked, chosen or submitted.
+  function openRecords(owner: string) {
+    const held = records.held(owner);
+    if (held.handoffs.length + held.preparations.length < 2) return undefined;
+    return { records: [
+      ...held.handoffs.map(h => ({ handoff: h.id, change: h.request.change,
+        state: h.quarantine ? "quarantined" : h.workflowId ? "bound" : "submission-pending",
+        phase: h.latest?.phase ?? h.clearance?.phase, quarantine: h.quarantine, preparation: false })),
+      ...held.preparations.map(p => ({ handoff: p.id, change: p.request.change, state: "preparing",
+        phase: undefined, quarantine: undefined, preparation: true })),
+    ] };
+  }
   async function status(owner: string, id?: string, _hint?: string, inspect = false) {
+    // ponytail: the list is cast to the single-report type so typed callers keep working. It only reaches JSON output.
+    const list = id === undefined ? openRecords(owner) : undefined;
+    if (list) return list as never;
     let r = id ? records.owner(owner, id) : records.latest(owner);
     if (!r) return null;
     if (r.intent && r.workflowId && !r.closed) return reconcileIntent(r, inspect && id !== undefined);
@@ -2252,11 +2269,20 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return { kind: "blocked" as const, blocker };
     }
   }
+  // The parent's other active delivery or preparation blocks a quarantined handoff from reactivating.
+  function competing(r: Handoff) {
+    const held = records.held(r.owner);
+    const other = held.handoffs.find(h => h.id !== r.id && !h.quarantine);
+    const prep = held.preparations[0];
+    return other ? "delivery " + other.id : prep ? "preparation " + prep.id : undefined;
+  }
   async function resume(owner: string, id: string, verifyOnly = false,
     approval?: Pick<MissingExitException, "run" | "command" | "riskAcceptance">, recovering = false) {
     let r = await reconcileCancellation(records.owner(owner, id));
     if (r.quarantine && !r.closed) {
       if (!r.quarantine.restored) throw new Error("Cannot resume handoff " + r.id + ":" + quarantineNote(r) + heldClaims(r));
+      const rival = competing(r);
+      if (rival) throw new Error("Cannot resume handoff " + r.id + ": the parent has active " + rival + ". Close it first.");
     }
     if (approval && !verifyOnly) throw new Error("A missing-exit exception requires Verify-only resume.");
     if (approval && r.missingExitException) {
@@ -2389,6 +2415,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       next = records.update(r, (v) => {
         // The quarantine leaves only in the transaction that reserves the new attempt.
         if (v.quarantine && !v.quarantine.restored) throw new Error("Cannot resume handoff " + v.id + ":" + quarantineNote(v));
+        const rival = v.quarantine && competing(v);
+        if (rival) throw new Error("Cannot resume handoff " + v.id + ": the parent has active " + rival + ". Close it first.");
         delete v.quarantine;
         if (recovering) {
           (v.recoveryBudget ??= { used: 0, slots: [] }).slots.push({ attempt, run: completedRun, reservedAt: Date.now() });
@@ -2458,9 +2486,13 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function advance(owner: string, runId: string) {
     try { return await advanceRun(owner, runId); } catch (error) {
       // An exact-ID advance that found no matching evidence leaves an expired dispatch uncertain.
-      const r = records.latest(owner);
-      if (r && !r.workflowId && !r.closed && r.submission?.state === "dispatching" && r.submission.leaseUntil <= Date.now())
-        quarantine(r, "ambiguous-dispatch", heldMissing);
+      // Only a record the failed run names exactly, or the single expired dispatch of the owner, is quarantined.
+      let known: Handoff | undefined;
+      try { known = records.get(runId); } catch { known = records.completed(runId); }
+      const expired = (x: Handoff) => !x.workflowId && !x.closed && x.submission?.state === "dispatching" &&
+        x.submission.leaseUntil <= Date.now();
+      const named = known ? (known.owner === owner ? [known] : []) : records.held(owner).handoffs.filter(expired);
+      if (named.length === 1 && expired(named[0])) quarantine(named[0], "ambiguous-dispatch", heldMissing);
       throw error;
     }
   }

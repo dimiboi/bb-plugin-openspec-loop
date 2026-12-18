@@ -10121,3 +10121,150 @@ test("a deleted owner keeps the archive hold and another start gets the specific
   assert.deepEqual(store.get(r.id), before);
   assert.equal(held(), r.id);
 });
+
+// Admission beside a quarantined handoff of the same parent.
+const disjoint = (name: string) => ({ checkout: "/" + name, planningRoot: "/" + name,
+  changeDir: "/" + name + "/openspec/changes/" + name });
+function quarantinedFixture(t: TestContext) {
+  const f = closeFixture(t, "Apply");
+  f.store.quarantine(f.r.id, v => { v.quarantine = quarantineRecord; });
+  f.hooks.preflight = (input: { change?: string }) => disjoint(input.change ?? "other");
+  return f;
+}
+const openCount = (f: { store: { open(): { owner: string }[] } }) => f.store.open().filter(r => r.owner === "parent").length;
+
+test("a parent starts and prepares one unrelated change in a disjoint worktree beside its quarantined handoff", async t => {
+  const f = quarantinedFixture(t);
+  const prepared: any = await f.api.prepare("parent", { change: "prep" }, "brief");
+  assert.equal(prepared.preparation, true);
+  await assert.rejects(f.api.start("parent", { change: "other" }), /claimed by/);
+  await f.api.release("parent", prepared.id);
+  const started = (await f.api.start("parent", { change: "other" }))!;
+  assert.notEqual(started.handoff, f.r.id);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(f.r.id).quarantine?.reason, "ambiguous-dispatch");
+  await assert.rejects(f.api.start("parent", { change: "third" }), /claimed by/);
+  await assert.rejects(f.api.prepare("parent", { change: "third" }, "brief"), /claimed by/);
+  assert.equal(openCount(f), 2);
+});
+
+test("admission beside a quarantine is refused for the same, nested or shared paths and missing identity", async t => {
+  const f = quarantinedFixture(t);
+  const cases: { [name: string]: object } = {
+    "same checkout": { ...disjoint("a"), checkout: "/fixture" },
+    "symlink alias resolved to the same checkout": { ...disjoint("a"), checkout: "/fixture/" },
+    "nested change directory": { ...disjoint("a"), changeDir: "/fixture/openspec/changes/feature/sub" },
+    "shared change directory": { ...disjoint("a"), changeDir: workspace.changeDir },
+    "shared planning root": { ...disjoint("a"), planningRoot: "/fixture" },
+    "nested planning root": { ...disjoint("a"), planningRoot: "/fixture/sub" },
+    "ancestor checkout": { ...disjoint("a"), checkout: "/" },
+    "child directory whose name starts with two dots (checkout)":
+      { checkout: "/fixture/..linked", planningRoot: "/store-b", changeDir: "/store-b/openspec/changes/a" },
+    "child directory whose name starts with two dots (planning root)":
+      { checkout: "/work-b", planningRoot: "/fixture/..linked", changeDir: "/fixture/..linked/openspec/changes/a" },
+    "blank checkout": { ...disjoint("a"), checkout: " " },
+    "blank planning root": { ...disjoint("a"), planningRoot: " " },
+    "relative change directory": { ...disjoint("a"), changeDir: "openspec/changes/a" },
+    "unnormalized checkout": { ...disjoint("a"), checkout: "/a/../a" },
+  };
+  for (const [name, ws] of Object.entries(cases)) {
+    f.hooks.preflight = () => ws;
+    await assert.rejects(f.api.start("parent", { change: "other" }), /claimed by .*quarantined/s, name);
+    await assert.rejects(f.api.prepare("parent", { change: "other" }, "brief"), /claimed by .*quarantined/s, name);
+  }
+  f.hooks.intake = () => ({ error: "workspace identity unreadable", keys: {} });
+  await assert.rejects(f.api.start("parent", { change: "other" }), /identity unreadable/);
+  await assert.rejects(f.api.prepare("parent", { change: "other" }, "brief"), /identity unreadable|claimed by/);
+  assert.equal(openCount(f), 1);
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("an exact promoted prepare replay beside a quarantine returns it and leaves an unrelated preparation unchanged", async t => {
+  const f = harness(t);
+  const first = await prepared(f);
+  const started = (await f.api.start("parent", request))!;
+  assert.equal(started.handoff, first.id);
+  f.store.quarantine(first.id, v => { v.quarantine = quarantineRecord; });
+  f.hooks.preflight = (input: { change?: string }) => disjoint(input.change ?? "other");
+  const other: any = await f.api.prepare("parent", { change: "other" }, "another agreed brief for the unrelated change");
+  const before = JSON.stringify(f.store.preparation(other.id));
+  const replay: any = await f.api.prepare("parent", request, agreedBrief);
+  assert.equal(replay.handoff, first.id);
+  assert.equal(JSON.stringify(f.store.preparation(other.id)), before);
+  assert.equal(f.store.activePreparation("parent")?.id, other.id);
+  await assert.rejects(f.api.prepare("parent", { change: "other" }, "a mismatched brief"), /different brief/);
+  assert.equal(JSON.stringify(f.store.preparation(other.id)), before);
+});
+
+test("an exact replay beside a quarantine returns the quarantined handoff", async t => {
+  const f = quarantinedFixture(t);
+  f.hooks.preflight = () => workspace;
+  const replay = await f.api.start("parent", { change: "feature" });
+  assert.equal(replay?.handoff, f.r.id);
+  assert.equal(openCount(f), 1);
+  assert.equal(f.dispatches.length, 0);
+  await assert.rejects(f.api.prepare("parent", { change: "feature" }, "brief"), /claimed by/);
+});
+
+test("two simultaneous unrelated starts beside a quarantine admit exactly one", async t => {
+  const f = quarantinedFixture(t);
+  const settled = await Promise.allSettled([f.api.start("parent", { change: "one" }), f.api.start("parent", { change: "two" })]);
+  assert.deepEqual(settled.map(s => s.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(openCount(f), 2);
+});
+
+test("owner status lists every open record without rechecking, beside a quarantine and a preparation too", async t => {
+  const f = quarantinedFixture(t);
+  const composed = async (id?: string) => f.api.preparationStatus("parent", id) ?? await f.api.status("parent", id);
+  const single = await composed();
+  assert.equal((single as unknown as { handoff?: string }).handoff, f.r.id);
+  const prepared: any = await f.api.prepare("parent", { change: "prep" }, "brief");
+  const alone = f.api.preparationStatus("parent", prepared.id);
+  assert.equal(alone?.preparation, true);
+  const reads = f.reads.length, stockReads: unknown[] = [];
+  const history = f.stock.history;
+  f.stock.history = async (...args: [string, boolean?]) => { stockReads.push(args); return history(...args); };
+  const list = await composed() as unknown as { records: { handoff: string; change: string; state: string; quarantine?: unknown; preparation: boolean }[] };
+  assert.deepEqual(list.records.map(r => [r.handoff, r.change, r.state, r.preparation]).sort(),
+    [[f.r.id, "feature", "quarantined", false], [prepared.id, "prep", "preparing", true]].sort());
+  assert.ok(list.records.find(r => r.handoff === f.r.id)?.quarantine);
+  assert.deepEqual([stockReads.length, f.reads.length - reads, f.dispatches.length], [0, 0, 0]);
+  const targeted = await composed(f.r.id) as unknown as { handoff: string };
+  assert.equal(targeted.handoff, f.r.id);
+  await f.api.release("parent", prepared.id);
+  const started = (await f.api.start("parent", { change: "other" }))!;
+  const two = await composed() as unknown as { records: { handoff: string }[] };
+  assert.deepEqual(two.records.map(r => r.handoff).sort(), [f.r.id, started.handoff].sort());
+});
+
+test("a failed advance quarantines nothing when it cannot name the record exactly", async t => {
+  const f = quarantinedFixture(t);
+  const started = (await f.api.start("parent", { change: "other" }))!;
+  const make = (id: string) => f.store.submission(f.store.get(id), v => { v.submission!.state = "dispatching"; v.submission!.leaseUntil = 0; });
+  // Another open record, an unbound one with an expired dispatch, is not named by an unknown run.
+  f.store.update(f.store.get(started.handoff), v => { delete v.workflowId; });
+  make(started.handoff);
+  const other = f.store.get(f.r.id);
+  f.store.update(other, v => { delete v.quarantine; delete v.workflowId; });
+  make(f.r.id);
+  await assert.rejects(f.api.advance("parent", "unknown-run"));
+  assert.equal(f.store.get(started.handoff).quarantine, undefined);
+  assert.equal(f.store.get(f.r.id).quarantine, undefined);
+});
+
+test("resume of a restored quarantined handoff is refused while the parent has other active work", async t => {
+  const f = quarantinedFixture(t);
+  f.store.quarantine(f.r.id, v => { v.quarantine = { ...quarantineRecord, restored: { at: 2, evidence: "exact completion notice" } }; });
+  const prepared: any = await f.api.prepare("parent", { change: "prep" }, "brief");
+  await assert.rejects(f.api.resume("parent", f.r.id), new RegExp("active preparation " + prepared.id));
+  assert.ok(f.store.get(f.r.id).quarantine);
+  await f.api.release("parent", prepared.id);
+  const started = (await f.api.start("parent", { change: "other" }))!;
+  await assert.rejects(f.api.resume("parent", f.r.id), new RegExp("active delivery " + started.handoff));
+  assert.ok(f.store.get(f.r.id).quarantine);
+  f.store.update(f.store.get(started.handoff), v => { v.closed = true; });
+  const launches = f.dispatches.length;
+  await f.api.resume("parent", f.r.id);
+  assert.equal(f.store.get(f.r.id).quarantine, undefined);
+  assert.equal(f.dispatches.length, launches + 1);
+});

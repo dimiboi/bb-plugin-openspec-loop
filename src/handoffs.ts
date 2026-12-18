@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute, normalize, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Selections } from "./phase-skills.ts";
@@ -432,6 +433,18 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     if (hold && hold.handoff !== id)
       conflict("Archive intent " + hold.intent + " at " + root, hold.handoff, get(hold.handoff).owner);
   }
+  // True when no path of `a` equals, contains or lies inside any path of `b`. Every path must be absolute, nonblank
+  // and already in normalize form, because the transaction cannot resolve aliases itself.
+  function independent(a: Workspace, b: Workspace) {
+    const paths = (w: Workspace) => [w.checkout, w.changeDir, w.planningRoot];
+    const valid = (x: unknown) => typeof x === "string" && x.trim() !== "" && isAbsolute(x) && normalize(x) === x;
+    if (![...paths(a), ...paths(b)].every(valid)) return false;
+    const related = (x: string, y: string) => {
+      const rel = relative(x, y);
+      return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
+    };
+    return !paths(a).some(x => paths(b).some(y => related(x, y) || related(y, x)));
+  }
   function sameOptions(a: Request, b: Request) {
     return a.change === b.change && a.store === b.store;
   }
@@ -441,18 +454,21 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     const workspace = identity && "workspace" in identity ? identity.workspace : undefined;
     const keys = workspace ?? (identity && "keys" in identity ? identity.keys : undefined) ?? {};
     const open = openRows();
-    const owned = open.find(r => r.owner === owner);
-    if (owned) {
-      if (sameOptions(owned.request, request)) {
-        if (owned.request.checkout === request.checkout) return owned;
-        if (owned.request.checkout && request.checkout) {
-          if (!identity) return;
-          if (host && host === owned.hostId && workspace?.checkout && workspace.planningRoot && workspace.changeDir &&
-              sameWorkspace(owned.workspace, workspace)) return owned;
-        }
+    const owned = open.filter(r => r.owner === owner);
+    for (const o of owned) {
+      if (!sameOptions(o.request, request)) continue;
+      if (o.request.checkout === request.checkout) return o;
+      if (o.request.checkout && request.checkout) {
+        if (!identity) return;
+        if (host && host === o.hostId && workspace?.checkout && workspace.planningRoot && workspace.changeDir &&
+            sameWorkspace(o.workspace, workspace)) return o;
       }
-      conflict("Parent " + owner, owned.id, owner);
     }
+    // A quarantined record does not block the parent's other delivery, unless the identified admission cannot prove
+    // the new workspace independent of it. The identity-less replay probe never raises a conflict for it.
+    for (const o of owned)
+      if (!o.quarantine || (workspace && !(host === o.hostId && independent(o.workspace, workspace))))
+        conflict("Parent " + owner, o.id, owner);
     for (const other of open) {
       if (other.hostId !== host) continue;
       if (keys.checkout && keys.checkout === other.workspace.checkout)
@@ -579,7 +595,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     prepare: db.transaction((target: Omit<Preparation, "id" | "reservedAt">, generation: number, expected?: Preparation,
         released: AutomaticStep[] = []) => {
       prune();
-      existing(target.owner, target.request, target);
+      const previous = existing(target.owner, target.request, target);
       const pending = activePreparations().find(p => p.owner === target.owner);
       if (expected && (!pending || !isDeepStrictEqual(pending, expected)))
         throw new Error("Planning preparation changed concurrently. Inspect its status before retrying.");
@@ -594,7 +610,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
         }
         return pending;
       }
-      const handoff = openRows().find(r => r.owner === target.owner);
+      const handoff = openRows().find(r => r.owner === target.owner && (!r.quarantine || r.id === previous?.id));
       if (handoff) conflict("Parent " + target.owner, handoff.id, handoff.owner);
       if (rootGeneration(target) !== generation)
         throw new Error("Shared spec root changed during preparation. Retry prepare.");
