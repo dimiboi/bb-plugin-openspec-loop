@@ -358,6 +358,14 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 - **WHEN** the owner requests resume of an unbound or closed handoff or a handoff with archive intent
 - **THEN** Loop uses the existing owner status or archive reconciliation path and submits zero stock runs
 
+#### Scenario: An archived failure has no verdict
+
+- **GIVEN** a failed live call and its exact attached archived worker in `error/error`, with no stock result and no saved continuation acceptance
+- **WHEN** a unique accepted request and terminal failed turn explain the stock failure and the shared proof accounts for worker identity, dispatch, retry and restart closure, operations, queues, interactions, tasks, terminals and processes
+- **THEN** the worker qualifies as settled for retry clearance, explicit owner resume and checkout release without an accepted verdict
+- **AND** Loop preserves the failure, invents no verdict and sends no worker message, retry, stop, archive or unarchive command to establish settlement
+- **AND** a missing, conflicting or changing witness, an unresolved earlier or replacement worker or a possible later dispatch still blocks
+
 ### Requirement: OpenSpec skill selection by worker phase
 
 After clearance, each live skill-backed worker SHALL resolve and open the selected installed OpenSpec skill itself before phase work and follow its instructions for the exact change name, pinned workspace and selected store when applicable. Review SHALL be an independent, read-only plan assessment in a separate workflow call. Archive SHALL use the native CLI directly.
@@ -1416,6 +1424,14 @@ Loop SHALL allow an explicit owner resume to start a new independent Verify from
 - **WHEN** Loop checks settlement for a handoff whose stock ancestry includes a direct Verify entry, including when a later attempt takes the ordinary route
 - **THEN** Loop recognizes the direct Verify entry and validates its call provenance, predecessor, and workers, alongside the other supported entries and stock replay evidence
 - **AND** release still requires settlement of the full ancestry and the applicable closeout proof
+
+#### Scenario: Both archived Verify workers failed during an outage
+
+- **GIVEN** a matching accepted Apply checkpoint, two archived Verify provider failures without a verdict, matching declines of further provider retries, complete command exits in the first worker and no commands or clearance in the second
+- **WHEN** the shared proof passes and the owner explicitly requests ordinary or `--verify-only` resume
+- **THEN** Loop starts one fresh independent Verify from Apply without repeating Review or Apply first, contacting the former workers or discarding their failures
+- **AND** the same proof applies to a handoff created before this behavior
+- **AND** changed inputs, answers or identity invalidate direct entry and require the applicable review or inspection route
 
 ### Requirement: Owner acceptance of one missing command exit
 

@@ -208,6 +208,23 @@ function checkRetryLineage(requests: Map<string, Lifecycle>, through = Infinity)
   return retried;
 }
 
+/** The provider-retry decision the proof relied on: the decision result has no event identity. */
+export type Decline = { worker: string; requestId: string; kind: "decline" };
+
+const readRetryDecision = (sdk: Sdk, threadId: string) => sdk.plugins.callRpc({
+  pluginId: "provider-retry", method: "decision.get", input: { threadId },
+  outputSchema: retryDecision, signal: AbortSignal.timeout(5_000),
+}).catch(() => null);
+
+/** Reject a recheck whose latest provider-retry decision no longer matches the witness. */
+export async function recheckDeclines(sdk: Sdk, declines: Decline[]) {
+  for (const { worker, requestId, kind } of declines) {
+    const current = await readRetryDecision(sdk, worker);
+    if (current?.requestId !== requestId || current.decision.kind !== kind)
+      throw new Error("Provider-retry decision changed during the worker recheck for request " + requestId);
+  }
+}
+
 export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[], archived: boolean) {
   const requests = workerLifecycle(events);
   const spawn = [...requests.values()].filter(request => isSpawn(request.event));
@@ -227,16 +244,15 @@ export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[
   }
   const failures = [...requests].filter(([id, request]) => !retried.has(id) &&
     (request.rejected || request.turn?.runtimeFailed || request.turn?.outcome?.data.status === "failed"));
+  const declines: Decline[] = [];
   if (failures.length) {
-    const diagnostic = await sdk.plugins.callRpc({
-      pluginId: "provider-retry", method: "decision.get", input: { threadId },
-      outputSchema: retryDecision, signal: AbortSignal.timeout(5_000),
-    }).catch(() => null);
+    const diagnostic = await readRetryDecision(sdk, threadId);
     for (const [id] of failures) {
       // The pinned provider-retry handler records a decline without dispatching.
       // A retry decision or an older decision cannot close this request's dispatch path.
       if (diagnostic?.requestId !== id || diagnostic.decision.kind !== "decline")
         throw new Error("Unresolved automatic retry for failed request " + id);
+      declines.push({ worker: threadId, requestId: id, kind: "decline" });
     }
   }
   // Restart planning and interruption of active threads and open jobs run
@@ -252,7 +268,7 @@ export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[
     event.data.clientRequestId === spawn[0].event.data.requestId);
   const singleTurn = requests.size === 1 && acceptance && outcome?.data.status === "completed" &&
     !possibleContinuation ? { acceptedAt: acceptance.createdAt, completedAt: outcome.createdAt } : undefined;
-  return { repairOrdinals, singleTurn, restartUnproven: possibleContinuation && !archived };
+  return { repairOrdinals, singleTurn, declines, restartUnproven: possibleContinuation && !archived };
 }
 
 export function checkRepairs(call: History["calls"][number], ordinals: Set<number>,

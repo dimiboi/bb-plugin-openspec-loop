@@ -23,7 +23,7 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { isUnknownRun, stockCli, type History } from "./stock.ts";
-import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleWitnesses, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
+import { checkDispatches, checkRepairs, failedCallTurn, failureCause, lifecycleWitnesses, recheckDeclines, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
 import { workflowSource } from "./workflow.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phases } from "./phases.ts";
@@ -1337,8 +1337,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function terminalWorkerFailure(r: Handoff, call: StockCall | undefined, threadId: string,
     status: string, display: string | undefined) {
     if (r.args.coordinatorVersion !== 1 || status !== "error" || display !== "error" || call?.status !== "failed" ||
-        call.source !== "live" || call.childThreadId !== threadId ||
-        !r.continuation?.accepted?.some(witness => witness.run === call.runId && witness.call === call.id && witness.worker === threadId))
+        call.source !== "live" || call.childThreadId !== threadId || call.result != null)
       return false;
     return !!failedCallTurn(await workerEvents(bb.sdk, threadId), call);
   }
@@ -1396,6 +1395,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         const [tail] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
         if (!isDeepStrictEqual(tail, events.at(-1)))
           throw new Error("stock dispatch history changed during the worker recheck");
+        await recheckDeclines(bb.sdk, dispatch.declines);
         await checkTerminals(threadId);
       } catch (error) {
         throw new Error("Cannot verify run " + runId + " while checking worker " + threadId + " for call " + callId + ": " + error,

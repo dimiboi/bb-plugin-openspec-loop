@@ -481,15 +481,11 @@ def run(root, case):
 
         def settle_earlier_failure(run_id):
             # The retry's refusal is the failed Verify the cases inspect. Settle the first refused worker so
-            # the retry's worker is the only unsettled one.
+            # the retry's worker is the only unsettled one. Its recorded terminal failure settles it with no extra turn.
             earlier=calls_for(run_id)[-2]
             assert earlier["phase"]=="Verify" and earlier["status"]=="failed", earlier
             first=earlier["childThreadId"]
             until(lambda:bb("thread","show",first,context=ctx)["thread"]["archivedAt"])
-            bb("thread","unarchive",first,context=ctx)
-            bb("thread","tell",first,"Controlled settlement fixture no-op",context=ctx)
-            bb("thread","wait",first,"--status","idle","--timeout","30s",context=ctx)
-            bb("thread","archive",first,context=ctx)
 
         def stored():
             database=root/"instance/plugins/openspec-loop/data.db"
@@ -530,13 +526,6 @@ def run(root, case):
             until(lambda:bb("thread","show",worker,context=ctx)["thread"]["archivedAt"])
             args=("openspec-loop","resume",submission["handoff"])
             saved=stored()
-            blocked=plugin_route(url,ctx,(*args[1:],"--verify-only"),plugin="openspec-loop")
-            assert blocked["exitCode"]==1 and "error/error" in blocked["stdout"],blocked
-            assert stored()==saved and len(fixture_dispatches(root))==1
-            bb("thread","unarchive",worker,context=ctx)
-            bb("thread","tell",worker,"Controlled settlement fixture no-op",context=ctx)
-            bb("thread","wait",worker,"--status","idle","--timeout","30s",context=ctx)
-            bb("thread","archive",worker,context=ctx)
             settled=inspect_recovery()
             assert not settled.get("settlement")
             assert settled["stockError"]==original_failure["error"] and settled["callError"]==failed["error"]
@@ -633,8 +622,9 @@ def run(root, case):
             def refuse(args, message):
                 result=plugin_route(url,ctx,args[1:],plugin="openspec-loop")
                 assert result["exitCode"]==1 and message in result["stdout"], result
-            refuse(resume_args[:3],"error/error")
-            refuse(resume_args[:4],"error/error")
+            # The archived failed worker settles on its own, so the injected foreground command is the only blocker.
+            refuse(resume_args[:3],"Unsettled foreground operation")
+            refuse(resume_args[:4],"Unsettled foreground operation")
             refuse((*resume_args[:5],"unrelated-run",*resume_args[6:]),"current failed run")
             refuse((*resume_args[:-3],"unrelated-command",*resume_args[-2:]),"no exact interrupted local execution")
             # A missing dispatch or acceptance differs from a pruned snapshot.
@@ -764,10 +754,17 @@ def run(root, case):
                 return bb("thread","show",worker,context=ctx)["thread"]
             original_worker=until(lambda:(value if (value:=worker_state())["archivedAt"] else None))
             assert (original_worker["status"],original_worker["runtime"]["displayStatus"])==("error","error")
-            refuse("error/error")
+            # The archived failure settles from its recorded terminal failure, with no extra turn and
+            # before and after a stock stop receipt.
+            def assert_settled():
+                status=inspect_recovery()
+                assert not status.get("settlement") and status["recovery"]["kind"]=="verify-only", status
+                assert stored()==(record,hold) and len(fixture_dispatches(root))==1
+            assert_settled()
             receipt=bb("thread","stop",worker,context=ctx)
             assert receipt
-            refuse("error/error")
+            assert_settled()
+            # Explicit setup for the probes below, which need a live idle worker with a successful latest request.
             bb("thread","unarchive",worker,context=ctx)
             def stock_pages():
                 pages=[]

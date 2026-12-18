@@ -51,6 +51,8 @@ bb openspec-loop resume <handoff> --verify-only --json
 
 Use `--verify-only` to require direct Verify. Ineligibility leaves the handoff, evidence and claims in place without submitting. A clean independent Verify proceeds to native archive. Findings from direct Verify go to Apply repair and an independent re-Verify in the same attempt, within the ordinary round and progress limits. A failed Verify and its automatic retry count as one failed Verify for direct entry.
 
+An archived Verify worker that failed without a verdict, for example after a network outage, settles from its recorded terminal failure, so even two archived failures leave direct entry available without sending either worker another turn. Settlement grants no verdict and the failures stay on record. It still needs matching terminal-failure and provider-retry decline evidence, complete command exits and no active work. See [Settlement](../concepts.md#settlement) for the evidence that still blocks.
+
 ### Accept one missing command exit
 
 An owner can accept exactly one missing exit record for an interrupted local command in an archived failed Verify worker. Stock evidence must tie the command, interruption, stopped local task and process family to the exact run, call, worker, turn and pinned host. Full process-family termination and the end of write activity remain unproven. Every other settlement and checkpoint check must pass.

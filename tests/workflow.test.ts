@@ -5427,12 +5427,17 @@ for (const lostApply of [false, true]) test(`advance preserves Verify-only recov
     assert.equal(f.dispatches.length, count);
     worker.call.result = savedStock;
   }
-  // A Verify worker without accepted Loop evidence keeps the existing error-state gate.
   f.hooks.thread = f.hooks.listed = worker => verify.history.calls.some(call => call.childThreadId === worker)
     ? { status: "error", runtime: { displayStatus: "error" } } : {};
+  // A proven terminal failure settles without accepted Loop evidence for the Verify worker.
+  assert.equal((await f.api.advance("parent", verify.history.run.id)).settlement, undefined);
+  // Without the failed-turn witness the same worker keeps the error-state gate.
+  const lifecycle = f.hooks.lifecycle;
+  f.hooks.lifecycle = () => [];
   const held = await f.api.advance("parent", verify.history.run.id);
   assert.match(held.settlement!, /not settled/);
   assert.equal(f.dispatches.length, count);
+  f.hooks.lifecycle = lifecycle;
   delete f.hooks.thread;
   delete f.hooks.listed;
   const resumed = await f.api.resume("parent", id, true);
@@ -5461,7 +5466,8 @@ test("advance proves accepted terminal-error writers without permitting active o
       if (variant === "retry still pending") f.hooks.retryDecision = worker => worker === child ? { requestId: "spawn", decision: { kind: "retry" } } : null;
       if (variant === "retry diagnostic unavailable") f.hooks.retryDecision = () => { throw Error("Retry decision plugin is unavailable"); };
       const receipt = await f.api.advance("parent", run.history.run.id);
-      if (variant === "settled") {
+      // Settlement needs a proven terminal failure, not a saved continuation acceptance.
+      if (variant === "settled" || variant === "missing acceptance") {
         assert.equal(f.store.get(id).args.step, "Revise", JSON.stringify(receipt));
         assert.equal(f.dispatches.length, 2);
       } else {
@@ -6673,4 +6679,143 @@ test("a failed task listing accepts the result as before", async t => {
   call.result = stockPhaseResult(await phase({ action: "result", result: done }));
   call.status = "succeeded";
   assert.deepEqual(f.store.get(id).applied, domainEvidence);
+});
+
+for (const [name, state, verifyOnly] of [["ordinary", "error", false], ["--verify-only", "error", true], ["idle control", "idle", false]] as const)
+  test(`archived Verify failures without a verdict settle for ${name} resume`, async t => {
+    const { f, id } = await advanceRevision(t);
+    await advanceStep(f, id, done);
+    await advanceStep(f, id, scoped);
+    await advanceStep(f, id, done);
+    const verify = await phaseRun(f, id);
+    const first = await verify.open("Verify");
+    verify.fail(first.call, "Network connection lost");
+    const second = verify.spawn("Verify");
+    verify.fail(second.call, "Network connection lost");
+    stopRun(verify, "Network connection lost");
+    const failed = [first.thread, second.thread];
+    // The first worker ran a command that exited before it failed. The second ran none.
+    const start = { threadId: first.thread, seq: 1, type: "item/started", scope: { kind: "turn", turnId: "spawn-turn" },
+      data: { providerThreadId: first.thread + "-session", item: { id: "build", type: "commandExecution", status: "pending" } } };
+    f.hooks.events = worker => worker === first.thread ? [start, { ...start, seq: 2, type: "item/completed",
+      data: { ...start.data, item: { ...start.data.item, status: "completed", exitCode: 0 } } }] : [];
+    f.hooks.thread = f.hooks.listed = worker => failed.includes(worker)
+      ? { status: state, archivedAt: 2, runtime: { displayStatus: state } } : {};
+    const count = f.dispatches.length;
+    const receipt = await f.api.advance("parent", verify.history.run.id);
+    assert.equal(receipt.recovery?.kind, "verify-only", JSON.stringify(receipt));
+    assert.equal(receipt.settlement, undefined, JSON.stringify(receipt));
+    const resumed = await f.api.resume("parent", id, verifyOnly);
+    assert.equal(f.dispatches.length, count + 1);
+    assert.equal(f.store.get(id).args.entry, "verify");
+    assert.notEqual(resumed!.workflowId, verify.history.run.id);
+    assert.equal(f.store.get(id).latest?.phase, "Apply");
+    // The harness has no tell, queue, stop, archive or unarchive for workers, so any such call would have thrown.
+    // Settlement keeps both failed calls and records no Verify evidence for them.
+    for (const call of [first.call, second.call]) {
+      assert.equal(call.status, "failed");
+      assert.equal(call.error, "Network connection lost");
+      assert.ok(call.result == null);
+    }
+    const saved = f.store.get(id);
+    const ids = new Set([...verify.history.calls.map(call => call.id), verify.history.run.id, ...failed]);
+    assert.equal(saved.latest?.phase, "Apply");
+    const recorded = JSON.stringify([saved.continuation?.accepted, saved.verified, saved.decision]);
+    for (const value of ids) assert.ok(!recorded.includes(value), "no accepted evidence for " + value);
+  });
+
+test("a terminal failure settles only while every piece of its evidence still matches", async t => {
+  const variants: [string, RegExp | undefined][] = [
+    ["matching evidence", undefined],
+    ["decline for another request", /Unresolved automatic retry for failed request spawn/],
+    ["decline changes before the recheck", /Provider-retry decision changed/],
+    ["decline missing at the recheck", /Provider-retry decision changed/],
+    ["live terminal session", /Unsettled terminal command/],
+    ["queued retry", /queued work or retry/],
+    ["two candidate failed turns", /not settled/],
+    ["late restart continuation", /Unresolved host-daemon restart continuation/],
+    ["stock call with a result", /not settled/],
+    ["call attached to another worker", /not settled/],
+    ["non-live call", /not settled/],
+    ["provider error differs from the call", /not settled/],
+  ];
+  for (const [name, blocked] of variants) await t.test(name, async t => {
+    const { f, id, run } = await acceptedRevision(t, true);
+    completedRun(run);
+    const call = run.history.calls[1];
+    const child = call.childThreadId!;
+    const worker = { status: "error", runtime: { displayStatus: "error" }, queuedMessageCount: name === "queued retry" ? 1 : 0 };
+    f.hooks.thread = f.hooks.listed = id => id === child ? worker : {};
+    let reads = 0;
+    if (name === "decline for another request") f.hooks.retryDecision = () => ({ requestId: "older", decision: { kind: "decline" } });
+    if (name === "decline changes before the recheck")
+      f.hooks.retryDecision = () => ({ requestId: "spawn", decision: { kind: ++reads === 1 ? "decline" : "retry" } });
+    if (name === "decline missing at the recheck")
+      f.hooks.retryDecision = () => ++reads === 1 ? { requestId: "spawn", decision: { kind: "decline" } } : null;
+    if (name === "live terminal session") f.hooks.terminals = id => id === child ? [{ id: "shell", status: "running" }] : [];
+    if (name === "two candidate failed turns")
+      f.hooks.events = id => id === child ? lifecycleEvents(id, "again", "failed") : [];
+    if (name === "late restart continuation")
+      f.hooks.events = id => id === child ? [{ threadId: id, seq: 1, id: "restart", type: "system/thread/interrupted",
+        scope: { kind: "thread" }, data: { reason: "host-daemon-restarted" } }] : [];
+    if (name === "stock call with a result") call.result = { stale: true };
+    if (name === "call attached to another worker") call.childThreadId = "another-worker";
+    if (name === "non-live call") call.source = "replay" as never;
+    if (name === "provider error differs from the call") call.error = "A different stock error";
+    const count = f.dispatches.length;
+    if (name === "call attached to another worker" || name === "non-live call") {
+      // Stock history that disagrees with the saved acceptance is rejected before any settlement.
+      await assert.rejects(f.api.advance("parent", run.history.run.id), /conflicts with the completed stock run/);
+      assert.equal(f.dispatches.length, count);
+      return;
+    }
+    const receipt = await f.api.advance("parent", run.history.run.id);
+    if (!blocked) {
+      assert.equal(f.dispatches.length, count + 1, JSON.stringify(receipt));
+    } else {
+      assert.match(receipt.settlement ?? "", blocked, JSON.stringify(receipt));
+      // The diagnostic names the run, the worker and the call.
+      for (const [label, value] of [["run", run.history.run.id], ["worker", child], ["call", call.id]])
+        assert.ok((receipt.settlement ?? "").includes(value), label + " missing from " + receipt.settlement);
+      assert.equal(f.dispatches.length, count);
+    }
+  });
+});
+
+test("a detached process in the checkout holds the claim of a terminal-failure worker until it is gone", async t => {
+  const { f, id, run } = await acceptedRevision(t, true);
+  completedRun(run);
+  const call = run.history.calls[1];
+  const child = call.childThreadId!;
+  f.hooks.thread = f.hooks.listed = worker => worker === child ? { status: "error", runtime: { displayStatus: "error" } } : {};
+  f.hooks.detached = () => [{ pid: 4242, command: "nohup build", path: "/fixture" }];
+  await assert.rejects(f.api.close("parent", id), /Detached process requires settlement on host: pid:4242 nohup build in \/fixture/);
+  assert.equal(f.store.get(id).closed, undefined);
+  assert.equal(call.status, "failed");
+  assert.equal(call.error, "Accepted result response lost");
+  f.hooks.detached = () => [];
+  assert.equal((await f.api.close("parent", id)).disposition, "owner-closed");
+});
+
+test("a handoff saved before this change settles a proven terminal failure without a continuation acceptance", async t => {
+  const { f, id, run } = await acceptedRevision(t, true);
+  completedRun(run);
+  const call = run.history.calls[1];
+  const child = call.childThreadId!;
+  f.hooks.thread = f.hooks.listed = worker => worker === child ? { status: "error", runtime: { displayStatus: "error" } } : {};
+  f.store.update(f.store.get(id), v => { delete v.continuation!.accepted; });
+  const saved = structuredClone(f.store.get(id));
+  const receipt = await f.api.advance("parent", run.history.run.id);
+  assert.equal(receipt.settlement, undefined, JSON.stringify(receipt));
+  assert.equal(f.dispatches.length, 2);
+  const after = f.store.get(id);
+  // Resume advances only the step and its dispatch. Nothing else in the record changes.
+  const { args: savedArgs, ...savedRest } = saved as any;
+  const { args: afterArgs, ...afterRest } = after as any;
+  for (const key of ["latest", "applied", "reviewed", "decision", "verified"])
+    assert.deepEqual(afterRest[key], savedRest[key], key);
+  // Resume legitimately records the completed run. It synthesizes no acceptance for the failed call.
+  assert.deepEqual({ ...afterRest.continuation, runs: [] }, { ...savedRest.continuation, runs: [] });
+  assert.equal(after.continuation?.accepted, undefined);
+  assert.equal(afterArgs.coordinatorVersion, savedArgs.coordinatorVersion);
 });
