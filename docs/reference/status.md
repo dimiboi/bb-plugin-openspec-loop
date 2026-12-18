@@ -96,6 +96,10 @@ A `stock-replacement` or `loop-retry` entry also has an automatic step. Loop add
 
 `submissionHold` appears while a dispatched start or resume has no trusted acknowledgement and no exact terminal completion notice, as `{ reason, missing, predecessor, recheck }`. `reason` is how the launch was reserved, `missing` names the evidence still needed, and `predecessor` is the run a resume retains. `recheck` has a `command`, the status command to run again, and an `instruction` saying what else reconciles the hold. An exact `advance` of the completed run ID also reconciles the hold once, and a repeat of the same notice returns the saved result. A run ID hint never binds. Resubmission, abandonment of a resume and worker clearance stay refused while the hold lasts, and an initial start that never produced execution evidence can still be abandoned. If the owner stopped the handoff first, the stop wins and a late binding is kept for inspection only.
 
+## Cancellation
+
+`cancellation` appears after an owner stop asked stock to cancel a run, as `{ runId, requestedAt, state, error?, retry? }`. `runId` is the bound run, or a run stock acknowledged before Loop bound it. `state` is `pending` while the request is not yet answered and `acknowledged` once stock has answered. Loop saves a pending request under a claim of one minute before it sends it, so concurrent checks send nothing more while the claim is live. After the claim expires, or after a restart, `stop`, `status`, `advance` and `resume` recheck the run in stock: a cancelled or finished run removes `cancellation`, and the same still-running run of the stopped handoff gets exactly one new request. An acknowledged request is never resent, and a late answer from a superseded request changes nothing. `retry` is the exact `bb openspec-loop stop <handoff> --json` command that repeats the request, shown only while it is pending without an active claim, for example after stock was unreachable (`error` then holds the reason). The stop itself stays in force throughout: Loop grants no worker clearance and starts no successor until an explicit `resume`.
+
 ## Disposition
 
 | Value | Meaning |

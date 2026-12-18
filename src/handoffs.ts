@@ -322,6 +322,9 @@ export interface Record {
     limit?: string;
   };
   ownerStopped?: boolean;
+  // Stock cancellation Loop requested for a stopped handoff's run. A pending request holds a bounded claim (`leaseUntil`)
+  // while it is sent and becomes acknowledged when stock answers. `error` marks a failed request outstanding.
+  cancellation?: { runId: string; requestedAt: number; state?: "pending" | "acknowledged"; token?: string; leaseUntil?: number; error?: string };
   clearance?: {
     child: string;
     phase: string;
@@ -520,6 +523,16 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       throw new Error("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
     return r;
   }
+  // A row that differs from the expected record only in the owner-stop fields.
+  function sameBesidesStop(row: Record, expected: Record) {
+    const bare = (r: Record) => {
+      const c = JSON.parse(JSON.stringify(r)) as Record;
+      delete c.ownerStopped;
+      delete c.cancellation;
+      return c;
+    };
+    return isDeepStrictEqual(bare(row), bare(expected));
+  }
   function update<T>(expected: Record, fn: (r: Record) => T) {
     return db
       .transaction(() => {
@@ -620,10 +633,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       preparations: activePreparations().filter(p => p.owner === owner),
     }),
     latest,
-    submission: db.transaction((expected: Record, change: (r: Record) => Record | void) => {
+    // `lenient` also accepts a row that only gained an owner stop since `expected` was read, so a late run still binds.
+    submission: db.transaction((expected: Record, change: (r: Record) => Record | void, lenient = false) => {
       const row = get(expected.id);
       if (row.closed || row.workflowId || row.args.attempt !== expected.args.attempt ||
-          !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected)))) return row;
+          !(lenient ? sameBesidesStop(row, expected) : isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected))))) return row;
       const next = change(row) ?? row;
       save(next);
       return next;
@@ -632,7 +646,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
     dispatch: db.transaction((expected: Record, expired = false) => {
       const row = get(expected.id);
-      if (row.closed || row.workflowId || row.submission?.state !== "reserved" ||
+      if (row.closed || row.ownerStopped || row.workflowId || row.submission?.state !== "reserved" ||
           !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected))) ||
           (expired && row.submission.leaseUntil > Date.now())) return undefined;
       row.submission.state = "dispatching";
@@ -648,10 +662,26 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // Saves the trusted launch reply before any history read.
     acknowledge: db.transaction((expected: Record, runId: string) => {
       const row = get(expected.id);
-      if (row.closed || row.workflowId || row.submission?.state !== "dispatching" ||
-          !isDeepStrictEqual(row, JSON.parse(JSON.stringify(expected)))) return row;
+      if (row.closed || row.workflowId || row.submission?.state !== "dispatching" || !sameBesidesStop(row, expected)) return row;
       row.submission.state = "acknowledged";
       row.submission.runId = runId;
+      save(row);
+      return row;
+    }).immediate,
+    // The owner stop: one immediate write of this row alone. It adds no work, so it ignores peer holds and concurrent changes.
+    stop: db.transaction((owner: string, id: string) => {
+      const row = get(id);
+      if (row.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
+      if (!row.ownerStopped) {
+        row.ownerStopped = true;
+        save(row);
+      }
+      return row;
+    }).immediate,
+    // Writes only the cancellation record of a stopped handoff, whatever else changed.
+    cancel: db.transaction((id: string, change: (r: Record) => void) => {
+      const row = get(id);
+      change(row);
       save(row);
       return row;
     }).immediate,

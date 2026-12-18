@@ -25,6 +25,7 @@ import {
   ClaimConflict,
   bind,
   reservation,
+  reservationLease,
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { isUnknownRun, stockCli, type History } from "./stock.ts";
@@ -662,7 +663,54 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         ? "Stock submission acknowledgement unavailable: " + String(error)
         : `Cannot verify acknowledged stock run ${acknowledgedRunId}: ${error}`;
     }
+    // A stop that won the race keeps the run for inspection only and cancels it, verified or not.
+    if (acknowledgedRunId && records.get(r.id).ownerStopped) await cancelRun(r.id, acknowledgedRunId);
     return report(settle(r, run, diagnostic, rejection));
+  }
+  // Requests stock cancellation of a stopped handoff's run and records it. A pending request under an unexpired claim and an
+  // acknowledged request send nothing. Otherwise the claim is saved before the request, so a concurrent path sees it, and
+  // stock's answer settles it only while the record still holds this request's token. A failed request keeps its error.
+  async function cancelRun(id: string, runId: string) {
+    const token = randomUUID();
+    const r = records.cancel(id, v => {
+      const c = v.cancellation;
+      if (c?.runId === runId && (c.state === "acknowledged" || (c.state === "pending" && !c.error && (c.leaseUntil ?? 0) > Date.now()))) return;
+      v.cancellation = { runId, requestedAt: Date.now(), state: "pending", token, leaseUntil: Date.now() + reservationLease };
+    });
+    if (r.cancellation?.token !== token) return r;
+    try {
+      await stockFor(r).stop(runId);
+      return records.cancel(id, v => {
+        if (v.cancellation?.token !== token) return;
+        v.cancellation.state = "acknowledged";
+        delete v.cancellation.leaseUntil;
+        delete v.cancellation.error;
+      });
+    } catch (error) {
+      const text = String(error instanceof Error ? error.message : error).slice(0, 300);
+      return records.cancel(id, v => {
+        if (v.cancellation?.token !== token) return;
+        v.cancellation.error = text;
+        delete v.cancellation.leaseUntil;
+      });
+    }
+  }
+  // A pending request is outstanding unless a live claim is sending it. A record without state predates the claim.
+  const cancellationRetryable = (c: NonNullable<Handoff["cancellation"]>) =>
+    c.state !== "acknowledged" && (c.error !== undefined || (c.leaseUntil ?? 0) <= Date.now());
+  // The run an owner stop has to cancel: the bound run, or one stock acknowledged before it was bound.
+  const stoppedRun = (r: Handoff) => r.workflowId ?? (r.submission?.state === "acknowledged" ? r.submission.runId : undefined);
+  // Re-requests an outstanding cancellation and clears the record once stock shows its run terminal. Reads stock only.
+  async function reconcileCancellation(r: Handoff): Promise<Handoff> {
+    const runId = r.cancellation?.runId ?? stoppedRun(r);
+    if (!r.ownerStopped || r.staleRelease || !runId) return r;
+    try {
+      if (terminal((await stockFor(r).history(runId)).run.status))
+        return r.cancellation ? records.cancel(r.id, v => { delete v.cancellation; }) : r;
+    } catch {
+      return r;
+    }
+    return cancelRun(r.id, runId);
   }
   // Binds a verified run, restores the retained predecessor on a proven rejection, or records why it stays unbound.
   function settle(r: Handoff, run: History["run"] | undefined, diagnostic: string, rejection?: string) {
@@ -672,10 +720,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (rejection && predecessor) return {
         ...predecessor, missingExitException: r.missingExitException, rejectedResume: { attempt: r.args.attempt, diagnostic: rejection },
         ...(r.recoveryBudget && { recoveryBudget: r.recoveryBudget }),
+        ...(v.ownerStopped && { ownerStopped: true }),
+        ...(v.cancellation && { cancellation: v.cancellation }),
       };
       if (run) bind(v, run.id);
       else v.submissionDiagnostic = diagnostic;
-    });
+    }, true);
   }
   // The shared dispatch-time recheck of a recovery reservation: fresh eligibility of the retained predecessor, and the
   // inputs the reservation recorded. Undefined means the dispatch may proceed.
@@ -776,6 +826,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       let diagnostic: string;
       try { diagnostic = await verifyAcknowledged(r, j.runId, v => { run = v; }); }
       catch (error) { diagnostic = `Cannot verify acknowledged stock run ${j.runId}: ${error}`; }
+      if (records.get(r.id).ownerStopped) await cancelRun(r.id, j.runId);
       return report(settle(r, run, diagnostic));
     }
     if (j.state !== "reserved" || j.leaseUntil > Date.now()) return;
@@ -1036,6 +1087,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!r) return null;
     if (r.intent && r.workflowId && !r.closed) return reconcileIntent(r);
     r = await recordFailedRetry(r);
+    r = await reconcileCancellation(r);
     return report(r, undefined, true);
   }
   // The retry of a retryable block can fail in stock with no verdict for Loop to accept. Loop then records
@@ -1337,6 +1389,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         "Stock submission acknowledgement unavailable: dispatch began and no acknowledgement was saved. " +
         "The reservation stays held and is never resent." + heldClaims(r)),
       rejectedResume: r.rejectedResume,
+      ...(r.cancellation && { cancellation: { ...r.cancellation,
+        state: r.cancellation.state ?? "pending",
+        ...(cancellationRetryable(r.cancellation) && { retry: "bb openspec-loop stop " + r.id + " --json" }) } }),
       ...(held && { submissionHold: held }),
       missingExitException: r.missingExitException,
       ...(recovery && { recovery }),
@@ -2109,7 +2164,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   async function resume(owner: string, id: string, verifyOnly = false,
     approval?: Pick<MissingExitException, "run" | "command" | "riskAcceptance">, recovering = false) {
-    let r = records.owner(owner, id);
+    let r = await reconcileCancellation(records.owner(owner, id));
     if (approval && !verifyOnly) throw new Error("A missing-exit exception requires Verify-only resume.");
     if (approval && r.missingExitException) {
       const recorded = r.missingExitException;
@@ -2251,6 +2306,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         delete v.submissionDiagnostic;
         delete v.clearance;
         delete v.ownerStopped;
+        delete v.cancellation;
         if (v.continuation) v.continuation.active = false;
         v.skills = skills;
         v.interrupted = interrupted;
@@ -2319,6 +2375,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         (history.run.environmentId !== r.environmentId || history.run.projectId !== r.projectId
           ? " Expected environment " + r.environmentId + ", observed " + history.run.environmentId + "." : ""));
     }
+    r = await reconcileCancellation(r);
     if (!terminal(history.run.status)) return report(r);
     if (!r.workflowId && !r.closed) {
       r = records.submission(r, v => bind(v, runId));
@@ -2982,10 +3039,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return { rows: closeoutRows(held.handoffs, held.preparations) };
     },
     async stop(owner: string, id: string) {
-      const r = records.owner(owner, id);
-      records.update(r, v => { v.ownerStopped = true; });
-      if (!r.workflowId) return report(records.get(r.id));
-      return stockFor(r).stop(r.workflowId);
+      const r = records.stop(owner, id);
+      const runId = stoppedRun(r);
+      // A repeated stop rechecks the run in stock like status does; the first stop sends directly so its error is recorded.
+      return report(r.cancellation ? await reconcileCancellation(r) : runId ? await cancelRun(r.id, runId) : records.get(r.id));
     },
     answer(owner: string, id: string, attempt: string, decisionId: string, answer: string) {
       const r = records.owner(owner, id);

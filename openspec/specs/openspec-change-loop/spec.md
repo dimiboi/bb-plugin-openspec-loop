@@ -366,6 +366,14 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 - **AND** Loop preserves the failure, invents no verdict and sends no worker message, retry, stop, archive or unarchive command to establish settlement
 - **AND** a missing, conflicting or changing witness, an unresolved earlier or replacement worker or a possible later dispatch still blocks
 
+#### Scenario: A stop competes with recovery
+- **WHEN** the owner stops during a check, submission or outage, even with a peer archive hold
+- **THEN** Loop persists the stop before requesting cancellation, blocks further clearance and automatic launches and reconciles outstanding cancellation when stock is reachable
+- **AND** a late binding is recorded for inspection and cancellation only, and only explicit eligible owner resume can restart delivery
+- **AND** a cancellation that fails or cannot reach stock leaves the stop in force, is recorded with its error and the command that retries it, and is cleared once stock shows the run cancelled or terminal
+- **AND** a cancellation request is recorded as pending under a bounded claim before it is sent and as acknowledged only when stock answers, so a request interrupted by a crash, hang or reload is rechecked against stock after its claim expires and re-sent only for the same still-running run of the stopped handoff, concurrent checks send it at most once, an acknowledged request is not resent, and a late response cannot overwrite newer state
+- **AND** status reports the cancellation as pending or acknowledged and offers the retry command only while the request is pending without an active claim
+
 #### Scenario: Work stopped partway through edits
 
 - **WHEN** an interrupted Review, Revise, Apply or Repair leaves no reusable result and the owner resumes after full settlement

@@ -6211,9 +6211,9 @@ test("stopping an ambiguous reserved successor prevents late-bound writers and f
   completedRun(run);
   const launch = f.stock.launch;
   f.stock.launch = async (...args) => {
-    const acknowledgement = await launch(...args);
+    await launch(...args);
     await f.api.stop("parent", id);
-    return acknowledgement;
+    throw Error("Acknowledgement lost");
   };
   const pending = await f.api.advance("parent", run.history.run.id);
   assert.equal(pending.workflowId, undefined);
@@ -8634,4 +8634,280 @@ test("a Revise interrupted over an open Apply interruption keeps the original tr
   const third = await phaseRun(f, id);
   await (await third.begin("Revise"))(done);
   assert.equal(f.store.get(id).interrupted?.trusted?.full, "input-hash");
+});
+
+// Durable owner stop: the stop persists first and wins over every automatic path.
+test("an owner stop persists and cancels while a peer holds the shared archive intent", async t => {
+  const { api, store, stock, r, h } = closeFixture(t);
+  const shared = { ...workspace, checkout: "/peer", changeDir: workspace.changeDir + "-peer" };
+  const b = store.create({ ...target, owner: "peer", workspace: shared }, { ...request, change: "peer" }).record;
+  store.update(b, row => { row.workflowId = "peer-run"; });
+  const bound = store.get(b.id);
+  store.reserve(bound, { id: "protected", destination: "/archive/peer" } as NonNullable<typeof b.intent>, 4567, store.rootGeneration(bound));
+  const held = store.get(b.id);
+  const stops: string[] = [];
+  stock.stop = async (id: string) => { stops.push(id); return {}; };
+  await api.stop(r.owner, r.id);
+  assert.equal(store.get(r.id).ownerStopped, true);
+  assert.deepEqual(stops, [h.run.id]);
+  assert.deepEqual(store.get(b.id), held);
+});
+
+test("an owner stop during the recovery recheck launches nothing and charges no recovery slot", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  let stopped = false;
+  f.hooks.snapshot = async () => {
+    if (!stopped && f.store.get(id).submission?.reason === "recovery") {
+      stopped = true;
+      await f.api.stop("parent", id);
+    }
+    return f.snapshots.value;
+  };
+  await f.api.advance("parent", runId);
+  assert.equal(stopped, true);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).ownerStopped, true);
+  assert.ok(!f.store.get(id).recoveryBudget?.used);
+  assert.notEqual(f.store.get(id).submission?.state, "dispatching");
+  await f.reload().advance("parent", runId);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("an owner stop during an ordinary resume's qualification launches nothing", async t => {
+  const { f, id } = await deferredApply(t);
+  await f.api.status("parent", id);
+  let stopped = false;
+  f.hooks.version = async () => {
+    if (!stopped) {
+      stopped = true;
+      await f.api.stop("parent", id);
+    }
+    return "0.52.0";
+  };
+  await f.api.resume("parent", id).catch(() => {});
+  assert.equal(stopped, true);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).ownerStopped, true);
+  assert.ok(!f.store.get(id).recoveryBudget?.used);
+});
+
+// A stop that wins against a launch keeps the late run for inspection and cancels it.
+async function stoppedLaunch(t: TestContext, during: "launch" | "history", unverified?: "throws" | "mismatch") {
+  const { f, id, run } = await acceptedRevision(t);
+  completedRun(run);
+  const stops: string[] = [];
+  f.stock.stop = async (runId: string) => { stops.push(runId); return {}; };
+  const entered = gate();
+  const barrier = gate();
+  let late: string | undefined;
+  const launch = f.stock.launch;
+  f.stock.launch = async (...args) => {
+    const acknowledgement = await launch(...args) as { runId: string };
+    late = acknowledgement.runId;
+    if (during === "launch") await f.api.stop("parent", id);
+    return acknowledgement;
+  };
+  const history = f.stock.history;
+  f.stock.history = async (runId, complete) => {
+    if (runId !== late) return history(runId, complete);
+    if (during === "history") { entered.open(); await barrier.wait; }
+    if (unverified === "throws") throw Error("history unavailable");
+    const observed = await history(runId, complete);
+    return unverified === "mismatch" ? { ...observed, run: { ...observed.run, environmentId: "elsewhere" } } : observed;
+  };
+  const advancing = f.api.advance("parent", run.history.run.id);
+  if (during === "history") {
+    await entered.wait;
+    await f.api.stop("parent", id);
+    barrier.open();
+  }
+  await advancing;
+  return { f, id, run, stops, late: late! };
+}
+async function assertStoppedLaunch(t: TestContext, ...args: [Parameters<typeof stoppedLaunch>[1], Parameters<typeof stoppedLaunch>[2]?]) {
+  const { f, id, run, stops, late } = await stoppedLaunch(t, ...args);
+  const saved = f.store.get(id);
+  assert.equal(saved.ownerStopped, true);
+  assert.deepEqual(stops, [late]);
+  assert.equal(saved.cancellation?.runId, late);
+  assert.equal(saved.cancellation?.error, undefined);
+  const bound = args[1] === undefined;
+  assert.equal(saved.workflowId, bound ? late : undefined);
+  assert.equal(saved.submission?.state, bound ? "bound" : "acknowledged");
+  const count = f.dispatches.length;
+  await assert.rejects(phaseRun(f, id).then(successor => successor.open("Revise")));
+  await f.reload().advance("parent", run.history.run.id);
+  await f.reload().status("parent", id);
+  assert.equal(f.dispatches.length, count);
+  assert.deepEqual(stops, [late]);
+}
+test("a stop inside the launch binds the late run for inspection only and cancels it", t => assertStoppedLaunch(t, "launch"));
+test("a stop between acknowledgement and binding binds the run for inspection only and cancels it", t => assertStoppedLaunch(t, "history"));
+test("a stop inside the launch cancels the acknowledged run when its history read throws", t => assertStoppedLaunch(t, "launch", "throws"));
+test("a stop inside the launch cancels the acknowledged run when its history mismatches", t => assertStoppedLaunch(t, "launch", "mismatch"));
+
+test("an unreachable stock leaves the stop in force and records the outstanding cancellation until it is retried", async t => {
+  for (const retry of ["status", "stop", "advance"] as const) {
+    const { api, store, stock, r, h } = closeFixture(t);
+    h.run.status = "running";
+    const stops: string[] = [];
+    let reachable = false;
+    stock.stop = async (runId: string) => { stops.push(runId); if (!reachable) throw Error("connect ECONNREFUSED"); return {}; };
+    const command = "bb openspec-loop stop " + r.id + " --json";
+    const stopped = await api.stop(r.owner, r.id);
+    assert.equal(store.get(r.id).ownerStopped, true);
+    assert.match(store.get(r.id).cancellation!.error!, /ECONNREFUSED/);
+    assert.equal(stopped.cancellation?.runId, h.run.id);
+    assert.equal(stopped.cancellation?.retry, command);
+    const again = (): Promise<{ cancellation?: { error?: string; retry?: string } }> =>
+      retry === "status" ? api.status(r.owner, r.id) as never
+        : retry === "stop" ? api.stop(r.owner, r.id) as never : api.advance(r.owner, h.run.id) as never;
+    assert.equal((await again()).cancellation?.retry, command);
+    assert.equal(stops.length, 2);
+    reachable = true;
+    const cleared = await again();
+    assert.equal(cleared.cancellation?.error, undefined);
+    assert.equal(cleared.cancellation?.retry, undefined);
+    assert.equal(stops.length, 3);
+    await again();
+    assert.equal(stops.length, 3);
+    h.run.status = "cancelled";
+    assert.equal((await api.status(r.owner, r.id))?.cancellation, undefined);
+    assert.equal(store.get(r.id).cancellation, undefined);
+    assert.equal(store.get(r.id).ownerStopped, true);
+    assert.equal(stops.length, 3);
+  }
+});
+
+// A cancellation request that never reached stock stays pending, and is rechecked once its claim expires.
+async function pendingStop(t: TestContext) {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { f, id, run } = await startedRun(t, true);
+  const runId = run.history.run.id;
+  const stops: string[] = [];
+  const entered = gate();
+  const release = gate();
+  f.stock.stop = async (stopped: string) => { stops.push(stopped); entered.open(); await release.wait; return {}; };
+  void f.api.stop("parent", id);
+  await entered.wait;
+  const working = async (stopped: string) => { stops.push(stopped); return {}; };
+  f.stock.stop = working;
+  return { f, id, runId, stops, release, working };
+}
+const retryCommand = (id: string) => "bb openspec-loop stop " + id + " --json";
+
+test("a stop interrupted before stock answers is pending, then re-sent once after its claim expires and a reload", async t => {
+  const { f, id, runId, stops } = await pendingStop(t);
+  assert.equal(f.store.get(id).cancellation?.state, "pending");
+  t.mock.timers.setTime(clock + 24 * 3_600_000);
+  f.reload();
+  const first = await f.api.status("parent", id);
+  assert.deepEqual(stops, [runId, runId]);
+  assert.equal(first?.cancellation?.state, "acknowledged");
+  assert.equal(first?.cancellation?.retry, undefined);
+  await f.api.status("parent", id);
+  assert.equal(stops.length, 2);
+  assert.equal(f.store.get(id).ownerStopped, true);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("a pending cancellation under an unexpired claim shows no retry and is not re-sent; it is retried after expiry or a thrown error", async t => {
+  const { f, id, stops } = await pendingStop(t);
+  const [a, b] = await Promise.all([f.api.status("parent", id), f.api.status("parent", id)]);
+  assert.equal(stops.length, 1);
+  for (const report of [a, b]) {
+    assert.equal(report?.cancellation?.state, "pending");
+    assert.equal(report?.cancellation?.retry, undefined);
+  }
+  t.mock.timers.setTime(clock + 60_000);
+  const expired = await f.api.status("parent", id);
+  assert.equal(stops.length, 2);
+  assert.equal(expired?.cancellation?.state, "acknowledged");
+  assert.equal(expired?.cancellation?.retry, undefined);
+  // A thrown request is outstanding at once, with its retry, and the next check re-sends it once.
+  const failing = await pendingStop(t);
+  failing.f.stock.stop = async (stopped: string) => { failing.stops.push(stopped); throw Error("connect ECONNREFUSED"); };
+  t.mock.timers.setTime(clock + 60_000);
+  const thrown = await failing.f.api.status("parent", failing.id);
+  assert.equal(thrown?.cancellation?.state, "pending");
+  assert.equal(thrown?.cancellation?.retry, retryCommand(failing.id));
+  failing.f.stock.stop = failing.working;
+  const fixed = await failing.f.api.status("parent", failing.id);
+  assert.equal(fixed?.cancellation?.state, "acknowledged");
+  assert.equal(fixed?.cancellation?.retry, undefined);
+  assert.equal(failing.stops.length, 3);
+});
+
+test("a run that became terminal while the stop was pending clears the record without a request", async t => {
+  const { f, id, runId, stops } = await pendingStop(t);
+  Object.assign((await f.stock.history(runId)).run, { status: "cancelled" });
+  t.mock.timers.setTime(clock + 60_000);
+  assert.equal((await f.api.status("parent", id))?.cancellation, undefined);
+  assert.equal(f.store.get(id).cancellation, undefined);
+  assert.equal(stops.length, 1);
+});
+
+test("a repeated stop on a run that became terminal sends no request and clears the record", async t => {
+  const { f, id, runId, stops } = await pendingStop(t);
+  Object.assign((await f.stock.history(runId)).run, { status: "cancelled" });
+  t.mock.timers.setTime(clock + 60_000);
+  const stopped = await f.api.stop("parent", id);
+  assert.equal(stops.length, 1);
+  assert.equal(stopped?.cancellation, undefined);
+  assert.equal(f.store.get(id).cancellation, undefined);
+});
+
+test("an acknowledged stop is not re-sent by status, stop or advance, and clearance stays refused", async t => {
+  const { f, id, runId, stops } = await pendingStop(t);
+  t.mock.timers.setTime(clock + 60_000);
+  await f.api.status("parent", id);
+  assert.equal(stops.length, 2);
+  t.mock.timers.setTime(clock + 24 * 3_600_000);
+  await f.api.status("parent", id);
+  await f.api.stop("parent", id);
+  await f.api.advance("parent", runId);
+  assert.equal(stops.length, 2);
+  assert.ok(stops.every(stopped => stopped === runId));
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).ownerStopped, true);
+});
+
+test("a late response from a superseded stop request cannot change the newer record", async t => {
+  const { f, id, release } = await pendingStop(t);
+  const first = f.store.get(id).cancellation!.token;
+  t.mock.timers.setTime(clock + 60_000);
+  const second = await f.api.status("parent", id);
+  assert.equal(second?.cancellation?.state, "acknowledged");
+  const newer = f.store.get(id).cancellation;
+  assert.notEqual(newer?.token, first);
+  release.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.store.get(id).cancellation, newer);
+});
+
+test("external cancellation starts no successor, and explicit resume after a stop clears the stop and its cancellation", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  Object.assign((await f.stock.history(runId)).run, { status: "cancelled" });
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", runId);
+  assert.equal(f.dispatches.length, 1);
+  const accepted = await acceptedRevision(t);
+  completedRun(accepted.run);
+  Object.assign(accepted.run.history.run, { status: "cancelled" });
+  await accepted.f.api.advance("parent", accepted.run.history.run.id);
+  assert.equal(accepted.f.dispatches.length, 1);
+  const again = await deferredApply(t);
+  await again.f.api.status("parent", again.id);
+  await again.f.api.stop("parent", again.id);
+  assert.equal(again.f.store.get(again.id).cancellation?.runId, again.runId);
+  const resumed = await again.f.api.resume("parent", again.id);
+  assert.ok(resumed?.workflowId);
+  const saved = again.f.store.get(again.id);
+  assert.equal(saved.ownerStopped, undefined);
+  assert.equal(saved.cancellation, undefined);
+  assert.equal(again.f.dispatches.length, 2);
 });

@@ -62,7 +62,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       if (!history) throw Error("missing stock history");
       return history;
     },
-    stop: async () => ({}),
+    stop: async (_id: string) => ({}),
   };
   const kv = new Map<string, unknown>();
   const invalidated: string[][] = [];

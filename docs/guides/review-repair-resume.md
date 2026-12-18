@@ -27,7 +27,7 @@ bb openspec-loop answer <handoff> <attempt> <decision> --answer <text> --json
 bb openspec-loop stop <handoff-or-run> --json
 ```
 
-Stop cancels the bound stock run and retains the handoff and checkout claim. A cancellation through stock project permissions is also visible in status. A sibling's direct stock resume has a different run ID and cannot obtain Loop writer clearance.
+Stop is saved before anything else, so it works even while a peer handoff holds an archive intent on the shared planning root. It then asks stock to cancel the bound run, retains the handoff and checkout claim, and blocks worker clearance and every automatic launch. A launch that was in flight when you stopped has its run kept for inspection only and cancelled. If stock is unreachable, `stop` still succeeds and status shows `cancellation` with the error and the command that retries it. Run `stop` again or check status once stock is back. Loop clears the record when stock shows the run cancelled or finished. Only an explicit `resume` restarts delivery. A cancellation through stock project permissions is also visible in status. A sibling's direct stock resume has a different run ID and cannot obtain Loop writer clearance.
 
 ## Resume ordinary work
 
