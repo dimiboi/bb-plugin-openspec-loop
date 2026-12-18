@@ -745,6 +745,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     return cancelRun(r.id, runId, r);
   }
+  // An exact restoration keeps the quarantine and records its proof once. Only an explicit resume reactivates delivery.
+  const restoredProof = (q: NonNullable<Handoff["quarantine"]>, evidence: string) =>
+    q.restored ? q : { ...q, restored: { at: Date.now(), evidence } };
   // Binds a verified run, restores the retained predecessor on a proven rejection, or records why it stays unbound.
   function settle(r: Handoff, run: History["run"] | undefined, diagnostic: string, rejection?: string) {
     const predecessor = r.submission?.predecessor;
@@ -755,9 +758,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         ...(r.recoveryBudget && { recoveryBudget: r.recoveryBudget }),
         ...(v.ownerStopped && { ownerStopped: true }),
         ...(v.cancellation && { cancellation: v.cancellation }),
+        ...(v.quarantine && { quarantine: restoredProof(v.quarantine, "definitive stock rejection: " + rejection) }),
       };
-      if (run) bind(v, run.id);
-      else v.submissionDiagnostic = diagnostic;
+      if (run) {
+        bind(v, run.id);
+        if (v.quarantine) v.quarantine = restoredProof(v.quarantine, "verified acknowledgement of run " + run.id);
+      } else v.submissionDiagnostic = diagnostic;
     }, true);
   }
   // The shared dispatch-time recheck of a recovery reservation: fresh eligibility of the retained predecessor, and the
@@ -786,6 +792,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const no = (reason: string) => ({ kind: "ineligible" as const, reason });
     if (!r.args.recovery) return no("The handoff has no recovery policy");
     if (r.closed || r.staleRelease || r.ownerStopped || r.intent || r.outcome) return no("The handoff is closed, stopped or archiving");
+    if (r.quarantine) return no("The handoff is quarantined (" + r.quarantine.reason + ")");
     if (r.decision && !r.decision.answer) return no("A decision is pending");
     if (!r.workflowId || h.run.id !== r.workflowId || !matches(r, h.run) || h.run.status !== "succeeded")
       return no("The bound run is not a completed run of this reservation");
@@ -834,10 +841,28 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       });
     return resume(owner, r.id, false, undefined, true);
   }
+  const heldMissing = ["acknowledged run ID", "exact terminal completion notice"];
+  // Records, once, that this delivery's outcome is uncertain. Only an unbound submission in the matching state is quarantined.
+  function quarantine(r: Handoff, reason: NonNullable<Handoff["quarantine"]>["reason"], missing: string[]) {
+    const state = reason === "ambiguous-dispatch" ? "dispatching" : "acknowledged";
+    const command = "bb openspec-loop status " + r.id + " --json";
+    try {
+      return records.quarantine(r.id, v => {
+        if (v.quarantine || v.workflowId || v.args.attempt !== r.args.attempt || v.submission?.state !== state) return;
+        v.quarantine = { at: Date.now(), reason, missing, recheck: { command, instruction:
+          "Recheck with `" + command + "`, or advance the exact completed run ID. When exact evidence has bound the run, " +
+          "resume explicitly with `bb openspec-loop resume " + r.id + " --json`." } };
+      });
+    } catch { return r; }
+  }
+  const quarantineNote = (r: Handoff) => r.quarantine
+    ? " Handoff " + r.id + " is quarantined (" + r.quarantine.reason + "). " + r.quarantine.recheck.instruction : "";
   // Reads the acknowledged run and hands it to `found` when it matches the reserved identity.
   async function verifyAcknowledged(r: Handoff, runId: string, found: (run: History["run"]) => void) {
     const observed = (await stockFor(r).history(runId)).run;
     if (observed.id === runId && matches(r, observed)) found(observed);
+    else quarantine(r, "conflicting-identity", ["observed environment " + observed.environmentId + " of run " + observed.id,
+      "expected environment " + r.environmentId]);
     return "Stock run " + runId + " differs from the reserved identity. Expected environment " +
       r.environmentId + ", observed " + observed.environmentId + ".";
   }
@@ -1061,6 +1086,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     try { b = records.get(c.id); } catch { return "gone"; }
     if (b.closed) return "gone";
     if (b.intent || records.archiveHold(b.hostId, b.workspace.planningRoot)?.handoff === b.id) return;
+    // No quarantined handoff is stale: its possibly created run is never covered by the history-free proof.
+    if (b.quarantine) return;
     const state = await ownerState(b.owner);
     let reason: string;
     let scope: "partial" | "deleted";
@@ -1068,6 +1095,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       reason = "owning parent thread " + b.owner + " was deleted";
       scope = "deleted";
     } else if (state === "live" && b.workflowId) {
+      // Uncertain delivery is never released on an expired run: it may still be working in the checkout.
+      if (b.quarantine || b.submission?.state === "dispatching" || b.submission?.state === "acknowledged") return;
       // Read only each run's header, stopping at the first unknown run. Anything else is not stale.
       const client = stockFor(b);
       const seen = new Set<string>();
@@ -1108,7 +1137,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
               ? " The owning parent is archived. Unarchive it and close or resume the handoff there."
               : " The owning parent is archived. Unarchive it and release the preparation there."
             : "";
-          throw hint ? new ClaimConflict(error.message + hint, error.kind, error.id) : error;
+          const blocker = error.kind === "handoff" ? records.get(error.id) : undefined;
+          const note = blocker?.quarantine && !blocker.closed ? quarantineNote(blocker) : "";
+          throw hint || note ? new ClaimConflict(error.message + hint + note, error.kind, error.id) : error;
         }
         if (step !== "gone") released.push(step);
       }
@@ -1389,12 +1420,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     // A dispatched launch without a trusted acknowledgement stays held. Only exact evidence can reconcile it.
     const held = r.workflowId || r.closed || r.submission?.state !== "dispatching" ? undefined : {
       reason: r.submission.reason,
-      missing: ["acknowledged run ID", "exact terminal completion notice"],
+      missing: heldMissing,
       ...(r.submission.predecessor?.workflowId && { predecessor: r.submission.predecessor.workflowId }),
       recheck: { command: "bb openspec-loop status " + r.id + " --json",
         instruction: "Recheck with owner status, or advance the exact completed run ID. A run ID hint never binds. " +
           "Resubmission, abandonment of a resume and clearance stay refused until exact evidence arrives." },
     };
+    // Status reads no exact evidence for an unbound dispatch, so an expired lease leaves the outcome uncertain.
+    const quarantined = held && !r.quarantine && r.submission!.leaseUntil <= Date.now()
+      ? quarantine(r, "ambiguous-dispatch", heldMissing).quarantine : r.quarantine;
     const stockStatus = h?.run.status ?? (r.workflowId ? "unavailable" : r.closed ? "submission-outcome-unknown" : "submission-pending");
     const inspection = r.inspection;
     const disposition = r.outcome ? "confirmed-archive"
@@ -1423,6 +1457,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         "The reservation stays held and is never resent." + heldClaims(r)),
       rejectedResume: r.rejectedResume,
       ...(r.reconciliation && !r.closed && { reconciliation: r.reconciliation }),
+      ...(quarantined && !r.closed && { quarantine: quarantined }),
       ...(r.cancellation && { cancellation: { ...r.cancellation,
         state: r.cancellation.state ?? "pending",
         ...(cancellationRetryable(r.cancellation) && { retry: "bb openspec-loop stop " + r.id + " --json" }) } }),
@@ -2199,6 +2234,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function resume(owner: string, id: string, verifyOnly = false,
     approval?: Pick<MissingExitException, "run" | "command" | "riskAcceptance">, recovering = false) {
     let r = await reconcileCancellation(records.owner(owner, id));
+    if (r.quarantine && !r.closed) {
+      if (!r.quarantine.restored) throw new Error("Cannot resume handoff " + r.id + ":" + quarantineNote(r) + heldClaims(r));
+    }
     if (approval && !verifyOnly) throw new Error("A missing-exit exception requires Verify-only resume.");
     if (approval && r.missingExitException) {
       const recorded = r.missingExitException;
@@ -2328,6 +2366,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const inputs = recovering ? await liveInputs() : undefined;
     try {
       next = records.update(r, (v) => {
+        // The quarantine leaves only in the transaction that reserves the new attempt.
+        if (v.quarantine && !v.quarantine.restored) throw new Error("Cannot resume handoff " + v.id + ":" + quarantineNote(v));
+        delete v.quarantine;
         if (recovering) {
           (v.recoveryBudget ??= { used: 0, slots: [] }).slots.push({ attempt, run: completedRun, reservedAt: Date.now() });
           v.continuation?.runs.push(completedRun);
@@ -2394,6 +2435,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   // Completion notices authorize no work by themselves. Bind the exact reservation,
   // prove every predecessor settled, then atomically consume this run's notice.
   async function advance(owner: string, runId: string) {
+    try { return await advanceRun(owner, runId); } catch (error) {
+      // An exact-ID advance that found no matching evidence leaves an expired dispatch uncertain.
+      const r = records.latest(owner);
+      if (r && !r.workflowId && !r.closed && r.submission?.state === "dispatching" && r.submission.leaseUntil <= Date.now())
+        quarantine(r, "ambiguous-dispatch", heldMissing);
+      throw error;
+    }
+  }
+  async function advanceRun(owner: string, runId: string) {
     let known: Handoff | undefined;
     try { known = records.get(runId); } catch { /* An ambiguous submission has no bound run ID yet. */ }
     known ??= records.completed(runId);
@@ -2416,8 +2466,13 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!r.workflowId && !r.closed) {
       r = records.submission(r, v => bind(v, runId));
       if (r.workflowId !== runId) return report(r);
+      // Exact evidence restores proof only. The run is kept for inspection and nothing is launched.
+      if (r.quarantine && !r.quarantine.restored)
+        r = records.quarantine(r.id, v => {
+          if (v.quarantine) v.quarantine = restoredProof(v.quarantine, "exact completion notice for run " + runId);
+        });
     }
-    if (r.closed || r.ownerStopped || history.run.status === "cancelled")
+    if (r.closed || r.ownerStopped || r.quarantine || history.run.status === "cancelled")
       return report(r);
     // A deferred infrastructure failure may be due for an automatic successor. It needs no continuation or accepted result.
     if (r.args.recovery && r.workflowId === runId) {
@@ -2531,6 +2586,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     return launch(next);
   }
   async function live(r: Handoff, thread: string, input: Input) {
+    if (r.quarantine && !r.closed) throw new Error("Clearance refused." + quarantineNote(r));
     if (r.args.attempt !== input.attempt || !r.workflowId || r.closed || r.outcome || r.ownerStopped)
       throw new Error("Wait read-only for a current, bound Loop submission.");
     const h = await stockFor(r).history(r.workflowId);

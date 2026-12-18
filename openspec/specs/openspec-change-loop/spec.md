@@ -1125,6 +1125,13 @@ Within a single BB plugin database and host, Loop SHALL use its durable handoff 
 - **THEN** the worktree claims can coexist, and the shared physical main-spec hold still serializes native Archive authorization and protects a partial baseline
 - **AND** if a peer completes a closeout during the final archive gate, the stale gate cannot authorize a native invocation
 
+#### Scenario: A handoff is quarantined
+- **WHEN** a dispatched submission still lacks a trusted acknowledgement and exact completion evidence after its lease expired and a reconciliation recheck found none, or an acknowledged run's verification finds a conflicting identity
+- **THEN** Loop records a quarantine naming the reason, the missing evidence and the recheck route, withholds further clearance and automatic submissions, and preserves the handoff, checkout, change and any archive hold across restart
+- **AND** exact evidence that arrives later binds or restores through the existing reconciliation and is recorded as restored proof without reactivating delivery, and only an explicit owner resume with restored proof reactivates it
+- **AND** every exact restoration records restored proof and keeps the quarantine, whether a verified late acknowledgement or exact completion notice binds the run or a definitive stock rejection restores the predecessor
+- **AND** the quarantine stays through failed or ineligible explicit resumes and is removed only in the transaction that commits an eligible explicit resume
+
 ### Requirement: Exact abandonment of an unbound initial submission
 
 On explicit owner instruction, the owning parent SHALL be able to issue `bb openspec-loop close <handoff> --abandon-unbound <attempt>`. A successful abandonment SHALL record durable `owner-closed` with submission outcome unknown and release only that reservation.
@@ -2154,7 +2161,7 @@ The system SHALL durably reserve the owning parent, pinned host, implementation 
 
 ### Requirement: Release of stale claims at start
 
-When another open handoff's claim refuses a start or preparation, Loop SHALL first check whether that blocker is stale. A blocker is stale only when Workflows reports a run in its resume chain as unknown in the handoff's project, or when its owning parent thread has been deleted. Loop SHALL release a stale blocker only when the history-free settlement proof passes, and SHALL then continue the request. No other operation SHALL release another parent's handoff.
+When another handoff's claim refuses a start or preparation, Loop SHALL first check if its blocker is stale: it is not quarantined, and its owning parent thread was deleted or Workflows reports a run in its resume chain as unknown in its project while it holds no unbound `dispatching` or `acknowledged` submission. Loop SHALL release it only when the history-free settlement proof passes, then continue the request. No other operation SHALL release another parent's handoff.
 
 #### Scenario: The blocker's run expired from Workflows
 
@@ -2164,7 +2171,7 @@ When another open handoff's claim refuses a start or preparation, Loop SHALL fir
 
 #### Scenario: The blocker's owner was deleted
 
-- **GIVEN** an open handoff whose owning parent thread has been deleted, so that every worker it owned is deleted or settled; its runs may still exist
+- **GIVEN** an open handoff that is not quarantined, though it may hold an unbound `dispatching` or `acknowledged` submission, whose owning parent thread has been deleted, so that every worker it owned is deleted or settled; its runs may still exist
 - **WHEN** any parent starts a change that the handoff's claim refuses and the history-free settlement proof passes
 - **THEN** Loop closes the blocker as `stale-released` and the start proceeds
 
@@ -2204,6 +2211,18 @@ When another open handoff's claim refuses a start or preparation, Loop SHALL fir
 
 - **WHEN** releasing one stale blocker reveals another stale blocker for the same start
 - **THEN** Loop applies the same rule to each blocker in turn and stops at the first one it cannot release
+
+#### Scenario: A blocker is quarantined or has an unbound submission
+- **GIVEN** a handoff with a live owner that is quarantined, or whose submission is `dispatching` or `acknowledged` but not bound, whether or not its lease expired and whether or not any read recorded a quarantine, and whose resume chain Workflows now reports as containing an unknown run
+- **WHEN** any parent, including the owner starting a different change, starts or prepares work that the handoff's claim refuses
+- **THEN** Loop does not release it as `stale-released`, keeps the handoff, checkout, change and any archive hold, and directs the caller to the owner status route or the explicit resume of that handoff
+- **AND** the history-free settlement proof is not consulted to release it
+
+#### Scenario: A quarantined blocker's owner was deleted
+- **GIVEN** a quarantined handoff whose owning parent thread was deleted, or a blocker that becomes quarantined while the history-free settlement proof runs
+- **WHEN** any parent starts or prepares work that the handoff's claim refuses
+- **THEN** Loop does not release it as `stale-released`, keeps the handoff, checkout, change and any archive hold, and names the quarantine and its inspection route
+- **AND** the history-free proof is not consulted for an already quarantined blocker, and the final stale-release transaction refuses a blocker that is quarantined when it commits
 
 ### Requirement: Release of stale preparations
 

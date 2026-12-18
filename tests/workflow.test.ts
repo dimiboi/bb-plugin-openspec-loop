@@ -7113,6 +7113,164 @@ test("a blocker with an intent, an archived owner or a history timeout is not st
   assert.equal(hooks.thread, undefined);
 });
 
+// Counts the history-free proof's worker and process reads on a fixture.
+function countProofReads(f: { hooks: { [method: string]: (input: any) => unknown }; reads: string[] }) {
+  const count = { workers: 0 };
+  f.hooks.listed = () => { count.workers++; return undefined; };
+  const processes = () => f.reads.filter(m => m === "processes" || m === "detached").length;
+  const before = processes();
+  return { count, processReads: () => processes() - before };
+}
+const quarantineRecord = { at: 1, reason: "ambiguous-dispatch" as const, missing: ["acknowledged run ID"],
+  recheck: { command: "bb openspec-loop status handoff --json",
+    instruction: "Recheck with status, or resume explicitly once exact evidence has bound the run." } };
+
+test("a start never releases a quarantined handoff whose run is bound for inspection", async t => {
+  const f = closeFixture(t, "Apply");
+  f.store.quarantine(f.r.id, v => { v.quarantine = { ...quarantineRecord, restored: { at: 2, evidence: "exact completion notice" } }; });
+  expire(f.stock, [f.h.run.id]);
+  const proof = countProofReads(f);
+  const before = f.store.get(f.r.id);
+  await assert.rejects(startOther(f.api), /claimed by .*quarantined \(ambiguous-dispatch\).*status.*resume/s);
+  assert.deepEqual(f.store.get(f.r.id), before);
+  assert.equal(f.store.get(f.r.id).closed, undefined);
+  assert.deepEqual([proof.count.workers, proof.processReads()], [0, 0]);
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("a start never releases an unbound dispatching or acknowledged resume of a live owner", async t => {
+  for (const state of ["dispatching", "acknowledged"] as const) {
+    for (const lease of ["expired with a read", "expired without a read", "live"] as const) {
+      const { f, held } = await lostResume(t);
+      const predecessor = f.r.workflowId!;
+      if (state === "acknowledged") {
+        const row = f.store.get(f.r.id);
+        f.store.submission(row, v => { v.submission!.state = "acknowledged"; v.submission!.runId = "stock-lost"; });
+      }
+      if (lease !== "live") f.expireLease(f.r.id);
+      if (lease === "expired with a read") await f.api.status(f.r.owner, f.r.id);
+      expire(f.stock, [predecessor]);
+      const proof = countProofReads(f);
+      const saved = f.store.get(f.r.id);
+      await assert.rejects(startOther(f.api), /Checkout \/fixture is claimed by/);
+      assert.deepEqual(f.store.get(f.r.id), saved, state + " " + lease);
+      assert.equal(saved.closed, undefined);
+      assert.equal(saved.submission?.attempt, held.submission?.attempt);
+      assert.deepEqual([proof.count.workers, proof.processReads()], [0, 0]);
+    }
+  }
+});
+
+test("a start releases an ordinary or unbound handoff whose owner was deleted, but never a quarantined one", async t => {
+  const q = closeFixture(t, "Apply");
+  deleteOwner(q.hooks);
+  await startOther(q.api);
+  assert.equal(q.store.get(q.r.id).staleRelease?.by, "caller");
+  const { f } = await lostResume(t);
+  deleteOwner(f.hooks);
+  await startOther(f.api);
+  assert.equal(f.store.get(f.r.id).staleRelease?.by, "caller");
+});
+
+test("a quarantined handoff whose owner was deleted is never stale and runs no proof", async t => {
+  const { f, held } = await lostResume(t);
+  f.expireLease(held.id);
+  await f.reload().status("parent", held.id);
+  assert.equal(f.store.get(held.id).quarantine?.reason, "ambiguous-dispatch");
+  expire(f.stock, [f.r.workflowId!]);
+  deleteOwner(f.hooks);
+  const proof = countProofReads(f);
+  const before = f.store.get(held.id);
+  await assert.rejects(startOther(f.reload()), /claimed by .*quarantined \(ambiguous-dispatch\)/s);
+  assert.deepEqual(f.store.get(held.id), before);
+  assert.equal(f.store.get(held.id).closed, undefined);
+  assert.deepEqual([proof.count.workers, proof.processReads()], [0, 0]);
+});
+
+test("a quarantine recorded while the stale-release proof runs stops the release", async t => {
+  const f = closeFixture(t, "Apply");
+  expire(f.stock, [f.h.run.id]);
+  let calls = 0;
+  f.hooks.listed = () => {
+    if (!calls++) f.store.quarantine(f.r.id, v => { v.quarantine = quarantineRecord; });
+    return undefined;
+  };
+  await assert.rejects(startOther(f.api), /claimed by/);
+  assert.ok(calls > 0);
+  assert.equal(f.store.get(f.r.id).closed, undefined);
+  assert.equal(f.store.get(f.r.id).staleRelease, undefined);
+});
+
+// A resume whose launch is held on a gate while the clock passes its lease, so a status read quarantines it.
+async function gatedResume(t: TestContext) {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const f = closeFixture(t);
+  const launch = f.stock.launch;
+  let open!: (reply: "original" | { rejectedResume: string }) => void;
+  const gate = new Promise<"original" | { rejectedResume: string }>(resolve => { open = resolve; });
+  let entered!: () => void;
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  f.stock.launch = async (...args) => {
+    entered();
+    const reply = await gate;
+    return reply === "original" ? launch(...args) : reply;
+  };
+  const pending = f.api.resume(f.r.owner, f.r.id);
+  await reached;
+  const held = f.store.get(f.r.id);
+  t.mock.timers.setTime(held.submission!.leaseUntil + 1);
+  await f.reload().status(f.r.owner, f.r.id);
+  assert.equal(f.store.get(f.r.id).quarantine?.reason, "ambiguous-dispatch");
+  return { f, held, open, pending };
+}
+
+test("a verified late acknowledgement binds a quarantined resume with restored proof and launches nothing", async t => {
+  const { f, held, open, pending } = await gatedResume(t);
+  open("original");
+  await pending;
+  const bound = f.store.get(f.r.id);
+  assert.equal(bound.workflowId, "stock-" + held.args.attempt);
+  assert.match(bound.quarantine?.restored?.evidence ?? "", /verified acknowledgement of run stock-/);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("a definitive rejection of a quarantined resume restores the predecessor and keeps the quarantine", async t => {
+  const { f, held, open, pending } = await gatedResume(t);
+  open({ rejectedResume: "stock rejected the resume" });
+  await pending;
+  const restored = f.store.get(f.r.id);
+  assert.equal(restored.workflowId, f.r.workflowId);
+  assert.equal(restored.quarantine?.reason, "ambiguous-dispatch");
+  assert.match(restored.quarantine?.restored?.evidence ?? "", /definitive stock rejection: stock rejected the resume/);
+  assert.equal(restored.rejectedResume?.attempt, held.args.attempt);
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("a failed explicit resume keeps the quarantine and only a committed eligible resume removes it", async t => {
+  const { f, held, runId } = await lostResume(t);
+  f.expireLease(held.id);
+  await f.reload().status(f.r.owner, f.r.id);
+  const run = await f.stock.history(runId);
+  Object.assign(run.run, { status: "succeeded" });
+  await f.reload().advance(f.r.owner, runId);
+  // Give the late run the original blocked call, so an eligible resume can settle it.
+  run.calls = [{ ...f.h.calls.at(-1)!, id: "late-call", childThreadId: "late-worker" }];
+  f.workers.set("late-worker", { callId: "late-call", runId });
+  f.store.update(f.store.get(f.r.id), v => { v.latest!.call = "late-call"; });
+  const restored = f.store.get(f.r.id).quarantine;
+  assert.match(restored?.restored?.evidence ?? "", /exact completion notice/);
+  const history = f.stock.history;
+  f.stock.history = async () => { throw new Error("history unavailable"); };
+  await assert.rejects(f.reload().resume(f.r.owner, f.r.id), /./);
+  assert.deepEqual(f.store.get(f.r.id).quarantine, restored);
+  f.stock.history = history;
+  const launches = f.dispatches.length;
+  await f.reload().resume(f.r.owner, f.r.id);
+  assert.equal(f.store.get(f.r.id).quarantine, undefined);
+  assert.equal(f.dispatches.length, launches + 1);
+});
+
 test("a stale blocker that cannot be proven settled keeps its claim and names the blocker", async t => {
   const { api, store, stock, hooks, r, h } = closeFixture(t, "Apply");
   expire(stock, [h.run.id]);
@@ -7577,15 +7735,18 @@ for (const point of ["before dispatch", "after dispatch", "after launch", "after
     f.expireLease(id);
     assert.equal((await f.reload().start(target.owner, request))?.workflowId, undefined);
     assert.equal(f.dispatches.length, expected[1]);
-    const resumed = await f.reload().resume(target.owner, id);
     if (point === "before dispatch" || point === "after acknowledge") {
+      const resumed = await f.reload().resume(target.owner, id);
       assert.equal(resumed?.workflowId, "stock-" + saved.args.attempt);
       assert.equal(f.store.get(id).submission?.state, "bound");
       assert.equal(f.dispatches.length, point === "before dispatch" ? 1 : 1);
     } else {
-      // Dispatch may have begun, so the reservation stays held and is reported.
-      assert.equal(resumed?.workflowId, undefined);
-      assert.match(resumed?.submissionDiagnostic ?? "", /acknowledgement unavailable|no acknowledgement was saved/);
+      // Dispatch may have begun, so the reservation stays held, is reported and is quarantined: resume refuses.
+      const status = await f.reload().status(target.owner, id);
+      assert.equal(status?.workflowId, undefined);
+      assert.match(status?.submissionDiagnostic ?? "", /acknowledgement unavailable|no acknowledgement was saved/);
+      assert.equal(status?.quarantine?.reason, "ambiguous-dispatch");
+      await assert.rejects(f.reload().resume(target.owner, id), /quarantined \(ambiguous-dispatch\)/);
       assert.equal(f.dispatches.length, expected[1]);
       assert.equal(f.store.get(id).submission?.state, "dispatching");
     }
@@ -7690,19 +7851,28 @@ test("an acknowledged run binds only under the original identity checks", async 
   assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
   f.expireLease(f.r.id);
   const history = f.stock.history;
-  // History that disagrees confers nothing.
+  // An acknowledgement from an older attempt confers nothing.
+  f.store.update(f.store.get(f.r.id), r => { r.submission!.attempt = "older"; });
+  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
+  f.store.update(f.store.get(f.r.id), r => { r.submission!.attempt = acknowledged.args.attempt; });
+  // History that disagrees confers nothing and quarantines the handoff as a conflicting identity.
   f.stock.history = async (...args) => {
     const h = await history(...args);
     return { ...h, run: { ...h.run, environmentId: "moved" } };
   };
   assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
   assert.match(f.store.get(f.r.id).submissionDiagnostic ?? "", /observed moved/);
+  const quarantined = f.store.get(f.r.id).quarantine;
+  assert.equal(quarantined?.reason, "conflicting-identity");
+  assert.match(quarantined?.missing.join(" ") ?? "", /observed environment moved.*expected environment environment/);
   f.stock.history = history;
-  // An acknowledgement from an older attempt confers nothing.
-  f.store.update(f.store.get(f.r.id), r => { r.submission!.attempt = "older"; });
-  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
-  f.store.update(f.store.get(f.r.id), r => { r.submission!.attempt = acknowledged.args.attempt; });
-  assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, "stock-" + acknowledged.args.attempt);
+  // Agreeing history does not bind through resume either. Only an exact completion notice does, as restored proof.
+  await assert.rejects(f.reload().resume(f.r.owner, f.r.id), /quarantined \(conflicting-identity\)/);
+  assert.equal(f.store.get(f.r.id).workflowId, undefined);
+  Object.assign((await history("stock-" + acknowledged.args.attempt)).run, { status: "succeeded" });
+  const restored = await f.reload().advance(f.r.owner, "stock-" + acknowledged.args.attempt);
+  assert.equal(restored.workflowId, "stock-" + acknowledged.args.attempt);
+  assert.ok(f.store.get(f.r.id).quarantine?.restored);
   assert.equal(f.dispatches.length, 1);
 });
 
@@ -7748,12 +7918,12 @@ for (const point of ["before dispatch", "after dispatch", "after launch", "after
     await f.reload().advance("parent", initial);
     assert.equal(f.dispatches.length, launches);
     assert.equal(f.store.get(id).workflowId, held.workflowId);
-    const done = await f.reload().resume("parent", id);
     if (point === "before dispatch" || point === "after acknowledge") {
+      const done = await f.reload().resume("parent", id);
       assert.equal(done?.workflowId, "stock-" + held.args.attempt);
       assert.equal(f.store.get(id).submission?.state, "bound");
     } else {
-      assert.equal(done?.workflowId, undefined);
+      await assert.rejects(f.reload().resume("parent", id), /quarantined \(ambiguous-dispatch\)/);
       assert.equal(f.store.get(id).submission?.state, "dispatching");
     }
   });
@@ -7952,7 +8122,9 @@ test("a resume with a lost acknowledgement reports its missing evidence and refu
   f.expireLease(f.r.id);
   assert.equal((await f.reload().resume(f.r.owner, f.r.id))?.workflowId, undefined);
   assert.equal(f.dispatches.length, launches);
-  assert.deepEqual(f.store.get(f.r.id), { ...held, submission: { ...held.submission!, leaseUntil: 0 } });
+  const { quarantine, ...rest } = f.store.get(f.r.id);
+  assert.deepEqual(rest, { ...held, submission: { ...held.submission!, leaseUntil: 0 } });
+  assert.equal(quarantine?.reason, "ambiguous-dispatch");
 });
 
 test("a delayed exact completion reconciles a held resume once and a repeat replays the result", async t => {
@@ -8022,6 +8194,106 @@ test("a definitive rejection before creation restores the predecessor and a lost
   // An initial submission without execution evidence stays abandonable.
   const abandoned = await start.api.close(target.owner, pending!.handoff, pending!.attempt);
   assert.equal(abandoned?.disposition, "owner-closed");
+});
+
+// Quarantine of a delivery whose outcome Loop cannot resolve.
+for (const route of ["status", "advance", "reconcile"] as const) {
+  test("an expired dispatch rechecked by " + route + " is quarantined exactly once and survives a reload", async t => {
+    const { f } = await lostResume(t);
+    const recheck = (api: typeof f.api) => route === "status" ? api.status(f.r.owner, f.r.id)
+      : route === "advance" ? api.advance(f.r.owner, "stock-guessed").catch(() => undefined) : api.reconcile();
+    await recheck(f.reload());
+    assert.equal(f.store.get(f.r.id).quarantine, undefined, "a live lease is not uncertain yet");
+    f.expireLease(f.r.id);
+    await recheck(f.reload());
+    const first = f.store.get(f.r.id).quarantine!;
+    assert.equal(first.reason, "ambiguous-dispatch");
+    assert.deepEqual(first.missing, ["acknowledged run ID", "exact terminal completion notice"]);
+    assert.match(first.recheck.command, /status/);
+    assert.match(first.recheck.instruction, /resume/);
+    await recheck(f.reload());
+    await f.reload().status(f.r.owner, f.r.id);
+    assert.deepEqual(f.store.get(f.r.id).quarantine, first);
+    assert.equal((await f.reload().status(f.r.owner, f.r.id))?.quarantine?.reason, "ambiguous-dispatch");
+  });
+}
+
+test("an acknowledgement whose run is in another environment is quarantined as a conflicting identity", async t => {
+  const f = closeFixture(t);
+  const read = f.stock.history, predecessor = f.r.workflowId;
+  f.stock.history = async (id, complete) => {
+    const h = await read(id, complete);
+    return id === predecessor ? h : { ...h, run: { ...h.run, environmentId: "moved" } };
+  };
+  const status = await f.api.resume(f.r.owner, f.r.id);
+  assert.equal(status?.workflowId, undefined);
+  const q = f.store.get(f.r.id).quarantine!;
+  assert.equal(q.reason, "conflicting-identity");
+  assert.deepEqual(q.missing.map(m => m.replace(/ of run \S+/, "")), ["observed environment moved", "expected environment environment"]);
+  assert.deepEqual((await f.reload().status(f.r.owner, f.r.id))?.quarantine, q);
+  assert.equal(f.store.get(f.r.id).submission?.state, "acknowledged");
+});
+
+test("a quarantined handoff gets no clearance, and status reports it with every claim kept", async t => {
+  const f = closeFixture(t, "Apply");
+  f.store.quarantine(f.r.id, v => { v.quarantine = quarantineRecord; });
+  const saved = f.store.get(f.r.id);
+  await assert.rejects(f.api.phase("child", { handoff: f.r.id, attempt: saved.args.attempt, phase: "Apply", action: "begin" }),
+    /Clearance refused.*quarantined \(ambiguous-dispatch\)/);
+  assert.deepEqual(f.store.get(f.r.id), saved);
+  const status = await f.api.status(f.r.owner, f.r.id);
+  assert.deepEqual([status?.disposition, status?.checkoutReleased], ["pending", false]);
+  assert.equal(status?.quarantine?.reason, "ambiguous-dispatch");
+  await assert.rejects(startOther(f.api), /Checkout \/fixture is claimed by/);
+  assert.throws(() => f.store.dispatch({ ...saved, submission: { ...saved.submission!, state: "reserved" } }), /quarantined/);
+});
+
+test("advance, a due recovery and the background pass launch nothing for a quarantined handoff", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  await f.api.status("parent", id);
+  f.store.quarantine(id, v => { v.quarantine = quarantineRecord; });
+  const saved = f.store.get(id);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.reconcile();
+  const advanced = await f.api.advance("parent", runId);
+  assert.equal(advanced.quarantine?.reason, "ambiguous-dispatch");
+  assert.equal(f.dispatches.length, 1);
+  assert.deepEqual(f.store.get(id).quarantine, saved.quarantine);
+  assert.equal(f.store.get(id).recoveryBudget, undefined);
+  assert.equal(f.store.get(id).args.attempt, saved.args.attempt);
+  const accepted = await acceptedRevision(t);
+  completedRun(accepted.run);
+  accepted.f.store.quarantine(accepted.id, v => { v.quarantine = quarantineRecord; });
+  const launches = accepted.f.dispatches.length;
+  await accepted.f.api.reconcile();
+  await accepted.f.api.advance("parent", accepted.run.history.run.id);
+  assert.equal(accepted.f.dispatches.length, launches);
+  assert.equal(accepted.f.store.get(accepted.id).continuation?.runs.length ?? 0, 0);
+});
+
+test("a later exact completion notice restores proof without reactivating, and a failed resume keeps it", async t => {
+  const { f, held, runId } = await lostResume(t);
+  f.expireLease(f.r.id);
+  await f.api.status(f.r.owner, f.r.id);
+  await assert.rejects(f.reload().resume(f.r.owner, f.r.id), /quarantined \(ambiguous-dispatch\)/);
+  assert.ok(f.store.get(f.r.id).quarantine);
+  Object.assign((await f.stock.history(runId)).run, { status: "succeeded" });
+  const launches = f.dispatches.length;
+  const restored = await f.reload().advance(f.r.owner, runId);
+  assert.equal(restored.workflowId, runId);
+  const row = f.store.get(f.r.id);
+  assert.equal(row.workflowId, runId);
+  assert.equal(row.quarantine?.restored?.evidence, "exact completion notice for run " + runId);
+  assert.equal(row.continuation?.runs.length ?? 0, 0);
+  assert.equal(f.dispatches.length, launches);
+  await f.reload().advance(f.r.owner, runId);
+  assert.deepEqual(f.store.get(f.r.id).quarantine, row.quarantine);
+  assert.equal(f.dispatches.length, launches);
+  await assert.rejects(f.api.phase("child", { handoff: f.r.id, attempt: held.args.attempt, phase: "Apply", action: "begin" }),
+    /Clearance refused.*quarantined/);
+  // A resume that fails its guards leaves the quarantine in place. Only a committed eligible resume removes it.
+  await f.reload().resume(f.r.owner, f.r.id).catch(() => undefined);
+  assert.deepEqual(f.store.get(f.r.id).quarantine, row.quarantine);
 });
 
 // Review is clean, a first Apply worker fails and stock dispatches a replacement that is never cleared.
@@ -8176,6 +8448,10 @@ test("the status reference documents every dispatch, automatic step and held sub
   const held = await lostResume(t);
   documented("submissionHold", Object.keys(held.status!.submissionHold!));
   documented("submissionHold.recheck", Object.keys(held.status!.submissionHold!.recheck));
+  held.f.expireLease(held.f.r.id);
+  const quarantined = (await held.f.api.status(held.f.r.owner, held.f.r.id))!.quarantine!;
+  documented("quarantine", Object.keys(quarantined).concat(Object.keys(quarantined.recheck)));
+  documented("quarantine.restored", ["restored"]);
 });
 
 // Resume after a Review, Revise or Apply call that ended without an accepted result.

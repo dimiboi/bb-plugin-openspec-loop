@@ -24,6 +24,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `submit` | Receipt flag serialized as `false` on reports. Check `workflowId` for binding. | Always | No |
 | `submissionDiagnostic` | Recorded diagnostic from an unverified submission. | When recorded | No |
 | `submissionHold` | A launch that was dispatched but has no trusted acknowledgement, with the evidence still missing. See below. | While held | No |
+| `quarantine` | A delivery whose outcome Loop cannot resolve, with the missing evidence and the recheck route. See below. | While quarantined | No |
 | `rejectedResume` | Attempt ID and diagnostic for a rejected resume that restored the predecessor. After a rejected automatic recovery, that run gets no further automatic dispatch: status shows `recovery.kind: "resume"` with this diagnostic, and replays spend no slot. | When recorded | No |
 | `missingExitException` | The single accepted missing-exit audit, including the witness and owner rationale. | When recorded | No |
 | `recovery` | The available continuation or recovery action for this handoff. See below. | When assessed and still current | No |
@@ -95,6 +96,10 @@ A `stock-replacement` or `loop-retry` entry also has an automatic step. Loop add
 ## Held submission
 
 `submissionHold` appears while a dispatched start or resume has no trusted acknowledgement and no exact terminal completion notice, as `{ reason, missing, predecessor, recheck }`. `reason` is how the launch was reserved, `missing` names the evidence still needed, and `predecessor` is the run a resume retains. `recheck` has a `command`, the status command to run again, and an `instruction` saying what else reconciles the hold. An exact `advance` of the completed run ID also reconciles the hold once, and a repeat of the same notice returns the saved result. A run ID hint never binds. Resubmission, abandonment of a resume and worker clearance stay refused while the hold lasts, and an initial start that never produced execution evidence can still be abandoned. If the owner stopped the handoff first, the stop wins and a late binding is kept for inspection only.
+
+## Quarantine
+
+`quarantine` appears when Loop cannot resolve a delivery, as `{ at, reason, missing, recheck, restored }`. `reason` is `ambiguous-dispatch` when a dispatched submission still has no trusted acknowledgement or exact completion notice after its lease expired and a recheck found none, or `conflicting-identity` when the acknowledged run belongs to another environment. `missing` names the evidence still needed, and `recheck` has the status `command` and an `instruction` for restoring proof and resuming. The disposition stays `pending`, and the checkout, change and any archive hold stay claimed. A quarantined handoff gets no clearance, and `advance`, infrastructure recovery and background reconciliation launch nothing for it. Every exact restoration records `restored` and keeps the quarantine: a verified late acknowledgement, an exact completion notice, or a definitive stock rejection that restores the predecessor. None of them reactivates anything. No quarantined handoff is stale, so another parent's start never releases it, even when its owner was deleted. Only an explicit owner `resume` after `restored` continues under its usual guards, and it removes the quarantine only in the transaction that commits the eligible resume. A resume that fails or is ineligible leaves the quarantine unchanged. Before `restored`, resume refuses and names the quarantine. The record survives a restart.
 
 ## Cancellation
 

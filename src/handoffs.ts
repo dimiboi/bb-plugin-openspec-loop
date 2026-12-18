@@ -324,6 +324,10 @@ export interface Record {
   ownerStopped?: boolean;
   // Why the background pass could not reconcile this handoff, and when it next tries. Written alone, never compared.
   reconciliation?: { at: number; reason: string; nextCheckAt: number };
+  // A delivery whose outcome Loop cannot resolve. Written alone and never compared, like `reconciliation`. It blocks every
+  // automatic path and stale release until `restored` exact evidence lets an explicit owner resume reactivate delivery.
+  quarantine?: { at: number; reason: "ambiguous-dispatch" | "conflicting-identity"; missing: string[];
+    recheck: { command: string; instruction: string }; restored?: { at: number; evidence: string } };
   // Stock cancellation Loop requested for a stopped handoff's run. A pending request holds a bounded claim (`leaseUntil`)
   // while it is sent and becomes acknowledged when stock answers. `error` marks a failed request outstanding.
   cancellation?: { runId: string; requestedAt: number; state?: "pending" | "acknowledged"; token?: string; leaseUntil?: number; error?: string };
@@ -525,6 +529,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     const bare = (r: Record) => {
       const c = JSON.parse(JSON.stringify(r)) as Record;
       delete c.reconciliation;
+      delete c.quarantine;
       return c;
     };
     return isDeepStrictEqual(bare(row), bare(expected));
@@ -541,6 +546,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       delete c.ownerStopped;
       delete c.cancellation;
       delete c.reconciliation;
+      delete c.quarantine;
       return c;
     };
     return isDeepStrictEqual(bare(row), bare(expected));
@@ -613,7 +619,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     staleRelease: db.transaction((expected: Record, by: string, reason: string) => {
       const row = get(expected.id);
       current(expected, row);
-      if (row.closed || row.intent || archiveHold(row.hostId, row.workspace.planningRoot)?.handoff === row.id)
+      if (row.closed || row.intent || row.quarantine || archiveHold(row.hostId, row.workspace.planningRoot)?.handoff === row.id)
         throw new Error("Handoff is no longer eligible for stale release: " + row.id);
       row.closed = true;
       row.closedAt = Date.now();
@@ -658,6 +664,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
     dispatch: db.transaction((expected: Record, expired = false) => {
       const row = get(expected.id);
+      if (row.quarantine) throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine.reason + "). Nothing is dispatched.");
       if (row.closed || row.ownerStopped || row.workflowId || row.submission?.state !== "reserved" ||
           !sameRow(row, expected) ||
           (expired && row.submission.leaseUntil > Date.now())) return undefined;
@@ -704,6 +711,14 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       if (row.closed) return row;
       if (expected && (row.args.attempt !== expected.attempt || row.workflowId !== expected.run)) return row;
       if (value) row.reconciliation = value; else delete row.reconciliation;
+      save(row);
+      return row;
+    }).immediate,
+    // Writes only the quarantine record of an open handoff. `change` sees the fresh row and edits `row.quarantine` alone.
+    quarantine: db.transaction((id: string, change: (r: Record) => void) => {
+      const row = get(id);
+      if (row.closed) return row;
+      change(row);
       save(row);
       return row;
     }).immediate,
