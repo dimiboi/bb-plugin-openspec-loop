@@ -1,4 +1,5 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
 export const changeName = z
@@ -53,6 +54,8 @@ export const evidence = z.object({
 });
 export type Evidence = z.infer<typeof evidence>;
 
+export const processIdentity = z.object({ started: z.string().optional(), boot: z.string().optional() });
+export type ProcessIdentity = z.infer<typeof processIdentity>;
 const handoff = z.object({ identity: z.string(), plan: z.string(), mainSpecs: z.string() });
 export type Handoff = z.infer<typeof handoff>;
 const inventory = z.array(z.object({ path: z.string(), content: z.string(), mode: z.number() }));
@@ -112,7 +115,7 @@ export const hostContract = defineRpcContract({
     input: args.extend({ id: z.string(), checks: z.array(z.string()), verified: evidence }),
     output: intent,
   },
-  gate: { input: intent, output: z.literal(true) },
+  gate: { input: intent, output: z.boolean() },
   observe: {
     input: z.object({
       intent: intent
@@ -125,9 +128,19 @@ export const hostContract = defineRpcContract({
     input: z.object({ workspace, roots: z.array(z.string()), unrestricted: z.boolean() }),
     output: z.literal(true),
   },
-  processes: { input: z.array(z.number().int().min(2)), output: z.array(z.number()) },
+  // A bare ID asks only whether it is alive. An object also names the identity recorded for it.
+  processes: {
+    input: z.array(z.union([z.number().int().min(2), processIdentity.extend({ pid: z.number().int().min(2) })])),
+    output: z.array(z.number()),
+  },
+  processIdentity: { input: z.number().int().min(2), output: processIdentity },
   detached: {
     input: z.object({ roots: z.array(z.string()), since: z.number() }),
     output: z.array(z.object({ pid: z.number(), command: z.string(), path: z.string() })),
   },
 });
+
+// A refreshed dated assessment may differ from the saved one only in its destination and ID.
+export function sameAssessment<T extends { id: string; destination: string }>(saved: T, refreshed: T) {
+  return isDeepStrictEqual({ ...saved, id: "", destination: "" }, { ...refreshed, id: "", destination: "" });
+}

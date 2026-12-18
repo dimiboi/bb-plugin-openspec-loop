@@ -49,9 +49,9 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `outcome` | Confirmed archive record with archive path, checks and Git status. | When confirmed | No |
 | `inspection` | Unresolved or retained closeout observation, including its differences. | When recorded | No |
 | `active` | Pinned path of the active change directory, even after it moves. | Always | No |
-| `archive` | Archive destination reserved by the intent. | When an intent exists | No |
+| `archive` | Archive destination reserved by the intent. Before authorization a changed date refreshes the dated assessment only when every other verified input is identical. Once the intent exists the destination never changes. | When an intent exists | No |
 | `lastAction` | Last known action recorded by the archive intent. | When an intent exists | No |
-| `processes` | Recorded writer process identifiers, including the native Archive PID while open. Determining their current state requires separate evidence. | Always, possibly empty | No |
+| `processes` | Recorded writer process identifiers, including the native Archive PID while open. Determining their current state requires separate evidence. Loop records the native process's start time and host boot identity at authorization and treats the same ID with a different identity as exited. A missing or unreadable identity counts as running. | Always, possibly empty | No |
 
 During live reporting, `phase` and `stockResult` fall through when the run value is null or absent. A null last-call value survives the fallback. Without that call value, the key is omitted. `runPhase` and `runResult` preserve explicit run nulls. On owner close, the fields use the saved evidence, which can retain nulls even if stock history becomes unavailable. Ordinary close saves null call IDs and phases when no call exists. Abandonment saves null phase and child with call IDs and phases omitted.
 
@@ -120,7 +120,7 @@ A `stock-replacement` or `loop-retry` entry also has an automatic step. Loop add
 | `owner-closed` | The owner closed a settled handoff or explicitly abandoned an eligible initial submission. |
 | `stale-released` | A start by another parent, or the same parent, released this handoff because its run expired from Workflows or its owner was deleted. `staleRelease` gives the reason, releasing parent and time; the recorded phase, result and evidence stay. |
 
-An `awaiting-writer-settlement` value in `callResult` or `runResult` describes stock execution history. For `inspection` with no current `settlement` blocker, report the inspection reason and held resources for owner action and end automatic settlement polling. A current blocker can also accompany `confirmed-archive` while the checkout and archive hold await release.
+An `awaiting-writer-settlement` value in `callResult` or `runResult` describes stock execution history. For `inspection` with no current `settlement` blocker, report the inspection reason and held resources for owner action and end automatic settlement polling. When Workflows no longer has the archive run, an owner `status` that names the handoff ID falls back to the history-free proof, and so does exact `resolve`. Every other path, status without an ID included, keeps the holds and reports a blocker naming the expired run (see [Inspect after Workflows history expires](../guides/close-out.md#inspect-after-workflows-history-expires)), and a failed proof shows a `settlement` blocker beginning "archive run <id> expired from Workflows; history-free proof failed". A current blocker can also accompany `confirmed-archive` while the checkout and archive hold await release.
 
 ## Stock and Loop state values
 

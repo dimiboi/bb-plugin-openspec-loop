@@ -832,6 +832,30 @@ After an uncertain closeout Loop SHALL inspect recorded evidence and disk before
 - **WHEN** native closeout is confirmed
 - **THEN** Loop reports the result to the parent and leaves repository publication and plugin installation to the owner
 
+#### Scenario: Sleep changed the archive date
+
+- **WHEN** a live Archive assignment reaches its gate on a different date before any authorization or live invocation
+- **THEN** Loop can refresh the dated assessment only after repeating all destination, task, input, identity and verification checks
+- **AND** once intent is recorded Loop never retargets it or invokes Archive again
+
+#### Scenario: A recorded native process ID is reused
+
+- **WHEN** Loop checks the native Archive process it recorded at authorization
+- **THEN** it compares the process start time and host boot identity captured at authorization, and treats a different start time or boot identity for the same process ID as exited
+- **AND** the same identity, or an identity that is missing or cannot be read, keeps the process treated as running and the holds in place
+- **AND** identity reads do not depend on the host time zone or locale, and a start time counts as different only when both the recorded and the current values parse to timestamps and differ, so unparseable or conflicting text never proves exit
+
+#### Scenario: History expires with a protected archive
+
+- **GIVEN** an existing owner, a saved intent and a definitive unknown run in the handoff's stock history
+- **WHEN** the owning parent requests inspection through a status request that names the handoff, or resolves its exact inspected intent
+- **THEN** Loop applies full history checks to each reachable run and the history-free proof to the missing portion, including current worker, terminal, process and detached-process checks
+- **AND** only complete native proof, verification evidence and fresh matching disk observation permit confirmation, with settlement rechecked before release
+- **AND** a stable discrepancy can be closed only by exact inspected owner resolution after renewed settlement and matching re-observation, without claiming verified delivery
+- **AND** resolution rechecks settlement and a live owner after the matching re-observation and immediately before it is recorded, so a deleted owner or any live worker, terminal or process found then retains the holds and records nothing
+- **AND** every other path, including untargeted status, start and its replays, resume, advance and background passes, never uses the history-free proof for the missing portion and retains the holds with the blocker, while full-history confirmation stays unchanged on every path
+- **AND** timeout, missing mandatory proof, deleted owner, conflicting identity or uncertain activity retains the holds and exposes a specific blocker, without another archive invocation
+
 ### Requirement: Main-spec proof across host RPC
 
 Loop SHALL digest ordered path, mode and content values with Verify's encoding regardless of object key order across host RPC or persistence. For fresh and recorded intents, confirmation SHALL require native archive proof and verification evidence from a fresh disk observation after the invocation and all potentially writing activity settle. Release SHALL require full settlement, including any reporting operation that overlapped confirmation. Use the shared proof for both.
@@ -2194,8 +2218,15 @@ When another handoff's claim refuses a start or preparation, Loop SHALL first ch
 
 #### Scenario: A stale blocker has an archive intent
 
-- **WHEN** a stale blocker has a recorded archive intent or holds a spec root
+- **WHEN** a stale blocker has a recorded archive intent or holds a spec root and its owning parent still exists
 - **THEN** Loop does not release it, keeps the claim and hold, and directs the caller to the archive inspection route
+
+#### Scenario: A blocker with an archive intent has a deleted owner
+
+- **GIVEN** an open handoff with a recorded archive intent or a held spec root whose owning parent thread was deleted
+- **WHEN** another parent starts a change that the handoff's claim refuses
+- **THEN** Loop does not release it and keeps the claim and archive hold
+- **AND** the refusal names the handoff, says the archive hold stays protected and that no other parent inherits resolution authority, and does not direct the caller to an owner inspection route that cannot run
 
 #### Scenario: Only a definite unknown-run answer makes a run stale
 

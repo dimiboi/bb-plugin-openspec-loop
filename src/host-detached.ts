@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readdir, readlink } from "node:fs/promises";
+import { readdir, readFile, readlink } from "node:fs/promises";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -10,9 +10,9 @@ const adopters = [/^(?:\S*\/)?systemd --user\b/];
 const inside = (path: string, roots: string[]) =>
   roots.find(root => path === root || path.startsWith(root.endsWith("/") ? root : root + "/"));
 
-async function exec(file: string, args: string[]) {
+async function exec(file: string, args: string[], env?: NodeJS.ProcessEnv) {
   try {
-    return (await run(file, args, { timeout: 30_000, maxBuffer: 32 * 1024 * 1024 })).stdout;
+    return (await run(file, args, { timeout: 30_000, maxBuffer: 32 * 1024 * 1024, ...(env && { env }) })).stdout;
   } catch (error) {
     // lsof exits 1 when a listed process exited or nothing matched. That is a result, not a failure.
     const e = error as { code?: unknown; stdout?: string };
@@ -63,4 +63,35 @@ export async function detached(roots: string[], since: number): Promise<Detached
     }
     return [];
   });
+}
+
+export interface ProcessIdentity { started?: string; boot?: string }
+
+// What distinguishes this process from a later one that reuses its ID. A field the host cannot read is left out.
+export async function processIdentity(pid: number): Promise<ProcessIdentity> {
+  // Fixed zone and locale so the same process and boot read identically after a time zone or locale change.
+  const env = { ...process.env, TZ: "UTC", LC_ALL: "C" };
+  const read = async (file: string, args: string[]) => (await exec(file, args, env).catch(() => "")).trim() || undefined;
+  const boot = process.platform === "linux"
+    ? (await readFile("/proc/sys/kernel/random/boot_id", "utf8").catch(() => "")).trim() || undefined
+    : process.platform === "darwin" ? (await read("sysctl", ["-n", "kern.boottime"]))?.match(/sec = (\d+)/)?.[1] : undefined;
+  const started = await read("ps", ["-o", "lstart=", "-p", String(pid)]);
+  return { ...(started && { started }), ...(boot && { boot }) };
+}
+
+// Whether the process is still the one recorded. A different start time or boot identity for the same ID is
+// a different process. A missing or unreadable identity fails closed as still running.
+export async function running(pid: number, expected?: ProcessIdentity, read = processIdentity) {
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw e;
+  }
+  if (!expected?.started && !expected?.boot) return true;
+  const now = await read(pid).catch((): ProcessIdentity => ({}));
+  // A start time is evidence of exit only when both values parse and differ; unparseable text never proves exit.
+  const [was, is] = [expected.started, now.started].map(v => v ? Date.parse(v) : NaN);
+  return !((!Number.isNaN(was) && !Number.isNaN(is) && was !== is) ||
+    (expected.boot && now.boot && expected.boot !== now.boot));
 }

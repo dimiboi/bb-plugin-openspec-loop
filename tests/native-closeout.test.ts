@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
+import { sameAssessment } from "../src/host-contract.ts";
 import { archiveDestination, checkGate, prepareIntent, reconcile, reviewPlan, assessNative } from "../src/native-closeout.ts";
 import { loop } from "../src/loop.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -1209,4 +1210,22 @@ test("standalone archive remains fenced across launcher interruption", {
       }
     });
   }
+});
+
+test("a gate 36 hours later reports the moved date and a refreshed assessment differs only in destination and ID", async (t) => {
+  const f = await fixture(t);
+  const later = new Date(Date.now() + 36 * 3_600_000);
+  assert.equal(await checkGate(f.intent, f.wrapped, later), false);
+  assert.equal(await checkGate(f.intent, f.wrapped), true);
+  const refreshed = await prepareIntent(f.workspace, f.change, "refreshed", f.checks, f.evidence, f.wrapped, later);
+  assert.notEqual(refreshed.destination, f.intent.destination);
+  assert.equal(refreshed.destination, archiveDestination(f.workspace, f.change, later, f.intent.timeZone));
+  assert.equal(sameAssessment(f.intent, refreshed), true);
+  assert.equal(await checkGate(refreshed, f.wrapped, later), true);
+  for (const changed of [
+    { checks: ["other"] }, { timeZone: "Pacific/Kiritimati" }, { invocation: ["archive"] },
+    { verified: { ...f.evidence, plan: "other" } }, { verified: { ...f.evidence, mainSpecs: "other" } },
+    { workspace: { ...f.workspace, planningRoot: f.root } }, { baseline: [] }, { expected: [] },
+  ])
+    assert.equal(sameAssessment(f.intent, { ...refreshed, ...changed }), false);
 });

@@ -237,6 +237,7 @@ export async function prepareIntent(
   checks: string[],
   verified: Evidence,
   run: Command = command,
+  now = new Date(),
 ): Promise<ArchiveIntent> {
   if (!checks.some((check) => check.trim())) throw new Error("Clean Verify requires a nonblank check.");
   const assessment = await assessNative(workspace, change, true, run);
@@ -250,7 +251,7 @@ export async function prepareIntent(
     throw new Error("The verified inputs changed before native closeout.");
   }
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const destination = await checkDestination(workspace, change, new Date(), timeZone);
+  const destination = await checkDestination(workspace, change, now, timeZone);
   return {
     id,
     checks,
@@ -266,7 +267,9 @@ export async function prepareIntent(
   };
 }
 
-export async function checkGate(intent: ArchiveIntent, run: Command = command) {
+// True when every gate holds. False only when the date moved the destination: the caller may then
+// refresh the assessment, because nothing else about the verified inputs changed.
+export async function checkGate(intent: ArchiveIntent, run: Command = command, now = new Date()) {
   const { workspace, change } = intent;
   // The runner has already fixed its private mapping. Check the verified
   // physical files here even if the shared store registry was just remapped.
@@ -276,11 +279,10 @@ export async function checkGate(intent: ArchiveIntent, run: Command = command) {
   });
   if (
     !intent.checks.some((check) => check.trim()) ||
-    (await snapshot(workspace)).full !== intent.verified.full ||
-    (await checkDestination(workspace, change, new Date(), intent.timeZone)) !== intent.destination
+    (await snapshot(workspace)).full !== intent.verified.full
   )
     throw new Error("Archive gates changed before invocation.");
-  return true as const;
+  return (await checkDestination(workspace, change, now, intent.timeZone)) === intent.destination;
 }
 
 export async function reviewPlan(workspace: Workspace, change: string, unstarted: boolean) {

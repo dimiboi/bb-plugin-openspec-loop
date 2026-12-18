@@ -2867,6 +2867,7 @@ test("authorization and close cannot both win, including a delayed final authori
           assert.equal((await api.close(r.owner, r.id)).disposition, "owner-closed");
           return running;
         };
+        return true;
       };
       await assert.rejects(api.phase("child", input), /changed concurrently/);
       assert.equal(store.get(r.id).intent, undefined);
@@ -9795,4 +9796,328 @@ test("the same failure while the attempt is unchanged is recorded", async t => {
   f.stock.history = async () => { throw new Error("only about this run"); };
   await f.api.reconcile();
   assert.match(f.store.get(id).reconciliation?.reason ?? "", /only about this run/);
+});
+
+// Archive date refresh and native process identity.
+function archiveReady(t: TestContext) {
+  const f = closeFixture(t, "Archive");
+  const assessed = {
+    id: "first", destination: "/archive/day-1", timeZone: "UTC", checks: ["npm test passed"],
+    verified: domainEvidence, change: request.change, workspace: f.r.workspace, baseline: [], expected: [],
+    invocation: ["archive", request.change], lastAction: "authorized",
+  } as unknown as NonNullable<typeof f.r.assessed>;
+  f.h.run.status = f.h.calls.at(-1)!.status = "running";
+  f.store.update(f.r, row => { row.assessed = assessed; row.verified = domainEvidence; });
+  const scope = { handoff: f.r.id, attempt: f.r.args.attempt, phase: "Archive" as const };
+  const calls: string[] = [];
+  f.hooks.gate = (intent: typeof assessed) => { calls.push("gate:" + intent.destination); return intent.destination === "/archive/day-2"; };
+  f.hooks.prepare = () => { calls.push("prepare"); return { ...assessed, id: "second", destination: "/archive/day-2" }; };
+  return { ...f, assessed, scope, calls };
+}
+
+test("an Archive that wakes up 36 hours later refreshes once and reserves one intent with the new destination", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { api, store, r, scope, calls } = archiveReady(t);
+  t.mock.timers.setTime(clock + 36 * 3_600_000);
+  const authorized = await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
+  assert.ok(authorized && "invocation" in authorized);
+  assert.deepEqual(calls, ["gate:/archive/day-1", "prepare", "gate:/archive/day-2"]);
+  const row = store.get(r.id);
+  assert.equal(row.intent?.id, "second");
+  assert.equal(row.intent?.destination, "/archive/day-2");
+  assert.equal(row.assessed?.destination, "/archive/day-2");
+  assert.equal(row.nativePid, 4321);
+  assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot)?.handoff, r.id);
+  // A recorded intent is never refreshed or retargeted by a later date.
+  t.mock.timers.setTime(clock + 72 * 3_600_000);
+  calls.length = 0;
+  await api.phase("child", { ...scope, action: "observe" });
+  await assert.rejects(api.phase("child", { ...scope, action: "archive-info" }), /Recorded intent/);
+  await assert.rejects(api.phase("child", { ...scope, action: "authorize", pid: 4322 }), /Recorded intent/);
+  assert.deepEqual(calls, []);
+  assert.equal(store.get(r.id).intent?.destination, "/archive/day-2");
+});
+
+for (const [name, change] of [
+  ["verified snapshot", { verified: { ...domainEvidence, full: "other" } }],
+  ["plan digest", { verified: { ...domainEvidence, plan: "other" } }],
+  ["main-spec digest", { verified: { ...domainEvidence, mainSpecs: "other" } }],
+  ["planning root", { workspace: { ...workspace, planningRoot: "/elsewhere" } }],
+  ["checks", { checks: ["different"] }],
+  ["time zone", { timeZone: "Pacific/Kiritimati" }],
+  ["expected result", { expected: [{ path: "x", content: "y", mode: 420 }] }],
+] as const)
+  test("a refreshed assessment with a different " + name + " refuses with no intent", async t => {
+    const { api, store, r, scope, calls, assessed, hooks } = archiveReady(t);
+    hooks.prepare = () => { calls.push("prepare"); return { ...assessed, ...change, id: "second", destination: "/archive/day-2" }; };
+    await assert.rejects(api.phase("child", { ...scope, action: "authorize", pid: 4321 }), /Archive assessment changed/);
+    assert.deepEqual(calls, ["gate:/archive/day-1", "prepare"]);
+    assert.equal(store.get(r.id).intent, undefined);
+    assert.equal(store.get(r.id).assessed?.id, "first");
+    assert.equal(store.archiveHold(r.hostId, r.workspace.planningRoot), undefined);
+  });
+
+// Settle the stock run, so status reaches the process check for the recorded native Archive.
+function settleArchive(f: ReturnType<typeof archiveReady>) {
+  const failure = { kind: "blocked", checks: [], findings: [], evidence: "Archive helper exit code 37" };
+  const call = f.h.calls.at(-1)!;
+  call.result = f.h.run.result = failure;
+  call.status = f.h.run.status = "succeeded";
+}
+
+test("authorize records the native process identity before the reservation commits and checks it later", async t => {
+  const f = archiveReady(t);
+  const { api, store, r, scope, hooks } = f;
+  const recorded = { started: "Mon Dec 17 10:00:00 2026", boot: "boot-1" };
+  let current = recorded;
+  hooks.gate = () => true;
+  hooks.processIdentity = (pid: number) => {
+    assert.equal(pid, 4321);
+    assert.equal(store.get(r.id).intent, undefined, "the intent is not yet reserved");
+    return recorded;
+  };
+  await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
+  assert.deepEqual(store.get(r.id).nativeProcess, recorded);
+  settleArchive(f);
+  const probes: unknown[] = [];
+  // The host reports an ID live unless the recorded identity no longer matches it.
+  hooks.processes = (input: ({ pid: number; started?: string; boot?: string } | number)[]) => {
+    probes.push(input);
+    return input.flatMap(p => typeof p === "number" ? [p]
+      : p.started === current.started && p.boot === current.boot ? [p.pid] : []);
+  };
+  hooks.detached = () => [];
+  const hold = () => store.archiveHold(r.hostId, r.workspace.planningRoot)?.handoff;
+  const held = await api.status(r.owner, r.id);
+  assert.deepEqual(probes.at(-1), [{ pid: 4321, ...recorded }]);
+  assert.equal(held?.checkoutReleased, false);
+  assert.equal(hold(), r.id);
+  assert.match(held?.settlement ?? "", /Earlier process requires settlement.*4321/);
+  current = { started: "Tue Dec 18 09:00:00 2026", boot: "boot-1" };
+  const reused = await api.status(r.owner, r.id);
+  assert.deepEqual(probes.at(-1), [{ pid: 4321, ...recorded }]);
+  assert.doesNotMatch(reused?.settlement ?? "", /Earlier process requires settlement/);
+});
+
+test("a record without a native process identity keeps the plain liveness probe", async t => {
+  const f = archiveReady(t);
+  const { api, store, r, scope, hooks } = f;
+  hooks.gate = () => true;
+  hooks.processIdentity = () => { throw Error("ps unavailable"); };
+  await api.phase("child", { ...scope, action: "authorize", pid: 4321 });
+  assert.equal(store.get(r.id).nativeProcess, undefined);
+  settleArchive(f);
+  const probes: unknown[] = [];
+  hooks.processes = (input: unknown) => { probes.push(input); return [4321]; };
+  hooks.detached = () => [];
+  const held = await api.status(r.owner, r.id);
+  assert.deepEqual(probes.at(-1), [4321]);
+  assert.match(held?.settlement ?? "", /Earlier process requires settlement.*4321/);
+});
+
+// Owner inspection after the archive run's history expired.
+function expiredArchive(t: TestContext) {
+  const f = closeFixture(t, "Archive");
+  const intent = { id: "intent", destination: "/archive/feature" } as NonNullable<typeof f.r.intent>;
+  f.store.reserve(f.r, intent, 4321, f.store.rootGeneration(f.r));
+  expire(f.stock, [f.h.run.id]);
+  const held = () => f.db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get();
+  const observed: unknown[] = [];
+  f.hooks.observe = () => { observed.push(1); return archiveOutcome(f.store.get(f.r.id), "success"); };
+  const gates: unknown[] = [];
+  f.hooks.gate = () => { gates.push(1); return false; };
+  return { ...f, intent, held, observed, gates };
+}
+
+test("owner status confirms and releases both holds after the archive run's history expired", async t => {
+  const { api, store, r, held, observed, dispatches, gates } = expiredArchive(t);
+  const report = await api.status(r.owner, r.id, undefined, true);
+  assert.equal(observed.length, 1);
+  assert.equal(store.get(r.id).closed, true);
+  assert.equal(held(), undefined);
+  assert.equal(report?.outcome?.kind, "success");
+  assert.equal(dispatches.length, 0);
+  assert.equal(gates.length, 0);
+});
+
+test("after expiry a stable inspection closes only by exact resolve and a changed observation is rejected", async t => {
+  const { api, store, r, intent, hooks, held, dispatches, gates } = expiredArchive(t);
+  const inspection = archiveOutcome(r, "inspection");
+  hooks.observe = () => inspection;
+  await api.status(r.owner, r.id, undefined, true);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.equal(held(), r.id);
+  hooks.observe = () => ({ ...inspection, observation: "changed" });
+  await assert.rejects(api.resolve(r.owner, r.id, intent.id, inspection.observation), /changed since inspection/);
+  assert.equal(held(), r.id);
+  hooks.observe = () => inspection;
+  await api.resolve(r.owner, r.id, intent.id, inspection.observation);
+  assert.equal(store.get(r.id).closed, true);
+  assert.equal(held(), undefined);
+  assert.equal(dispatches.length, 0);
+  assert.equal(gates.length, 0);
+});
+
+for (const blocker of ["worker", "process"] as const) {
+  test("after expiry a live " + blocker + " keeps both holds with a specific blocker", async t => {
+    const { api, store, r, h, hooks, held, observed, gates } = expiredArchive(t);
+    if (blocker === "worker") hooks.listed = id => id === "child" ? { activity: { activeWorkflowCount: 0, activeBackgroundAgentCount: 1, activeBackgroundCommandCount: 0 } } : {};
+    else hooks.processes = () => [4321];
+    const before = store.get(r.id);
+    const report = await api.status(r.owner, r.id, undefined, true);
+    assert.match(report?.settlement ?? "", new RegExp("archive run " + h.run.id + " expired from Workflows; history-free proof failed"));
+    assert.deepEqual(store.get(r.id), before);
+    assert.equal(held(), r.id);
+    assert.equal(observed.length, 0);
+    assert.equal(gates.length, 0);
+  });
+}
+
+test("a transport timeout and conflicting run identity take no fallback and leave both holds", async t => {
+  const { api, store, r, h, stock, held, observed, gates } = expiredArchive(t);
+  const expired = stock.history;
+  stock.history = async () => { throw Error("request timed out"); };
+  assert.doesNotMatch((await api.status(r.owner, r.id, undefined, true))?.settlement ?? "", /expired from Workflows/);
+  stock.history = expired;
+  const read = stock.history;
+  stock.history = async () => { const bad = structuredClone(h); bad.run.originThreadId = "conflicting"; return bad; };
+  assert.match((await api.status(r.owner, r.id, undefined, true))?.settlement ?? "", /does not match bound attempt/);
+  stock.history = read;
+  assert.equal(observed.length, 0);
+  assert.equal(gates.length, 0);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.equal(held(), r.id);
+});
+
+test("advance and reconcile never take the expired-history fallback", async t => {
+  const { api, store, r, h, held, observed, dispatches, gates } = expiredArchive(t);
+  await api.advance(r.owner, h.run.id).catch(() => undefined);
+  await api.reconcile().catch(() => undefined);
+  assert.equal(observed.length, 0);
+  assert.equal(gates.length, 0);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.equal(store.get(r.id).outcome, undefined);
+  assert.equal(held(), r.id);
+  assert.equal(dispatches.length, 0);
+});
+
+const expiredBlocker = (id: string) => new RegExp("Unknown workflow run " + id);
+
+// The completion read succeeds, then the run expires before advance reaches its status fallback.
+test("advance after a mid-pass expiry keeps both holds", async t => {
+  const f = closeFixture(t, "Archive");
+  const { api, store, r, h, stock, hooks, dispatches } = f;
+  store.reserve(r, { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>, 4321, store.rootGeneration(r));
+  const read = stock.history;
+  let reads = 0;
+  stock.history = async (id, complete) => {
+    if (id === h.run.id && reads++ > 0) throw unknownRun(id);
+    return read(id, complete);
+  };
+  const observed: unknown[] = [];
+  hooks.observe = () => { observed.push(1); return archiveOutcome(store.get(r.id), "success"); };
+  const gates: unknown[] = [];
+  hooks.gate = () => { gates.push(1); return false; };
+  const report = await api.advance(r.owner, h.run.id).catch(() => undefined);
+  assert.ok(reads > 1, "advance reached a later history read");
+  if (report) assert.match(JSON.stringify(report), expiredBlocker(h.run.id));
+  assert.equal(observed.length, 0);
+  assert.equal(gates.length, 0);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.equal(f.db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get(), r.id);
+  assert.equal(dispatches.length, 0);
+});
+
+
+test("only a status that names the handoff takes the expired-history fallback", async t => {
+  const { api, store, r, h, held, observed, dispatches, gates } = expiredArchive(t);
+  const before = store.get(r.id);
+  const paths = {
+    untargeted: () => api.status(r.owner),
+    unflagged: () => api.status(r.owner, r.id),
+    flaggedWithoutId: () => api.status(r.owner, undefined, undefined, true),
+    replay: () => api.start(r.owner, request),
+    resume: () => api.resume(r.owner, r.id),
+    advance: () => api.advance(r.owner, h.run.id),
+    reconcile: () => api.reconcile(),
+  };
+  for (const [name, run] of Object.entries(paths)) {
+    const report = await Promise.resolve(run()).catch(() => undefined);
+    if (name === "untargeted" || name === "unflagged" || name === "resume")
+      assert.match(JSON.stringify(report), expiredBlocker(h.run.id), name);
+    assert.equal(observed.length, 0, name);
+    assert.equal(gates.length, 0, name);
+    assert.equal(store.get(r.id).closed, undefined, name);
+    assert.equal(held(), r.id, name);
+  }
+  const { reconciliation, ...after } = store.get(r.id);
+  const { reconciliation: _, ...rest } = before;
+  assert.deepEqual(after, rest);
+  assert.equal(dispatches.length, 0);
+});
+
+test("an owner-stopped handoff never takes the fallback in the background pass", async t => {
+  const { api, store, r, held, observed } = expiredArchive(t);
+  store.update(store.get(r.id), v => { v.ownerStopped = true; });
+  await api.reconcile().catch(() => undefined);
+  assert.equal(observed.length, 0);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.equal(held(), r.id);
+});
+
+// Resolve rechecks settlement and the owner after its re-observation, before it records anything.
+for (const change of ["owner deleted", "worker live", "process live"] as const) {
+  test("resolve keeps both holds when the " + change + " after the re-observation", async t => {
+    const { api, store, r, intent, hooks, held } = expiredArchive(t);
+    const inspection = archiveOutcome(r, "inspection");
+    hooks.observe = () => inspection;
+    await api.status(r.owner, r.id, undefined, true);
+    hooks.observe = () => {
+      if (change === "owner deleted") deleteOwner(hooks);
+      else if (change === "worker live")
+        hooks.listed = id => id === "child" ? { activity: { activeWorkflowCount: 0, activeBackgroundAgentCount: 1, activeBackgroundCommandCount: 0 } } : {};
+      else hooks.processes = () => [4321];
+      return inspection;
+    };
+    const before = store.get(r.id);
+    await assert.rejects(api.resolve(r.owner, r.id, intent.id, inspection.observation));
+    assert.deepEqual(store.get(r.id), before);
+    assert.equal(store.get(r.id).decision, undefined);
+    assert.equal(held(), r.id);
+  });
+}
+
+test("advance never takes the fallback when only a resume-chain predecessor expired", async t => {
+  const f = closeFixture(t, "Archive");
+  const { api, store, r, h, stock, hooks, dispatches } = f;
+  store.reserve(r, { id: "intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>, 4321, store.rootGeneration(r));
+  h.run.resumedFromRunId = "prior";
+  f.db.prepare("UPDATE workflow_handoffs SET body=json_set(body,'$.predecessor',?) WHERE id=?").run("prior", r.id);
+  expire(stock, ["prior"]);
+  const held = () => f.db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get();
+  const observed: unknown[] = [];
+  hooks.observe = () => { observed.push(1); return archiveOutcome(store.get(r.id), "success"); };
+  const gates: unknown[] = [];
+  hooks.gate = () => { gates.push(1); return false; };
+  await api.advance(r.owner, h.run.id).catch(() => undefined);
+  assert.equal(observed.length, 0);
+  assert.equal(gates.length, 0);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.equal(held(), r.id);
+  assert.equal(dispatches.length, 0);
+});
+
+test("a deleted owner keeps the archive hold and another start gets the specific refusal", async t => {
+  const { api, store, r, hooks, held } = expiredArchive(t);
+  deleteOwner(hooks);
+  const before = store.get(r.id);
+  await assert.rejects(startOther(api), (error: Error) => {
+    assert.match(error.message, new RegExp(r.id));
+    assert.match(error.message, /archive hold.*protected|protected archive hold/);
+    assert.match(error.message, /no other parent inherits resolution authority/);
+    assert.doesNotMatch(error.message, /bb openspec-loop status/);
+    return true;
+  });
+  assert.deepEqual(store.get(r.id), before);
+  assert.equal(held(), r.id);
 });

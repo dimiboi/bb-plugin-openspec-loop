@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Selections } from "./phase-skills.ts";
-import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys } from "./host-contract.ts";
+import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys, type ProcessIdentity } from "./host-contract.ts";
 import type { History } from "./stock.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
@@ -276,6 +276,7 @@ export interface Record {
   assessed?: ArchiveIntent;
   intent?: ArchiveIntent;
   nativePid?: number;
+  nativeProcess?: ProcessIdentity;
   outcome?: Outcome;
   closed?: boolean;
   closedAt?: number;
@@ -766,7 +767,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return r;
     },
     rootGeneration,
-    reserve(expected: Record, intent: ArchiveIntent, pid: number, generation: number) {
+    reserve(expected: Record, intent: ArchiveIntent, pid: number, generation: number, nativeProcess?: ProcessIdentity) {
       return update(expected, (r) => {
         if (r.closed || r.intent || r.outcome) throw new Error("Archive handoff is closed or already has an intent.");
         const planning = activePreparations().find(p => p.hostId === r.hostId && p.workspace.planningRoot === r.workspace.planningRoot);
@@ -779,8 +780,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           r.id,
           intent.id,
         );
+        // A refreshed assessment is saved with the same compare-and-swap that records the intent.
+        r.assessed = intent;
         r.intent = intent;
         r.nativePid = pid;
+        if (nativeProcess?.started || nativeProcess?.boot) r.nativeProcess = nativeProcess;
       });
     },
     finish(expected: Record, outcome: Outcome) {

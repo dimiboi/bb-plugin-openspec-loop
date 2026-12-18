@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { hostContract, maxProcessProbe, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
+import { hostContract, maxProcessProbe, sameAssessment, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
   matches,
   openHandoffs,
@@ -1132,7 +1132,14 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         const step = await releaseStale(error, caller);
         if (!step) {
           const owner = error.kind === "handoff" ? records.get(error.id).owner : records.preparation(error.id)?.owner;
-          const hint = owner && await ownerState(owner) === "archived"
+          const ownerNow = owner ? await ownerState(owner) : undefined;
+          const blocked = error.kind === "handoff" ? records.get(error.id) : undefined;
+          if (blocked && !blocked.closed && ownerNow === "deleted" &&
+              (blocked.intent || records.archiveHold(blocked.hostId, blocked.workspace.planningRoot)?.handoff === blocked.id))
+            throw new ClaimConflict("Handoff " + blocked.id + " holds a protected archive hold at " + blocked.workspace.planningRoot +
+              ". Its owning parent thread was deleted, the hold stays, and no other parent inherits resolution authority.",
+              error.kind, error.id);
+          const hint = ownerNow === "archived"
             ? error.kind === "handoff"
               ? " The owning parent is archived. Unarchive it and close or resume the handoff there."
               : " The owning parent is archived. Unarchive it and release the preparation there."
@@ -1146,10 +1153,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
   }
   // A stock run hint cannot establish retention coverage for discovery.
-  async function status(owner: string, id?: string, _hint?: string) {
+  // Only a caller that names the handoff and sets `inspect` may use the history-free proof for an expired run.
+  async function status(owner: string, id?: string, _hint?: string, inspect = false) {
     let r = id ? records.owner(owner, id) : records.latest(owner);
     if (!r) return null;
-    if (r.intent && r.workflowId && !r.closed) return reconcileIntent(r);
+    if (r.intent && r.workflowId && !r.closed) return reconcileIntent(r, inspect && id !== undefined);
     r = await recordFailedRetry(r);
     r = await reconcileCancellation(r);
     return report(r, undefined, true);
@@ -1178,14 +1186,25 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return r;
     }
   }
-  async function reconcileIntent(r: Handoff) {
+  // Targeted inspection only: when the run's history expired and the owner is live, the history-free proof stands in for the
+  // missing part. Any other failure, a timeout included, keeps the holds. Only named-handoff status and exact resolve opt in.
+  async function intentProof(r: Handoff, owner: boolean) {
+    try { return await releaseProof(r); } catch (error) {
+      if (!owner || !isUnknownRun(error) || await ownerState(r.owner) !== "live") throw error;
+      try { return await releaseProof(r, undefined, r.workflowId, "partial"); } catch (failed) {
+        throw new Error("archive run " + r.workflowId + " expired from Workflows; history-free proof failed: " +
+          (failed instanceof Error ? failed.message : failed), { cause: failed });
+      }
+    }
+  }
+  async function reconcileIntent(r: Handoff, owner = false) {
     try {
-      await releaseProof(r);
+      await intentProof(r, owner);
       if (!r.outcome) {
         const observation = await host.call("observe", { intent: r.intent! }, options(r));
         r = records.finish(r, observation);
         if (!r.outcome) return report(r);
-        await releaseProof(r);
+        await intentProof(r, owner);
       }
       return report(records.release(r));
     } catch (error) {
@@ -1995,11 +2014,13 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (pids.some((p) => !Number.isSafeInteger(p) || p < 2))
       throw new Error("Unparseable process evidence on " + r.hostId + ": " +
         describe(pids.filter(p => !Number.isSafeInteger(p) || p < 2)));
+    // The recorded native process also carries the identity it had at authorization.
+    const probes = pids.map(pid => pid === r.nativePid && r.nativeProcess ? { pid, ...r.nativeProcess } : pid);
     for (let offset = 0; offset < pids.length; offset += maxProcessProbe) {
       const batch = pids.slice(offset, offset + maxProcessProbe);
       let live: number[];
       try {
-        live = await host.call("processes", batch, options(r));
+        live = await host.call("processes", probes.slice(offset, offset + maxProcessProbe), options(r));
       } catch (error) {
         throw new Error("Cannot verify processes " + batch.join(", ") + " on " + r.hostId + ": " + error +
           ". Reported by " + describe(batch));
@@ -2480,6 +2501,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (recovered) return recovered;
       r = records.get(r.id);
     }
+    // Advance never takes the expired-history fallback, which only a status that names the handoff takes.
+    if (r.intent && r.workflowId && !r.continuation?.active) return reconcileIntent(r);
     if (!r.continuation?.active) return (await status(owner, r.id))!;
     if (r.continuation.limit) return report(r);
     if (r.workflowId !== runId) return report(r);
@@ -2879,10 +2902,28 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         };
       if (action === "authorize" && input.pid) {
         const generation = records.rootGeneration(r);
-        await host.call("gate", r.assessed, opts);
+        let assessed = r.assessed;
+        if (!(await host.call("gate", assessed, opts))) {
+          // The date moved while the call slept. Repeat the native assessment on the same verified inputs.
+          // Only the destination and assessment ID may differ, and no intent exists yet to retarget.
+          const refreshed = await host.call("prepare", {
+            workspace: r.workspace,
+            change: r.request.change,
+            id: randomUUID(),
+            checks: assessed.checks,
+            verified: r.verified,
+          }, opts);
+          if (!sameAssessment(assessed, refreshed))
+            throw new Error("Archive assessment changed with the date. Fresh clean Verify is required.");
+          if (!(await host.call("gate", refreshed, opts)))
+            throw new Error("Archive gates changed before invocation.");
+          assessed = refreshed;
+        }
         await live(r, thread, input);
-        records.reserve(r, r.assessed, input.pid, generation);
-        return { invocation: r.assessed.invocation };
+        // Read the helper's identity before the reservation commits, so a restart cannot leave a bare ID.
+        const identity = await host.call("processIdentity", input.pid, opts).catch(() => undefined);
+        records.reserve(r, assessed, input.pid, generation, identity);
+        return { invocation: assessed.invocation };
       }
     }
     if (action !== "result" || !input.result) throw new Error("Unexpected phase operation.");
@@ -3220,10 +3261,13 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         return report(r);
       if (r.closed || r.outcome || !r.intent || r.intent.id !== intentId || !observation || r.inspection?.observation !== observation)
         throw new Error("Inspect the exact open and unconfirmed intent and disk observation first.");
-      await releaseProof(r);
+      await intentProof(r, true);
       const current = await host.call("observe", { intent: r.intent }, options(r));
       if (!isDeepStrictEqual(current, r.inspection))
         throw new Error("Observed disk changed since inspection.");
+      // A deleted owner or new activity after the re-observation must keep the holds.
+      await intentProof(r, true);
+      if (await ownerState(r.owner) !== "live") throw new Error("The owning parent is no longer live; the holds stay.");
       records.resolve(r, intentId, observation);
       return status(owner, id);
     },

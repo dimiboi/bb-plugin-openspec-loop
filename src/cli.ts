@@ -85,7 +85,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           break;
         case "status":
           if (positionals.length > 1) throw new Error(help);
-          result = api.preparationStatus(owner, id) ?? await api.status(owner, id, v.workflow);
+          result = api.preparationStatus(owner, id) ?? await api.status(owner, id, v.workflow, id !== undefined);
           break;
         case "close":
           if (positionals.length !== 1) throw new Error(help);

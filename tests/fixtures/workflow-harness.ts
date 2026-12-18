@@ -197,6 +197,8 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
             case "processes":
             case "detached":
               return [];
+            case "processIdentity":
+              return {};
             case "writable":
               return true;
             default:

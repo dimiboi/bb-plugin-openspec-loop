@@ -1,6 +1,6 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { basename } from "node:path";
-import { detached } from "./src/host-detached.ts";
+import { detached, processIdentity, running } from "./src/host-detached.ts";
 import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
 import { snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
@@ -41,15 +41,14 @@ export default experimental_defineHostEntry({
     observe: ({ intent }) => reconcile(intent),
     writable: ({ workspace, roots, unrestricted }) => confirmWritable(workspace, roots, unrestricted),
     detached: ({ roots, since }) => detached(roots, since),
-    processes: (pids) =>
-      pids.filter((pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
-          throw e;
-        }
-      }),
+    processes: async (probes) => {
+      const live: number[] = [];
+      for (const probe of probes) {
+        const { pid, ...expected } = typeof probe === "number" ? { pid: probe } : probe;
+        if (await running(pid, expected)) live.push(pid);
+      }
+      return live;
+    },
+    processIdentity: (pid) => processIdentity(pid),
   },
 });
