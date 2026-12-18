@@ -13,6 +13,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `settlement` | Current diagnostic from an incomplete writer-settlement check on an open handoff. | When available | No |
 | `settling` | `{ run, call, worker, since }` while a worker is still finishing the turn in which it reported. Shown in place of `settlement` for up to 10 minutes after the run ended. See below. | When settling | No |
 | `automaticSteps` | Retries and re-routes Loop made on its own. See below. | Always, possibly empty | No |
+| `dispatches` | Every retry dispatch Loop observed, whether or not its worker obtained clearance. See below. | Always, possibly empty | No |
 | `continuation` | Revision coordinator version and activity, consumed stock run IDs in `runs`, and available checker progress, accepted call identities or repair `limit`. | When recorded | No |
 | `inspectionReason` | First recorded difference, suppressed once archive is confirmed. | When available | No |
 | `stockStatus` | Stock run status or a Loop fallback. See below. | Always | No |
@@ -22,6 +23,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `attempt` | Current Loop attempt ID. | Always | No |
 | `submit` | Receipt flag serialized as `false` on reports. Check `workflowId` for binding. | Always | No |
 | `submissionDiagnostic` | Recorded diagnostic from an unverified submission. | When recorded | No |
+| `submissionHold` | A launch that was dispatched but has no trusted acknowledgement, with the evidence still missing. See below. | While held | No |
 | `rejectedResume` | Attempt ID and diagnostic for a rejected resume that restored the predecessor. | When recorded | No |
 | `missingExitException` | The single accepted missing-exit audit, including the witness and owner rationale. | When recorded | No |
 | `recovery` | The available continuation or recovery action for this handoff. See below. | When assessed and still current | No |
@@ -60,7 +62,7 @@ A run can end before its reporting worker's turn does. A worker whose turn has s
 
 ## Automatic steps
 
-`automaticSteps` lists each retry or re-route Loop made without asking the owner, as `{ kind, reason, run, call, worker, at }`. A `stale-release` step has `{ kind, reason, released, at }` instead, with the released handoff or preparation ID in `released`.
+`automaticSteps` lists each retry or re-route Loop made without asking the owner, as `{ kind, reason, run, call, worker, request, missing, at }`. `kind`, `reason` and `at` are always present. `run`, `call` and `worker` are present only when Loop observed them, and `missing` lists the ones it did not. For example, a plan revision recorded on owner resume has no live call or worker, so it omits both and lists `call` and `worker` in `missing`. `request` appears when the step was backfilled from a [dispatch](#retry-dispatches) that has one. A `stale-release` step has `{ kind, reason, released, at }` instead, with the released handoff or preparation ID in `released`.
 
 | `kind` | Meaning |
 | --- | --- |
@@ -71,6 +73,27 @@ A run can end before its reporting worker's turn does. A worker whose turn has s
 | `plan-revision` | A plan revision, proposed by Apply or Repair or found as drift in the planning content or main specs, was routed through Revise and a fresh independent Review with no owner decision. Its `reason` is the finding. At most two per handoff. |
 
 Each call gets one retry. A second failure or block reaches the owner. Report these steps as progress and do not ask the owner to act on them. A plan revision past the limit, or one that Review rules beyond-scope, is a `decision` instead, and the beyond-scope decision quotes Review's reason. An automatic revision is not reported as `decision` and needs no answer.
+
+## Retry dispatches
+
+`dispatches` lists each retry dispatch Loop read from the bound run's history and its workers, as `{ kind, run, call, worker, request, missing, failure, cleared, completed }`. Loop records a dispatch when it observes it, so a replacement whose worker never obtained clearance still appears, once, with its `failure`. A repeated read, a duplicate event or a reload changes no entry. An entry only gains facts: `cleared` and `completed` do not go back to `false`.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `provider-retry` is a retry inside the same worker. `stock-replacement` is a fresh call stock started after a call failed. `loop-retry` is a fresh call after a retryable block that Loop accepted. A replacement and a provider retry under one call are separate entries. |
+| `run`, `call` | The stock run and call. |
+| `worker` | The call's worker thread. Omitted when stock never attached one. |
+| `request` | The worker request that carried a provider retry. Omitted when its events are unavailable. |
+| `missing` | The identifiers among `call`, `worker` and `request` not observed so far. A later read that observes one fills it in on the same entry and its automatic step, and removes it from `missing`. A provider retry recorded without a request is upgraded in place to the request-bearing entry, never kept beside it. Distinct dispatches are never merged, such as two requests on one call or a replacement and a provider retry under the same call. |
+| `failure` | The failure observed for the dispatch. |
+| `cleared` | Whether Loop granted its worker clearance. |
+| `completed` | Whether its call ended. |
+
+A `stock-replacement` or `loop-retry` entry also has an automatic step. Loop adds that step once per logical retry, even when the worker never obtained clearance, and a provider retry adds none. Report both as progress.
+
+## Held submission
+
+`submissionHold` appears while a dispatched start or resume has no trusted acknowledgement and no exact terminal completion notice, as `{ reason, missing, predecessor, recheck }`. `reason` is how the launch was reserved, `missing` names the evidence still needed, and `predecessor` is the run a resume retains. `recheck` has a `command`, the status command to run again, and an `instruction` saying what else reconciles the hold. An exact `advance` of the completed run ID also reconciles the hold once, and a repeat of the same notice returns the saved result. A run ID hint never binds. Resubmission, abandonment of a resume and worker clearance stay refused while the hold lasts, and an initial start that never produced execution evidence can still be abandoned. If the owner stopped the handoff first, the stop wins and a late binding is kept for inspection only.
 
 ## Disposition
 

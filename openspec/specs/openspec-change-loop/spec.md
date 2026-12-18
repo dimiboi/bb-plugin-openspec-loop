@@ -366,6 +366,21 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 - **AND** Loop preserves the failure, invents no verdict and sends no worker message, retry, stop, archive or unarchive command to establish settlement
 - **AND** a missing, conflicting or changing witness, an unresolved earlier or replacement worker or a possible later dispatch still blocks
 
+#### Scenario: Work stopped partway through edits
+
+- **WHEN** an interrupted Review, Revise, Apply or Repair leaves no reusable result and the owner resumes after full settlement
+- **THEN** Loop preserves partial edits and outstanding findings, compares the live plan, task state and implementation with the last trusted inputs and routes through fresh independent Review or required Revise and Review
+- **AND** the next writer accounts for partial work before editing, with changes outside authority or uncertain effects held as an owner decision
+- **AND** a checkbox alone never proves implementation or authorizes archive
+- **AND** a result saved before stock lost its reply is reused only through the exact accepted-result protocol, and otherwise a fresh independent assessment runs
+
+#### Scenario: Reassessment is interrupted again
+
+- **GIVEN** an Apply that checked a box and partially edited the implementation, then failed without a verdict
+- **WHEN** its retry or the fresh Review is also interrupted before a reusable result and the owner resumes again after a reload
+- **THEN** the resumed attempt keeps the original interruption, the inputs last trusted before the first untrusted write and the outstanding findings, and the next writer still inspects the existing diff first
+- **AND** the newly checked box is not treated as proof, and a fresh independent Verify remains required before archive
+
 ### Requirement: OpenSpec skill selection by worker phase
 
 After clearance, each live skill-backed worker SHALL resolve and open the selected installed OpenSpec skill itself before phase work and follow its instructions for the exact change name, pinned workspace and selected store when applicable. Review SHALL be an independent, read-only plan assessment in a separate workflow call. Archive SHALL use the native CLI directly.
@@ -680,6 +695,25 @@ Loop SHALL submit to stock BB Workflows in the originating owner and project con
 - **THEN** it completes binding under the original identity checks without another launch
 - **AND** an untrusted ID hint, conflicting evidence or a stale acknowledgement confers no clearance
 - **AND** an exact completion notice for a `dispatching` reservation still binds it through the same bind step without resubmitting
+
+#### Scenario: An uncertain resume survives reload
+
+- **WHEN** no authoritative response or exact matching terminal notice establishes the outcome of an in-flight resume
+- **THEN** Loop retains the predecessor, holds the attempt with the missing evidence and a recheck action, and refuses resubmission, abandonment and clearance
+- **AND** an exact matching terminal notice can reconcile the same reservation once, subject to an owner stop
+
+#### Scenario: Multiple triggers see a completed attempt
+
+- **WHEN** completion replay, a repeated advance and a manual resume overlap
+- **THEN** at most one successor is reserved and dispatched for that transition, and a delayed trigger cannot advance a newer run or overwrite its evidence
+
+#### Scenario: A never-dispatched reservation meets unsettled predecessor work
+
+- **GIVEN** an expired `reserved` record of an ordinary resume, Verify-only resume or advance, with a retained predecessor
+- **WHEN** the owner resumes to complete it and the shared settlement proof for the predecessor's run, calls, workers and processes fails, for example on a queued retry
+- **THEN** Loop reports the blocker, leaves the reservation unchanged and submits zero stock runs
+- **WHEN** the blocker clears and the other revalidation gates pass
+- **THEN** the same reservation dispatches exactly once
 
 ### Requirement: Native verified archive
 
@@ -1655,6 +1689,13 @@ For a failed or refused Review, Revise, Apply, Repair or Verify call, Loop SHALL
 - **WHEN** every worker stock attributes to the earlier call is proven settled
 - **THEN** the retry worker receives clearance
 
+#### Scenario: A retry inherits the first writer's baseline
+- **GIVEN** a failed or blocked Apply, Repair or Revise call that edited the workspace without an accepted result, and its automatic retry in the same stock run
+- **WHEN** the retry receives clearance
+- **THEN** Loop keeps the inputs from before the first writer's first write as the step's baseline, while the retry's own input checks use its fresh clearance inputs
+- **AND** a resume after the retry is also interrupted records that baseline as the trusted inputs, and the edits are not trusted
+- **AND** a Revise retry whose result leaves implementation or canonical-spec changes relative to that baseline is refused, while plan-only changes are accepted
+
 ### Requirement: One fresh retry before a block reaches the owner
 When Apply, Repair or Verify reports blocked and Loop has no pending decision, drift or requested plan revision, Loop SHALL give that call one fresh worker before recording an owner decision, identifying a retry only from stock history. If the retry blocks, Loop SHALL record the retry's requested decision, else the first block's. If the retry fails in stock, Loop SHALL record the first block's requested decision, if any. Both reports, or the first report and the stock error, are evidence.
 
@@ -1760,12 +1801,18 @@ After a stock run ends, Loop SHALL report a worker whose reporting turn or threa
 - **THEN** status reports the settlement blocker immediately
 
 ### Requirement: Automatic recovery steps in status
-Loop SHALL record each automatic retry and re-route with its kind, reason, run, call, worker and time, and show the record in status. The parent SHALL report these steps as progress and SHALL NOT ask the owner to act on them.
+Loop SHALL record each automatic retry and re-route with its kind, reason, time and available run, call and worker identifiers, and show the record in status. The parent SHALL report these steps as progress and SHALL NOT ask the owner to act on them.
 
 #### Scenario: Loop retried a worker on its own
 - **WHEN** Loop started a fresh worker after a failed call or a first block, or routed direct Verify findings to repair
 - **THEN** status lists the step with its kind, reason, run, call, worker and time
 - **AND** the parent's next report mentions it as progress, with no owner question
+
+#### Scenario: A replacement fails before clearance
+- **WHEN** stock records a retry dispatch but the worker never obtains clearance
+- **THEN** Loop reports that dispatch once with its failure and distinguishes dispatched, cleared and completed work, including after reload
+- **AND** status distinguishes provider retries, stock replacements and Loop retries without counting one dispatch twice
+- **AND** a step whose run, call or worker was never observed omits that identifier and names it as missing
 
 ### Requirement: Automatic plan revision within the approved scope
 When the planning content or relevant main specs differ from the reviewed plan, or Apply reports blocked with a proposed plan revision, Loop SHALL route the change to Revise and a fresh independent Review without recording an owner decision, whoever made the change. Loop SHALL allow at most two automatic plan revisions per handoff.

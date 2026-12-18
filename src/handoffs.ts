@@ -85,17 +85,51 @@ export interface ReleaseStep {
   run?: undefined;
   call?: undefined;
   worker?: undefined;
+  request?: undefined;
+  missing?: undefined;
   verdict?: undefined;
 }
 export interface RunStep {
   kind: "failed-call-retry" | "blocked-retry" | "verify-repair" | "plan-revision";
   reason: string;
-  run: string;
-  call: string;
-  worker: string;
+  // Identifiers that were never observed are omitted and named in `missing`.
+  run?: string;
+  call?: string;
+  worker?: string;
+  // The request of the dispatches entry this step was backfilled from.
+  request?: string;
+  missing?: ("run" | "call" | "worker")[];
   at: number;
   // The clean Review verdict that cleared a plan revision.
   verdict?: string;
+}
+// One observed retry dispatch, recorded whether or not its worker ever obtained clearance.
+export interface Dispatch {
+  kind: "provider-retry" | "stock-replacement" | "loop-retry";
+  run: string;
+  call?: string;
+  worker?: string;
+  request?: string;
+  missing?: ("call" | "worker" | "request")[];
+  failure?: string;
+  cleared: boolean;
+  completed: boolean;
+}
+// A Review, Revise or Apply call that ended without an accepted result. Its edits and checked boxes are untrusted.
+export interface Interrupted {
+  phase: "Review" | "Revise" | "Apply";
+  call: string;
+  worker?: string;
+  // The last write grant of that worker, when it had one.
+  grant?: Writer;
+  // The inputs last trusted before the first untrusted write. Review compares against them, and they survive every
+  // further interruption until the interruption clears.
+  trusted?: Evidence;
+  // The interrupted Revise's own inputs before it wrote: the baseline of the Revise write-scope guard.
+  before?: Evidence;
+  // The owner decision that holds this interruption at resume. Once it is answered, the next resume records the live
+  // inputs as the accepted baseline.
+  hold?: string;
 }
 export interface Submission {
   handoff: string;
@@ -117,6 +151,7 @@ export interface Submission {
   // The pending automatic revision's finding, apart from the owner answers.
   revision?: { id: string; finding: Pick<OwnerDecision, "question" | "evidence" | "consequence"> };
   rechecks?: Rechecks;
+  interrupted?: Interrupted;
   evidence?: EvidenceRecord;
   intent?: string;
 }
@@ -219,6 +254,8 @@ export interface Record {
   admitted: Handoff;
   revisedDecision?: string;
   reviewedDecision?: string;
+  // The interrupted call whose partial work no accepted Apply has accounted for yet. The attempt's args carry a copy.
+  interrupted?: Interrupted;
   reviewed?: Evidence;
   verified?: Evidence;
   checks?: string[];
@@ -257,6 +294,7 @@ export interface Record {
   };
   evidence?: EvidenceRecord;
   automatic?: AutomaticStep[];
+  dispatches?: Dispatch[];
   autoRevisions?: number;
   continuation?: {
     version: 1;
@@ -273,6 +311,8 @@ export interface Record {
     phase: string;
     call: string;
     before: Evidence;
+    // Inputs from before the first writer of this step wrote, kept across an automatic same-run retry.
+    original?: Evidence;
     opened?: boolean;
     processes?: string[];
   };

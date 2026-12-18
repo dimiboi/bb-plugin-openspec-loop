@@ -70,7 +70,15 @@ const directions = {
     "Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
   Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
+// A Review, Revise or Apply call ended without an accepted result: its edits and checked boxes stay untrusted until a writer accounts for them.
+const interruptedReview = "An earlier writer was interrupted before it returned a result; the assignment names its phase, call, worker and last write grant. " +
+  "Its edits and checked tasks are untrusted. Compare the live plan, task checkboxes and implementation diff with the last trusted inputs, the snapshot named interrupted.trusted in the assignment, and the write grant history. " +
+  "Set scope and scopeReason on every non-blocked result: within-scope only when every change stays inside the approved plan and its authority and its effects are understood, otherwise beyond-scope with the reason. " +
+  "List checked tasks you cannot verify in evidence, not as findings: the next writer verifies or redoes them.";
+const interruptedWriter = "An earlier writer was interrupted. Before editing, inspect the existing diff and checked tasks against tasks.md and the findings. " +
+  "Verify or redo any partial work. Do not rely on a checkbox you did not verify.";
 const { rechecks: savedRechecks, prior: previousResult, phaseModels, evidence: evidenceRecord, ...assignment } = args;
+let interrupted = args.interrupted;
 const rechecks = { ...savedRechecks };
 let revised = false;
 const retried = { Review: true, Revise: true, Apply: true, Verify: true };
@@ -80,6 +88,8 @@ async function call(stage, prior) {
   if (stage === "Revise") revised = true;
   const outstanding = stage === "Review" || stage === "Revise" ? rechecks.Review :
     stage === "Apply" || stage === "Verify" ? rechecks.Verify : undefined;
+  const carried = interrupted;
+  if (stage === "Apply") interrupted = undefined;
   let action = stage;
   if (stage === "Apply" && (prior?.kind === "findings" || outstanding)) action = "Repair";
   if (stage === "Archive" && args.entry === "reconcile") action = "Inspect";
@@ -88,6 +98,8 @@ async function call(stage, prior) {
     stage + " " + args.change,
     directions[stage],
     stage === "Apply" && (args.decision || args.revision || args.revisionId || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
+    carried && stage === "Review" ? interruptedReview : "",
+    carried && stage === "Apply" ? interruptedWriter : "",
     "Assignment " + JSON.stringify(assignment),
     "Follow the recorded owner answers in order. A newer answer governs where answers conflict.",
     outstanding ? "Outstanding findings and repair evidence for independent recheck " + JSON.stringify(outstanding) : "",

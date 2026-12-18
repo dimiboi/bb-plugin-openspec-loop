@@ -69,7 +69,7 @@ test("status reference lists every report field", async (t) => {
   const status = await api.status("parent", started.handoff);
   assert.ok(status);
   // Check report in src/loop.ts when adding conditionally included keys.
-  for (const key of [...Object.keys(status), "recovery", "submissionBlocker", "ownerClosure", "settling", "continuation"]) {
+  for (const key of [...Object.keys(status), "recovery", "submissionBlocker", "submissionHold", "ownerClosure", "settling", "continuation"]) {
     assert.ok(text.includes("`" + key + "`"), `${file} is missing: ${key}`);
   }
 });

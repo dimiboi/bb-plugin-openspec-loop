@@ -37,6 +37,14 @@ Ordinary owner resume uses the shared [settlement proof](../concepts.md#settleme
 
 After settlement, an eligible failed live Verify can resume directly from accepted Apply. Otherwise normal Review and Apply routing uses the recorded answers, revision gates and outstanding findings from settled history. For an unbound or closed handoff, or one with an archive intent, ordinary resume follows status and inspection.
 
+### After an interrupted writer
+
+When a Review, Revise, Apply or Repair call ended without an accepted result, resume records the interrupted phase, call, worker and its last write grant. Partial edits, checked tasks, outstanding findings and the revision count stay as they are, but nothing the interrupted worker checked or reported is trusted. A result that stock saved but Loop never accepted is not promoted either.
+
+The attempt enters at independent Review even when the plan is unchanged. If the plan changed, it runs the usual Revise and Review first. Review compares the live plan, task checkboxes and implementation with the last trusted inputs and the write grants, and classifies its scope. Checked tasks it cannot verify go in its evidence, not its findings. After a writer was interrupted, Loop holds a Review that rules beyond-scope, or gives no scope, as an owner decision that quotes Review's reason. Nothing is revised or applied until you answer and resume. A within-scope Review continues to Apply or Repair, which inspects the existing diff against the tasks and findings and verifies or redoes the partial work before editing. Loop clears the record when that Apply is accepted. Independent Verify then confirms the result, and a checkbox alone never proves implementation or authorizes archive.
+
+If the retry or the fresh Review is interrupted too, the interruption stays open with the inputs last trusted before the first untrusted write, and every later resume, even after a reload, hands Review those inputs rather than the live ones. A writer with no recorded inputs falls back to the last accepted snapshot, and an interrupted Revise that left implementation or canonical spec edits is held as an owner decision. Answering such a hold accepts the inputs as they stand as the baseline for that interruption. It is not accepted progress, and independent Verify is still required.
+
 ## Recover a failed Verify
 
 Request status for an open, bound handoff with a failed live Verify and no accepted Verify verdict or archive intent. Loop assesses the current evidence and can report a [recovery result](../reference/status.md#recovery).
