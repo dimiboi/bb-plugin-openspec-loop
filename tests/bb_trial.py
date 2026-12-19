@@ -1,10 +1,12 @@
 """Contributor greeting control. Live execution is a separate, explicit opt-in."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -124,10 +126,18 @@ def run_scripted(instance, report, timeout=180):
     assertions = report["scripted"]["assertions"]
     assertions["phaseOrder"] = [r.get("phase") for r in calls] == ["Review", "Apply", "Verify", "Archive"]
     assertions["scriptedSelections"] = all(r["provider"] == "acp-loop-fixture" and r["model"] == "fixture" for r in observed)
-    assertions["ordinaryFullVerdicts"] = rows[0]["args"].get("resultTransport") is None and all(
-        isinstance(call.get("result"), dict) and "checks" in call["result"] and "evidence" in call["result"]
-        and call["result"].get("kind") != "loop-ack" for call in calls if call.get("phase") != "Archive")
-    verified = next(call["result"] for call in calls if call.get("phase") == "Verify")
+    # Stock relays only Loop's compact receipt. The original verdicts, with their checks and evidence, are Loop's record.
+    def saved_acceptances():
+        with contextlib.closing(sqlite3.connect((root / "instance/plugins/openspec-loop/data.db").as_uri() + "?mode=ro", uri=True)) as db:
+            body = json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (submission["handoff"],)).fetchone()[0])
+        return {a["call"]: a["result"] for a in body["acceptances"]}
+    accepted = saved_acceptances()
+    assertions["compactReceipts"] = rows[0]["args"].get("resultTransport") == "receipt-v1" and all(
+        isinstance(call.get("result"), dict) and set(call["result"]) <= {"receipt", "kind"}
+        and call["result"]["receipt"].startswith("loop-rc-v1:") and call["id"] in accepted
+        and "checks" in accepted[call["id"]] and "evidence" in accepted[call["id"]]
+        for call in calls if call.get("phase") != "Archive")
+    verified = next(accepted[call["id"]] for call in calls if call.get("phase") == "Verify")
     assertions["ordinaryChecksPreserved"] = result["outcome"]["checks"] == verified["checks"]
     report["scripted"]["outputs"] = verify_greeting(instance.checkout, report)
     report["milestone"] = "greeting-outputs-verified"

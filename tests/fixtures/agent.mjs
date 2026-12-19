@@ -286,7 +286,7 @@ async function turn(prompt, update) {
       if (revisionConfig && stage === "Apply" && existsSync(join(root, "accepted-revision.json")) &&
           /owning parent must advance|Owner decision or independent plan review pending/.test(String(e.stderr))) {
         log("revision-retry-denied", { runId, stage });
-        return JSON.stringify({ kind: "blocked", evidence: "Accepted Apply revision awaits parent advancement.", checks: [], findings: [] });
+        return refusedResult("Accepted Apply revision awaits parent advancement.", stage, runId, args);
       }
       if (
         existsSync(join(root, "direct-resume")) &&
@@ -294,12 +294,7 @@ async function turn(prompt, update) {
         /No clearance/.test(String(e.stderr))
       ) {
         log("separate-denied", { stage, runId });
-        return JSON.stringify({
-          kind: "blocked",
-          evidence: "Separate stock resume denied Loop clearance",
-          checks: [],
-          findings: [],
-        });
+        return refusedResult("Separate stock resume denied Loop clearance", stage, runId, args);
       }
       if (i === 44) throw e;
       await delay(250);
@@ -310,8 +305,9 @@ async function turn(prompt, update) {
     while (existsSync(join(root, "pause-first"))) await delay(250);
   }
   if (stage === "Review" && args.change === "reuse-checkout" && existsSync(join(root, "block-reuse")))
-    return JSON.stringify(phase("result", { result: {
-      kind: "blocked", evidence: "Reuse fixture blocked Review", checks: [], findings: [] } }));
+    { const reuse = phase("result", { result: {
+      kind: "blocked", evidence: "Reuse fixture blocked Review", checks: [], findings: [] } });
+      return args.resultTransport ? { stockResult: issuedResult(reuse, args), stage, runId } : JSON.stringify(reuse); }
   let evidence = stage + " complete";
   let correctedSkillOpening = false;
   if (clearance.skill) {
@@ -350,8 +346,8 @@ async function turn(prompt, update) {
     const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, readPhase);
     if (read.blocked) {
       if (existsSync(proposal)) log("error", { message: read.blocked.evidence });
-      return args.resultTransport === "ack-v1"
-        ? { stockResult: read.blocked.workflowResult, stage, runId } : JSON.stringify(read.blocked);
+      return args.resultTransport
+        ? { stockResult: issuedResult(read.blocked, args), stage, runId } : JSON.stringify(read.blocked);
     }
     const content = read.bytes;
     if (correctedSkillOpening) log("opened-corrected", { stage, runId, accepted: openedResponse.accepted });
@@ -422,10 +418,11 @@ async function turn(prompt, update) {
   if (stage === "Apply") {
     if (existsSync(join(root, "close-apply"))) {
       writeFileSync(join(checkout, "partial.txt"), "Partial authentication edits\n");
-      return JSON.stringify(phase("result", {
+      const blockedResponse = phase("result", {
         result: {kind: "blocked", evidence: "Authentication design pending", checks: [], findings: []},
         decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", planRevision: false},
-      }));
+      });
+      return args.resultTransport ? { stockResult: issuedResult(blockedResponse, args), stage, runId } : JSON.stringify(blockedResponse);
     }
     const file = join(args.workspace.changeDir, "tasks.md");
     // apply-drift drifts the plan once and then implements normally. apply-drift-limit drifts on every Apply.
@@ -444,7 +441,7 @@ async function turn(prompt, update) {
       }
       const retry = phase("result", { result });
       log("apply-restored", { runId, verdict: retry });
-      return args.resultTransport === "ack-v1" ? { stockResult: retry.workflowResult, stage, runId } : JSON.stringify(retry);
+      return args.resultTransport ? { stockResult: issuedResult(retry, args), stage, runId } : JSON.stringify(retry);
     }
     writeFileSync(file, readFileSync(file, "utf8").replaceAll("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
@@ -452,13 +449,16 @@ async function turn(prompt, update) {
       writeFileSync(join(checkout, "greet.mjs"), readFileSync(new URL("./greeting-applied.mjs", import.meta.url)));
     }
   }
+  // Each pagination round's revision changes the plan, so the checker's next findings are on new inputs.
+  if (stage === "Revise" && existsSync(proposal))
+    appendFileSync(join(args.workspace.changeDir, "tasks.md"), "\nFixture revision " + Date.now() + "\n");
   if (reviewRound > 0) {
     const result = phase("result", { result: {
       kind: "findings", evidence: "Pagination fixture review " + reviewRound, checks: [],
       findings: [{ location: "design.md", evidence: "Fixture round " + reviewRound, expected: "Run the next fixture revision" }],
     } });
     log("pagination-finding", { runId });
-    return JSON.stringify(result);
+    return args.resultTransport ? { stockResult: issuedResult(result, args), stage, runId } : JSON.stringify(result);
   }
   if (stage === "Archive") {
     if (existsSync(join(root, "close-archive")))
@@ -543,13 +543,29 @@ async function turn(prompt, update) {
   if (stage === "Verify" && args.resultTransport === "ack-v1" && existsSync(join(root, "mcp-phase-forward")))
     return { mcpPhaseInput: { ...data, action: "result", result }, stage, runId };
   const response = phase("result", { result });
-  if (args.resultTransport === "ack-v1") {
-    if (!response.workflowResult || Object.keys(response.workflowResult).join() !== "receipt" ||
-        !/^loop-(?:ack|retry)-v1:[a-f0-9]{64}$/.test(response.workflowResult.receipt))
-      throw Error("Missing opaque Loop receipt");
-    return { stockResult: response.workflowResult, stage, runId };
-  }
+  if (args.resultTransport) return { stockResult: issuedResult(response, args), stage, runId };
   return JSON.stringify(response);
+}
+// What Loop issues for stock: a singleton receipt for a single phase, or a compact receipt with typed routing
+// fields for a full run. Anything else would mean the verdict itself is being relayed.
+// A worker denied clearance has no Loop verdict to relay. A receipt run takes its unrecorded form, which grants nothing.
+function refusedResult(evidence, stage, runId, args) {
+  if (args.resultTransport === "receipt-v1")
+    return { stockResult: { receipt: "unrecorded", kind: "blocked", reason: evidence }, stage, runId };
+  return JSON.stringify({ kind: "blocked", evidence, checks: [], findings: [] });
+}
+function issuedResult(response, args) {
+  const value = response.workflowResult;
+  if (args.resultTransport === "receipt-v1") {
+    if (!value || !/^loop-rc-v1:[a-f0-9]{64}$/.test(value.receipt) ||
+        !Object.keys(value).every(key => ["receipt", "kind", "retryable", "reroute", "stop"].includes(key)) ||
+        !["done", "clean", "findings", "blocked"].includes(value.kind))
+      throw Error("Missing compact Loop receipt");
+    return value;
+  }
+  if (!value || Object.keys(value).join() !== "receipt" || !/^loop-(?:ack|retry)-v1:[a-f0-9]{64}$/.test(value.receipt))
+    throw Error("Missing opaque Loop receipt");
+  return value;
 }
 async function request(line) {
   const m = JSON.parse(line);
@@ -629,8 +645,15 @@ async function request(line) {
     let reply;
     try {
       reply = await turn(m.params.prompt, update);
-      if (reply?.stockResult || reply?.mcpPhaseInput) {
-        const submitted = await submitStockResult(reply.stockResult, false, reply.mcpPhaseInput, reply.runId);
+      // The correction probe replaces the structured result with unstructured output so stock must correct it.
+      const corrupted = existsSync(join(root, "pause-correction-dispatch")) &&
+        m.params.prompt.some(part => part.text?.includes("\nReview reuse-checkout\n"));
+      if ((reply?.stockResult || reply?.mcpPhaseInput) && !corrupted) {
+        // The in-turn repair probe also covers a compact result: stock rejects an invalid value before the valid one.
+        const repairFlag = join(root, "in-turn-apply-repair");
+        const probing = !reply.mcpPhaseInput && existsSync(repairFlag) && m.params.prompt.some(part => part.text?.includes("\nApply show-greeting\n"));
+        if (probing) unlinkSync(repairFlag);
+        const submitted = await submitStockResult(reply.stockResult, probing, reply.mcpPhaseInput, reply.runId);
         log("compact-result-submitted", { runId: reply.runId, stage: reply.stage, value: submitted, rendered: false });
         send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;

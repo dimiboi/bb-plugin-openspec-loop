@@ -151,7 +151,8 @@ export interface Submission {
   recovery?: { version: 1 };
   // After an automatic revision, the parent advances one settled phase at a time.
   step?: "Review" | "Revise" | "Apply" | "Verify" | "Archive";
-  resultTransport?: "ack-v1";
+  // Pinned per submission. A full run relays a compact receipt, a single phase relays an acknowledgement.
+  resultTransport?: "ack-v1" | "receipt-v1";
   verifyCheckpoint?: VerifyCheckpoint;
   change: string;
   workspace: Workspace;
@@ -248,6 +249,16 @@ export interface MissingExitException {
   limits: string;
   materialEventDigest: string;
 }
+export interface Acceptance {
+  run: string;
+  attempt: string;
+  call: string;
+  child: string;
+  phase: string;
+  fingerprint: string;
+  result: unknown;
+  stop?: true;
+}
 export interface Record {
   id: string;
   owner: string;
@@ -307,7 +318,13 @@ export interface Record {
     // When Loop accepted the verdict, and the first block's requested decision for a retryable block.
     at?: number;
     requested?: Omit<OwnerDecision, "id" | "answer">;
+    // Loop's typed decision that this checker made no progress: the same checked workspace after a repair, or the round limit.
+    stop?: true;
   };
+  // Every call's accepted verdict, newest last, so later calls get the original evidence from Loop and not from stock.
+  acceptances?: Acceptance[];
+  // Each checker's last findings round. `repaired` is set once a writer accepted a repair after those findings.
+  progress?: { [stage in "Review" | "Verify"]?: { rounds: number; fingerprint: string; repaired: boolean } };
   evidence?: EvidenceRecord;
   automatic?: AutomaticStep[];
   dispatches?: Dispatch[];
@@ -320,7 +337,6 @@ export interface Record {
     // Consumed notices stay recognizable after binding a successor or reloading.
     runs: string[];
     accepted?: { run: string; call: string; worker: string }[];
-    checkers?: { [stage in "Review" | "Verify"]?: { rounds: number; previous: string } };
     limit?: string;
   };
   ownerStopped?: boolean;
@@ -500,6 +516,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       coordinatorVersion?: 1,
       expectedPreparation?: Preparation,
       released: AutomaticStep[] = [],
+      receipts = false,
     ) => {
       prune();
       const previous = existing(target.owner, request, target);
@@ -532,6 +549,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           phaseModels,
           entry: "review",
           ...(coordinatorVersion && { coordinatorVersion }),
+          ...(receipts && { resultTransport: "receipt-v1" as const }),
           recovery: { version: 1 },
         },
       };
@@ -803,14 +821,27 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
         if (nativeProcess?.started || nativeProcess?.boot) r.nativeProcess = nativeProcess;
       });
     },
+    // A moved row stays a conflict, except that an identical inspection is reused: the row must equal the expected one
+    // with only that inspection substituted, under the ordinary snapshot rules, so no write is needed.
     finish(expected: Record, outcome: Outcome) {
-      return update(expected, (r) => {
-        if (r.intent?.id !== outcome.intentId) throw new Error("Archive intent changed.");
-        if (r.closed || r.outcome) throw new Error("Archive disposition already recorded.");
-        if (outcome.kind === "success") r.outcome = outcome;
-        else r.inspection = outcome;
-        return r;
-      });
+      return db
+        .transaction(() => {
+          const row = get(expected.id);
+          if (outcome.kind !== "success" && !sameRow(row, expected) && !row.closed && !row.outcome &&
+              row.intent?.id === outcome.intentId && sameRow(row, { ...expected, inspection: outcome })) {
+            peer(row.hostId, row.workspace.planningRoot, row.id);
+            return row;
+          }
+          const r = current(expected, row);
+          peer(r.hostId, r.workspace.planningRoot, r.id);
+          if (r.intent?.id !== outcome.intentId) throw new Error("Archive intent changed.");
+          if (r.closed || r.outcome) throw new Error("Archive disposition already recorded.");
+          if (outcome.kind === "success") r.outcome = outcome;
+          else r.inspection = outcome;
+          save(r);
+          return r;
+        })
+        .immediate();
     },
     release(expected: Record) {
       return update(expected, (r) => {

@@ -6012,7 +6012,7 @@ test("advance preserves Verify findings across a revision and enforces repeated-
   await (await run.begin("Apply"))(blocked, planRevision);
   completedRun(run);
   await f.api.advance("parent", run.history.run.id);
-  assert.equal(f.store.get(id).continuation?.checkers?.Verify?.rounds, 1);
+  assert.equal(f.store.get(id).progress?.Verify?.rounds, 1);
   for (const result of [done, scoped, done]) {
     const step = await singleStep(f, id, result, (stage, prompt) => {
       if (stage === "Revise" || stage === "Apply") assert.match(prompt, /Empty input failed/);
@@ -6035,6 +6035,8 @@ test("advance stops at eight checker rounds and retains the two automatic revisi
     const { f, id } = await advanceRevision(t);
     await advanceStep(f, id, done);
     for (let round = 1; round <= 8; round++) {
+      // Each round's repair changes the checked workspace, so only the round limit applies.
+      f.snapshots.value = { ...f.snapshots.value, full: "round-" + round };
       const checked = await singleStep(f, id, { ...finding, findings: [{ ...issue, expected: "Correction " + round }] });
       const before = f.dispatches.length;
       const receipt = await f.api.advance("parent", checked.history.run.id);
@@ -9076,6 +9078,88 @@ async function pendingStop(t: TestContext) {
 }
 const retryCommand = (id: string) => "bb openspec-loop stop " + id + " --json";
 
+// The owner receives the stock reply to the request this invocation sent, never a cached or foreign one.
+function stopReplyFixture(t: TestContext, replies: Array<unknown | Error>) {
+  const fixture = closeFixture(t);
+  fixture.h.run.status = "running";
+  const stops: string[] = [];
+  fixture.stock.stop = async (id: string) => {
+    stops.push(id);
+    const next = replies[stops.length - 1];
+    if (next instanceof Error) throw next;
+    return next as never;
+  };
+  return { ...fixture, stops };
+}
+test("an owner stop returns the stock reply beside the Loop report and a repeat sends and replays nothing", async t => {
+  const { api, r, h, stops, store } = stopReplyFixture(t, [{ stopped: true, runId: "stock-fixture-run" }]);
+  const first = await api.stop(r.owner, r.id) as Record<string, unknown>;
+  assert.equal(first.stopped, true);
+  assert.equal(first.runId, "stock-fixture-run");
+  assert.equal(first.handoff, r.id);
+  assert.equal((first.cancellation as { state: string }).state, "acknowledged");
+  assert.deepEqual(stops, [h.run.id]);
+  const again = await api.stop(r.owner, r.id) as Record<string, unknown>;
+  assert.equal(again.stopped, undefined);
+  assert.equal(again.runId, undefined);
+  assert.equal((again.cancellation as { state: string }).state, "acknowledged");
+  assert.equal(stops.length, 1);
+  assert.equal(store.get(r.id).ownerStopped, true);
+  assert.equal((await api.status(r.owner, r.id) as Record<string, unknown>).stopped, undefined);
+});
+test("an owner stop keeps an explicit false and an absent stopped value as stock sent them", async t => {
+  const explicit = stopReplyFixture(t, [{ stopped: false }]);
+  assert.equal((await explicit.api.stop(explicit.r.owner, explicit.r.id) as Record<string, unknown>).stopped, false);
+  const absent = stopReplyFixture(t, [{}]);
+  const report = await absent.api.stop(absent.r.owner, absent.r.id) as Record<string, unknown>;
+  assert.equal("stopped" in report, false);
+  assert.equal((report.cancellation as { state: string }).state, "acknowledged");
+});
+test("Loop's own report fields win a name that the stock stop reply shares", async t => {
+  const { api, r } = stopReplyFixture(t, [{ handoff: "other", cancellation: "stock", stopped: true }]);
+  const report = await api.stop(r.owner, r.id) as Record<string, unknown>;
+  assert.equal(report.handoff, r.id);
+  assert.equal((report.cancellation as { state: string }).state, "acknowledged");
+  assert.equal(report.stopped, true);
+});
+test("a failed stop dispatch reports no stock reply and its successful owner retry returns the actual one", async t => {
+  const { api, r, stops, store } = stopReplyFixture(t, [new Error("stock unreachable"), { stopped: true }]);
+  const failed = await api.stop(r.owner, r.id) as Record<string, unknown>;
+  assert.equal("stopped" in failed, false);
+  assert.match((failed.cancellation as { error: string }).error, /stock unreachable/);
+  const retried = await api.stop(r.owner, r.id) as Record<string, unknown>;
+  assert.equal(retried.stopped, true);
+  assert.equal(stops.length, 2);
+  assert.equal(store.get(r.id).cancellation?.state, "acknowledged");
+  const repeat = await api.stop(r.owner, r.id) as Record<string, unknown>;
+  assert.equal("stopped" in repeat, false);
+  assert.equal(stops.length, 2);
+});
+test("a stop request cleared by a concurrent terminal check still returns its own stock reply", async t => {
+  const { api, r, stock, store } = stopReplyFixture(t, []);
+  stock.stop = async () => {
+    store.cancel(r.id, v => { delete v.cancellation; });
+    return { stopped: true } as never;
+  };
+  const report = await api.stop(r.owner, r.id) as Record<string, unknown>;
+  assert.equal(report.stopped, true);
+});
+test("a stock reply to a superseded stop request is not returned", async t => {
+  const { api, r, stock, store } = stopReplyFixture(t, []);
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  stock.stop = async () => { enter(); await released; return { stopped: true } as never; };
+  const pending = api.stop(r.owner, r.id) as Promise<Record<string, unknown>>;
+  await entered;
+  // A newer record replaces this request's token while stock's answer is still in flight.
+  store.cancel(r.id, v => { v.cancellation = { ...v.cancellation!, token: "newer", state: "pending" }; });
+  release();
+  const report = await pending;
+  assert.equal("stopped" in report, false);
+  assert.equal(store.get(r.id).cancellation?.token, "newer");
+});
+
 test("a stop interrupted before stock answers is pending, then re-sent once after its claim expires and a reload", async t => {
   const { f, id, runId, stops } = await pendingStop(t);
   assert.equal(f.store.get(id).cancellation?.state, "pending");
@@ -10267,4 +10351,562 @@ test("resume of a restored quarantined handoff is refused while the parent has o
   await f.api.resume("parent", f.r.id);
   assert.equal(f.store.get(f.r.id).quarantine, undefined);
   assert.equal(f.dispatches.length, launches + 1);
+});
+
+// Full runs pinned to receipt-v1: Loop keeps each verdict once and stock relays only an authenticated receipt.
+async function receiptRun(t: TestContext) {
+  const f = harness(t, undefined, true);
+  f.hooks.prepare = () => ({ id: "prepared", destination: "archive", verified: domainEvidence });
+  const id = (await f.api.start("parent", request))!.handoff;
+  return { f, id, run: await phaseRun(f, id) };
+}
+const longVerdict = {
+  ...finding,
+  evidence: "Long repair evidence. ".repeat(400).trim(),
+  checks: Array.from({ length: 40 }, (_, index) => "check " + index + " " + "output ".repeat(50)),
+  findings: Array.from({ length: 12 }, (_, index) => ({ ...issue, location: "feature.ts:" + index })),
+};
+const receiptKeys = (result: unknown) => Object.keys(result as object).sort();
+// A refused clearance leaves the rejected call running; drop it so the test can open the legitimate one.
+async function refused(run: Awaited<ReturnType<typeof phaseRun>>, stage: TestStage, pattern: RegExp, label?: string) {
+  await assert.rejects(run.open(stage), pattern, label);
+  run.history.calls.pop();
+}
+
+test("a new full run is pinned to the receipt protocol and older fixtures keep the full-verdict contract", async t => {
+  const { f, id } = await receiptRun(t);
+  assert.equal(f.store.get(id).args.resultTransport, "receipt-v1");
+  assert.equal(f.dispatches[0].resultTransport, "receipt-v1");
+  const legacy = harness(t);
+  const legacyId = (await legacy.api.start("parent", request))!.handoff;
+  assert.equal(legacy.store.get(legacyId).args.resultTransport, undefined);
+});
+
+test("a long verdict reaches the next call through Loop and stock relays only the compact receipt", async t => {
+  const { f, id, run } = await receiptRun(t);
+  const stock: { stage: TestStage; result: unknown }[] = [];
+  const stages: TestStage[] = [];
+  const outcome = await run.execute((stage, prompt, cleared) => {
+    stages.push(stage);
+    // Neither prompt nor worker has any copy of the verdict text to paraphrase.
+    assert.doesNotMatch(prompt, /Long repair evidence|Empty input failed/);
+    if (stage === "Apply" && stages.filter(s => s === "Apply").length === 2) {
+      const context = cleared as unknown as { accepted: { phase: string; result: typeof longVerdict }[];
+        rechecks: { Verify: { verdict: typeof longVerdict } } };
+      const original = context.accepted.find(entry => entry.phase === "Verify");
+      assert.deepEqual(original!.result.checks, longVerdict.checks);
+      assert.equal(original!.result.findings.length, 12);
+      assert.equal(context.rechecks.Verify.verdict.findings.length, 12);
+    }
+    if (stage === "Verify" && stages.filter(s => s === "Verify").length === 1) {
+      stock.push({ stage, result: longVerdict });
+      return longVerdict;
+    }
+    return proceed(stage);
+  });
+  assert.deepEqual(stages, ["Review", "Apply", "Verify", "Apply", "Verify", "Archive"]);
+  assert.equal(outcome.kind, "blocked");
+  for (const call of run.history.calls.filter(c => c.phase !== "Archive")) {
+    const result = call.result as { receipt: string; kind: string };
+    assert.match(result.receipt, /^loop-rc-v1:[0-9a-f]{64}$/);
+    assert.ok(receiptKeys(result).every(key => ["kind", "receipt"].includes(key)), JSON.stringify(result));
+    assert.ok(JSON.stringify(result).length < 200);
+  }
+  const verify = run.history.calls[2].result as { kind: string };
+  assert.equal(verify.kind, "findings");
+  assert.deepEqual((f.store.get(id).acceptances ?? []).find(a => a.phase === "Verify")?.result,
+    { ...longVerdict, evidence: "input-hash " + longVerdict.evidence });
+});
+
+test("receipt clearance refuses a missing, altered, extra, replayed, substituted or full-verdict predecessor", async t => {
+  for (const [label, tamper] of [
+    ["missing", (r: { receipt: string; kind: string }) => ({ kind: r.kind })],
+    ["empty", () => ({})],
+    ["null", () => null],
+    ["altered digest", (r: { receipt: string; kind: string }) => ({ ...r, receipt: r.receipt.slice(0, -1) + (r.receipt.endsWith("0") ? "1" : "0") })],
+    ["altered kind", (r: { receipt: string; kind: string }) => ({ ...r, kind: "findings" })],
+    ["extra field", (r: { receipt: string; kind: string }) => ({ ...r, retryable: true })],
+    ["extra stop", (r: { receipt: string; kind: string }) => ({ ...r, stop: true })],
+    ["full verdict", () => clean],
+    ["unrecorded", () => ({ receipt: "unrecorded", kind: "blocked", reason: "anything" })],
+    ["replayed from another call", () => ({ receipt: "loop-rc-v1:" + "0".repeat(64), kind: "clean" })],
+  ] as const) {
+    const { run } = await receiptRun(t);
+    const review = await run.begin("Review");
+    const accepted = await review(clean) as { receipt: string; kind: string };
+    const call = run.history.calls[0];
+    call.result = tamper(accepted);
+    await refused(run, "Apply", /differs from the independently recorded phase evidence at (receipt|result)/, label);
+    call.result = accepted;
+    await run.open("Apply");
+  }
+});
+
+test("a same-phase checker call cannot use a correction after a forged receipt", async t => {
+  const { run } = await receiptRun(t);
+  const review = await run.begin("Review");
+  const accepted = await review(finding) as { receipt: string; kind: string };
+  run.history.calls[0].result = { ...accepted, receipt: "loop-rc-v1:" + "f".repeat(64) };
+  await refused(run, "Review", /differs from the independently recorded phase evidence at receipt/);
+  run.history.calls[0].result = finding;
+  await refused(run, "Review", /differs from the independently recorded phase evidence at receipt/);
+});
+
+test("a receipt carries the typed retry and revision routing and a forged retry grants nothing", async t => {
+  const { f, id, run } = await receiptRun(t);
+  await (await run.begin("Review"))(clean);
+  await (await run.begin("Apply"))(done);
+  const verify = await run.begin("Verify");
+  const first = await verify(blocked) as { kind: string; retryable?: boolean };
+  assert.deepEqual(first.retryable, true);
+  assert.equal(first.kind, "blocked");
+  const plain = f.store.get(id);
+  // A retry flag Loop did not record is a mismatch, not a retry.
+  run.history.calls[2].result = { ...(first as object), retryable: undefined };
+  delete (run.history.calls[2].result as { retryable?: unknown }).retryable;
+  await refused(run, "Verify", /differs from the independently recorded phase evidence/);
+  run.history.calls[2].result = first;
+  const retried = await run.begin("Verify");
+  const second = await retried(clean) as { kind: string; retryable?: boolean };
+  assert.deepEqual(receiptKeys(second), ["kind", "receipt"]);
+  assert.ok(plain.latest);
+  // Typed reroute for an automatic revision.
+  const other = await receiptRun(t);
+  await (await other.run.begin("Review"))(clean);
+  const apply = await other.run.begin("Apply");
+  const rerouted = await apply(blocked, planRevision) as { kind: string; reroute?: string };
+  assert.deepEqual(rerouted.reroute, "revise");
+  assert.equal(rerouted.kind, "blocked");
+});
+
+test("a refused clearance reports unrecorded and no successor is cleared", async t => {
+  const { run } = await receiptRun(t);
+  const review = await run.begin("Review");
+  await review(clean);
+  const { call } = await run.open("Apply");
+  call.result = { receipt: "unrecorded", kind: "blocked", reason: "Clearance refused" };
+  call.status = "succeeded";
+  await refused(run, "Verify", /differs from the independently recorded phase evidence/);
+});
+
+test("the packaged script routes a receipt run on typed fields and stops on an unrecorded result", async () => {
+  const receipt = (kind: string, extra: object = {}) => ({ receipt: "loop-rc-v1:" + "a".repeat(64), kind, ...extra });
+  const run = async (results: object[]) => {
+    const calls: string[] = [];
+    const execute = Object.getPrototypeOf(async () => {}).constructor("args", "agent", "phase",
+      workflowSource.slice(workflowSource.indexOf("const text =")));
+    const outcome = await execute({ entry: "review", change: "feature", workspace, skills: {}, coordinatorVersion: 1,
+      resultTransport: "receipt-v1", phaseModels: scriptedPhaseModels },
+    (prompt: string, options: { phase: string; schema: { required: string[] } }) => {
+      calls.push(options.phase);
+      assert.deepEqual(options.schema.required, options.phase === "Archive" ? ["kind", "findings", "checks", "evidence"] : ["receipt", "kind"]);
+      return results.shift();
+    }, () => {});
+    return { calls, outcome };
+  };
+  assert.deepEqual((await run([receipt("clean"), receipt("done"), receipt("clean"), { kind: "blocked", findings: [], checks: [], evidence: "x" }])).calls,
+    ["Review", "Apply", "Verify", "Archive"]);
+  const stopped = await run([receipt("findings", { stop: true })]);
+  assert.deepEqual(stopped.calls, ["Review"]);
+  assert.equal(stopped.outcome.kind, "blocked");
+  const unrecorded = await run([{ receipt: "unrecorded", kind: "blocked", reason: "Clearance refused" }]);
+  assert.deepEqual(unrecorded.calls, ["Review"]);
+  assert.equal(unrecorded.outcome.kind, "blocked");
+  const retried = await run([receipt("clean"), receipt("blocked", { retryable: true }), receipt("done"), receipt("clean"), { kind: "blocked", findings: [], checks: [], evidence: "x" }]);
+  assert.deepEqual(retried.calls, ["Review", "Apply", "Apply", "Verify", "Archive"]);
+  const rerouted = await run([receipt("clean"), receipt("blocked", { reroute: "revise" })]);
+  assert.deepEqual(rerouted.calls, ["Review", "Apply"]);
+  assert.equal(rerouted.outcome.kind, "blocked");
+});
+
+test("a checker reporting findings after an unchanged repair stops however it rewords them", async t => {
+  const { f, id, run } = await receiptRun(t);
+  const stages: TestStage[] = [];
+  let verifies = 0;
+  const outcome = await run.execute((stage) => {
+    stages.push(stage);
+    if (stage === "Verify")
+      return { ...finding, evidence: "Round " + ++verifies + " wording", findings: [{ ...issue, evidence: "Reworded " + verifies, expected: "Fix " + verifies }] };
+    return proceed(stage);
+  });
+  assert.deepEqual(stages, ["Review", "Apply", "Verify", "Apply", "Verify"]);
+  assert.equal(outcome.kind, "blocked");
+  assert.match((outcome as { reason: string }).reason, /insufficient progress/);
+  assert.equal(run.history.calls.at(-1)?.phase, "Verify");
+  assert.equal((run.history.calls.at(-1)!.result as { stop?: boolean }).stop, true);
+  assert.deepEqual(f.store.get(id).progress?.Verify, { rounds: 2, fingerprint: "input-hash", repaired: false });
+  await f.reload().status("parent", id);
+  assert.equal(f.store.get(id).latest?.stop, true);
+});
+
+test("identical findings on changed inputs continue until the eight-round limit", async t => {
+  const { f, id, run } = await receiptRun(t);
+  const stages: TestStage[] = [];
+  let verifies = 0;
+  const outcome = await run.execute((stage) => {
+    stages.push(stage);
+    if (stage === "Apply" && verifies) f.snapshots.value = { ...domainEvidence, full: "repair-" + verifies };
+    if (stage === "Verify") { verifies++; return finding; }
+    return proceed(stage);
+  });
+  assert.equal(stages.filter(stage => stage === "Verify").length, 8);
+  assert.equal(outcome.kind, "blocked");
+  assert.match((outcome as { reason: string }).reason, /insufficient progress/);
+  assert.equal(f.store.get(id).progress?.Verify?.rounds, 8);
+});
+
+test("a clean recheck on unchanged inputs ends the cycle and clears the checker's progress", async t => {
+  const { f, id, run } = await receiptRun(t);
+  let verifies = 0;
+  const outcome = await run.execute((stage) => stage === "Verify" && !verifies++ ? finding : proceed(stage));
+  assert.equal(outcome.kind, "blocked");
+  assert.equal(f.store.get(id).progress?.Verify, undefined);
+  assert.equal((f.store.get(id).evidence?.Verify?.result as { kind: string }).kind, "clean");
+});
+
+test("accepted evidence reaches a call after a reload and stock results stay distinct", async t => {
+  const { f, id, run } = await receiptRun(t);
+  await (await run.begin("Review"))(clean);
+  await (await run.begin("Apply"))(done);
+  const verify = await run.begin("Verify");
+  const stockResult = await verify(longVerdict);
+  assert.deepEqual(receiptKeys(stockResult), ["kind", "receipt"]);
+  const reloaded = f.reload();
+  const { thread } = run.spawn("Apply");
+  const cleared = await reloaded.phase(thread, { handoff: id, attempt: f.store.get(id).args.attempt, phase: "Apply",
+    action: "begin", roots: [workspace.checkout] }) as { accepted: { phase: string; result: typeof longVerdict }[]; rechecks: { Verify: { verdict: typeof longVerdict } } };
+  assert.deepEqual(cleared.accepted.map(entry => entry.phase), ["Review", "Apply", "Verify"]);
+  assert.equal(cleared.accepted[2].result.checks.length, 40);
+  assert.equal(cleared.rechecks.Verify.verdict.findings.length, 12);
+  assert.notDeepEqual(stockResult, cleared.accepted[2].result);
+});
+
+test("a fresh resume starts a new checker cycle and a direct Verify keeps the checker's progress", async t => {
+  const { f, id, run } = await receiptRun(t);
+  await (await run.begin("Review"))(clean);
+  await (await run.begin("Apply"))(done);
+  await (await run.begin("Verify"))(finding);
+  assert.equal(f.store.get(id).progress?.Verify?.rounds, 1);
+  await (await run.begin("Apply"))(done);
+  assert.equal(f.store.get(id).progress?.Verify?.repaired, true);
+  run.cancel();
+  const resumed = await f.api.resume("parent", id);
+  assert.equal(f.store.get(resumed!.handoff).args.resultTransport, "receipt-v1");
+  assert.equal(f.store.get(id).progress, undefined);
+});
+
+test("a receipt run's direct Verify recovery revalidates the Apply receipt and refuses a conflicting one", async t => {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { f, id, run } = await receiptRun(t);
+  defer(run, f, outageError, [providerError(outageError)]);
+  const outcome = await run.execute(stage => stage === "Verify" ? { fail: outageError } : proceed(stage));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  const failedAt = run.history.calls.at(-1)!.finishedAt!;
+  const apply = run.history.calls.find(call => call.phase === "Apply")!;
+  const receipt = apply.result as { receipt: string; kind: string };
+  assert.match(receipt.receipt, /^loop-rc-v1:/);
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.dispatches.length, 2);
+  const successor = f.dispatches[1];
+  assert.equal(successor.entry, "verify");
+  assert.equal(successor.resultTransport, "receipt-v1");
+  assert.ok(successor.verifyCheckpoint);
+  assert.equal(f.store.get(id).submission?.reason, "recovery");
+  // The successor's first Verify clearance rechecks stock's Apply result against the receipt Loop issued for that call.
+  const again = await phaseRun(f, id);
+  for (const conflicting of [{ ...receipt, kind: "findings" }, clean, { receipt: "unrecorded", kind: "blocked", reason: "x" }]) {
+    apply.result = conflicting;
+    await assert.rejects(again.open("Verify"), /stock Apply call differs/);
+    again.history.calls.pop();
+  }
+  apply.result = receipt;
+  await (await again.begin("Verify"))(finding);
+  await (await again.begin("Apply"))(done);
+  await (await again.begin("Verify"))(clean);
+});
+
+// A worker that fails after its refused begin must not let its replacement skip the same proof.
+async function failedAfterRefusal(run: Awaited<ReturnType<typeof phaseRun>>, stage: TestStage, pattern: RegExp) {
+  await assert.rejects(run.open(stage), pattern);
+  const failed = run.history.calls.at(-1)!;
+  run.fail(failed, "worker crashed before returning the refusal");
+  return failed;
+}
+
+for (const stage of ["Apply", "Verify"] as const)
+  test("the " + stage + " replacement of a worker that failed after a refused receipt check still needs the valid predecessor", async t => {
+    const { f, id, run } = await receiptRun(t);
+    await (await run.begin("Review"))(clean);
+    if (stage === "Verify") await (await run.begin("Apply"))(done);
+    const predecessor = run.history.calls.at(-1)!;
+    const receipt = predecessor.result as { receipt: string; kind: string };
+    predecessor.result = { ...receipt, receipt: receipt.receipt.slice(0, -1) + (receipt.receipt.endsWith("0") ? "1" : "0") };
+    const pattern = /differs from the independently recorded phase evidence at receipt/;
+    await failedAfterRefusal(run, stage, pattern);
+    const before = structuredClone(f.store.get(id));
+    for (const reload of [false, true]) {
+      const retry = run.spawn(stage);
+      const api = reload ? f.reload() : f.api;
+      await assert.rejects(api.phase(retry.thread, { handoff: id, attempt: before.args.attempt, phase: stage,
+        action: "begin", roots: [workspace.checkout] }), pattern);
+      assert.deepEqual(f.store.get(id), before);
+      run.history.calls.pop();
+    }
+    // With the proof restored the settled replacement completes the phase.
+    predecessor.result = receipt;
+    const retry = run.spawn(stage);
+    await retry.phase({ action: "begin", roots: [workspace.checkout] });
+    await retry.opened();
+    await retry.phase({ action: "result", result: stage === "Apply" ? done : clean });
+    assert.ok(f.store.get(id).latest?.call === retry.call.id);
+  });
+
+for (const stage of ["Apply", "Verify"] as const)
+  test("an accepted " + stage + " whose return was lost still permits a settled replacement on a receipt run", async t => {
+    const { f, id, run } = await receiptRun(t);
+    await (await run.begin("Review"))(clean);
+    if (stage === "Verify") await (await run.begin("Apply"))(done);
+    const first = await run.open(stage);
+    await first.phase({ action: "result", result: stage === "Verify" ? clean : done });
+    assert.equal(f.store.get(id).latest?.call, first.call.id);
+    run.fail(first.call, "Worker ended after Loop accepted the result but before stock received it");
+    await (await run.begin(stage))(stage === "Verify" ? clean : done);
+    if (stage === "Apply") await (await run.begin("Verify"))(clean);
+    assert.equal(f.store.get(id).latest?.phase, "Verify");
+  });
+
+// A replacement of a worker that failed after a refused clearance must not turn history that lost the accepted
+// predecessor into proof of a first call, and a refusal at either live read leaves the whole handoff unchanged.
+for (const stage of ["Apply", "Verify"] as const) {
+  const unchanged = async (f: Awaited<ReturnType<typeof receiptRun>>["f"], id: string, thread: string, pattern: RegExp, api = f.api) => {
+    const before = structuredClone(f.store.get(id));
+    await assert.rejects(api.phase(thread, { handoff: id, attempt: before.args.attempt, phase: stage,
+      action: "begin", roots: [workspace.checkout] }), pattern);
+    assert.deepEqual(f.store.get(id), before);
+  };
+  const prepare = async (t: TestContext) => {
+    const ctx = await receiptRun(t);
+    await (await ctx.run.begin("Review"))(clean);
+    if (stage === "Verify") await (await ctx.run.begin("Apply"))(done);
+    return { ...ctx, predecessor: ctx.run.history.calls.at(-1)! };
+  };
+  test("the " + stage + " replacement after a failed refusal is refused when the accepted result is missing", async t => {
+    const { f, id, run, predecessor } = await prepare(t);
+    const receipt = predecessor.result;
+    predecessor.result = null;
+    await failedAfterRefusal(run, stage, /differs from the independently recorded phase evidence at receipt/);
+    for (const reload of [false, true]) {
+      const retry = run.spawn(stage);
+      await unchanged(f, id, retry.thread, /at receipt/, reload ? f.reload() : f.api);
+      run.history.calls.pop();
+    }
+    predecessor.result = receipt;
+    const retry = run.spawn(stage);
+    await retry.phase({ action: "begin", roots: [workspace.checkout] });
+  });
+  test("the " + stage + " replacement after a failed refusal is refused when the accepted call is missing", async t => {
+    const { f, id, run, predecessor } = await prepare(t);
+    const receipt = predecessor.result;
+    predecessor.result = null;
+    const failed = await failedAfterRefusal(run, stage, /at receipt/);
+    const prefix = run.history.calls.splice(0, run.history.calls.length - 1);
+    assert.deepEqual(run.history.calls, [failed]);
+    const retry = run.spawn(stage);
+    await unchanged(f, id, retry.thread, /Stock|differs|missing/i);
+    assert.equal(f.store.get(id).writerEvidence.grants.filter(w => w.phase === stage).length, 0);
+    run.history.calls.pop();
+    run.history.calls.unshift(...prefix);
+    predecessor.result = receipt;
+    const valid = run.spawn(stage);
+    await valid.phase({ action: "begin", roots: [workspace.checkout] });
+    await valid.opened();
+    await valid.phase({ action: "result", result: stage === "Apply" ? done : clean });
+    assert.equal(f.store.get(id).latest?.call, valid.call.id);
+  });
+  test("the " + stage + " clearance is refused when only the final live read lacks the accepted prefix", async t => {
+    const { f, id, run } = await prepare(t);
+    const failed = run.spawn(stage);
+    run.fail(failed.call, "worker crashed before it began");
+    const retry = run.spawn(stage);
+    const complete = run.history.calls;
+    let ran = 0;
+    f.hooks.snapshot = () => {
+      ran++;
+      run.history.calls = [failed.call, retry.call];
+      return f.snapshots.value;
+    };
+    await unchanged(f, id, retry.thread, /Stock|differs|missing/i);
+    assert.equal(ran, 1);
+    delete f.hooks.snapshot;
+    run.history.calls = complete;
+    await retry.phase({ action: "begin", roots: [workspace.checkout] });
+    await retry.opened();
+    await retry.phase({ action: "result", result: stage === "Apply" ? done : clean });
+    assert.equal(f.store.get(id).latest?.call, retry.call.id);
+  });
+}
+
+test("an initial direct Verify replacement after a failed checkpoint refusal revalidates the entry checkpoint", async t => {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const { f, id, run } = await receiptRun(t);
+  defer(run, f, outageError, [providerError(outageError)]);
+  const outcome = await run.execute(stage => stage === "Verify" ? { fail: outageError } : proceed(stage));
+  Object.assign(run.history.run, { status: "succeeded", result: outcome });
+  const failedAt = run.history.calls.at(-1)!.finishedAt!;
+  const apply = run.history.calls.find(call => call.phase === "Apply")!;
+  const receipt = apply.result as { receipt: string; kind: string };
+  t.mock.timers.setTime(failedAt + 60_000);
+  await f.api.advance("parent", run.history.run.id);
+  assert.equal(f.dispatches[1].entry, "verify");
+  const again = await phaseRun(f, id);
+  apply.result = { ...receipt, kind: "findings" };
+  await assert.rejects(again.open("Verify"), /stock Apply call differs/);
+  again.fail(again.history.calls.at(-1)!, "worker crashed before returning the refusal");
+  const before = structuredClone(f.store.get(id));
+  const retry = again.spawn("Verify");
+  await assert.rejects(retry.phase({ action: "begin", roots: [workspace.checkout] }), /stock Apply call differs/);
+  assert.deepEqual(f.store.get(id), before);
+  assert.equal(before.writerEvidence.grants.filter(w => w.attempt === before.args.attempt).length, 0);
+  // Changed inputs still stop a replacement that would otherwise prove the Apply.
+  apply.result = receipt;
+  again.history.calls.pop();
+  f.snapshots.value = { ...domainEvidence, full: "changed inputs" };
+  const changed = again.spawn("Verify");
+  await assert.rejects(changed.phase({ action: "begin", roots: [workspace.checkout] }), /Verify|checkpoint|inputs/i);
+  f.snapshots.value = domainEvidence;
+  again.history.calls.pop();
+  // A valid checkpoint lets the settled replacement complete, and repair then re-Verify follow.
+  const valid = again.spawn("Verify");
+  await valid.phase({ action: "begin", roots: [workspace.checkout] });
+  await valid.opened();
+  valid.call.result = stockPhaseResult(await valid.phase({ action: "result", result: finding }));
+  valid.call.status = "succeeded";
+  await (await again.begin("Apply"))(done);
+  await (await again.begin("Verify"))(clean);
+});
+
+test("the full-verdict contract blocks the next call when a worker's second copy shortens or rewords the verdict", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const run = await phaseRun(f, id);
+  const long = { ...clean, evidence: "Long repair evidence. ".repeat(400).trim(),
+    checks: Array.from({ length: 40 }, (_, index) => "check " + index + " " + "output ".repeat(50)) };
+  await (await run.begin("Review"))(long);
+  const [review] = run.history.calls;
+  for (const [field, copy] of [
+    ["evidence", { ...(review.result as object), evidence: "input-hash Long repair evidence, paraphrased." }],
+    ["checks", { ...(review.result as typeof long), checks: ["full suite passed"] }],
+  ] as const) {
+    const exact = review.result;
+    review.result = copy;
+    await assert.rejects(run.open("Apply"), new RegExp("differs from the independently recorded phase evidence at " + field));
+    run.history.calls.pop();
+    review.result = exact;
+  }
+  // The receipt run has no second copy to drift: the same long verdict clears its successor.
+  const receipts = await receiptRun(t);
+  await (await receipts.run.begin("Review"))(long);
+  await receipts.run.open("Apply");
+});
+
+// Two observers of one archive intent: the other saves its disposition while this one's observation is in flight.
+type Saved = "success" | "inspection" | "identical" | "identical with a reconciliation note" | "identical clearing a reconciliation note";
+const note = { at: 1, reason: "background pass", nextCheckAt: 2 };
+async function concurrentArchive(t: TestContext, saved: Saved, returned: "success" | "inspection" | "different inspection") {
+  const f = expiredArchive(t);
+  const { api, store, r, hooks, held } = f;
+  if (saved === "identical clearing a reconciliation note") store.reconciliation(r.id, note);
+  const stale = store.get(r.id);
+  const proposed = returned === "different inspection" ? { ...archiveOutcome(stale, "inspection"), observation: "disk-other" }
+    : archiveOutcome(stale, returned);
+  const winner = saved === "success" ? archiveOutcome(stale, "success")
+    : saved === "inspection" ? { ...archiveOutcome(stale, "inspection"), observation: "disk-winner" } : proposed;
+  hooks.observe = () => {
+    store.finish(store.get(r.id), winner);
+    if (saved === "identical with a reconciliation note") store.reconciliation(r.id, note);
+    if (saved === "identical clearing a reconciliation note") store.reconciliation(r.id, undefined);
+    return proposed;
+  };
+  const report = await api.status(r.owner, r.id, undefined, true);
+  return { ...f, report, winner, proposed, held };
+}
+for (const [saved, returned] of [
+  ["success", "inspection"], ["inspection", "success"], ["inspection", "different inspection"],
+] as const) {
+  test("a stale observer returning " + returned + " after the other saved " + saved + " keeps both holds and the saved evidence", async t => {
+    const { store, r, report, winner, held, db } = await concurrentArchive(t, saved, returned);
+    const row = store.get(r.id);
+    assert.equal(row.closed, undefined);
+    assert.equal(held(), r.id);
+    assert.equal(report?.checkoutReleased, false);
+    assert.match(report?.settlement ?? "", /changed concurrently/);
+    assert.deepEqual(saved === "success" ? row.outcome : row.inspection, winner);
+    assert.equal(saved === "success" ? row.inspection : row.outcome, undefined);
+    assert.equal(db.prepare("SELECT count(*) FROM workflow_archive_holds").pluck().get(), 1);
+  });
+}
+for (const saved of ["identical", "identical with a reconciliation note", "identical clearing a reconciliation note"] as const) {
+  test("an identical concurrent inspection (" + saved + ") reports its discrepancies with no settlement error and both holds", async t => {
+    const { store, r, report, proposed, held } = await concurrentArchive(t, saved, "inspection");
+    assert.equal(report?.settlement, undefined);
+    assert.equal(report?.disposition, "inspection");
+    assert.equal(report?.checkoutReleased, false);
+    assert.deepEqual(store.get(r.id).inspection, proposed);
+    assert.equal(store.get(r.id).closed, undefined);
+    assert.equal(held(), r.id);
+  });
+}
+
+test("an unrelated storage error keeps saved evidence, both holds and reaches status", async t => {
+  const { api, store, r, hooks, held, db } = expiredArchive(t);
+  const earlier = { ...archiveOutcome(r, "inspection"), observation: "disk-earlier" };
+  store.finish(store.get(r.id), earlier);
+  hooks.observe = () => {
+    db.exec("CREATE TRIGGER fail_write BEFORE UPDATE ON workflow_handoffs BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    return archiveOutcome(r, "inspection");
+  };
+  const report = await api.status(r.owner, r.id, undefined, true);
+  assert.match(report?.settlement ?? "", /disk full/);
+  assert.equal(report?.checkoutReleased, false);
+  assert.deepEqual(store.get(r.id).inspection, earlier);
+  assert.equal(held(), r.id);
+});
+
+// The persistence boundary alone: only the identical inspection is reusable after the row moved.
+test("finish reuses only an identical inspection on an otherwise unchanged open handoff", t => {
+  const { store, r } = expiredArchive(t);
+  const stale = store.get(r.id);
+  const inspection = archiveOutcome(stale, "inspection");
+  const saved = store.finish(stale, inspection);
+  assert.deepEqual(store.finish(stale, structuredClone(inspection)), saved);
+  // Key order and the independently written records do not matter.
+  const reordered = Object.fromEntries(Object.entries(inspection).reverse()) as typeof inspection;
+  store.reconciliation(r.id, note);
+  store.quarantine(r.id, row => { row.quarantine = { at: 1, reason: "ambiguous-dispatch", missing: [] } as never; });
+  assert.equal(store.finish(stale, reordered).inspection?.observation, inspection.observation);
+  // Anything else keeps the original conflict.
+  const conflict = /changed concurrently/;
+  assert.throws(() => store.finish(stale, { ...inspection, differences: ["Another difference"] }), conflict);
+  assert.throws(() => store.finish(stale, { ...inspection, observation: "other" }), conflict);
+  assert.throws(() => store.finish(stale, archiveOutcome(stale, "success")), conflict);
+  assert.throws(() => store.finish(stale, { ...inspection, intentId: "other" }), /changed concurrently|intent changed/);
+  store.update(store.get(r.id), row => { row.applied = row.reviewed; row.started = !row.started; });
+  assert.throws(() => store.finish(stale, inspection), conflict);
+});
+test("finish refuses a closed or confirmed record, or a changed intent, even for an identical inspection", t => {
+  const { store, r } = expiredArchive(t);
+  const stale = store.get(r.id);
+  const inspection = archiveOutcome(stale, "inspection");
+  store.finish(stale, inspection);
+  store.update(store.get(r.id), row => { row.intent = { ...row.intent!, id: "moved" }; });
+  assert.throws(() => store.finish(stale, inspection), /changed concurrently|intent changed/);
+  store.update(store.get(r.id), row => { row.intent = { ...row.intent!, id: "intent" }; row.closed = true; });
+  assert.throws(() => store.finish(stale, inspection), /changed concurrently|already recorded/);
+  const other = expiredArchive(t);
+  const open = other.store.get(other.r.id);
+  other.store.finish(open, archiveOutcome(open, "success"));
+  assert.throws(() => other.store.finish(open, archiveOutcome(open, "inspection")), /changed concurrently|already recorded/);
 });

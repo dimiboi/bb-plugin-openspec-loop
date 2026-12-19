@@ -83,7 +83,8 @@ def fixture_package(root, launch_control=False, case=None):
             '      appendFileSync(fixturePath("inventory.jsonl"), JSON.stringify({ archived, limit, offset, rows: rows.map(r => [r.id, r.activity]) }) + "\\n");\n'
             '      return offset && existsSync(fixturePath("drop-inventory-tail")) ? [] : rows;\n'
             '    });')
-        anchor="    const listed = await listWorkers(r);"
+        # The newline keeps the anchor off the deeper-indented copy in the retry gate.
+        anchor="\n    const listed = await listWorkers(r);"
         assert source.count(anchor)==1
         source=source.replace(anchor, anchor+'\n'
             '    if (existsSync(fixturePath("pause-after-inventory"))) {\n'
@@ -498,6 +499,11 @@ def run(root, case):
         def verify_status():
             return bb("openspec-loop","status",submission["handoff"],context=ctx)
 
+        def saved_result(call):
+            # A full run's stock result is only Loop's receipt. The accepted verdict is in Loop's record.
+            if "receipt" not in (call["result"] or {}): return call["result"]
+            assert re.fullmatch(r"loop-rc-v1:[0-9a-f]{64}",call["result"]["receipt"]),call["result"]
+            return next(a for a in stored()[0]["acceptances"] if a["call"]==call["id"])["result"]
         def inspect_recovery():
             before=stored(), fixture_dispatches(root)
             status=verify_status()
@@ -522,7 +528,7 @@ def run(root, case):
             assert failed["phase"]=="Verify" and failed["status"]=="failed" and report["checkoutReleased"] is False
             assert report["providerCause"]=="Fixture Verify provider refused the prompt"
             accepted=stored()[0]["latest"]
-            assert accepted["phase"]=="Apply" and accepted["result"]==calls_for(workflow)[-3]["result"]
+            assert accepted["phase"]=="Apply" and accepted["result"]==saved_result(calls_for(workflow)[-3])
             until(lambda:bb("thread","show",worker,context=ctx)["thread"]["archivedAt"])
             args=("openspec-loop","resume",submission["handoff"])
             saved=stored()
@@ -732,7 +738,7 @@ def run(root, case):
             assert hold is None and record["latest"]["phase"]=="Apply" and not record.get("assessed")
             apply_call=next(call for call in calls_for(workflow) if call["phase"]=="Apply")
             apply_worker=apply_call["childThreadId"]
-            assert apply_call["repairAttempts"]==1 and apply_call["result"]==record["latest"]["result"]
+            assert apply_call["repairAttempts"]==1 and saved_result(apply_call)==record["latest"]["result"]
             assert any(row["action"]=="in-turn-repair-rejected" and row["thread"]==apply_worker for row in events(root))
             with contextlib.closing(sqlite3.connect(root/"instance/bb.db",timeout=10)) as db:
                 timestamps=db.execute("""SELECT type,created_at FROM events WHERE thread_id=?
@@ -963,7 +969,8 @@ def run(root, case):
             record,_=stored()
             drift_events=[event for event in events(root) if event["action"] in ("apply-drift","apply-restored")]
             assert len(drift_events)==(6 if limit else 2),drift_events
-            first=[event["verdict"] for event in drift_events if event["runId"]==workflow]
+            # The full run relays Loop's compact receipt, whose typed fields carry the block and its reroute.
+            first=[event["verdict"].get("workflowResult",event["verdict"]) for event in drift_events if event["runId"]==workflow]
             assert len(first)==2 and all(v["kind"]=="blocked" and v.get("reroute")=="revise" for v in first),first
             decision=record["decision"]
             if limit:
@@ -1289,7 +1296,14 @@ def run(root, case):
             call=next(c for c in calls if c["phase"]==phase)
             worker=[e for e in events(root) if e.get("thread")==call["childThreadId"]]
             assert [e["action"] for e in worker][:2]==["cleared","opened"]
-            assert call["result"]["evidence"].endswith("fixture-"+phase.lower()+"-change")
+            # Stock relays only Loop's compact receipt. The original evidence is read from Loop's saved acceptance.
+            if "receipt" in call["result"]:
+                assert re.fullmatch(r"loop-rc-v1:[0-9a-f]{64}",call["result"]["receipt"]),call["result"]
+                assert set(call["result"])<={"receipt","kind"} and call["result"]["kind"]==("clean" if phase=="Verify" else "done"),call["result"]
+                saved=next(a for a in stored()[0]["acceptances"] if a["call"]==call["id"])
+                assert saved["result"]["evidence"].endswith("fixture-"+phase.lower()+"-change"),saved
+            else:
+                assert call["result"]["evidence"].endswith("fixture-"+phase.lower()+"-change")
         assert result["kind"]=="success" and (checkout/"greeting.txt").read_text()=="Hello\n"
         assert bb("openspec-loop","status",submission["handoff"],context=ctx)["outcome"]==result
         assert live_count()==1
