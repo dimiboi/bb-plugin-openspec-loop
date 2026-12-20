@@ -71,7 +71,10 @@ def copy_package(root, source=REPO):
 
 
 class DisposableBB:
-    def __init__(self, root, source=REPO, extra_env=None):
+    def __init__(self, root, source=REPO, extra_env=None, separate_host_data_dir=False):
+        # With a separate host data dir the server never records the daemon's host id, so BB
+        # has no primary host, as when server and host daemon run in separate containers.
+        self.separate_host_data_dir = separate_host_data_dir
         self.root, self.source = Path(root).resolve(), Path(source).resolve()
         self.codex_executable = shutil.which("codex")
         self.server, self.daemon = port(), port()
@@ -128,9 +131,12 @@ class DisposableBB:
         return True
 
     def launch_daemon(self, log="daemon.log"):
+        env = self.env
+        if self.separate_host_data_dir:
+            env = {**self.env, "BB_DATA_DIR": str(self.root / "host-instance")}
         proc = self.daemon_services.enter_context(service("bb-host-daemon.js",
                 ["join", "--server-url", self.url, "--host-daemon-port", str(self.daemon)],
-                self.env, self.root / log))
+                env, self.root / log))
         self.processes.append(proc)
 
     def connected_machine(self):

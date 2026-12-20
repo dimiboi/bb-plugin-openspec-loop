@@ -189,11 +189,93 @@ def write_worker_skills(workspace):
         path.parent.mkdir(parents=True)
         path.write_text("---\nname: openspec-"+name+"\ndescription: Fixture skill.\n---\nRecord the evidence word fixture-"+name+".\n")
 
+def resolve_picker_route(root, project_id, projects, primary_host_id, hosts):
+    payload = json.dumps(dict(projectId=project_id, projects=projects, primaryHostId=primary_host_id, hosts=hosts))
+    output = subprocess.check_output([NODE, "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "-e",
+        'import { resolvePickerRoute } from "./src/picker-routing.ts"; const input = JSON.parse(process.argv[1]);'
+        'process.stdout.write(JSON.stringify(resolvePickerRoute(input.projectId, input.projects, input.primaryHostId, input.hosts)));', payload],
+        cwd=REPO, text=True)
+    return json.loads(output)
+
+def raw_bb(env, checkout, *args):
+    return subprocess.run([NODE, CLI, *args, "--json"], cwd=checkout, env=env,
+                          capture_output=True, text=True, timeout=55)
+
+def provider_models(env, checkout, *args):
+    result = raw_bb(env, checkout, "provider", "models", WORKER_PROVIDER, *args)
+    assert result.returncode == 0, result.stderr or result.stdout
+    return json.loads(result.stdout)
+
+def phase_models_checks(root, bb, env, checkout, url, m, project_id, case):
+    host_id_file = root / "instance" / "host-id"
+    if case == "phase-models-no-primary":
+        assert not host_id_file.exists(), "no-primary instance must not record a server host-id"
+    else:
+        assert host_id_file.exists() and m["id"] in host_id_file.read_text(), host_id_file
+    machines = bb("machine", "list")
+    projects = bb("project", "list")
+    hosts = [dict(id=row["id"], name=row.get("name", row["id"]), status=row["status"], type=row["type"])
+             for row in machines]
+    project_rows = [dict(id=row["id"], sources=[dict(hostId=s["hostId"], isDefault=s["isDefault"])
+                                                for s in row.get("sources", [])]) for row in projects]
+    primary_host_id = None if case == "phase-models-no-primary" else m["id"]
+    route = resolve_picker_route(root, None, project_rows, primary_host_id, hosts)
+    assert route and route["hostId"] == m["id"] and not route["fromProject"], route
+    if case == "phase-models-no-primary":
+        unrouted = raw_bb(env, checkout, "provider", "models", WORKER_PROVIDER)
+        assert unrouted.returncode == 0 and json.loads(unrouted.stdout) == [], unrouted.stdout
+        route = resolve_picker_route(root, project_id, project_rows, None, hosts)
+        assert route and route["hostId"] == m["id"] and route["fromProject"], route
+        for args in (("--machine", m["id"]), ("--machine", m["id"], "--project", project_id)):
+            assert any(row.get("model") == WORKER_MODEL or row.get("id") == WORKER_MODEL
+                       for row in provider_models(env, checkout, *args)), args
+    else:
+        assert provider_models(env, checkout) == provider_models(env, checkout, "--machine", m["id"])
+
+def phase_models_browser(root, bb, env, checkout, url, m, project_id):
+    if not os.environ.get("LOOP_TEST_SETTINGS_BROWSER"):
+        print(json.dumps(dict(case="phase-models-no-primary", browser="skipped")))
+        return
+    bb("settings", "general", "onboardingCompletedAt", '"2026-01-01T00:00:00.000Z"')
+    # Only the fixture providers may offer models, so Choose must save the fixture default.
+    for row in json.loads(raw_bb(env, checkout, "provider", "list").stdout):
+        if not row["id"].startswith("acp-loop-"):
+            raw_bb(env, checkout, "provider", "disable", row["id"])
+    print("Available after disable:", [(row["id"], row.get("available")) for row in json.loads(raw_bb(env, checkout, "provider", "list").stdout)])
+    print("Host available after disable:", [(row["id"], row.get("available")) for row in json.loads(raw_bb(env, checkout, "provider", "list", "--machine", m["id"]).stdout)])
+    ambient = {k: v for k, v in os.environ.items() if k.startswith("BB_")}
+    environment = json.loads(subprocess.check_output([NODE, CLI, "environment", "show", ambient["BB_ENVIRONMENT_ID"], "--json"],
+                                                     text=True))
+    host_id = environment["hostId"]
+    def ambient_bb(*args):
+        result = subprocess.run([NODE, CLI, *args, "--json"], env={**os.environ, **ambient},
+                                capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stderr or result.stdout
+        return json.loads(result.stdout)
+    script = (REPO / "tests" / "fixtures" / "phase-models-settings.mjs").read_text()
+    script = script.replace("__LOOP_SETTINGS_URL__", url).replace("__LOOP_HOST_NAME__", m.get("name", m["id"]))
+    script_path = root / "phase-models-settings.mjs"
+    script_path.write_text(script)
+    opened = ambient_bb("browser-automation", "open", "--backend", "local", "--headless", "--machine", host_id)
+    session = opened["id"]
+    try:
+        run = ambient_bb("browser-automation", "run", session, "--script-file", str(script_path),
+                         "--script-host", host_id, "--timeout", "90s")
+        print("Browser run:", json.dumps(run)[:8000])
+        settings = rpc(bb, root, "readSettings", context={"BB_PROJECT_ID": project_id})
+        print("Settings after browser:", json.dumps(settings)[:2000])
+        assert settings.get("projects", {}).get(project_id, {}).get("Verify") == worker_selection(MIXED_PROVIDER), run
+        print(json.dumps(dict(case="phase-models-no-primary", browser="passed",
+                              screenshot=(run.get("images") or [{}])[0].get("path"))))
+    finally:
+        subprocess.run([NODE, CLI, "browser-automation", "close", session, "--json"],
+                       env={**os.environ, **ambient}, capture_output=True, text=True, timeout=60)
+
 def run(root, case):
     # The stale-release case settles a handoff exactly as close-apply does, then deletes its owner.
     stale = case == "stale-release"
     if stale: case = "close-apply"
-    instance = DisposableBB(root)
+    instance = DisposableBB(root, separate_host_data_dir=case == "phase-models-no-primary")
     server, daemon, url, env = instance.server, instance.daemon, instance.url, instance.env
     node_free=case=="node-free-path"
     launch_control=case in ("ownership", "retention")
@@ -249,7 +331,7 @@ def run(root, case):
                "nativeReasoning":{"configId":"reasoning","supportedLevels":[WORKER_REASONING],"defaultLevel":WORKER_REASONING},
                "nativeSkillRoots":{"project":["fixture-skills"]}}
         agents=[agent]
-        if selection_case or case=="verify-only":
+        if selection_case or case=="verify-only" or case=="phase-models-no-primary":
             agents.append({**agent,"id":"loop-mixed","displayName":"Loop alternate"})
         if selection_case:
             unknown={**agent,"id":"loop-unknown","displayName":"Loop unknown"}
@@ -261,6 +343,11 @@ def run(root, case):
             return
         package=fixture_package(root,launch_control=launch_control or lifecycle or verify_recovery or selection_case or interrupted,case=case)
         bb("plugin","install",str(package),"--yes")
+        if case in ("phase-models", "phase-models-no-primary"):
+            phase_models_checks(root, bb, env, checkout, url, m, project_id, case)
+            if case == "phase-models-no-primary":
+                phase_models_browser(root, bb, env, checkout, url, m, project_id)
+                return
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
         for capability in ["arrival", "departure"]:
@@ -1943,7 +2030,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","stale-release","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit","interrupted-restart","interrupted-stop"]
+    cases=["fresh","phase-models","phase-models-no-primary","recovery","content","mode","close-apply","close-archive","ownership","retention","stale-release","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit","interrupted-restart","interrupted-stop"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "node-free-path"])
     selected=parser.parse_args().case

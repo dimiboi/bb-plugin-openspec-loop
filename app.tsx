@@ -19,11 +19,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { closeoutContract, type CloseoutRow } from "./src/closeout.ts";
 import type { preferencesContract, PreferenceSettings, SavedPreference } from "./src/phase-preferences.ts";
 import { sameRecord } from "./src/preference-equality.ts";
+import { resolvePickerRoute, type PickerHost, type PickerProject } from "./src/picker-routing.ts";
 import { createPickGuard } from "./src/pick-guard.ts";
 import { phases, type Phase } from "./src/phases.ts";
 
 type Row = SavedPreference | { error: string } | undefined;
-type Project = { id: string; name: string };
+type Project = PickerProject & { name: string };
 type Pending = { saved: SavedPreference; replacement: SavedPreference };
 
 const ALL = "all";
@@ -44,6 +45,8 @@ function PhaseSettings() {
   const initialRpc = useRef(rpc);
   const [settings, setSettings] = useState(empty);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [hosts, setHosts] = useState<PickerHost[]>([]);
+  const [primaryHostId, setPrimaryHostId] = useState<string | null>(null);
   const [scope, setScope] = useState(ALL);
   const [loading, setLoading] = useState(true);
   const [readError, setReadError] = useState<string>();
@@ -68,13 +71,20 @@ function PhaseSettings() {
   useEffect(() => {
     let active = true;
     void Promise.all([reload(), sdk.projects.list({ includePersonal: true }).then(list => {
-      if (active) setProjects(list.map(project => ({ id: project.id, name: project.name })));
-    }).catch(error => { if (active) setReadError(String(error)); })])
+      if (active) setProjects(list.map(project => ({ id: project.id, name: project.name, sources: project.sources })));
+    }).catch(error => { if (active) setReadError(String(error)); }),
+      sdk.system.config().then(config => { if (active) setPrimaryHostId(config.primaryHostId); })
+        .catch(error => { if (active) setReadError(String(error)); }),
+      sdk.hosts.list().then(list => { if (active) setHosts(list); })
+        .catch(error => { if (active) setReadError(String(error)); })])
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [reload, sdk]);
 
   const projectId = scope === ALL ? null : scope;
+  const route = resolvePickerRoute(projectId, projects, primaryHostId, hosts);
+  const pickerRouting = route && projectId !== null && route.fromProject ? { kind: "project" as const, projectId }
+    : route ? { kind: "host" as const, hostId: route.hostId } : undefined;
   const own = (projectId === null ? settings.all : settings.projects[projectId] ?? {}) as Partial<Record<Phase, Row>>;
   const effective = (phase: Phase): { row: Row; inherited: boolean } =>
     own[phase] !== undefined || projectId === null ? { row: own[phase], inherited: false }
@@ -102,10 +112,11 @@ function PhaseSettings() {
     busyRef.current = true;
     setBusy(true);
     try {
-      const providers = await sdk.providers.list();
+      if (!route) throw new Error("No connected machine can supply models.");
+      const providers = await sdk.providers.list({ hostId: route.hostId });
       let initial: SavedPreference | undefined;
       for (const provider of providers.filter(provider => provider.available)) {
-        const catalog = await sdk.providers.models({ providerId: provider.id });
+        const catalog = await sdk.providers.models({ hostId: route.hostId, providerId: provider.id, ...(projectId !== null ? { projectId } : {}) });
         const model = catalog.models.find(model => model.isDefault) ?? catalog.models[0];
         if (model) {
           initial = { provider: provider.id, model: model.model, reasoningLevel: model.defaultReasoningEffort };
@@ -130,7 +141,7 @@ function PhaseSettings() {
       onPointerDownCapture={() => armed.current.arm(key)}
       onKeyDownCapture={() => armed.current.arm(key)}
     >
-      <ProviderModelPicker value={toValue(saved)} disabled={busy} onChange={value => {
+      <ProviderModelPicker value={toValue(saved)} routing={pickerRouting} disabled={busy} onChange={value => {
         const selection = toSaved(value);
         if (armed.current.consume(key)) return void save(rowKey, targets, selection);
         // Unarmed: BB replaced the value on its own, or echoed a pick that is still being saved. An inherited
@@ -184,6 +195,7 @@ function PhaseSettings() {
         </SelectItem>)}
       </SelectContent>
     </Select>} />
+    {!loading && <SettingsListMessage>{route ? `Models from ${route.name}` : "No connected machine can supply models"}</SettingsListMessage>}
     <SettingsListItem title="All phases" meta={[allSame || !effectives.some(({ row }) => row) ? null : "Phases differ"]}
       control={control("All phases", [...phases], representative, effectives.every(({ inherited }) => inherited),
         !allSame && effectives.some(({ row, inherited }) => isSaved(row) && !inherited))}>

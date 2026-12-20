@@ -35,6 +35,8 @@ Open **Settings → Plugins → OpenSpec Loop → Phase models**. Pick a **Scope
 
 If a saved model is no longer available, its row shows a warning naming the saved and replacement choices. Nothing is rewritten until you pick one. A saved speed tier is kept and shown, but Loop workers do not use it yet. A saved selection with no speed tier is treated as the provider default tier for comparison, so it shows no warning when BB reconciles it to that default tier; a saved non-default tier receding to the default still shows the warning. See [Tier-less saved selection comparison](../../openspec/specs/openspec-change-loop/spec.md#requirement-tier-less-saved-selection-comparison).
 
+The picker lists models from one machine per scope, chosen the way BB places a new thread: a project scope uses the host of that project's default checkout, and All projects (or a project without a usable checkout host) uses BB's primary host when it is connected, otherwise the first connected persistent host. Settings name that machine under **Scope** as "Models from <machine>", and **Choose** looks up on the same machine. If no machine qualifies, settings say "No connected machine can supply models"; saved choices stay visible and **x** still clears a row. See [Phase model settings catalog machine](../../openspec/specs/openspec-change-loop/spec.md#requirement-phase-model-settings-catalog-machine).
+
 If BB cannot verify an inherited reasoning level for explicit dispatch, Loop lists the affected phases before reserving a run. Retry when BB can verify the selection or choose a supported override for each listed phase.
 
 ## Replay a start or inspect a conflict
