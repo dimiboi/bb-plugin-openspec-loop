@@ -37,6 +37,17 @@ def until(fn, timeout=45):
         time.sleep(.3)
 
 
+def stop_on_signals():
+    """Unwind normal teardown on SIGTERM, as from timeout, or SIGINT; later signals cannot cut it short."""
+    def stop(number, frame):
+        # A no-op handler, unlike SIG_IGN, is not inherited by processes teardown starts.
+        for name in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(name, lambda *_: None)
+        raise SystemExit(128 + number)
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, stop)
+
+
 @contextlib.contextmanager
 def service(script, args, env, log, runtime=NODE):
     with log.open("w") as output:

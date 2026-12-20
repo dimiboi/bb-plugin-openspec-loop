@@ -8,7 +8,7 @@ import time
 
 from bb_live_probe import classify_interventions
 from bb_scripted_revision import configure_revision_fixture
-from bb_test_instance import APP, REPO
+from bb_test_instance import APP, REPO, stop_on_signals
 from bb_trial import execute, fixture_events
 from bb_stock_corrections import (
     classify_trial_interventions,
@@ -337,4 +337,5 @@ def main():
 
 
 if __name__ == "__main__":
+    stop_on_signals()
     raise SystemExit(main())

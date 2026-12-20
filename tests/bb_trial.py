@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, inventory, until
+from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, inventory, stop_on_signals, until
 
 FIXTURE = REPO / "tests/fixtures/greeting"
 
@@ -321,4 +321,5 @@ def main():
 
 
 if __name__ == "__main__":
+    stop_on_signals()
     raise SystemExit(main())

@@ -18,7 +18,7 @@ import time
 from urllib.request import Request, urlopen
 
 from bb_test_instance import (REPO, CLI, APP, NODE, DisposableBB, copy_package,
-                              port, until, service, inventory)
+                              port, until, service, inventory, stop_on_signals)
 
 WORKER_PROVIDER = "acp-loop-fixture"
 WORKER_MODEL = "fixture"
@@ -2030,6 +2030,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
+    stop_on_signals()
     cases=["fresh","phase-models","phase-models-no-primary","recovery","content","mode","close-apply","close-archive","ownership","retention","stale-release","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit","interrupted-restart","interrupted-stop"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "node-free-path"])
