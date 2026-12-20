@@ -13,6 +13,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `settlement` | Current diagnostic from an incomplete writer-settlement check on an open handoff. | When available | No |
 | `settling` | `{ run, call, worker, since }` while a worker is still finishing the turn in which it reported. Shown in place of `settlement` for up to 10 minutes after the run ended. See below. | When settling | No |
 | `automaticSteps` | Retries and re-routes Loop made on its own. See below. | Always, possibly empty | No |
+| `recoverySummary` | One read-only summary of what recovery is doing and what happens next. See [Recovery summary](#recovery-summary). | Always | No |
 | `dispatches` | Every retry dispatch Loop observed, whether or not its worker obtained clearance. See below. | Always, possibly empty | No |
 | `continuation` | Revision coordinator version and activity, consumed stock run IDs in `runs`, and available checker progress, accepted call identities or repair `limit`. | When recorded | No |
 | `inspectionReason` | First recorded difference, suppressed once archive is confirmed. | When available | No |
@@ -140,6 +141,27 @@ With stock history, `stockStatus` passes through the run's status string unchang
 
 `state` ordinarily inherits `stockStatus`, whether that value came from stock or Loop. Loop overrides it with `stale-released` for a stale release, `owner-closed` for recorded owner closure, `archived` for a closed confirmed archive, or `resolved` for a closed owner resolution.
 
+## Recovery summary
+
+`recoverySummary` answers "what is recovery doing and what happens next" in one place. Saved handoff fields derive it, so reading it dispatches nothing and spends no recovery budget. Every other status field is unchanged.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `running`, `waiting` (an unbound submission, a recorded `reconciliation` or a due `advance`), `scheduled` (a confirmed deferral not yet due, with budget left), `owner-action` (a pending decision, a rejected resume, an exhausted budget or a terminal Verify whose `recovery` needs the owner), `quarantined`, `stopped` or `none` (closed). |
+| `cause` | `Retry deferred for <signal>`, `quarantine: <reason>`, `ownerStopped`, `cancellation`, `decision`, `rejectedResume`, `reconciliation`, `submission`, the `recovery.kind` (`verify-only`, `missing-exit` or `blocked`) for a terminal Verify that needs the owner, or `unavailable`. Never a raw error. |
+| `checkpoint` | The last accepted `{ phase, fingerprint }`, or `unavailable`. |
+| `budget` | `{ used, remaining }` of the three automatic successors. A handoff without the recovery policy has `remaining: 0`. |
+| `next` | The deferral's due time or the next reconciliation check, in milliseconds since the epoch, or `unavailable`. |
+| `protected` | The checkout, change and whether an archive hold is recorded. |
+| `action` | The exact command for the required action, or `unavailable`. |
+
+A fact with no saved evidence is `unavailable`, never a successful check. Where live [recovery](#recovery) advice from stock history disagrees with the saved deferral, the live advice decides `state`, `next` and `action`. For example, a deferral whose evidence changed before it was due reports `owner-action` with the `resume` command, not `scheduled` and the old due time. A quarantine with `restored` proof stays `quarantined`, with the explicit `resume` command as its action, until that resume commits.
+
+```json
+{ "state": "scheduled", "cause": "Retry deferred for ENOTFOUND", "budget": { "used": 0, "remaining": 3 },
+  "next": 1700000060000, "action": "bb openspec-loop advance <run> --json" }
+```
+
 ## Recovery
 
 | `recovery.kind` | Meaning |
@@ -157,7 +179,7 @@ See [Review, repair and resume](../guides/review-repair-resume.md) for what to d
 
 ## Closeout card
 
-The closeout card above a parent thread's composer reads only Loop's saved handoff and preparation records. It calls no stock Workflows, workspace host or workspace, so it still lists a handoff when those do not respond. `bb openspec-loop status` stays the authoritative report, including `stockStatus`. The card offers no actions.
+The closeout card above a parent thread's composer reads only Loop's saved handoff and preparation records. It calls no stock Workflows, workspace host or workspace, so it still lists a handoff when those do not respond. `bb openspec-loop status` stays the authoritative report, including `stockStatus`. The card offers no actions. Under a handoff's single hold reason it shows the saved recovery state and its cause, checkpoint phase, next check, budget used and left, and the action when one is saved, or `unavailable`. These lines never add or reorder a reason, omit raw errors, secrets and fingerprints, need no stock or host call, and vanish when the handoff closes. The card cannot show live advice, so a saved schedule can lag `bb openspec-loop status`, which decides. A quarantine with restored proof shows as quarantined with its explicit `resume` action until that resume commits.
 
 Each card reason maps to saved fields. The first row that applies wins.
 

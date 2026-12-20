@@ -105,7 +105,7 @@ def fixture_package(root, launch_control=False, case=None):
             'import { join } from "node:path";\n'
             'import { setTimeout as delay } from "node:timers/promises";\n'
             'const fixturePath = (name: string) => join(process.env.LOOP_LAUNCH_CONTROL!, name);\n'+source)
-    if case=="verify-settlement":
+    if case in ("verify-settlement","interrupted-restart","interrupted-stop"):
         loop=package/"src/loop.ts"
         source=loop.read_text()
         anchor="  const host = bb.hosts.experimental_client({ contract: hostContract });"
@@ -200,7 +200,8 @@ def run(root, case):
     selection_case=case == "phase-models"
     lifecycle=case in ("fresh", "recovery", "verify-settlement")
     verify_recovery=case in ("verify-only", "verify-fallback", "missing-exit")
-    if launch_control or lifecycle or verify_recovery or selection_case or node_free:
+    interrupted=case in ("interrupted-restart", "interrupted-stop")
+    if launch_control or lifecycle or verify_recovery or selection_case or node_free or interrupted:
         env["LOOP_LAUNCH_CONTROL"]=str(root)
     if case=="retention":
         clock=root/"clock.mjs"
@@ -258,7 +259,7 @@ def run(root, case):
         if node_free:
             node_free_fixture(bb, base, project_id, m["id"], root, checkout, case, env)
             return
-        package=fixture_package(root,launch_control=launch_control or lifecycle or verify_recovery or selection_case,case=case)
+        package=fixture_package(root,launch_control=launch_control or lifecycle or verify_recovery or selection_case or interrupted,case=case)
         bb("plugin","install",str(package),"--yes")
         root_spec=checkout/"openspec"
         specs=root_spec/"specs"
@@ -339,6 +340,12 @@ def run(root, case):
             (root/"in-turn-apply-repair").touch()
         elif verify_recovery:
             (root/"fail-verify").write_text("2")
+        elif interrupted:
+            # Every Verify prompt is refused with a transport failure until the trial clears the flag. The parent
+            # misses the completion notice, so only background recovery can continue.
+            (root/"fail-verify").write_text("always")
+            (root/"fail-verify-message").write_text("getaddrinfo ENOTFOUND fixture.example.com")
+            (root/"ignore-notice").touch()
         else:
             (root/"drop-response").touch()
         if lifecycle:
@@ -496,6 +503,9 @@ def run(root, case):
                                 (record["hostId"], str(checkout))).fetchone()
             return record, hold
 
+        if interrupted:
+            interrupted_trial(case, bb, root, ctx, parent, submission, workflow, checkout, stored, history_for, calls_for, parent_event)
+            return
         def verify_status():
             return bb("openspec-loop","status",submission["handoff"],context=ctx)
 
@@ -1494,6 +1504,71 @@ return await agent("Return the fixture reply", {
                 automaticRetryBeforeRequestHeld=True, automaticRetryDelivered=delivered["requestId"],
                 correctionOrdinals=[1,2], checkoutReused=True)))
 
+def interrupted_trial(case, bb, root, ctx, parent, submission, workflow, checkout, stored, history_for, calls_for, parent_event):
+    """A failed Verify with a missed parent notice: background recovery continues after a restart, and an owner stop holds."""
+    handoff=submission["handoff"]
+    fields=("id","childThreadId","phase","status","result","error","finishedAt")
+    def failed_verify():
+        rows=history_for(workflow)
+        calls=[row for row in rows if row["type"]=="call"]
+        if rows[0]["status"]=="succeeded" and calls and calls[-1]["phase"]=="Verify" and calls[-1]["status"]=="failed":
+            return calls[-1]
+    failed=until(failed_verify,240)
+    original={key:failed[key] for key in fields}
+    before_calls=[{key:call[key] for key in fields} for call in calls_for(workflow)]
+    run_fields=("id","status","phase","result","error","finishedAt","args","resumedFromRunId")
+    before_run={key:history_for(workflow)[0].get(key) for key in run_fields}
+    # The refusals stay confined to the predecessor: the flag is gone before any successor can be dispatched.
+    (root/"fail-verify").unlink()
+    (root/"fail-verify-message").unlink()
+    until(lambda:parent_event("parent-notice",notification=workflow))
+    assert not [e for e in events(root) if e["action"] in ("parent-report","advance-receipt")]
+    bb("plugin","disable","openspec-loop")
+    bb("plugin","enable","openspec-loop")
+    due=failed["finishedAt"]+60_000
+    cleared=lambda:[e for e in events(root) if e["action"]=="cleared"]
+    if case=="interrupted-stop":
+        wait=(due-5_000)/1000-time.time()
+        if wait>0: time.sleep(wait)
+        bb("openspec-loop","stop",handoff,context=ctx)
+        before=(len(cleared()),len(fixture_dispatches(root)),len(bb("workflows","list",context=ctx)))
+        # Past the due time and another scheduler interval.
+        time.sleep(max(0,due/1000-time.time())+75)
+        record,_=stored()
+        assert (len(cleared()),len(fixture_dispatches(root)),len(bb("workflows","list",context=ctx)))==before
+        assert before[1]==1 and before[2]==1
+        assert not record.get("closed") and record.get("ownerStopped") is True
+        assert (record.get("recoveryBudget") or {}).get("used",0)==0
+        status=bb("openspec-loop","status",handoff,context=ctx)
+        assert status["checkoutReleased"] is False and status["workflowId"]==workflow
+        assert status["recoverySummary"]["state"]=="stopped" and status["recoverySummary"]["budget"]["used"]==0
+        assert {key:history_for(workflow)[0].get(key) for key in run_fields}==before_run
+        assert [{key:call[key] for key in fields} for call in calls_for(workflow)]==before_calls
+        print(json.dumps(dict(case=case,workflow=workflow,heldAfterStop=True)))
+        return
+    until(lambda:stored()[0].get("closed"),420)
+    record,_=stored()
+    step=next(s for s in record["automatic"] if s["kind"]=="deferral")
+    assert step["confirmed"] is True and step["signal"]=="ENOTFOUND" and step["run"]==workflow
+    assert record["recoveryBudget"]["used"]==1 and len(record["recoveryBudget"]["slots"])==1
+    successor=record["workflowId"]
+    assert successor!=workflow and history_for(successor)[0]["resumedFromRunId"]==workflow
+    assert sorted(row["id"] for row in bb("workflows","list",context=ctx))==sorted([workflow,successor])
+    assert len(fixture_dispatches(root))==2
+    calls=calls_for(successor)
+    assert [(c["phase"],c["source"]) for c in calls]==[("Verify","live"),("Archive","live")],calls
+    assert calls[0]["status"]=="succeeded" and calls[0]["childThreadId"]!=failed["childThreadId"]
+    assert [{key:call[key] for key in fields} for call in calls_for(workflow)]==before_calls
+    assert {key:calls_for(workflow)[-1][key] for key in fields}==original
+    assert {key:history_for(workflow)[0].get(key) for key in run_fields}==before_run
+    assert len([e for e in events(root) if e["action"]=="native-invocation"])==1
+    assert record["outcome"]["kind"]=="success" and record["closed"] is True
+    status=bb("openspec-loop","status",handoff,context=ctx)
+    assert status["disposition"]=="confirmed-archive" and status["checkoutReleased"] is True
+    assert not [e for e in events(root) if e["action"] in ("parent-report","advance-receipt")]
+    assert not (root/"unexpected-worker-control").exists()
+    print(json.dumps(dict(case=case,workflow=workflow,successor=successor,singleSuccessor=True,singleArchive=True)))
+
 def fixture_parent(bb, base, project, machine, directory):
     thread=bb("thread","spawn","--project",project,"--environment",str(directory),"--machine",machine,
               "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","Ready",context=base)
@@ -1868,7 +1943,7 @@ def events(root):
     file=root/"events.jsonl"
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
-    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","stale-release","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit"]
+    cases=["fresh","phase-models","recovery","content","mode","close-apply","close-archive","ownership","retention","stale-release","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit","interrupted-restart","interrupted-stop"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=[*cases, "node-free-path"])
     selected=parser.parse_args().case

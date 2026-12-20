@@ -1,6 +1,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { Preparation, Record } from "./handoffs.ts";
+import { recoveryLines, recoverySummary } from "./recovery-summary.ts";
 
 export const reasons = [
   "decision", "archive-settling", "inspection", "archive-hold",
@@ -12,6 +13,8 @@ export const row = z.object({
   change: z.string(),
   reason: z.enum(reasons),
   detail: z.string().optional(),
+  // Saved recovery detail under the single reason. Absent when nothing is recovering.
+  recovery: z.array(z.string()).optional(),
 });
 export type CloseoutRow = z.infer<typeof row>;
 
@@ -28,7 +31,10 @@ function reason(r: Record): Pick<CloseoutRow, "reason" | "detail"> {
 
 export function closeoutRows(handoffs: Record[], preparations: Preparation[]): CloseoutRow[] {
   return [
-    ...handoffs.map(r => ({ kind: "handoff" as const, id: r.id, change: r.request.change, ...reason(r) })),
+    ...handoffs.map(r => {
+      const lines = recoveryLines(recoverySummary(r));
+      return { kind: "handoff" as const, id: r.id, change: r.request.change, ...reason(r), ...(lines.length && { recovery: lines }) };
+    }),
     ...preparations.map(p => ({ kind: "preparation" as const, id: p.id, change: p.request.change, reason: "preparation" as const })),
   ];
 }

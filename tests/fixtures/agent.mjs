@@ -215,6 +215,11 @@ async function turn(prompt, update) {
     const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
     if (!notice) return "ready";
     const [, notification] = notice;
+    // A parent that misses the notice: it records it and makes no status or advance call.
+    if (existsSync(join(root, "ignore-notice"))) {
+      log("parent-notice", { notification });
+      return "Noted.";
+    }
     if (revisionConfig || existsSync(join(root, "apply-drift")) || existsSync(join(root, "apply-drift-limit"))) {
       const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
         ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
@@ -626,11 +631,17 @@ async function request(line) {
         m.params.prompt.some(part => part.text?.includes("\nVerify show-greeting\n"))) {
       // The flag holds the number of refusals left: Loop retries a failed Verify call once, so a failed Verify
       // disposition is two refused calls.
-      const refusals = Number(readFileSync(join(root, "fail-verify"), "utf8").trim() || "1");
-      if (refusals > 1) writeFileSync(join(root, "fail-verify"), String(refusals - 1));
-      else unlinkSync(join(root, "fail-verify"));
+      // "always" refuses every Verify prompt without decrementing, until the flag is removed. An optional
+      // fail-verify-message file replaces the fixed refusal text.
+      const flag = readFileSync(join(root, "fail-verify"), "utf8").trim() || "1";
+      if (flag !== "always") {
+        const refusals = Number(flag);
+        if (refusals > 1) writeFileSync(join(root, "fail-verify"), String(refusals - 1));
+        else unlinkSync(join(root, "fail-verify"));
+      }
+      const custom = join(root, "fail-verify-message");
       send({ jsonrpc: "2.0", id: m.id, error: {
-        code: -32603, message: "Fixture Verify provider refused the prompt",
+        code: -32603, message: existsSync(custom) ? readFileSync(custom, "utf8").trim() : "Fixture Verify provider refused the prompt",
       } });
       return;
     }

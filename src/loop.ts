@@ -34,6 +34,7 @@ import { workflowSource } from "./workflow.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
+import { adviseRecovery, recoveryDelays, recoverySummary } from "./recovery-summary.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
 
 const location = z.string().trim().min(1);
@@ -211,8 +212,6 @@ function verifyEntryPhases(phases: (string | null)[]) {
   }
   return true;
 }
-// Waits before the first, second and third automatic infrastructure successor.
-const recoveryDelays = [60_000, 5 * 60_000, 30 * 60_000];
 const reconcileBatch = 10;
 const reconcileTimeout = 120_000;
 const reconcileRetry = 60_000;
@@ -1506,6 +1505,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     // Status reads no exact evidence for an unbound dispatch, so an expired lease leaves the outcome uncertain.
     const quarantined = held && !r.quarantine && r.submission!.leaseUntil <= Date.now()
       ? quarantine(r, "ambiguous-dispatch", heldMissing).quarantine : r.quarantine;
+    // The summary reads the quarantine as this read computed it, including an expired dispatch lease.
+    const summary = adviseRecovery(recoverySummary({ ...r, ...(quarantined && { quarantine: quarantined }) }), recovery);
     const stockStatus = h?.run.status ?? (r.workflowId ? "unavailable" : r.closed ? "submission-outcome-unknown" : "submission-pending");
     const inspection = r.inspection;
     const disposition = r.outcome ? "confirmed-archive"
@@ -1520,6 +1521,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       settlement: r.closed ? undefined : settlement,
       ...(settling && !r.closed && { settling }),
       automaticSteps: r.automatic ?? [],
+      recoverySummary: summary,
       dispatches: r.dispatches ?? [],
       ...(r.continuation && { continuation: r.continuation }),
       inspectionReason: r.outcome ? undefined : inspection?.differences[0],

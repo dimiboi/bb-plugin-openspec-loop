@@ -1983,6 +1983,14 @@ Loop SHALL record each automatic retry and re-route with its kind, reason, time 
 - **AND** status distinguishes provider retries, stock replacements and Loop retries without counting one dispatch twice
 - **AND** a step whose run, call or worker was never observed omits that identifier and names it as missing
 
+#### Scenario: Delivery is interrupted
+- **WHEN** an owner inspects an open handoff
+- **THEN** status reports the recovery state, cause, last trusted checkpoint, automatic budget used and remaining, deadline or next check, required action and protected resources separately from stock status, disposition and checkout release
+- **AND** repeated status reads make no stock dispatch and spend no automatic budget
+- **AND** the owner closeout card shows the saved-record portion only and reports the required action as unavailable when none is saved
+- **AND** a missing observation is identified as unavailable and never reported as a successful check
+- **AND** a quarantine with restored proof is still reported as quarantined with its explicit resume action until that resume commits, and where live recovery advice differs from saved deferral state, the live advice decides the reported state, next check and action
+
 ### Requirement: Automatic plan revision within the approved scope
 When the planning content or relevant main specs differ from the reviewed plan, or Apply reports blocked with a proposed plan revision, Loop SHALL route the change to Revise and a fresh independent Review without recording an owner decision, whoever made the change. Loop SHALL allow at most two automatic plan revisions per handoff.
 
@@ -2551,6 +2559,13 @@ Loop SHALL show a card above the composer of a parent thread that owns at least 
 - **GIVEN** every handoff the parent owns is closed, including archived, owner-resolved, owner-closed and stale-released handoffs, and it owns no active preparation
 - **WHEN** the parent thread's composer is shown
 - **THEN** Loop shows no card
+
+#### Scenario: Recovery continues without a parent turn
+- **WHEN** a saved recovery state changes
+- **THEN** the owner's read-only card refreshes and shows waiting, scheduled recovery, owner intervention or quarantine with the cause, checkpoint and next check or action when available
+- **AND** this detail appears under the card's single hold reason and never adds or reorders a reason, so each handoff still shows the first reason in the fixed precedence that applies to its saved fields
+- **AND** the card requires no stock or host call, omits raw errors and secrets, and the detail vanishes on closure
+- **AND** a quarantine with restored proof stays shown as quarantined with its explicit resume action until that resume commits
 
 ### Requirement: Closeout card built from saved records only
 

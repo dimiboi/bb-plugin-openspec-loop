@@ -13,6 +13,7 @@ import { workflowSource } from "../src/workflow.ts";
 import { classifyFailure, failedCallTurn } from "../src/worker-settlement.ts";
 import { phases, type Phase } from "../src/phases.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
+import { recoverySummary } from "../src/recovery-summary.ts";
 import { loopCommand } from "../src/cli.ts";
 
 import { fixturePhaseModels, fixturePin, domainEvidence, harness, lifecycleEvents, request, target, workspace } from "./fixtures/workflow-harness.ts";
@@ -1747,6 +1748,8 @@ test("owner status reports the settled Apply checkpoint and discards advice afte
   assert.equal(first?.recovery?.kind, "verify-only");
   assert.equal(first.recovery.command, "bb openspec-loop resume " + r.id + " --verify-only --json");
   assert.deepEqual(first.recovery.apply, r.latest);
+  // A terminal Verify that needs the owner is neither running nor scheduled.
+  assert.deepEqual([first.recoverySummary.state, first.recoverySummary.action], ["owner-action", first.recovery.command]);
   assert.equal(first.recovery.checkpoint.fingerprint, domainEvidence.full);
   assert.equal(first.checkoutReleased, false);
   assert.deepEqual(await status(), first);
@@ -1986,6 +1989,8 @@ test("the owner exception waives one interrupted exit and refuses new writer or 
     assert.match(report.recovery.blocker, reason);
     assert.ok(!("command" in report.recovery) && !("witness" in report.recovery));
     assert.equal(report.checkoutReleased, false);
+    // An ineligible Verify has no command: the owner must act and the action stays unavailable.
+    assert.deepEqual([report.recoverySummary.state, report.recoverySummary.cause, report.recoverySummary.action], ["owner-action", "blocked", "unavailable"]);
   };
   const cli = loopCommand(api);
   const before = db.prepare("SELECT total_changes()").pluck().get();
@@ -7749,6 +7754,8 @@ for (const point of ["before dispatch", "after dispatch", "after launch", "after
       assert.equal(status?.workflowId, undefined);
       assert.match(status?.submissionDiagnostic ?? "", /acknowledgement unavailable|no acknowledgement was saved/);
       assert.equal(status?.quarantine?.reason, "ambiguous-dispatch");
+      // The summary uses the quarantine this very read computed from the expired lease.
+      assert.deepEqual([status?.recoverySummary.state, status?.recoverySummary.cause], ["quarantined", "quarantine: ambiguous-dispatch"]);
       await assert.rejects(f.reload().resume(target.owner, id), /quarantined \(ambiguous-dispatch\)/);
       assert.equal(f.dispatches.length, expected[1]);
       assert.equal(f.store.get(id).submission?.state, "dispatching");
@@ -10909,4 +10916,83 @@ test("finish refuses a closed or confirmed record, or a changed intent, even for
   const open = other.store.get(other.r.id);
   other.store.finish(open, archiveOutcome(open, "success"));
   assert.throws(() => other.store.finish(open, archiveOutcome(open, "inspection")), /changed concurrently|already recorded/);
+});
+
+// Recovery summary: saved projection plus live status advice.
+test("status summarises a scheduled recovery from saved fields and repeated reads dispatch and spend nothing", async t => {
+  const { f, id, runId, failedAt } = await deferredApply(t);
+  const first = (await f.api.status("parent", id))!;
+  const advance = "bb openspec-loop advance " + runId + " --json";
+  assert.deepEqual(first.recoverySummary, {
+    state: "scheduled", cause: "Retry deferred for ENOTFOUND", checkpoint: first.recoverySummary.checkpoint,
+    budget: { used: 0, remaining: 3 }, next: failedAt + 60_000, action: advance,
+    protected: { checkout: f.store.get(id).workspace.checkout, change: f.store.get(id).request.change, archiveHold: false },
+  });
+  assert.ok(first.automaticSteps.length && first.recovery?.kind === "scheduled");
+  for (let i = 0; i < 3; i++) await f.reload().status("parent", id);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.store.get(id).recoveryBudget, undefined);
+  t.mock.timers.setTime(failedAt + 60_000);
+  const due = (await f.api.status("parent", id))!;
+  assert.equal(due.recovery?.kind, "advance");
+  assert.deepEqual([due.recoverySummary.state, due.recoverySummary.next, due.recoverySummary.action], ["waiting", failedAt + 60_000, advance]);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("a deferral whose evidence changed before it was due reports the live resume, not the saved schedule", async t => {
+  const { f, id, runId } = await deferredApply(t);
+  await f.api.status("parent", id);
+  f.store.update(f.store.get(id), r => { r.automatic!.find(s => s.kind === "deferral")!.signal = "ECONNRESET"; });
+  assert.equal(recoverySummary(f.store.get(id)).state, "scheduled");
+  const status = (await f.api.status("parent", id))!;
+  assert.equal(status.recovery?.kind, "resume");
+  assert.deepEqual([status.recoverySummary.state, status.recoverySummary.next, status.recoverySummary.action],
+    ["owner-action", "unavailable", "bb openspec-loop resume " + id + " --json"]);
+  assert.ok(runId);
+});
+
+test("an exhausted budget and a rejected resume ask for owner action with no schedule", async t => {
+  const { f, id, runId } = await deferredApply(t);
+  await f.api.status("parent", id);
+  f.store.update(f.store.get(id), r => { r.recoveryBudget = { used: 3, slots: [] }; });
+  const exhausted = (await f.api.status("parent", id))!.recoverySummary;
+  assert.deepEqual([exhausted.state, exhausted.budget, exhausted.next], ["owner-action", { used: 3, remaining: 0 }, "unavailable"]);
+  f.store.update(f.store.get(id), r => { r.recoveryBudget = { used: 1, slots: [{ attempt: "a", run: runId, reservedAt: 1, dispatchedAt: 2 }] }; r.rejectedResume = { attempt: "a", diagnostic: "stock said no" }; });
+  const rejected = (await f.api.status("parent", id))!.recoverySummary;
+  assert.deepEqual([rejected.state, rejected.cause], ["owner-action", "rejectedResume"]);
+  assert.ok(!JSON.stringify(rejected).includes("stock said no"));
+});
+
+test("a stopped handoff and an unbound handoff keep unavailable facts instead of inventing them", async t => {
+  const f = harness(t);
+  const out = await f.api.start("parent", request);
+  const bare = recoverySummary(f.store.get(out!.handoff));
+  assert.deepEqual([bare.state, bare.cause, bare.checkpoint, bare.next, bare.action], ["running", "unavailable", "unavailable", "unavailable", "unavailable"]);
+  const stopped = recoverySummary({ ...f.store.get(out!.handoff), ownerStopped: true });
+  assert.deepEqual([stopped.state, stopped.cause], ["stopped", "ownerStopped"]);
+  const closed = recoverySummary({ ...f.store.get(out!.handoff), closed: true });
+  assert.equal(closed.state, "none");
+});
+
+test("a restored quarantine stays quarantined with the explicit resume as its action, in saved state and in status", async t => {
+  const f = harness(t);
+  const out = await f.api.start("parent", request);
+  const id = out!.handoff;
+  const quarantine = { at: 1, reason: "ambiguous-dispatch" as const, missing: ["run"],
+    recheck: { command: "bb openspec-loop status " + id + " --json", instruction: "Recheck." } };
+  f.store.quarantine(id, v => { v.quarantine = quarantine; });
+  assert.equal(recoverySummary(f.store.get(id)).action, quarantine.recheck.command);
+  f.store.quarantine(id, v => { v.quarantine = { ...quarantine, restored: { at: 2, evidence: "exact completion notice" } }; });
+  const saved = recoverySummary(f.store.get(id));
+  assert.deepEqual([saved.state, saved.action], ["quarantined", "bb openspec-loop resume " + id + " --json"]);
+  const status = (await f.api.status("parent", id))!;
+  assert.deepEqual([status.recoverySummary.state, status.recoverySummary.action], ["quarantined", saved.action]);
+});
+
+test("a handoff without the recovery policy claims no automatic slots", async t => {
+  const f = harness(t);
+  const out = await f.api.start("parent", request);
+  const r = f.store.get(out!.handoff);
+  assert.equal(recoverySummary({ ...r, args: { ...r.args, recovery: undefined } }).budget.remaining, 0);
+  assert.equal(recoverySummary({ ...r, args: { ...r.args, recovery: { version: 1 } } }).budget.remaining, 3);
 });
