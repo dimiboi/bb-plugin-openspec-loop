@@ -100,44 +100,6 @@ type VerdictLike = {
 function asVerdict(value: unknown): VerdictLike | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as VerdictLike : undefined;
 }
-function stripFingerprint(evidence: string, fingerprint: string | undefined) {
-  if (!fingerprint) return evidence;
-  const prefix = fingerprint + " ";
-  return evidence.startsWith(prefix) ? evidence.slice(prefix.length) : evidence;
-}
-// Canonical predecessor equivalence: a stock copy that differs from Loop's record only in benign
-// forwarding drift (fingerprint prefix, abbreviated checks/scopeReason, omittable annotations) clears;
-// any other difference names the differing field.
-function canonicalMismatch(stockValue: unknown, recordedValue: unknown, previousPhase: string,
-  fingerprint: string | undefined): string | undefined {
-  const stock = asVerdict(stockValue);
-  const recorded = asVerdict(recordedValue);
-  if (!stock || !recorded) return "result";
-  if (stock.kind !== recorded.kind) return "kind";
-  if (!isDeepStrictEqual(stock.findings, recorded.findings)) return "findings";
-  if (typeof stock.evidence !== "string" || typeof recorded.evidence !== "string" ||
-      stripFingerprint(stock.evidence, fingerprint) !== stripFingerprint(recorded.evidence, fingerprint))
-    return "evidence";
-  if (stock.scope !== recorded.scope) return "scope";
-  if ((stock.scopeReason === undefined) !== (recorded.scopeReason === undefined)) return "scopeReason";
-  if (stock.scopeReason !== undefined &&
-      (typeof stock.scopeReason !== "string" || typeof recorded.scopeReason !== "string" ||
-        !recorded.scopeReason.includes(stock.scopeReason)))
-    return "scopeReason";
-  if (!Array.isArray(stock.checks) || !Array.isArray(recorded.checks) ||
-      stock.checks.length !== recorded.checks.length)
-    return "checks";
-  for (let i = 0; i < stock.checks.length; i++) {
-    const entry = stock.checks[i];
-    const original = recorded.checks[i];
-    if (typeof entry !== "string" || !entry.trim() || typeof original !== "string" || !original.includes(entry))
-      return "checks[" + i + "]";
-  }
-  if (previousPhase === "Apply" && stock.reroute !== undefined && stock.reroute !== recorded.reroute)
-    return "reroute";
-  if (stock.retryable !== undefined && stock.retryable !== recorded.retryable) return "retryable";
-  return undefined;
-}
 // A step lists the run, call and worker identifiers that were observed and names the rest in `missing`.
 function runStep(step: Omit<RunStep, "run" | "call" | "worker" | "missing">,
     ids: { run?: string; call?: string; worker?: string; request?: string }): RunStep {
@@ -387,7 +349,6 @@ const historicalArgs = z.object({
   entry: z.enum(["revise", "review", "reconcile", "verify"]),
   coordinatorVersion: z.literal(1).optional(),
   step: z.enum(phases).optional(),
-  resultTransport: z.enum(["ack-v1", "receipt-v1"]).optional(),
   verifyCheckpoint: z.object({ fingerprint: z.string().min(1), historyDigest: z.string().min(1) }).optional(),
 });
 type SettlementArgs = z.infer<typeof historicalArgs>;
@@ -400,13 +361,13 @@ function evidenceDigest(value: unknown) {
 }
 
 type AcceptedPhase = NonNullable<Handoff["latest"]>;
-type TransportArgs = Pick<Submission, "handoff" | "attempt" | "step" | "resultTransport">;
+type TransportArgs = Pick<Submission, "handoff" | "attempt" | "step">;
 function acknowledgementTransport(args: TransportArgs, phase: string) {
-  return args.resultTransport === "ack-v1" && args.step === phase && phase !== "Archive";
+  return args.step === phase && phase !== "Archive";
 }
-// A full run pinned to receipt-v1 relays every non-Archive phase as a compact receipt plus typed routing fields.
+// A full run relays every non-Archive phase as a compact receipt plus typed routing fields.
 function receiptTransport(args: TransportArgs, phase: string) {
-  return args.resultTransport === "receipt-v1" && phase !== "Archive";
+  return !args.step && phase !== "Archive";
 }
 // Only these fields route a full run. They are derived from the saved acceptance, never from worker text.
 function routingFields(accepted: AcceptedPhase) {
@@ -441,7 +402,7 @@ function phaseAcknowledgement(r: Pick<Handoff, "id">, args: TransportArgs, run: 
   };
 }
 function acceptanceMismatch(r: Pick<Handoff, "id">, args: TransportArgs, run: string,
-  call: StockCall, accepted: AcceptedPhase, strictLegacy = false): string | undefined {
+  call: StockCall, accepted: AcceptedPhase): string | undefined {
   if (args.handoff !== r.id || args.attempt !== accepted.attempt || call.id !== accepted.call ||
       call.childThreadId !== accepted.child || call.phase !== accepted.phase || call.source !== "live" ||
       (call.runId !== undefined && call.runId !== run)) return "identity";
@@ -449,8 +410,8 @@ function acceptanceMismatch(r: Pick<Handoff, "id">, args: TransportArgs, run: st
     return isDeepStrictEqual(call.result, phaseReceipt(r, args, run, accepted)) ? undefined : "receipt";
   if (acknowledgementTransport(args, accepted.phase))
     return isDeepStrictEqual(call.result, phaseAcknowledgement(r, args, run, accepted)) ? undefined : "acknowledgement";
-  return strictLegacy ? isDeepStrictEqual(call.result, accepted.result) ? undefined : "result"
-    : canonicalMismatch(call.result, accepted.result, accepted.phase, accepted.fingerprint);
+  // Archive forwards Loop's workflowResult unchanged.
+  return isDeepStrictEqual(call.result, accepted.result) ? undefined : "result";
 }
 
 function verifyRetryCheckpoint(r: Handoff, chain: { history: History; args: SettlementArgs }[]): VerifyCheckpoint {
@@ -466,7 +427,7 @@ function verifyRetryCheckpoint(r: Handoff, chain: { history: History; args: Sett
   const savedApply = separateApply && apply?.status === "failed" && apply.result == null;
   if (apply?.id !== accepted.call || apply.phase !== "Apply" || apply.source !== "live" ||
       (apply.status !== "succeeded" && !savedApply) || apply.childThreadId !== accepted.child ||
-      (!savedApply && !!acceptanceMismatch(r, chain[appliedIndex].args, chain[appliedIndex].history.run.id, apply, accepted, true)))
+      (!savedApply && !!acceptanceMismatch(r, chain[appliedIndex].args, chain[appliedIndex].history.run.id, apply, accepted)))
     throw new Error("The prior stock Apply call differs from the accepted Apply checkpoint.");
   // Each successor binds the settled history it inherited from its predecessor.
   let historyDigest = evidenceDigest(accepted);
@@ -580,8 +541,7 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
 const acceptanceWindow = 24;
 const acceptanceKeep = 48;
 const autoRounds = 8;
-// receipts: pin new full submissions to the compact receipt result. Saved submissions keep the contract they were sent with.
-export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb.storage.kv, bb.sdk), receipts = true) {
+export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb.storage.kv, bb.sdk)) {
   // A failed refresh must never fail the write that caused it.
   const records = openHandoffs(bb.storage.database(), owner => {
     try { void Promise.resolve(bb.rpc.experimental_invalidate(["loop-closeout:" + owner])).catch(() => {}); } catch { /* ignored */ }
@@ -1097,7 +1057,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       1,
       pending,
       released,
-      receipts,
     );
     return created.submit ? launch(created.record) : status(owner, created.record.id);
   }
@@ -2498,7 +2457,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           evidence: v.evidence,
           verifyCheckpoint: checkpoint,
           step: undefined,
-          resultTransport: receipts ? "receipt-v1" : undefined,
         };
         // A fresh independent check starts new rounds. A direct Verify continues its checker's progress.
         if (entry !== "verify") delete v.progress;
@@ -2658,7 +2616,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         delete v.clearance;
         v.skills = skills;
         v.args = { ...v.args, attempt: randomUUID(), step, skills, phaseModels,
-          resultTransport: step === "Archive" ? undefined : "ack-v1",
           entry: step === "Revise" ? "revise" : "review",
           prior: accepted.result, answers, decision: answers.at(-1), revisionId: revision?.id ?? r.reviewedDecision ?? r.args.revisionId,
           revision: revision?.automatic ? { id: revision.id,
@@ -2692,9 +2649,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!r.args.step && r.args.entry === "verify" && !verifyEntryPhases(h.calls.slice(0, index + 1).map(c => c.phase)))
       throw new Error("The stock call is outside the Verify-only phase sequence.");
     const retry = retriedCall(h.calls, index, r);
-    // ACK steps have no invalid-verdict correction loop. A repeated call must
-    // be an authenticated retry; a malformed ACK must never enter the legacy
-    // checker-correction fallback and bypass the earlier worker's settlement.
+    // A repeated call in an acknowledgement step must be an authenticated retry.
     if (acknowledgementTransport(r.args, input.phase) && index > 0 && input.action === "begin" && !retry)
       throw new Error("Stock result differs from the independently recorded phase evidence at acknowledgement.");
     // An Apply result supersedes the predecessor already checked at this call's clearance.
@@ -2703,48 +2658,21 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     let at = index - 1;
     const failedRetry = retry?.status === "failed";
     let acceptedBeforeLoss = false;
-    if (failedRetry && r.args.resultTransport === "receipt-v1")
+    if (failedRetry && !r.args.step)
       while (at >= 0 && h.calls[at].phase === input.phase && h.calls[at].status === "failed") {
         // A result Loop accepted before its return was lost was already checked at its own clearance.
         if (h.calls[at].id === r.latest?.call && h.calls[at].childThreadId === r.latest?.child) { at = -1; acceptedBeforeLoss = true; break; }
         at--;
       }
     // A shortened list is no proof of a first call once this attempt has an accepted predecessor to check.
-    if (failedRetry && r.args.resultTransport === "receipt-v1" && input.action === "begin" && at < 0 && !acceptedBeforeLoss &&
+    if (failedRetry && !r.args.step && input.action === "begin" && at < 0 && !acceptedBeforeLoss &&
         !retryingApply && r.latest?.attempt === r.args.attempt)
       throw new Error("Stock history is missing the accepted predecessor of the retried " + input.phase + " call (call " + r.latest.call + ").");
-    if (index > 0 && input.action === "begin" && !retryingApply && (!failedRetry || (r.args.resultTransport === "receipt-v1" && at >= 0))) {
+    if (index > 0 && input.action === "begin" && !retryingApply && (!failedRetry || (!r.args.step && at >= 0))) {
       const previous = h.calls[at];
-      // A receipt run has a single check: the predecessor's stock result is exactly its issued receipt.
-      if (r.args.resultTransport === "receipt-v1") {
-        const mismatch = previous.status === "succeeded" && previous.id === r.latest?.call
-          ? acceptanceMismatch(r, r.args, h.run.id, previous, r.latest!) : "result";
-        if (mismatch)
-          throw new Error("Stock result differs from the independently recorded phase evidence at " + mismatch +
-            " (call " + previous.id + ").");
-      }
-      const previousResult = previous.id === r.latest?.call &&
-        !acceptanceMismatch(r, r.args, h.run.id, previous, r.latest!) ? r.latest!.result : previous.result;
-      let correction = false;
-      // A receipt run has no correction loop: a repeated checker call must match its predecessor's receipt.
-      if (
-        r.args.resultTransport !== "receipt-v1" &&
-        (input.phase === "Verify" || input.phase === "Review") &&
-        previous.phase === input.phase &&
-        previous.childThreadId !== thread &&
-        previous.status === "succeeded"
-      ) {
-        try {
-          checkVerdict(input.phase, verdict.parse(previousResult));
-        } catch {
-          correction = true;
-        }
-      }
-      if (!correction && (previous.phase === "Review" || previous.phase === "Verify"))
-        checkVerdict(previous.phase, verdict.parse(previousResult));
-      const mismatch = !correction && previous.status === "succeeded" && previous.id === r.latest?.call
-        ? acceptanceMismatch(r, r.args, h.run.id, previous, r.latest!)
-        : !correction ? "result" : undefined;
+      // The predecessor's stock result must be exactly the receipt or acknowledgement Loop issued for it.
+      const mismatch = previous.status === "succeeded" && previous.id === r.latest?.call
+        ? acceptanceMismatch(r, r.args, h.run.id, previous, r.latest!) : "result";
       if (mismatch)
         throw new Error("Stock result differs from the independently recorded phase evidence at " + mismatch +
           " (call " + previous.id + ").");
@@ -2909,7 +2837,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           : [];
       const final = await live(r, thread, input);
       // Everything that can fail is prepared from the final live read before the handoff changes.
-      const rechecks = r.args.resultTransport === "receipt-v1" && stage !== "Archive"
+      const rechecks = receiptTransport(r.args, stage)
         ? outstandingRechecks(r, { calls: final.calls }) : undefined;
       if (r.clearance?.call === call.id && r.clearance.child === thread) {
         records.current(r);
@@ -2933,7 +2861,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         phase: stage,
         evidence: evidenceView(current, before),
         // Original findings, checks, repairs and decisions come from Loop's records, never from a stock copy.
-        ...(r.args.resultTransport === "receipt-v1" && stage !== "Archive" && {
+        ...(receiptTransport(r.args, stage) && {
           accepted: (current.acceptances ?? []).slice(-acceptanceWindow).map(a =>
             ({ phase: a.phase, attempt: a.attempt, call: a.call, fingerprint: a.fingerprint, result: a.result })),
           rechecks,

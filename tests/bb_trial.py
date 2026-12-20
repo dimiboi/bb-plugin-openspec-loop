@@ -132,7 +132,7 @@ def run_scripted(instance, report, timeout=180):
             body = json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (submission["handoff"],)).fetchone()[0])
         return {a["call"]: a["result"] for a in body["acceptances"]}
     accepted = saved_acceptances()
-    assertions["compactReceipts"] = rows[0]["args"].get("resultTransport") == "receipt-v1" and all(
+    assertions["compactReceipts"] = rows[0]["args"].get("step") is None and all(
         isinstance(call.get("result"), dict) and set(call["result"]) <= {"receipt", "kind"}
         and call["result"]["receipt"].startswith("loop-rc-v1:") and call["id"] in accepted
         and "checks" in accepted[call["id"]] and "evidence" in accepted[call["id"]]

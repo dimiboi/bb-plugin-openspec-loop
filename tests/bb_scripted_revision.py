@@ -44,7 +44,7 @@ def compact_verify_artifact(record, run, call, outcome):
     prefix = "loop-retry-v1:" if result.get("retryable") is True else "loop-ack-v1:"
     expected_ack = dict(receipt=prefix + digest)
     return dict(
-        compactVerifyReceipt=call.get("result") == expected_ack and run.get("args", {}).get("resultTransport") == "ack-v1",
+        compactVerifyReceipt=call.get("result") == expected_ack and run.get("args", {}).get("step") == "Verify",
         verifyReceiptIdentity=latest.get("phase") == call.get("phase") == "Verify"
             and latest.get("call") == call.get("id") and latest.get("child") == call.get("childThreadId")
             and latest.get("attempt") == run.get("args", {}).get("attempt")

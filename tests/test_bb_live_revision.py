@@ -37,8 +37,7 @@ def valid_evidence():
         runs.append(dict(id=run, status="succeeded" if index else "failed", createdAt=created, finishedAt=finished,
             originThreadId=parent, notificationOutcome="delivered", sourceHash="fixture-source",
             args={"handoff": "fixture-handoff", "attempt":"fixture-attempt-"+str(index),
-                  **({"step": PHASES[index + 1], "revisionId": "fixture-revision"} if index else {}),
-                  **({"resultTransport":"ack-v1"} if index in (1,2,3,4) else {})},
+                  **({"step": PHASES[index + 1], "revisionId": "fixture-revision"} if index else {})},
             resumedFromRunId="wfr_fixture_run_" + str(index - 1) if index else None))
         turn = "turn-fixture-" + str(index + 2)
         events[parent].extend([notice(run, received), event("turn/started", wake, turn),

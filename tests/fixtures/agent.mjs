@@ -312,7 +312,7 @@ async function turn(prompt, update) {
   if (stage === "Review" && args.change === "reuse-checkout" && existsSync(join(root, "block-reuse")))
     { const reuse = phase("result", { result: {
       kind: "blocked", evidence: "Reuse fixture blocked Review", checks: [], findings: [] } });
-      return args.resultTransport ? { stockResult: issuedResult(reuse, args), stage, runId } : JSON.stringify(reuse); }
+      return { stockResult: issuedResult(reuse, args), stage, runId }; }
   let evidence = stage + " complete";
   let correctedSkillOpening = false;
   if (clearance.skill) {
@@ -351,8 +351,7 @@ async function turn(prompt, update) {
     const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, readPhase);
     if (read.blocked) {
       if (existsSync(proposal)) log("error", { message: read.blocked.evidence });
-      return args.resultTransport
-        ? { stockResult: issuedResult(read.blocked, args), stage, runId } : JSON.stringify(read.blocked);
+      return { stockResult: issuedResult(read.blocked, args), stage, runId };
     }
     const content = read.bytes;
     if (correctedSkillOpening) log("opened-corrected", { stage, runId, accepted: openedResponse.accepted });
@@ -427,7 +426,7 @@ async function turn(prompt, update) {
         result: {kind: "blocked", evidence: "Authentication design pending", checks: [], findings: []},
         decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", planRevision: false},
       });
-      return args.resultTransport ? { stockResult: issuedResult(blockedResponse, args), stage, runId } : JSON.stringify(blockedResponse);
+      return { stockResult: issuedResult(blockedResponse, args), stage, runId };
     }
     const file = join(args.workspace.changeDir, "tasks.md");
     // apply-drift drifts the plan once and then implements normally. apply-drift-limit drifts on every Apply.
@@ -446,7 +445,7 @@ async function turn(prompt, update) {
       }
       const retry = phase("result", { result });
       log("apply-restored", { runId, verdict: retry });
-      return args.resultTransport ? { stockResult: issuedResult(retry, args), stage, runId } : JSON.stringify(retry);
+      return { stockResult: issuedResult(retry, args), stage, runId };
     }
     writeFileSync(file, readFileSync(file, "utf8").replaceAll("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
@@ -463,7 +462,7 @@ async function turn(prompt, update) {
       findings: [{ location: "design.md", evidence: "Fixture round " + reviewRound, expected: "Run the next fixture revision" }],
     } });
     log("pagination-finding", { runId });
-    return args.resultTransport ? { stockResult: issuedResult(result, args), stage, runId } : JSON.stringify(result);
+    return { stockResult: issuedResult(result, args), stage, runId };
   }
   if (stage === "Archive") {
     if (existsSync(join(root, "close-archive")))
@@ -545,23 +544,20 @@ async function turn(prompt, update) {
       : "The fixture revision keeps the approved proposal" }),
   };
   if (revisionConfig && stage === "Review") log("scope-reviewed", { runId, scope: result.scope, reason: result.scopeReason });
-  if (stage === "Verify" && args.resultTransport === "ack-v1" && existsSync(join(root, "mcp-phase-forward")))
+  if (stage === "Verify" && args.step && existsSync(join(root, "mcp-phase-forward")))
     return { mcpPhaseInput: { ...data, action: "result", result }, stage, runId };
   const response = phase("result", { result });
-  if (args.resultTransport) return { stockResult: issuedResult(response, args), stage, runId };
-  return JSON.stringify(response);
+  return { stockResult: issuedResult(response, args), stage, runId };
 }
 // What Loop issues for stock: a singleton receipt for a single phase, or a compact receipt with typed routing
 // fields for a full run. Anything else would mean the verdict itself is being relayed.
 // A worker denied clearance has no Loop verdict to relay. A receipt run takes its unrecorded form, which grants nothing.
 function refusedResult(evidence, stage, runId, args) {
-  if (args.resultTransport === "receipt-v1")
-    return { stockResult: { receipt: "unrecorded", kind: "blocked", reason: evidence }, stage, runId };
-  return JSON.stringify({ kind: "blocked", evidence, checks: [], findings: [] });
+  return { stockResult: { receipt: "unrecorded", ...(!args.step && { kind: "blocked" }), reason: evidence }, stage, runId };
 }
 function issuedResult(response, args) {
   const value = response.workflowResult;
-  if (args.resultTransport === "receipt-v1") {
+  if (!args.step) {
     if (!value || !/^loop-rc-v1:[a-f0-9]{64}$/.test(value.receipt) ||
         !Object.keys(value).every(key => ["receipt", "kind", "retryable", "reroute", "stop"].includes(key)) ||
         !["done", "clean", "findings", "blocked"].includes(value.kind))

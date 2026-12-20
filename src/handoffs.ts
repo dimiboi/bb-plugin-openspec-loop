@@ -151,8 +151,6 @@ export interface Submission {
   recovery?: { version: 1 };
   // After an automatic revision, the parent advances one settled phase at a time.
   step?: "Review" | "Revise" | "Apply" | "Verify" | "Archive";
-  // Pinned per submission. A full run relays a compact receipt, a single phase relays an acknowledgement.
-  resultTransport?: "ack-v1" | "receipt-v1";
   verifyCheckpoint?: VerifyCheckpoint;
   change: string;
   workspace: Workspace;
@@ -516,7 +514,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       coordinatorVersion?: 1,
       expectedPreparation?: Preparation,
       released: AutomaticStep[] = [],
-      receipts = false,
     ) => {
       prune();
       const previous = existing(target.owner, request, target);
@@ -549,7 +546,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           phaseModels,
           entry: "review",
           ...(coordinatorVersion && { coordinatorVersion }),
-          ...(receipts && { resultTransport: "receipt-v1" as const }),
           recovery: { version: 1 },
         },
       };

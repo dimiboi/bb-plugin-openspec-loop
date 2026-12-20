@@ -94,12 +94,18 @@ function documentationLinkErrors(read = readDoc) {
   });
 
   // A requirement a pending change adds is documented before archive moves it into the canonical spec.
+  // One it removes no longer needs a link, because archive deletes it from the spec.
   for (const delta of globSync("openspec/changes/*/specs/openspec-change-loop/spec.md", { cwd: root })) {
-    for (const [, title] of readDoc(delta).matchAll(/^### (Requirement: .+?)\s*$/gm)) {
-      const slug = title.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, "").replaceAll(" ", "-");
-      if (headings.has(slug)) continue;
-      headings.add(slug);
-      requirements.set(slug, title);
+    for (const section of readDoc(delta).split(/^(?=## )/m)) {
+      const removes = section.startsWith("## REMOVED Requirements");
+      for (const [, title] of section.matchAll(/^### (Requirement: .+?)\s*$/gm)) {
+        const slug = title.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, "").replaceAll(" ", "-");
+        if (removes) requirements.delete(slug);
+        else if (!headings.has(slug)) {
+          headings.add(slug);
+          requirements.set(slug, title);
+        }
+      }
     }
   }
 

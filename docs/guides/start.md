@@ -55,11 +55,11 @@ When another open handoff's claim refuses a start, Loop first checks whether tha
 
 A brief preparation is stale only when its owning parent thread was deleted. After the detached-process scan finds nothing in its checkout and change directory, Loop releases it, keeps its plan files and continues. A preparation whose owner is live or archived keeps the conflict: release it from that parent, unarchiving it first if needed. An admitted handoff is never closed by this path. See [Release of stale preparations](../../openspec/specs/openspec-change-loop/spec.md#requirement-release-of-stale-preparations).
 
-## Recover a handoff blocked by verdict drift
+## Recover a handoff blocked by a receipt refusal
 
-Phase clearance compares the stock verdict against Loop's recorded verdict under [canonical verdict equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-canonical-verdict-equivalence): benign forwarding drift — an abbreviated check, a trimmed scope reason, a fingerprint prefix kept or dropped, an invented `reroute` outside Apply — clears at the next `begin`, while a changed kind, findings, evidence or scope refuses and names the differing field. [Abbreviation equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-abbreviation-equivalence-for-checks-and-scope-reason) and the never-invented annotations rule ([Loop annotations are never invented](../../openspec/specs/openspec-change-loop/spec.md#requirement-loop-annotations-are-never-invented)) define what counts as drift. A worker whose `begin` is refused stops without editing and returns blocked with the exact refusal ([Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)).
+Phase clearance accepts only the receipt or acknowledgement Loop issued for the preceding call. A stock result that is anything else, including a copy of Loop's saved verdict, is refused with `Stock result differs from the independently recorded phase evidence` and names `receipt` or `acknowledgement` as the differing part. A worker whose `begin` is refused stops without editing and returns the unrecorded result with the exact refusal ([Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)).
 
-A handoff already bricked by a stock/recorded verdict mismatch recovers through ordinary resume, which starts a fresh attempt whose first clearance has no predecessor to compare and whose settlement proof does not compare stock and recorded results — no data migration is needed ([Recovery from an evidence-mismatch block](../../openspec/specs/openspec-change-loop/spec.md#requirement-recovery-from-an-evidence-mismatch-block)). `--verify-only` is available only where its exact Apply checkpoint qualifies; otherwise ordinary resume is the path.
+A handoff blocked this way recovers through ordinary resume, which starts a fresh attempt whose first clearance has no predecessor to compare and whose settlement proof does not compare stock and recorded results — no data migration is needed ([Recovery from an evidence-mismatch block](../../openspec/specs/openspec-change-loop/spec.md#requirement-recovery-from-an-evidence-mismatch-block)). `--verify-only` is available only where its exact Apply checkpoint qualifies; otherwise ordinary resume is the path.
 
 ## Spec
 
@@ -78,8 +78,6 @@ A handoff already bricked by a stock/recorded verdict mismatch recovers through 
 - [Handoff model selection across attempts](../../openspec/specs/openspec-change-loop/spec.md#requirement-handoff-model-selection-across-attempts)
 - [Stock workflow execution](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-workflow-execution)
 - [Stock CLI invocation context and errors](../../openspec/specs/openspec-change-loop/spec.md#requirement-stock-cli-invocation-context-and-errors)
-- [Canonical verdict equivalence](../../openspec/specs/openspec-change-loop/spec.md#requirement-canonical-verdict-equivalence)
-- [Abbreviation equivalence for checks and scope reason](../../openspec/specs/openspec-change-loop/spec.md#requirement-abbreviation-equivalence-for-checks-and-scope-reason)
-- [Loop annotations are never invented](../../openspec/specs/openspec-change-loop/spec.md#requirement-loop-annotations-are-never-invented)
+- [Receipt-only result transport](../../openspec/specs/openspec-change-loop/spec.md#requirement-receipt-only-result-transport)
 - [Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)
 - [Recovery from an evidence-mismatch block](../../openspec/specs/openspec-change-loop/spec.md#requirement-recovery-from-an-evidence-mismatch-block)

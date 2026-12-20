@@ -256,7 +256,7 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **AND** for a material answer, accepted Revise work and an independent clean Review for the decision are required before Apply can proceed
 
 #### Scenario: Stock Workflows receives the accepted Apply block
-- **WHEN** an Apply or Repair worker forwards Loop's issued blocked receipt and routing fields or, on a full-verdict run, a canonically equivalent accepted block and that verdict is not retryable (Loop forced it from a pending Apply decision or drift, it requests a plan revision that Loop recorded as an owner decision, or it is the block of a retry call)
+- **WHEN** an Apply or Repair worker forwards Loop's issued blocked receipt and routing fields, or on a single-phase run its issued acknowledgement, and that verdict is not retryable (Loop forced it from a pending Apply decision or drift, it requests a plan revision that Loop recorded as an owner decision, or it is the block of a retry call)
 - **THEN** the workflow stops at that call and dispatches no subsequent Verify for that attempt
 - **AND** a plan-revision block that Loop recorded as an automatic revision does not stop the workflow in an attempt that can run Revise and Review: the workflow reroutes through Revise, independent Review, Apply and Verify in the same attempt, and only a revision past the automatic limit or ruled beyond-scope stops it
 - **AND** a first retryable block instead proceeds to the one fresh retry of that step and dispatches no Verify before it
@@ -264,7 +264,6 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 #### Scenario: Stock completion conflicts with the accepted Apply block
 - **WHEN** a stock-only completion disagrees with Loop's accepted blocked verdict in kind, findings, or evidence and a Verify worker requests clearance
 - **THEN** Loop rejects that clearance on the conflicting evidence
-- **AND** on a full-verdict run a stock copy that differs from the accepted verdict only in benign forwarding drift as defined by the canonical equivalence requirement is not a conflict
 
 #### Scenario: Apply retries a transient block
 - **WHEN** Apply reports a transient block that records no owner decision and the blocker clears
@@ -1565,7 +1564,7 @@ Loop SHALL allow an explicit owner resume or an eligible automatic recovery to s
 - **WHEN** the live child of a bound direct Verify attempt requests its first clearance
 - **THEN** Loop revalidates the exact failed predecessor, stock Apply against Loop's accepted result, the current full snapshot and pinned identity, and the same owner answers
 - **AND** conflicting or missing evidence blocks clearance and Archive, preserves the claims, and starts no other route from the worker call
-- **AND** checkpoint revalidation applies only to that first clearance; calls after that clearance has been granted (a Verify retry, a repair Apply, a re-Verify, Archive) get the ordinary predecessor checks, which require exact receipt and routing validation on receipt runs and canonical equivalence on full-verdict runs
+- **AND** checkpoint revalidation applies only to that first clearance; calls after that clearance has been granted (a Verify retry, a repair Apply, a re-Verify, Archive) get the ordinary predecessor checks, which require exact receipt and routing validation
 
 #### Scenario: A failed Verify retry keeps direct entry
 
@@ -2113,85 +2112,6 @@ Loop SHALL record when each handoff closes and SHALL delete a closed handoff 30 
 - **WHEN** Loop deletes an older closed handoff with an archive intent on that root before the gate reserves its intent
 - **THEN** the gate still detects the peer closeout and authorizes no native invocation
 
-### Requirement: Canonical verdict equivalence
-
-On a full-verdict run a stock verdict SHALL match Loop's recorded kind, findings and scope exactly. Evidence SHALL match after stripping the exact recorded fingerprint prefix from either copy when present. Any other difference in these fields refuses clearance and names the field. For a compact acknowledgement, Loop SHALL verify its binding to the accepted call and use the saved verdict.
-
-#### Scenario: Evidence forwarded without its prefix clears
-
-- **WHEN** a full-verdict worker returns its original submission instead of Loop's accepted copy, so stock evidence lacks the fingerprint prefix Loop recorded
-- **THEN** the next phase's clearance succeeds
-
-#### Scenario: Changed verdict still refuses
-
-- **WHEN** a full stock verdict differs from Loop's record in kind, findings, evidence wording, or scope
-- **THEN** clearance refuses and names the differing field
-
-#### Scenario: Full runs route on the committed verdict
-- **WHEN** Loop accepts a Review, Revise, Apply including Repair, or Verify result on a newly submitted full workflow
-- **THEN** Loop validates and saves the full structured verdict once before issuing a compact receipt bound to its version, handoff, attempt, run, phase, call, worker, checked workspace fingerprint, verdict and routing decisions
-- **AND** the worker returns only that receipt, verdict kind and essential typed routing fields to stock, without evidence, findings, checks or scope prose
-- **AND** decisions about the next phase, retry, revision or checker progress use structured facts, never parsing, comparing or regenerating evidence prose
-
-#### Scenario: A receipt or routing field does not match
-- **WHEN** a result is missing, altered, substituted from another acceptance, replayed against a different identity, or accompanied by missing, extra or changed routing fields
-- **THEN** Loop refuses successor clearance on that result, including after reload and a retry of the refused clearance
-- **AND** neither a full verdict nor checker correction can replace the missing proof, and no such result enables a write, archive or release
-
-#### Scenario: A previously submitted run completes after an upgrade
-- **WHEN** stock history includes an earlier full-verdict submission or a single-phase acknowledgement
-- **THEN** Loop uses the protocol pinned for that submission, retaining existing comparison, refusal, retry, recovery and settlement behavior
-- **AND** an unrecorded refusal remains a block, and Archive retains its existing observation protocol
-
-#### Scenario: A worker fails before it can return a receipt refusal
-
-- **GIVEN** a full receipt run where a successor fails before returning its refused clearance to stock
-- **WHEN** its retry requests clearance
-- **THEN** Loop SHALL check the actual predecessor's identity, entire receipt and routing fields against the durable acceptance again, including after reload
-- **AND** a missing or mismatched proof leaves the handoff and grants unchanged and cannot authorize a write, Verify, Archive or release
-- **AND** a valid predecessor allows the ordinary settled retry, preserving the existing rules for a first call without a predecessor and for a result already accepted before its return was lost
-
-#### Scenario: Required history is missing before a receipt grant
-
-- **GIVEN** a receipt run whose current attempt has an accepted predecessor required for clearance
-- **WHEN** the worker or a replacement requests clearance and the required call or result is missing at the initial or final live check, or the required evidence for the clearance response cannot be prepared
-- **THEN** Loop SHALL refuse before recording authority and leave the handoff, clearance, automatic steps and writer grants unchanged
-- **AND** a failed worker cannot turn an incomplete history into proof of a first call
-- **AND** valid first calls, existing clearances, settled retries after an accepted result with a lost return and direct Verify keep their existing evidence and settlement rules
-
-### Requirement: Abbreviation equivalence for checks and scope reason
-
-On full-verdict runs only, a stock `checks` list SHALL count as Loop's recorded list when it has the same length and each stock string is nonblank and contained in the recorded string at the same index. A stock `scopeReason` SHALL count when its presence matches the recorded one and the stock string is contained in the recorded string.
-
-#### Scenario: Benign forwarding drift clears
-
-- **WHEN** a full-verdict worker returns Loop's accepted verdict with an abbreviated check string or trimmed scope reason
-- **THEN** the next phase's clearance succeeds and Loop's own record remains authoritative for Archive
-
-#### Scenario: Rewritten checks still refuse
-
-- **WHEN** a stock check is blank, reordered, dropped, added, or substituted with unrelated text
-- **THEN** clearance refuses and names the differing check
-
-### Requirement: Loop annotations are never invented
-
-On full-verdict runs a worker SHALL NOT add `reroute` on an Apply result or `retryable` on any result that Loop did not record; a worker MAY omit a Loop-recorded annotation. `reroute` outside Apply is inert and ignored, so an invented `reroute` on a non-Apply result clears. An invented `reroute` on an Apply result or an invented `retryable` refuses clearance and names the annotation field.
-
-#### Scenario: Invented annotation refuses
-
-- **WHEN** a full-verdict worker's stock result adds `reroute` on an Apply result or adds `retryable` that Loop did not record
-- **THEN** clearance refuses and names the annotation field
-
-#### Scenario: Invented reroute outside Apply clears
-
-- **WHEN** a full-verdict worker's stock result adds `reroute` on a non-Apply result
-- **THEN** the next phase's clearance succeeds and the invented `reroute` is ignored
-
-#### Scenario: Omitted annotation clears
-
-- **WHEN** a full-verdict worker returns its original submission without a Loop-recorded `retryable` or `reroute`
-- **THEN** the next phase's clearance succeeds
-
 ### Requirement: Worker stops on refused clearance
 
 A worker whose `begin` clearance is refused SHALL stop without editing any file and return blocked with the exact refusal error. Stock Workflows does not enforce this; the instruction is prompt-level and the next clearance still refuses unrecorded work.
@@ -2209,11 +2129,11 @@ A handoff blocked at Archive by a stock/recorded verdict mismatch SHALL recover 
 
 - **GIVEN** a handoff whose latest recorded verdict is frozen behind unrecorded later calls
 - **WHEN** the owning parent runs ordinary resume after full settlement
-- **THEN** a fresh attempt replays the phases under its own submitted protocol with exact receipt validation or legacy canonical equivalence as applicable and the run can reach Archive without data migration
+- **THEN** a fresh attempt replays the phases under its own submitted protocol with exact receipt or acknowledgement validation and the run can reach Archive without data migration
 
 ### Requirement: Completion-driven revision recovery
 
-After accepting an automatic Apply revision, Loop SHALL let the owning parent or the server coordinator advance the bound stock run using its saved decision once writers settle. Each subsequent revision phase SHALL have its own stock run. Replays and overlapping triggers SHALL produce at most one successor per run. Handoffs created under earlier protocols SHALL retain their available inspection and recovery paths.
+After accepting an automatic Apply revision, Loop SHALL let the owning parent or the server coordinator advance the bound stock run using its saved decision once writers settle. Each subsequent revision phase SHALL have its own stock run. Replays and overlapping triggers SHALL produce at most one successor per run.
 
 #### Scenario: An accepted revision loses its stock response
 - **WHEN** Apply records a revision within the automatic limit, its final stock response is lost, and the owning parent receives completion or the coordinator observes the completed run
@@ -2232,8 +2152,8 @@ After accepting an automatic Apply revision, Loop SHALL let the owning parent or
 #### Scenario: An independent worker acknowledges its committed verdict
 - **WHEN** a new single-phase Review, Revise, Apply or Verify worker submits a verdict and Loop accepts it
 - **THEN** the worker may return Loop's compact acknowledgement to stock and the coordinator resolves it to the full saved verdict for that exact handoff, run, attempt, phase, call and worker
-- **AND** an acknowledgement without a matching committed result grants no clearance, a changed full verdict must still pass canonical equivalence, and all checks from a clean Verify reach archive
-- **AND** earlier full-verdict transports, blocked workers without a saved result, retry limits and Archive observations retain their existing handling
+- **AND** an acknowledgement without a matching committed result grants no clearance, a copied full verdict grants no clearance, and all checks from a clean Verify reach archive
+- **AND** blocked workers without a saved result, retry limits and Archive observations retain their existing handling
 
 #### Scenario: A worker must return only the issued receipt
 - **WHEN** Loop accepts a result on an acknowledgement-based step, including an accepted retryable block
@@ -2663,3 +2583,39 @@ Loop’s Phase models settings SHALL read provider and model catalogs from one B
 - **WHEN** the user opens Phase models
 - **THEN** settings state that no connected machine can supply models
 - **AND** saved selections stay visible and unchanged, and **x** still clears a row
+
+### Requirement: Receipt-only result transport
+
+For Review, Revise, Apply including Repair, and Verify, a stock result SHALL clear a successor only as the receipt or acknowledgement Loop issued for the exact saved acceptance. Loop SHALL use its saved verdict, never a copy from stock, and SHALL NOT compare, normalise or accept a copied verdict.
+
+#### Scenario: A copied verdict refuses
+
+- **WHEN** a worker returns a full verdict to stock instead of Loop's receipt or acknowledgement, even one identical to Loop's record
+- **THEN** clearance refuses with the existing evidence-mismatch error and no write, archive or release follows
+
+#### Scenario: Full runs route on the committed verdict
+- **WHEN** Loop accepts a Review, Revise, Apply including Repair, or Verify result on a newly submitted full workflow
+- **THEN** Loop validates and saves the full structured verdict once before issuing a compact receipt bound to its version, handoff, attempt, run, phase, call, worker, checked workspace fingerprint, verdict and routing decisions
+- **AND** the worker returns only that receipt, verdict kind and essential typed routing fields to stock, without evidence, findings, checks or scope prose
+- **AND** decisions about the next phase, retry, revision or checker progress use structured facts, never parsing, comparing or regenerating evidence prose
+
+#### Scenario: A receipt or routing field does not match
+- **WHEN** a result is missing, altered, substituted from another acceptance, replayed against a different identity, or accompanied by missing, extra or changed routing fields
+- **THEN** Loop refuses successor clearance on that result, including after reload and a retry of the refused clearance
+- **AND** neither a full verdict nor checker correction can replace the missing proof, and no such result enables a write, archive or release
+
+#### Scenario: A worker fails before it can return a receipt refusal
+
+- **GIVEN** a full receipt run where a successor fails before returning its refused clearance to stock
+- **WHEN** its retry requests clearance
+- **THEN** Loop SHALL check the actual predecessor's identity, entire receipt and routing fields against the durable acceptance again, including after reload
+- **AND** a missing or mismatched proof leaves the handoff and grants unchanged and cannot authorize a write, Verify, Archive or release
+- **AND** a valid predecessor allows the ordinary settled retry, preserving the existing rules for a first call without a predecessor and for a result already accepted before its return was lost
+
+#### Scenario: Required history is missing before a receipt grant
+
+- **GIVEN** a receipt run whose current attempt has an accepted predecessor required for clearance
+- **WHEN** the worker or a replacement requests clearance and the required call or result is missing at the initial or final live check, or the required evidence for the clearance response cannot be prepared
+- **THEN** Loop SHALL refuse before recording authority and leave the handoff, clearance, automatic steps and writer grants unchanged
+- **AND** a failed worker cannot turn an incomplete history into proof of a first call
+- **AND** valid first calls, existing clearances, settled retries after an accepted result with a lost return and direct Verify keep their existing evidence and settlement rules

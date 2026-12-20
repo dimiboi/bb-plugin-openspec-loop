@@ -21,6 +21,14 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 - Start with a focused check. For broader checks, use the [verification checklist](CONTRIBUTING.md#verification) and record results on the final candidate. For docs-only changes, run `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`.
 - Test processes must not outlive their command. Stop every server or daemon you start in a checkout; leftovers block Loop's clearance.
 
+## Workers are nondeterministic
+
+- Never make a worker repeat an earlier result, and never route on model prose. Record each result once, pass its receipt, and branch only on facts the plugin checks itself. A worker's fields, typed or not, are claims.
+- If the same failure comes back after one retry, fix the mechanism. Don't retry again or reword the prompt.
+- Don't add retry paths or recovery branches, or raise limits, without evidence from real runs.
+- Keep `catch` blocks in claim, handoff and archive code narrow. Concurrency tests need negative controls: conflicting outcomes and unrelated errors must still fail.
+- Fix a delivery in the thread and checkout that own it. Put one change's defects into one repair instead of new increments.
+
 ## Keep the repository public
 
 This repository is public. Specs, docs, code, tests, commit messages and branch names must stand on their own for an outside reader.

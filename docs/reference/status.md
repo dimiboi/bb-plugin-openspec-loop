@@ -56,7 +56,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 
 During live reporting, `phase` and `stockResult` fall through when the run value is null or absent. A null last-call value survives the fallback. Without that call value, the key is omitted. `runPhase` and `runResult` preserve explicit run nulls. On owner close, the fields use the saved evidence, which can retain nulls even if stock history becomes unavailable. Ordinary close saves null call IDs and phases when no call exists. Abandonment saves null phase and child with call IDs and phases omitted.
 
-On full runs and single-phase revision runs, the issued stock result is a receipt that identifies a verdict already committed by Loop. A full run's receipt adds only the typed routing fields `kind`, `retryable`, `reroute` and `stop`. `stockResult`, `runResult` and `callResult` therefore describe stock transport and never replace the accepted verdict: read `latest` for the accepted phase verdict and `outcome.checks` for the checks carried into confirmed archive. Earlier submissions keep full verdicts in those fields.
+On full runs and single-phase revision runs, the issued stock result is a receipt that identifies a verdict already committed by Loop. A full run's receipt adds only the typed routing fields `kind`, `retryable`, `reroute` and `stop`. `stockResult`, `runResult` and `callResult` therefore describe stock transport and never replace the accepted verdict: read `latest` for the accepted phase verdict and `outcome.checks` for the checks carried into confirmed archive.
 
 ## Settling
 

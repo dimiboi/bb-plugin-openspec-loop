@@ -132,7 +132,7 @@ def acknowledgement_audit(evidence):
     audits = []
     for call in evidence.get("calls", []):
         run = by_run.get(call.get("runId"), {})
-        if run.get("args", {}).get("resultTransport") != "ack-v1":
+        if run.get("args", {}).get("step") in (None, "Archive"):
             continue
         saved = evidence.get("acceptances", {}).get(call.get("id"), {})
         context = saved.get("context")
@@ -485,7 +485,7 @@ def assess(evidence):
     check("selectedWorkflowSource", bool(runs) and all(r.get("sourceHash") == evidence.get("sourceHash") for r in runs))
     check("sameOwner", bool(runs) and all(r.get("originThreadId") == parent for r in runs))
     check("compactSuccessorTransport", len(runs) == MAX_RUNS and all(
-        run.get("args", {}).get("resultTransport") == ("ack-v1" if index in (1, 2, 3, 4) else None)
+        (run.get("args", {}).get("step") not in (None, "Archive")) == (index in (1, 2, 3, 4))
         for index, run in enumerate(runs)))
     ack_audit = acknowledgement_audit(evidence)
     check("ackBoundToFullAcceptance", len(ack_audit) == 4 and all(

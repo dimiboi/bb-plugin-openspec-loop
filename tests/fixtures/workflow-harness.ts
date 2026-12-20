@@ -34,9 +34,7 @@ export const domainEvidence = {
   implementation: "code",
   gitStatus: [],
 } as unknown as Evidence;
-// receipts: new full submissions use the compact receipt result. Most fixtures exercise the original full-verdict
-// contract that saved submissions keep, so they start without it.
-export function harness(t: Pick<TestContext, "after">, db = new Database(":memory:"), receipts = false) {
+export function harness(t: Pick<TestContext, "after">, db = new Database(":memory:")) {
   const hooks: { [method: string]: (input: any) => unknown } = {};
   const published = new Map<string, History>();
   const workers = new Map<string, { callId: string; runId: string; archived?: boolean; environmentId?: string }>();
@@ -210,7 +208,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       }),
     },
   };
-  const reload = () => loop(mock as unknown as BbPluginApi, () => { hooks.stockAccess?.(null); return stock; }, undefined, receipts);
+  const reload = () => loop(mock as unknown as BbPluginApi, () => { hooks.stockAccess?.(null); return stock; }, undefined);
   const api = reload();
   const durable = openHandoffs(db);
   // Test-only: every stored handoff, closed or not, newest first.

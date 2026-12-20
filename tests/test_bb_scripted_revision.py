@@ -18,7 +18,7 @@ class RevisionFixtureTests(unittest.TestCase):
         latest = dict(phase="Verify", attempt="attempt-fixture", call="call-fixture", child="thr_fixture_worker",
             fingerprint="fixture-fingerprint", result=result)
         record = dict(id="handoff-fixture", latest=latest, checks=checks, evidence={"Verify": {"result": result}})
-        run = dict(id="run-fixture", args=dict(handoff=record["id"], attempt=latest["attempt"], step="Verify", resultTransport="ack-v1"))
+        run = dict(id="run-fixture", args=dict(handoff=record["id"], attempt=latest["attempt"], step="Verify"))
         payload = dict(version=1, handoff=record["id"], attempt=latest["attempt"], run=run["id"], call=latest["call"],
             worker=latest["child"], phase="Verify", fingerprint=latest["fingerprint"], result=result)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
