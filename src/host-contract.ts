@@ -56,7 +56,38 @@ export type Evidence = z.infer<typeof evidence>;
 
 export const processIdentity = z.object({ started: z.string().optional(), boot: z.string().optional() });
 export type ProcessIdentity = z.infer<typeof processIdentity>;
-const handoff = z.object({ identity: z.string(), plan: z.string(), mainSpecs: z.string() });
+export const checkSpec = z.object({
+  id: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  command: z.string().refine(value => value.trim() !== "", "command must not be blank"),
+  timeoutMs: z.number().int().positive(),
+});
+export type CheckSpec = z.infer<typeof checkSpec>;
+// The Loop-owned declaration of a checkout's final checks.
+export const declaration = z.object({ checks: z.array(checkSpec).min(1) }).refine(
+  value => new Set(value.checks.map(check => check.id)).size === value.checks.length, "check IDs must be unique");
+export const declarationShape = '{ "checks": [{ "id": "unit", "command": "npm test", "timeoutMs": 600000 }] }';
+export const declarationFile = "openspec-loop.json";
+export const checkRun = z.object({
+  id: z.string(),
+  command: z.string(),
+  exitCode: z.number().nullable(),
+  signal: z.string().optional(),
+  timedOut: z.boolean(),
+  durationMs: z.number(),
+  outputTail: z.string(),
+  before: z.string(),
+  after: z.string(),
+});
+export type CheckRun = z.infer<typeof checkRun>;
+export const archiveRun = checkRun.omit({ outputTail: true });
+export type ArchiveRun = z.infer<typeof archiveRun>;
+// A run passes only when it exited zero in time and the checkout was the requested candidate before and after it.
+export const passed = (run: Pick<CheckRun, "exitCode" | "timedOut" | "before" | "after">, full: string) =>
+  run.exitCode === 0 && !run.timedOut && run.before === full && run.after === full;
+// The declared IDs that have no passing run on this fingerprint.
+export const missingRuns = (declared: string[], runs: Pick<CheckRun, "id" | "exitCode" | "timedOut" | "before" | "after">[], full: string) =>
+  declared.filter(id => !runs.some(run => run.id === id && passed(run, full)));
+const handoff = z.object({ identity: z.string(), plan: z.string(), mainSpecs: z.string(), checks: z.array(checkSpec) });
 export type Handoff = z.infer<typeof handoff>;
 const inventory = z.array(z.object({ path: z.string(), content: z.string(), mode: z.number() }));
 const args = z.object({ workspace, change: changeName });
@@ -65,6 +96,8 @@ const intent = args.extend({
   destination: z.string(),
   timeZone: z.string(),
   checks: z.array(z.string()),
+  declared: z.array(z.string()),
+  checkRuns: z.array(archiveRun),
   verified: evidence,
   baseline: inventory,
   expected: inventory,
@@ -76,6 +109,7 @@ const outcome = z.object({
   change: changeName,
   intentId: z.string(),
   checks: z.array(z.string()),
+  checkRuns: z.array(archiveRun),
   active: z.string(),
   archive: z.string(),
   specRoot: z.string(),
@@ -112,7 +146,13 @@ export const hostContract = defineRpcContract({
     output: z.array(z.object({ location: z.string(), evidence: z.string(), expected: z.string() })),
   },
   prepare: {
-    input: args.extend({ id: z.string(), checks: z.array(z.string()), verified: evidence }),
+    input: args.extend({
+      id: z.string(),
+      checks: z.array(z.string()),
+      declared: z.array(z.string()),
+      checkRuns: z.array(checkRun),
+      verified: evidence,
+    }),
     output: intent,
   },
   gate: { input: intent, output: z.boolean() },
@@ -124,6 +164,22 @@ export const hostContract = defineRpcContract({
     }),
     output: outcome,
   },
+  runChecks: {
+    input: z.object({
+      workspace,
+      handoff: z.string(),
+      attempt: z.string(),
+      fingerprint: z.string(),
+      checks: z.array(checkSpec),
+    }),
+    output: z.discriminatedUnion("state", [
+      z.object({ state: z.literal("running"), runs: z.array(checkRun), current: z.string().nullable() }),
+      z.object({ state: z.literal("finished"), runs: z.array(checkRun) }),
+      z.object({ state: z.literal("mismatch"), observed: z.string() }),
+      z.object({ state: z.literal("error"), error: z.string() }),
+    ]),
+  },
+  stopChecks: { input: z.object({ handoff: z.string() }), output: z.literal(true) },
   writable: {
     input: z.object({ workspace, roots: z.array(z.string()), unrestricted: z.boolean() }),
     output: z.literal(true),

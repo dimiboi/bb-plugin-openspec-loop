@@ -285,7 +285,10 @@ async function turn(prompt, update) {
   for (let i = 0; i < 45; i++) {
     try {
       clearance = phase("begin", { roots: [checkout] });
-      break;
+      // A pending begin grants nothing yet: wait read-only and ask again.
+      if (!clearance?.pending) break;
+      await delay(250);
+      if (i === 44) throw new Error("Begin stayed pending: " + clearance.reason);
     } catch (e) {
       if (i === 0) log("waiting", { stage, runId });
       if (revisionConfig && stage === "Apply" && existsSync(join(root, "accepted-revision.json")) &&
@@ -380,7 +383,7 @@ async function turn(prompt, update) {
         ...testPreparation,
         "expected correction once your commands settle",
         "return blocked and identify the prerequisite and affected checks",
-        "run all agreed final checks on the final candidate and record their results",
+        "Begin may stay pending while Loop runs the repository's declared final checks",
       ],
     }[stage];
     if (expected) {

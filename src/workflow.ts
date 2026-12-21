@@ -43,8 +43,9 @@ const skills = { Revise: "openspec-update-change",
 const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
   "Run a relevant focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix when the focused check can expose a candidate defect. " +
   "Do not install into, reconfigure or otherwise change the owner's running applications, installed plugins or user configuration. " +
-  "Make live checks on an isolated instance that you start and stop yourself. If no isolated instance can provide the observation, report blocked naming the check and leave the owner's environment unchanged. " +
-  "Archive changes the canonical specs, so a check that reads them, such as documentation coverage of spec requirements, can pass now and fail after archive. " +
+  "Make live checks on an isolated instance that you start and stop yourself. If no isolated instance can provide the observation, report blocked naming the check and leave the owner's environment unchanged.";
+// Apply and Repair only: Loop runs the declared final checks at Verify, so Verify is not told to repeat this.
+const archivedCheck = "Archive changes the canonical specs, so a check that reads them, such as documentation coverage of spec requirements, can pass now and fail after archive. " +
   "Also run each such check on the archived result: copy the checkout, and the planning root when it is separate, to a scratch directory outside them, run openspec archive for the change there, run the check in the copy, then delete the copy. A failure there counts like any other failing check.";
 const planningRules = "Plan within Loop's phase rules: no tracked task may require Apply to edit planning artifacts (proposal, design, spec deltas or task wording) beyond marking its checkbox complete, " +
   "and no tracked task may need the change archived first. Put work that can happen only after archive in the plan's workflow follow-up, outside the tracked tasks.";
@@ -69,12 +70,14 @@ const directions = {
     "The only permitted plan edit is marking an existing checkbox complete in tasks.md by changing [ ] to [x]. " +
     "Record implementation notes, repair details, and test evidence in the phase result. " +
     "If the work requires a plan revision, submit a blocked phase result with the proposed revision and set planRevision to true before editing the plan; Loop routes the request. " +
-    testPreparation,
+    testPreparation + " " + archivedCheck,
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks. " +
     testPreparation + " " +
     "If you reproduce a defect that prevents acceptance, promptly submit findings with the location, reproduction evidence, and expected correction once your commands settle. Skip the remaining expensive checks on that candidate. " +
     "If an unmet test prerequisite prevents you from verifying the candidate or establishing a candidate defect, return blocked and identify the prerequisite and affected checks. " +
-    "Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
+    "Begin may stay pending while Loop runs the repository's declared final checks on the candidate; keep waiting read-only. The clearance carries Loop's recorded runs of those checks. " +
+    "Judge intent and quality with them and do not run or report the declared final checks yourself. Loop records a failed run as a finding. " +
+    "Any focused check you run yourself is a note, not a substitute for the recorded runs.",
   Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
 // A Review, Revise or Apply call ended without an accepted result: its edits and checked boxes stay untrusted until a writer accounts for them.

@@ -44,14 +44,17 @@ The `fresh` case exercises packaged prompt delivery and the clean lifecycle, inc
 
 When the full stock matrix runs longer than an agent's foreground command limit, run each case in the foreground with `npm run test:stock -- --case <name>`. `npm run test:stock -- --help` lists the cases.
 
-Run and record all agreed acceptance checks on the final candidate. The development checks are listed below.
+The final checks of this repository are declared in [`openspec-loop.json`](openspec-loop.json), the file every checkout declares for Loop. At Verify, Loop runs each declared check itself on the final candidate and records the run, so a verifier does not repeat them. Run them yourself before handing off a candidate. [`tests/pinned-node.sh`](tests/pinned-node.sh) puts the Node pinned in [`.node-version`](.node-version) first on `PATH` for each command.
 
 ```sh
-npm test
-npm run typecheck
+sh tests/pinned-node.sh npm test
+sh tests/pinned-node.sh npm run typecheck
 bb plugin types --check
-bb plugin build
+sh tests/pinned-node.sh npm run test:docs:archived
+sh tests/pinned-node.sh npm run test:stock
 ```
+
+`npm run test:docs:archived` runs the docs test on a scratch copy where every active change is archived, because archive changes the canonical specs that test reads. It never writes to the checkout and removes the copy on every exit path. Also run `bb plugin build` and `openspec validate --all --strict` on the final candidate.
 
 ### Verification timing
 

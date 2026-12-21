@@ -3,7 +3,7 @@ import { isAbsolute, normalize, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Selections } from "./phase-skills.ts";
-import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys, type ProcessIdentity } from "./host-contract.ts";
+import { sameWorkspace, type CheckRun, type Workspace, type Handoff, type Evidence, type ClaimKeys, type ProcessIdentity } from "./host-contract.ts";
 import type { History } from "./stock.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
@@ -281,7 +281,8 @@ export interface Record {
   // The interrupted call whose partial work no accepted Apply has accounted for yet. The attempt's args carry a copy.
   interrupted?: Interrupted;
   reviewed?: Evidence;
-  verified?: Evidence;
+  // The runs of the accepted clean Verify, which Archive needs in whatever attempt it continues.
+  verified?: Evidence & { checkRuns?: CheckRun[] };
   checks?: string[];
   assessed?: ArchiveIntent;
   intent?: ArchiveIntent;
@@ -321,6 +322,8 @@ export interface Record {
   };
   // Every call's accepted verdict, newest last, so later calls get the original evidence from Loop and not from stock.
   acceptances?: Acceptance[];
+  // Loop-run final checks by attempt and checked fingerprint. A run is never repeated for the same key.
+  checkRuns?: { attempt: string; fingerprint: string; runs: CheckRun[] }[];
   // Each checker's last findings round. `repaired` is set once a writer accepted a repair after those findings.
   progress?: { [stage in "Review" | "Verify"]?: { rounds: number; fingerprint: string; repaired: boolean } };
   evidence?: EvidenceRecord;

@@ -16,7 +16,7 @@ import { command, resolveWorkspace } from "../src/host-workspace.ts";
 import { recoverySummary } from "../src/recovery-summary.ts";
 import { loopCommand } from "../src/cli.ts";
 
-import { fixturePhaseModels, fixturePin, domainEvidence, harness, lifecycleEvents, request, target, workspace } from "./fixtures/workflow-harness.ts";
+import { fixturePhaseModels, fixturePin, domainEvidence, passingRun, verifiedEvidence, harness, lifecycleEvents, request, target, workspace } from "./fixtures/workflow-harness.ts";
 
 const clean = { kind: "clean" as const, findings: [], checks: ["full suite"], evidence: "input-hash" };
 const done = { ...clean, kind: "done" as const };
@@ -140,7 +140,7 @@ test("confirmed archive and checks remain visible when stock history becomes una
   const history = publish(record.id, "Archive");
   history.run.status = "succeeded";
   const outcome = {
-    kind: "success" as const, change: request.change, intentId: "intent", checks: ["verified"],
+    kind: "success" as const, change: request.change, intentId: "intent", checks: ["verified"], checkRuns: [],
     active: workspace.changeDir, archive: "/archive/feature", specRoot: "/specs",
     differences: [], lastAction: "authorized", gitStatus: [], observation: "disk",
   };
@@ -345,6 +345,7 @@ function assertReviewedPlanDirections(prompt: string) {
   assert.doesNotMatch(prompt, /for the owner/);
 }
 
+const archivedCheck = /run each such check on the archived result: copy the checkout[\s\S]*run openspec archive for the change there/;
 function assertTestPreparation(prompt: string) {
   assert.match(prompt, /select and verify the repository-declared runtime.*version child processes resolve.*dependencies are usable in the actual test environment/);
   assert.match(prompt, /focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix/);
@@ -367,6 +368,7 @@ test("the initial Apply assignment protects the reviewed plan", async () => {
   assert.equal(apply.title, "Apply: return-after-workflow-handoff");
   assertReviewedPlanDirections(apply.prompt);
   assertTestPreparation(apply.prompt);
+  assert.match(apply.prompt, archivedCheck);
 });
 
 test("Repair assignments protect the reviewed plan and carry outstanding Verify findings", async () => {
@@ -387,6 +389,7 @@ test("Repair assignments protect the reviewed plan and carry outstanding Verify 
     assert.match(prompt, /repair outstanding findings even if all tasks are checked/);
     assertReviewedPlanDirections(prompt);
     assertTestPreparation(prompt);
+    assert.match(prompt, archivedCheck);
     assert.equal(run.outcome.kind, "done");
   }
 });
@@ -470,7 +473,9 @@ test("only Archive follows nextAction and submits its observation directly to st
 });
 
 test("independent rechecks follow partial repairs with all boxes checked", async () => {
-  assert.throws(() => checkVerdict("Verify", { ...clean, checks: [" "] }));
+  // Loop's own runs decide the declared checks, so a blank list of notes is no longer a defect.
+  assert.doesNotThrow(() => checkVerdict("Verify", { ...clean, checks: [" "] }));
+  assert.doesNotThrow(() => checkVerdict("Verify", { ...clean, checks: [] }));
   assert.throws(() => checkVerdict("Review", { ...clean, findings: [issue] }));
   const other = { ...finding, evidence: "changed-input", findings: [{ ...issue, location: "feature.ts:8" }] };
   const { calls, outcome, issued } = await trace("review", [clean, done, finding, done, other, done, clean, done]);
@@ -487,7 +492,7 @@ test("independent rechecks follow partial repairs with all boxes checked", async
     assertTestPreparation(prompt);
     assert.match(prompt, /submit findings with the location, reproduction evidence, and expected correction once your commands settle.*Skip the remaining expensive checks/);
     assert.match(prompt, /unmet test prerequisite.*return blocked and identify the prerequisite and affected checks/);
-    assert.match(prompt, /Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them/);
+    assert.match(prompt, /Begin may stay pending while Loop runs the repository's declared final checks[^\n]*Loop's recorded runs[^\n]*do not run or report the declared final checks yourself/);
   }
   assert.ok(calls[7].prompt.includes("Prior evidence " + JSON.stringify(issued[6])));
   assert.equal(outcome.kind, "done");
@@ -630,7 +635,7 @@ test("Archive clearance selects the persisted action and early observation prese
   const history = publish(record.id, "Archive");
   store.update(record, (r) => {
     r.workflowId = history.run.id;
-    r.verified = domainEvidence;
+    r.verified = verifiedEvidence;
     r.assessed = { id: "approved", workspace, invocation: ["archive", request.change] } as typeof r.assessed;
   });
   const scope = { handoff: record.id, attempt: record.args.attempt, phase: "Archive" as const };
@@ -693,7 +698,7 @@ test("two cleared Archives cannot authorize across a completed peer write", asyn
     const h = publish(r.id, "Archive");
     store.update(r, (v) => {
       v.workflowId = h.run.id;
-      v.verified = domainEvidence;
+      v.verified = verifiedEvidence;
       v.assessed = {
         id: owner,
         workspace: ws,
@@ -1196,7 +1201,6 @@ for (const variant of ["receipt", "trailing newline", "copied verdict", "stale c
     const { call, phase } = await run.open("Verify");
     if (variant === "trailing newline") {
       await assert.rejects(phase({ action: "result", result: { ...report, evidence: " \t\n" } }), /"evidence"/);
-      await assert.rejects(phase({ action: "result", result: { ...report, checks: [" "] } }), /requires a nonblank check/);
     }
     const accepted = stockPhaseResult(await phase({ action: "result", result: report }));
     const latest = f.store.get(id).latest;
@@ -1663,7 +1667,7 @@ test("resume routes preserve durable receipts and apply only the requested side 
         const approval = exception?.approval ?? staleApproval;
         const intent = { id: "archive-intent", destination: "/archive/feature" } as NonNullable<typeof r.intent>;
         const outcome = {
-          kind: "success" as const, change: request.change, intentId: intent.id, checks: ["verified"],
+          kind: "success" as const, change: request.change, intentId: intent.id, checks: ["verified"], checkRuns: [],
           active: workspace.changeDir, archive: intent.destination, specRoot: "/specs",
           differences: [], lastAction: "authorized", gitStatus: [], observation: "disk",
         };
@@ -2657,7 +2661,7 @@ test("old IDs retain the owner's disposition, blocked phase and evidence across 
     const [closed, simultaneous] = await Promise.all([api.close(r.owner, key), api.close(r.owner, key)]);
     assert.deepEqual(simultaneous, closed);
     // Settlement scans for detached processes and makes no other host call.
-    assert.deepEqual(reads.filter(method => method !== "detached"), []);
+    assert.deepEqual(reads.filter(method => method !== "detached" && method !== "stopChecks"), []);
     assert.deepEqual(store.get(r.id), { ...original, closed: true, closedAt: store.get(r.id).closedAt, ownerClosure: closed.ownerClosure });
     assert.ok(store.get(r.id).closedAt! <= Date.now());
     assert.equal(closed.phase, phase);
@@ -2715,7 +2719,7 @@ test("authorization and close cannot both win, including a delayed final authori
     const { api, store, r, h, hooks, stock } = closeFixture(t, "Archive");
     store.update(r, row => {
       row.assessed = { id: "intent", destination: "/archive", invocation: ["archive"] } as typeof row.assessed;
-      row.verified = domainEvidence;
+      row.verified = verifiedEvidence;
     });
     const input = { handoff: r.id, attempt: r.args.attempt, phase: "Archive" as const, action: "authorize" as const, pid: 4321 };
     const running = structuredClone(h);
@@ -3230,7 +3234,7 @@ test("lost or mismatched stock responses remain pending across reload and histor
 
 function archiveOutcome(r: ReturnType<ReturnType<typeof openHandoffs>["get"]>, kind: "success" | "inspection") {
   return {
-    kind, change: r.request.change, intentId: r.intent?.id ?? "intent", checks: ["verified"],
+    kind, change: r.request.change, intentId: r.intent?.id ?? "intent", checks: ["verified"], checkRuns: [],
     active: r.workspace.changeDir, archive: "/archive/feature", specRoot: "/specs",
     differences: kind === "success" ? [] : ["Verified implementation changed"],
     lastAction: "authorized", gitStatus: [], observation: "disk-" + kind,
@@ -3242,7 +3246,7 @@ test("Archive helper failure remains execution evidence through settled closeout
     await t.test(move, async t => {
       const { api, store, r, h, hooks, dispatches } = closeFixture(t, "Archive");
       const intent = { id: "intent", destination: "/archive/feature", invocation: ["archive", request.change] } as NonNullable<typeof r.intent>;
-      store.update(r, row => { row.assessed = intent; row.verified = domainEvidence; });
+      store.update(r, row => { row.assessed = intent; row.verified = verifiedEvidence; });
       h.run.status = h.calls.at(-1)!.status = "running";
       const scope = { handoff: r.id, attempt: r.args.attempt, phase: "Archive" as const };
       const hold = () => store.archiveHold(r.hostId, r.workspace.planningRoot);
@@ -4202,7 +4206,8 @@ test("every prompt carries the evidence record and the phase rules reach the rig
     if (stage === "Apply" || stage === "Verify") assert.match(prompt, isolated);
     else assert.doesNotMatch(prompt, isolated);
     const archived = /check that reads them[^\n]*can pass now and fail after archive[^\n]*scratch directory outside them, run openspec archive for the change there, run the check in the copy/;
-    if (stage === "Apply" || stage === "Verify") assert.match(prompt, archived);
+    // Loop runs the declared final checks at Verify, including the archived-copy one, so only writers are told to.
+    if (stage === "Apply") assert.match(prompt, archived);
     else assert.doesNotMatch(prompt, archived);
   }
   const waits = /Never end a turn before submitting the workflow result[^\n]*Split a command that cannot finish within the foreground limit[^\n]*Stop a command you cannot wait for, then report blocked and name it[^\n]*follow it and submit again in this same call/;
@@ -6513,7 +6518,7 @@ test("the archive gate still fails when a peer closeout is followed by pruning",
   const h = publish(r.id, "Archive");
   store.update(r, (v) => {
     v.workflowId = h.run.id;
-    v.verified = domainEvidence;
+    v.verified = verifiedEvidence;
     v.assessed = { id: "gate", workspace: ws, invocation: ["archive", "gate"], verified: domainEvidence } as NonNullable<typeof v.assessed>;
   });
   const scope = { handoff: r.id, attempt: r.args.attempt, phase: "Archive" as const };
@@ -9695,7 +9700,7 @@ function archiveReady(t: TestContext) {
     invocation: ["archive", request.change], lastAction: "authorized",
   } as unknown as NonNullable<typeof f.r.assessed>;
   f.h.run.status = f.h.calls.at(-1)!.status = "running";
-  f.store.update(f.r, row => { row.assessed = assessed; row.verified = domainEvidence; });
+  f.store.update(f.r, row => { row.assessed = assessed; row.verified = verifiedEvidence; });
   const scope = { handoff: f.r.id, attempt: f.r.args.attempt, phase: "Archive" as const };
   const calls: string[] = [];
   f.hooks.gate = (intent: typeof assessed) => { calls.push("gate:" + intent.destination); return intent.destination === "/archive/day-2"; };
@@ -10820,4 +10825,212 @@ test("a handoff without the recovery policy claims no automatic slots", async t 
   const r = f.store.get(out!.handoff);
   assert.equal(recoverySummary({ ...r, args: { ...r.args, recovery: undefined } }).budget.remaining, 0);
   assert.equal(recoverySummary({ ...r, args: { ...r.args, recovery: { version: 1 } } }).budget.remaining, 3);
+});
+
+// Final checks that Loop runs at Verify clearance.
+type RunnerRequest = { handoff: string; attempt: string; fingerprint: string; checks: { id: string }[] };
+async function verifyReady(t: TestContext, checks = [{ id: "unit", command: "true", timeoutMs: 1000 }]) {
+  const f = harness(t);
+  f.hooks.prepare = () => ({ id: "intent", verified: domainEvidence });
+  const id = (await f.api.start("parent", request))!.handoff;
+  f.store.update(f.store.get(id), row => { row.admitted.checks = checks; });
+  const run = await phaseRun(f, id);
+  await (await run.begin("Review"))(clean);
+  await (await run.begin("Apply"))(done);
+  const requests: RunnerRequest[] = [];
+  const answer = (progress: (request: RunnerRequest) => unknown) => {
+    f.hooks.runChecks = input => { requests.push(input as RunnerRequest); return progress(input as RunnerRequest); };
+  };
+  const finished = (request: RunnerRequest, over: Partial<Omit<ReturnType<typeof passingRun>, "exitCode">> & { exitCode?: number | null; signal?: string } = {}) => ({
+    state: "finished", runs: request.checks.map(check => ({ ...passingRun(request.fingerprint, check.id), ...over })),
+  });
+  return { f, id, run, requests, answer, finished };
+}
+
+test("Verify begin stays pending while Loop runs the declared checks, then clears with the recorded runs", async (t) => {
+  const { f, id, run, requests, answer, finished } = await verifyReady(t);
+  let polls = 0;
+  answer(request => ++polls < 3 ? { state: "running", runs: [], current: "unit" } : finished(request));
+  const first = run.spawn("Verify");
+  const pending = await first.phase({ action: "begin", roots: [workspace.checkout] }) as { pending?: boolean; reason?: string };
+  assert.equal(pending.pending, true);
+  assert.match(pending.reason ?? "", /unit running/);
+  assert.equal(f.store.get(id).clearance?.phase, "Apply");
+  assert.equal((await first.phase({ action: "begin", roots: [workspace.checkout] }) as { pending?: boolean }).pending, true);
+  const cleared = await first.phase({ action: "begin", roots: [workspace.checkout] }) as { clearance?: boolean; checkRuns?: unknown[] };
+  assert.equal(cleared.clearance, true);
+  assert.equal(cleared.checkRuns?.length, 1);
+  assert.deepEqual(requests.map(request => [request.handoff, request.fingerprint, request.checks.map(check => check.id)]),
+    [[id, domainEvidence.full, ["unit"]], [id, domainEvidence.full, ["unit"]], [id, domainEvidence.full, ["unit"]]]);
+  const saved = f.store.get(id).checkRuns!;
+  assert.deepEqual(saved.map(entry => [entry.attempt, entry.fingerprint, entry.runs.map(r => r.id)]),
+    [[f.store.get(id).args.attempt, domainEvidence.full, ["unit"]]]);
+  // The same call begins again on the replay and starts nothing.
+  await first.phase({ action: "begin", roots: [workspace.checkout] });
+  assert.equal(requests.length, 3);
+});
+
+test("a repeated Verify on the same fingerprint reuses the runs, a new attempt reruns them and they survive a reload", async (t) => {
+  const { f, id, run, requests, answer, finished } = await verifyReady(t);
+  answer(request => finished(request));
+  const { phase } = run.spawn("Verify");
+  const begin = async () => {
+    f.store.update(f.store.get(id), row => { row.clearance = undefined; });
+    await phase({ action: "begin", roots: [workspace.checkout] });
+  };
+  await begin();
+  assert.equal(requests.length, 1);
+  await begin();
+  assert.equal(requests.length, 1);
+  await f.reload().reconcile();
+  await begin();
+  assert.equal(requests.length, 1);
+  assert.equal(f.store.get(id).checkRuns?.length, 1);
+  f.store.update(f.store.get(id), row => { row.checkRuns![0].attempt = "an-earlier-attempt"; });
+  await begin();
+  assert.equal(requests.length, 2);
+});
+
+test("a lost host job restarts only the checks with no recorded run, and a mismatch refuses begin", async (t) => {
+  const checks = ["lint", "unit"].map(name => ({ id: name, command: "true", timeoutMs: 1000 }));
+  const { f, id, run, requests, answer, finished } = await verifyReady(t, checks);
+  f.store.update(f.store.get(id), row => {
+    row.checkRuns = [{ attempt: row.args.attempt, fingerprint: domainEvidence.full, runs: [passingRun(domainEvidence.full, "lint")] }];
+  });
+  answer(request => finished(request));
+  const { phase } = run.spawn("Verify");
+  const begin = () => phase({ action: "begin", roots: [workspace.checkout] });
+  await begin();
+  assert.deepEqual(requests.map(request => request.checks.map(check => check.id)), [["unit"]]);
+  assert.deepEqual(f.store.get(id).checkRuns![0].runs.map(r => r.id), ["lint", "unit"]);
+  f.store.update(f.store.get(id), row => { row.checkRuns = []; row.clearance = undefined; });
+  answer(() => ({ state: "mismatch", observed: "elsewhere" }));
+  await assert.rejects(begin(), /Inputs changed before the final checks started/);
+  assert.equal(f.store.get(id).clearance, undefined);
+  answer(() => ({ state: "error", error: "spawn failed" }));
+  await assert.rejects(begin(), /spawn failed/);
+});
+
+for (const [label, over, expected] of [
+  ["a failing exit code", { exitCode: 2, outputTail: "2 tests failed" }, /Exited 2[\s\S]*2 tests failed/],
+  ["a timeout", { exitCode: null, signal: "SIGTERM", timedOut: true }, /Timed out/],
+  ["a check that changed the checkout", { after: "changed-by-check" }, /checkout changed during the run/],
+] as const)
+  test("a Verify result with " + label + " takes the repair route even when the verdict claims every check passed", async (t) => {
+    const { f, id, run, answer, finished } = await verifyReady(t);
+    answer(request => finished(request, over));
+    const verify = await run.begin("Verify");
+    const result = await verify({ ...clean, checks: ["every check passed"] }) as { kind: string };
+    const latest = f.store.get(id).latest!.result as { kind: string; findings: { location: string; evidence: string; expected: string }[] };
+    assert.equal(latest.kind, "findings");
+    assert.equal(latest.findings.length, 1);
+    assert.equal(latest.findings[0].location, "check unit: true");
+    assert.match(latest.findings[0].evidence, expected);
+    assert.equal(f.store.get(id).verified, undefined);
+    assert.ok(result);
+    // Findings route to repair, and a fresh Verify on the repaired candidate runs new checks.
+    assert.equal(f.store.get(id).progress?.Verify?.rounds, 1);
+  });
+
+test("a check that changes the checkout while it runs ends in a located finding, not a begin refusal", async (t) => {
+  const { f, id, run, requests, answer, finished } = await verifyReady(t);
+  answer(request => {
+    // The host keeps one job per attempt: a poll that observes the changed checkout still sees that job, and its runs when done.
+    if (requests.length === 1) { f.snapshots.value.full = "changed-by-check"; return { state: "running", runs: [], current: "unit" }; }
+    // The real host's run started on the original fingerprint and ended on the changed one.
+    return finished(request, { before: domainEvidence.full, after: "changed-by-check" });
+  });
+  const first = run.spawn("Verify");
+  const pending = await first.phase({ action: "begin", roots: [workspace.checkout] }) as { pending?: boolean };
+  assert.equal(pending.pending, true);
+  const second = await first.phase({ action: "begin", roots: [workspace.checkout] }) as { clearance?: boolean };
+  assert.equal(second.clearance, true);
+  assert.equal(requests.length, 2);
+  await first.opened();
+  await first.phase({ action: "result", result: { ...clean, checks: ["every check passed"] } });
+  const latest = f.store.get(id).latest!.result as { kind: string; findings: { location: string; evidence: string }[] };
+  assert.equal(latest.kind, "findings");
+  assert.equal(latest.findings[0].location, "check unit: true");
+  assert.match(latest.findings[0].evidence, /checkout changed during the run/);
+  assert.equal(f.store.get(id).verified, undefined);
+});
+
+test("negative control: a clean Verify claiming passing checks is refused without a recorded passing run", async (t) => {
+  const { f, id, run, answer, finished } = await verifyReady(t);
+  answer(request => finished(request));
+  const { phase, call } = await run.open("Verify");
+  // The runs belong to another fingerprint, as when the checkout moved after they ran.
+  f.store.update(f.store.get(id), row => { row.checkRuns![0].fingerprint = "stale"; });
+  await assert.rejects(phase({ action: "result", result: { ...clean, checks: ["unit passed", "typecheck passed"] } }), /passing run of each declared check[\s\S]*unit/);
+  assert.equal(f.store.get(id).verified, undefined);
+  assert.equal(f.store.get(id).assessed, undefined);
+  assert.equal(f.store.get(id).latest?.phase, "Apply");
+  void call;
+});
+
+test("a clean Verify with an empty checks list and a passing run for every declared check is accepted and reaches Archive", async (t) => {
+  const { f, id, run, answer, finished } = await verifyReady(t);
+  answer(request => finished(request));
+  const verify = await run.begin("Verify");
+  const accepted = await verify({ ...clean, checks: [] });
+  assert.ok(accepted);
+  const saved = f.store.get(id);
+  assert.equal(saved.verified?.checkRuns?.length, 1);
+  assert.equal(saved.verified?.checkRuns?.[0].id, "unit");
+  await run.open("Archive");
+});
+
+test("Archive continues in a new attempt using the runs kept with the accepted Verify, and refuses without them", async (t) => {
+  const { f, id, run, answer, finished } = await verifyReady(t);
+  answer(request => finished(request));
+  await (await run.begin("Verify"))(clean);
+  // The continuation opens a new attempt, in which no check was ever run.
+  f.store.update(f.store.get(id), row => { row.checkRuns = []; });
+  const { phase } = run.spawn("Archive");
+  const begin = () => phase({ action: "begin", roots: [workspace.checkout] });
+  assert.equal(((await begin()) as { clearance?: boolean }).clearance, true);
+  f.store.update(f.store.get(id), row => { row.verified!.checkRuns = []; row.clearance = undefined; });
+  await assert.rejects(begin(), /lacks a passing run of: unit/);
+  f.store.update(f.store.get(id), row => { row.verified!.checkRuns = [{ ...passingRun(domainEvidence.full), after: "other" }]; });
+  await assert.rejects(begin(), /lacks a passing run of: unit/);
+});
+
+test("an owner stop stops the checks first, and a failed stop keeps the checkout held", async (t) => {
+  const { f, id } = await verifyReady(t);
+  const stopped: unknown[] = [];
+  f.hooks.stopChecks = input => { stopped.push(input); return true; };
+  f.publish(id, "Verify");
+  await f.api.stop(f.store.get(id).owner, id);
+  assert.deepEqual(stopped.slice(0, 1), [{ handoff: id }]);
+  f.hooks.stopChecks = () => { throw new Error("kill failed"); };
+  const status = await f.api.close(f.store.get(id).owner, id).catch(error => error as Error);
+  assert.ok(status instanceof Error ? /kill failed/.test(status.message) : status.checkoutReleased === false);
+  assert.equal(f.store.get(id).closed, undefined);
+});
+
+test("the Verify assignment leaves the declared final checks to Loop and omits the archived-copy direction", async () => {
+  const { calls } = await trace("review", [clean, done, clean, done]);
+  const verify = calls.find(({ stage }) => stage === "Verify")!.prompt;
+  assertTestPreparation(verify);
+  assert.doesNotMatch(verify, archivedCheck);
+  assert.doesNotMatch(verify, /run all agreed final checks/);
+  assert.match(verify, /Begin may stay pending while Loop runs the repository's declared final checks/);
+  assert.match(verify, /do not run or report the declared final checks yourself/);
+});
+
+test("the declared final checks are pinned on the handoff at start and survive a reload and a later declaration", async (t) => {
+  const f = harness(t);
+  const declared = [{ id: "lint", command: "npm run lint", timeoutMs: 5000 }, { id: "unit", command: "npm test", timeoutMs: 9000 }];
+  f.hooks.intake = (input: unknown) => ({
+    workspace,
+    change: request.change,
+    ...(!(input as { identify: boolean }).identify && { handoff: { ...target.admitted, checks: declared } }),
+  });
+  const id = (await f.api.start("parent", request))!.handoff;
+  assert.deepEqual(f.store.get(id).admitted.checks, declared);
+  // Editing the declaration afterwards changes what a later start pins, not this handoff.
+  f.hooks.intake = () => ({ workspace, change: request.change, handoff: { ...target.admitted, checks: [] } });
+  await f.reload().reconcile();
+  assert.deepEqual(f.store.get(id).admitted.checks, declared);
+  assert.deepEqual(openHandoffs(f.db).get(id).admitted.checks, declared);
 });

@@ -160,7 +160,7 @@ The loop SHALL give the plan reviser and the read-only reviewer distinct workflo
 - **AND** Loop rechecks input freshness and repeats its native assessment when recording a non-blocked Review result
 
 ### Requirement: Independent implementation verification
-The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned workspace. Each verification SHALL assess the agreed scope, the plan, implementation, and check evidence for the work being delivered. A clean Verify SHALL have zero findings and at least one check containing a non-whitespace character, both at submission and when a saved verdict is consumed. Verify SHALL run and record all agreed final checks before reporting clean.
+The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned workspace. Each verification SHALL assess the agreed scope, the plan, implementation, and check evidence for the work being delivered. A clean Verify SHALL have zero findings, both at submission and when a saved verdict is consumed. Its free-text checks are optional notes and SHALL NOT affect acceptance or routing. Loop SHALL run and record all declared final checks before the verifier assesses the candidate.
 
 #### Scenario: Tests pass with an unresolved defect
 - **WHEN** tasks are checked and tests pass but the verifier finds an unmet requirement
@@ -177,14 +177,14 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 
 #### Scenario: Verify submits an invalid clean verdict
 
-- **WHEN** the verifier reports clean with a finding, an empty checks list, or only whitespace in the checks
+- **WHEN** the verifier reports clean with a finding
 - **THEN** the loop explains the invalid result and the verifier can correct it before Archive becomes eligible
 
 #### Scenario: An invalid saved Verify verdict survives restart
 
-- **WHEN** the coordinator recovers a pending clean Verify result with findings or without a nonblank check
+- **WHEN** the coordinator recovers a pending clean Verify result with findings
 - **THEN** the loop withholds Archive and returns the verdict to the verifier for correction
-- **AND** a corrected findings result enters the existing repair round, while a corrected clean result with a nonblank check can advance once the freshness checks pass
+- **AND** a corrected findings result enters the existing repair round, while a corrected clean result with zero findings can advance once the freshness checks and recorded check runs pass
 
 #### Scenario: The project declares test prerequisites
 - **WHEN** Apply, Repair, or Verify prepares to run repository tests in a project that declares a runtime pin or dependency prerequisites
@@ -196,7 +196,7 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 
 #### Scenario: Verify reproduces a defect before final checks finish
 - **WHEN** Verify reproduces a defect in the current candidate that prevents acceptance
-- **THEN** the verifier promptly submits located evidence and the expected correction as findings once its commands settle, without starting remaining expensive checks on that candidate
+- **THEN** the verifier promptly submits located evidence and the expected correction as findings once its commands settle, without starting remaining expensive checks of its own on that candidate
 - **AND** the result takes the existing repair route and a fresh independent Verify checks the repaired candidate
 
 #### Scenario: A test prerequisite prevents verification
@@ -204,13 +204,15 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 - **THEN** the verifier reports a blocked result identifying the prerequisite and the affected checks
 
 #### Scenario: The final candidate is ready for its agreed checks
-- **WHEN** Verify finds the current candidate eligible for final validation
-- **THEN** the verifier runs all agreed final checks on that candidate and records their results before reporting clean
+- **WHEN** Verify clearance is granted on the current candidate
+- **THEN** the verifier receives Loop's recorded runs of every declared final check on that candidate and judges the candidate's intent and quality with them
+- **AND** its assignment does not direct it to run or report the declared final checks, and its own focused checks remain notes
 
 #### Scenario: A check depends on the canonical specs that archive changes
-- **WHEN** Apply, Repair or Verify runs a check whose result depends on the canonical specs, such as documentation coverage of spec requirements
+- **WHEN** Apply or Repair runs a check whose result depends on the canonical specs, such as documentation coverage of spec requirements
 - **THEN** its assignment directs the worker to also run that check on a scratch copy where the change is archived, outside the pinned checkout and planning root
 - **AND** a failure there is reported like any other failing check, so the candidate does not pass checks that fail once the change is archived
+- **AND** a repository with such a check declares a final check whose command archives a scratch copy itself, so Verify relies on a recorded run instead of a verifier's claim
 
 ### Requirement: Decisions in the change thread
 
@@ -917,7 +919,7 @@ Loop SHALL digest ordered path, mode and content values with Verify's encoding r
 
 #### Scenario: Required closeout proof is absent
 
-- **WHEN** the recorded intent lacks required verification evidence, nonblank checks, baseline inventory or expected inventory
+- **WHEN** the recorded intent lacks required verification evidence, a passing recorded run of every pinned check on the verified fingerprint, baseline inventory or expected inventory
 - **THEN** Loop reports which proof is missing, retains the root hold and issues zero repeat writes
 
 #### Scenario: Recorded baseline disagrees with Verify
@@ -2619,3 +2621,129 @@ For Review, Revise, Apply including Repair, and Verify, a stock result SHALL cle
 - **THEN** Loop SHALL refuse before recording authority and leave the handoff, clearance, automatic steps and writer grants unchanged
 - **AND** a failed worker cannot turn an incomplete history into proof of a first call
 - **AND** valid first calls, existing clearances, settled retries after an accepted result with a lost return and direct Verify keep their existing evidence and settlement rules
+
+### Requirement: Declared final checks pinned at start
+
+Each implementation checkout SHALL declare its final checks in a Loop-owned file at the checkout root. Each entry has a unique ID, a nonblank command and a positive timeout. Start SHALL read, validate and pin the list on the handoff, and every attempt of that handoff SHALL use the pinned list.
+
+#### Scenario: The checkout declares its final checks
+
+- **WHEN** the owner starts a change in a checkout whose checks file lists valid entries
+- **THEN** Loop pins the list on the handoff with each check's ID, command and timeout
+- **AND** every later attempt of that handoff, including resume and direct Verify, uses the pinned list
+
+#### Scenario: The checkout has no usable declaration
+
+- **WHEN** the checks file is missing, unreadable or not valid JSON, its list is empty, an entry has a blank command or a timeout that is not a positive integer, or two entries share an ID
+- **THEN** start refuses, names the problem and explains how to declare checks
+- **AND** Loop creates no reservation, claim or stock submission
+
+#### Scenario: A delivery edits the checks file
+
+- **WHEN** Apply or Repair edits the checks file, for example to add a new test suite
+- **THEN** the current handoff keeps the list pinned at its start, and the edit is not a finding in itself
+- **AND** the edited list applies from the next handoff started in that checkout
+
+### Requirement: Loop runs the final checks at Verify clearance
+
+At Verify begin, Loop SHALL run every pinned check on the current candidate before it grants clearance. It SHALL record each run's check ID, command, exit code or timeout, duration, output tail and the workspace fingerprint before and after it, stop every process the check started, and give the verifier the recorded runs.
+
+#### Scenario: Verify begins on a candidate with no recorded runs
+
+- **WHEN** a Verify worker requests clearance and the current attempt has no recorded runs for the candidate's fingerprint
+- **THEN** after the existing clearance gates pass, Loop starts the pinned checks in the background, one at a time in the pinned checkout
+- **AND** begin returns pending with the progress of the checks, and the worker waits read-only and requests clearance again
+- **AND** when every pinned check has a recorded run, clearance returns the runs to the verifier with the rest of its evidence
+
+#### Scenario: A check exceeds its timeout
+
+- **WHEN** a check is still running when its declared timeout expires
+- **THEN** Loop stops the check and every process it started, and records the run as timed out with its duration and output tail
+
+#### Scenario: A check finishes
+
+- **WHEN** a check exits, passing or failing
+- **THEN** Loop stops any process the check started that is still running before it records the run or starts the next check
+- **AND** a process that escaped the check is still found by the existing detached-process settlement
+
+#### Scenario: The handoff stops while checks run
+
+- **WHEN** the owner stops the handoff, or Loop is about to release its checkout claim, while a check is running
+- **THEN** Loop stops every check process of that handoff and confirms they exited before it releases the checkout
+- **AND** if Loop cannot confirm they exited, it keeps the checkout held and reports the unsettled check
+
+#### Scenario: Verify requests clearance again on the same candidate
+
+- **WHEN** a Verify retry, replacement or re-verification in the same attempt requests clearance on a fingerprint that already has recorded runs
+- **THEN** Loop reuses the recorded runs and does not run any check again, whether the runs passed or failed
+
+#### Scenario: A later attempt verifies the same candidate
+
+- **WHEN** an owner-started resume or direct Verify opens a new attempt on a fingerprint with runs recorded in an earlier attempt
+- **THEN** Loop runs the pinned checks again for the new attempt
+
+#### Scenario: The host loses a running check
+
+- **WHEN** the host restarts or loses its background job before every pinned check has a recorded run
+- **THEN** the next clearance request starts the missing runs, because no result was ever recorded for them
+
+#### Scenario: Loop restarts while checks run
+
+- **WHEN** Loop reloads a handoff whose Verify clearance is waiting for check runs
+- **THEN** the recorded runs survive the reload and the next clearance request continues from them
+
+### Requirement: Failed final checks are Verify findings
+
+Loop SHALL treat a failed run of a pinned check on the verified candidate as a located Verify finding. A run fails when the check exits nonzero, times out, or the workspace fingerprint after it differs from the one before. Loop SHALL NOT rerun a failed check automatically.
+
+#### Scenario: A check exits nonzero
+
+- **WHEN** a Verify worker submits a non-blocked result and a recorded run on the verified fingerprint has a nonzero exit or timed out
+- **THEN** Loop records the result as findings, adding one finding per failed run that names the check and command, gives the exit code or timeout with the output tail, and expects the check to exit zero
+- **AND** the result takes the existing repair route, and a fresh Verify on the repaired candidate runs the checks again
+
+#### Scenario: A check changes the checkout
+
+- **WHEN** the fingerprint after a run differs from the fingerprint before it
+- **THEN** Loop records a finding that names the check and expects it to leave the pinned checkout unchanged
+- **AND** the changed candidate cannot be reported clean, because the existing freshness checks refuse a result on changed inputs
+
+#### Scenario: A flaky check fails
+
+- **WHEN** a check fails on a candidate where it passed before, without a related code change
+- **THEN** the failure takes the repair route like any other finding, and Loop adds no retry
+
+### Requirement: Clean Verify requires recorded passing runs
+
+Loop SHALL accept a clean Verify only when every pinned check has a recorded passing run on the verified fingerprint, SHALL keep those runs with the accepted clean Verify, and SHALL authorize Archive only on them, in whichever attempt Archive runs. The verdict's free-text checks SHALL remain notes and SHALL NOT stand in for a recorded run.
+
+#### Scenario: A verifier claims checks passed without a recorded run
+
+- **WHEN** a verifier submits clean with free-text checks that claim the final checks passed, and a pinned check has no recorded passing run on the verified fingerprint
+- **THEN** Loop refuses the result and records no clean Verify, and the handoff cannot reach Archive
+
+#### Scenario: Runs were recorded on a different fingerprint
+
+- **WHEN** the only passing runs for a pinned check were recorded on a fingerprint other than the verified one
+- **THEN** Loop treats the check as having no passing run and refuses the clean Verify or the Archive
+
+#### Scenario: Archive continues in a new attempt
+
+- **WHEN** a clean Verify is accepted, the run ends, and the completion-driven continuation reaches Archive in a new attempt
+- **THEN** Archive uses the passing runs kept with that Verify and does not require runs recorded in the new attempt
+
+#### Scenario: Every pinned check passed on the verified candidate
+
+- **WHEN** a verifier submits clean and every pinned check has a passing run on the verified fingerprint
+- **THEN** Loop accepts the clean Verify, records the runs in the archive intent, and native archive can proceed once its other gates pass
+- **AND** the confirmed outcome reports each run's check ID, command, exit code and duration
+
+#### Scenario: A clean verdict has no free-text checks
+
+- **WHEN** a verifier submits clean with zero findings and an empty checks list, and every pinned check has a passing run on the verified fingerprint
+- **THEN** Loop accepts the clean Verify, and Archive can proceed once its other gates pass
+
+#### Scenario: The archive intent lacks passing runs
+
+- **WHEN** Archive is requested, or a recorded intent is reconciled, and the intent lacks a passing run of a pinned check on the verified fingerprint
+- **THEN** Loop withholds or refuses to confirm Archive, names the missing check, and issues no archive write

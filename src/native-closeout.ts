@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { constants } from "node:fs";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parser } from "@lezer/markdown";
@@ -8,8 +8,15 @@ import { workspaceEvidence } from "./evidence-reader.ts";
 import { missingScenarios } from "./retained-scenarios.ts";
 import { parse } from "yaml";
 import {
+  archiveRun,
+  declaration,
+  declarationFile,
+  declarationShape,
   evidence,
+  missingRuns,
   sameWorkspace,
+  type ArchiveRun,
+  type CheckRun,
   type Evidence,
   type PreflightInput,
   type Workspace,
@@ -107,6 +114,33 @@ async function withPlanCopy<T>(
   }
 }
 
+// The checkout's Loop-owned final checks. Anything but a valid, nonempty declaration refuses the start.
+async function readDeclaration(checkout: string) {
+  const path = join(checkout, declarationFile);
+  const help = " Add " + declarationFile + " at the checkout root, shaped like " + declarationShape + ".";
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    throw new Error(
+      (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? "No final checks are declared: " + path + " is missing." + help
+        : "Cannot read the final checks at " + path + ": " + error + help,
+    );
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    throw new Error("The final checks at " + path + " are not valid JSON: " + error + help);
+  }
+  const parsed = declaration.safeParse(data);
+  if (!parsed.success)
+    throw new Error("The final checks at " + path + " are invalid: " +
+      parsed.error.issues.map(issue => (issue.path.join(".") || "file") + " " + issue.message).join("; ") + "." + help);
+  return parsed.data.checks;
+}
+
 export async function admitPlan(
   input: PreflightInput,
   signal?: AbortSignal,
@@ -127,6 +161,7 @@ export async function admitPlan(
       throw error;
     }
   });
+  const checks = await readDeclaration(workspace.checkout);
   const pinned = await resolveWorkspace({ ...input, change, provider: undefined }, signal, run, onKeys);
   const pinnedIdentity = await directoryIdentity(pinned);
   if (!pinnedIdentity) throw new Error(`No active plan at ${pinned.changeDir}. Write the plan in the parent first.`);
@@ -139,7 +174,7 @@ export async function admitPlan(
     current.baselineDigest !== inputs.baselineDigest
   )
     throw new Error("The active plan or main specs changed during admission.");
-  return { workspace, handoff: { identity, plan: inputs.planDigest, mainSpecs: inputs.baselineDigest } };
+  return { workspace, handoff: { identity, plan: inputs.planDigest, mainSpecs: inputs.baselineDigest, checks } };
 }
 
 type Inventory = Awaited<ReturnType<typeof readTree>>;
@@ -150,6 +185,8 @@ export interface ArchiveIntent {
   destination: string;
   timeZone: string;
   checks: string[];
+  declared: string[];
+  checkRuns: ArchiveRun[];
   verified: Evidence;
   baseline: Inventory;
   expected: Inventory;
@@ -235,11 +272,14 @@ export async function prepareIntent(
   change: string,
   id: string,
   checks: string[],
+  declared: string[],
+  checkRuns: CheckRun[],
   verified: Evidence,
   run: Command = command,
   now = new Date(),
 ): Promise<ArchiveIntent> {
-  if (!checks.some((check) => check.trim())) throw new Error("Clean Verify requires a nonblank check.");
+  const missing = missingRuns(declared, checkRuns, verified.full);
+  if (missing.length) throw new Error("Clean Verify requires a passing run of each declared check: " + missing.join(", "));
   const assessment = await assessNative(workspace, change, true, run);
   const current = await snapshot(workspace);
   assertDelivery(verified, current);
@@ -255,6 +295,8 @@ export async function prepareIntent(
   return {
     id,
     checks,
+    declared,
+    checkRuns: checkRuns.map(run => archiveRun.parse(run)),
     verified,
     change,
     workspace,
@@ -278,7 +320,7 @@ export async function checkGate(intent: ArchiveIntent, run: Command = command, n
     await planStatus(copy, change, true, undefined, run);
   });
   if (
-    !intent.checks.some((check) => check.trim()) ||
+    missingRuns(intent.declared, intent.checkRuns, intent.verified.full).length ||
     (await snapshot(workspace)).full !== intent.verified.full
   )
     throw new Error("Archive gates changed before invocation.");
@@ -309,7 +351,7 @@ export async function reviewPlan(workspace: Workspace, change: string, unstarted
   return findings;
 }
 
-type Proof = Pick<ArchiveIntent, "verified" | "checks" | "expected" | "baseline">;
+type Proof = Pick<ArchiveIntent, "verified" | "checks" | "expected" | "baseline" | "declared" | "checkRuns">;
 
 async function matchesPurposeSpacing(path: string, entry: Inventory[number], expectedContent: string) {
   const info = await workspaceEvidence.fileInfo(path);
@@ -341,7 +383,8 @@ async function matchesPurposeSpacing(path: string, entry: Inventory[number], exp
 export async function reconcile(
   intent: Omit<ArchiveIntent, keyof Proof> & Partial<Omit<Proof, "verified">> & { verified?: unknown },
 ) {
-  const { workspace, change, destination, checks = [], lastAction } = intent;
+  const { workspace, change, destination, checks = [], checkRuns = [], lastAction } = intent;
+  const declared = intent.declared;
   const specRoot = join(workspace.planningRoot, "openspec", "specs");
   const differences: string[] = [];
   const differencesFor = async <T>(read: () => Promise<T>) => {
@@ -387,7 +430,11 @@ export async function reconcile(
           throw new Error("Archived artifacts differ: " + destination);
       });
   }
-  if (!checks.some((check) => check.trim())) differences.push("Missing nonblank Verify checks for " + change);
+  if (!Array.isArray(declared)) differences.push("Missing declared checks for " + change);
+  else if (verified) {
+    const missing = missingRuns(declared, checkRuns, verified.full);
+    if (missing.length) differences.push("Missing passing runs of declared checks for " + change + ": " + missing.join(", "));
+  }
   if (!Array.isArray(intent.baseline)) differences.push("Missing baseline inventory for " + change);
   else {
     const receipt = evidence.pick({ mainSpecs: true }).safeParse(intent.verified);
@@ -461,6 +508,7 @@ export async function reconcile(
     change,
     intentId: intent.id,
     checks,
+    checkRuns,
     active: workspace.changeDir,
     archive: destination,
     specRoot,

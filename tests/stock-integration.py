@@ -183,6 +183,9 @@ def write_greeting_plan(change, name="Greeting", capability="greeting"):
          "specs/"+capability+"/spec.md":"## ADDED Requirements\n\n### Requirement: "+name+"\nThe application SHALL greet users.\n\n#### Scenario: Read greeting\n- **WHEN** read\n- **THEN** it says Hello"}.items():
         (change/file).write_text(contents+"\n")
 
+def write_declaration(workspace):
+    (workspace/"openspec-loop.json").write_text(json.dumps(dict(checks=[dict(id="fixture",command="true",timeoutMs=60000)]))+"\n")
+
 def write_worker_skills(workspace):
     for name in ["apply-change","verify-change","update-change"]:
         path=workspace/"fixture-skills"/("openspec-"+name)/"SKILL.md"
@@ -362,6 +365,7 @@ def run(root, case):
         (root_spec/"config.yaml").write_text("schema: spec-driven\n")
         write_greeting_plan(change)
         write_worker_skills(checkout)
+        write_declaration(checkout)
         if launch_control:
             args=(bb, base, project_id, m["id"], checkout, root, url)
             if case=="ownership": ownership_fixture(*args)
@@ -1793,6 +1797,7 @@ def node_free_fixture(bb, base, project, machine, root, workspace, case, env):
     (workspace/"openspec/specs").mkdir()
     (workspace/"openspec/config.yaml").write_text("schema: spec-driven\n")
     write_worker_skills(workspace)
+    write_declaration(workspace)
     (root/"node-free-proposal").mkdir()
     write_greeting_plan(workspace/"openspec/changes/show-greeting")
     source=subprocess.check_output([NODE,"--input-type=module","-e",

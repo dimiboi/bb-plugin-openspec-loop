@@ -19,6 +19,16 @@ bb openspec-loop start --json
 
 A bare direct start selects the only active change. With no active change or several possible changes it reports the selection problem. Admission strictly validates the captured artifacts against their configuration and canonical specs, and requires described, unchecked tasks. Loop checks the admitted plan and baseline again before the independent reviewer reads them.
 
+## Declare the final checks
+
+Loop runs your final checks itself at Verify, so the checkout must declare them. Add `openspec-loop.json` at the checkout root:
+
+```json
+{ "checks": [{ "id": "unit", "command": "npm test", "timeoutMs": 600000 }] }
+```
+
+Each check has a unique kebab-case `id`, a nonblank shell `command` and a positive integer `timeoutMs`. The list must not be empty. Start reads the file, validates it and pins the list on the handoff. A missing, unreadable, invalid or empty file refuses the start with this shape and creates no reservation or claim. Editing the file afterwards affects only handoffs you start later. See [Declared final checks pinned at start](../../openspec/specs/openspec-change-loop/spec.md#requirement-declared-final-checks-pinned-at-start) and [final checks](../reference/phases.md#final-checks).
+
 ## Pin the workspace and qualify the host
 
 Start from an active BB project environment at the Git checkout root. Repo-local planning uses that root. To select a registered OpenSpec store, add `--store <id>` and give `--checkout <absolute-checkout>` if the store has no declared implementation repository. Any explicit checkout must resolve to the parent's Git root. Loop checks the writable planning root, implementation checkout and built-in `spec-driven` layout. Editing workers report their working folder, which is the checkout, and any extra writable folders such as a store's; clearance names a root they miss. Skill-backed clearance checks the pinned store before and after the worker opens its selected skill.

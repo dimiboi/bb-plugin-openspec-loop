@@ -40,7 +40,7 @@ function admitted() {
 fixture.hooks.intake = async ({ identify, ...input }) => {
   const workspace = await resolveWorkspace(input, undefined, undefined, undefined, identify);
   if (!identify) admitted();
-  return { workspace, ...(!identify && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs" } }) };
+  return { workspace, ...(!identify && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs", checks: [{ id: "unit", command: "true", timeoutMs: 1000 }] } }) };
 };
 fixture.hooks.planning = async input => {
   const result = await resolvePlanningWorkspace(input);

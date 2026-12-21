@@ -7,7 +7,7 @@ Read this when you need to know what a Workflows worker is assigned or how its r
 | Review | Independently read the full plan and applicable canonical requirements and scenarios. Use the clearance assessment for strict validation and isolated native archive, and run any additional agreed checks. | |
 | Revise | Repair located planning findings and preserve unaffected requirements and scenarios. Prefer an alternative that keeps the approved plan's named acceptance criteria. For an observed plan edit, keep, rewrite or undo it and say which. A new Review rechecks the full plan. | `openspec-update-change` |
 | Apply | Implement the reviewed tasks and repair outstanding findings, even when every task is checked. Preserve reviewed artifacts and task wording. Only existing checkbox completions may change. A needed plan revision goes in a blocked result before any plan edit, for Loop to route. | `openspec-apply-change` |
-| Verify | Independently check all tasks, agreed acceptance criteria, implementation and any prior findings. Run all agreed final checks on the final candidate before returning clean. | `openspec-verify-change` |
+| Verify | Independently check all tasks, agreed acceptance criteria, implementation and any prior findings. Loop runs the declared final checks itself before the verifier starts, so begin can stay pending. The verifier receives the recorded runs and does not run or report them. | `openspec-verify-change` |
 | Archive | Follow the cleared next action. Run the packaged native helper in the foreground when instructed, then observe, or observe directly when instructed. | Packaged `openspec-loop` helper |
 
 The owning parent prepares missing plan artifacts before submission. The first stock phase for an admitted plan is independent Review. A clean Review leads to Apply, then Verify, then Archive. Review findings lead to Revise and a new Review. Verify findings in the ordinary loop lead to Apply repair and a new Verify. A direct Verify recovery enters the same repair round as ordinary Verify: findings go to Apply repair and a fresh independent Verify within the same limits, and only a clean result advances to Archive. Archive reconciliation starts with Archive.
@@ -18,7 +18,7 @@ Skill-backed phases resolve the exact installed source for their selected provid
 
 ## Accepted evidence
 
-Loop keeps the latest accepted result of each phase on the handoff across all attempts and gives that record to every later worker as the "Accepted evidence record", beside the immediate prior evidence. Each entry names its phase, attempt and call. At clearance, Loop marks whether the planning and full fingerprints it was accepted on still match the current inputs. Review and Revise are told that results kept only in this record are not missing evidence. Verify still reruns all final checks on the final candidate.
+Loop keeps the latest accepted result of each phase on the handoff across all attempts and gives that record to every later worker as the "Accepted evidence record", beside the immediate prior evidence. Each entry names its phase, attempt and call. At clearance, Loop marks whether the planning and full fingerprints it was accepted on still match the current inputs. Review and Revise are told that results kept only in this record are not missing evidence. Verify's clearance carries Loop's own recorded runs of the declared final checks on the current candidate.
 
 ## Automatic steps
 
@@ -44,6 +44,12 @@ A beyond-scope verdict on an automatic revision does not record the revision as 
 
 Review reports as findings any tracked task that requires Apply to edit planning artifacts beyond marking its checkbox, and any tracked task whose acceptance needs the change archived first. Revise plans within the same rules. Apply, Repair and Verify do not install into or change the owner's running applications, installed plugins or user configuration. They run live checks on an isolated instance they start and stop themselves, or report blocked naming the check. A check that reads the canonical specs, such as documentation coverage of spec requirements, also runs on a scratch copy where the change is archived, because archive changes those specs.
 
+## Final checks
+
+Each checkout declares its final checks in [`openspec-loop.json`](../guides/start.md#declare-the-final-checks). At Verify begin, Loop runs them one at a time on the candidate before it grants clearance, and begin stays pending while they run. A worker's claim never stands in for a run. Loop records each run on the handoff by attempt and fingerprint and never repeats one for the same key. See [Loop runs the final checks at Verify clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-loop-runs-the-final-checks-at-verify-clearance).
+
+At the Verify result, each run that exited nonzero, timed out or changed the checkout becomes a located finding, and the result takes the ordinary repair route even if the verdict says clean. A clean Verify needs a passing run of every declared check on the verified candidate. See [Failed final checks are Verify findings](../../openspec/specs/openspec-change-loop/spec.md#requirement-failed-final-checks-are-verify-findings).
+
 ## Results
 
 A phase verdict contains `kind`, `findings`, `checks` and `evidence`. Review also reports `scope` and `scopeReason` as described above, and Loop sets `reroute` on an accepted blocked Apply or Repair verdict for an automatic revision. Evidence must be nonblank. Checks are strings. Each finding has nonblank `location`, `evidence` and `expected` strings.
@@ -51,7 +57,7 @@ A phase verdict contains `kind`, `findings`, `checks` and `evidence`. Review als
 | Kind | Meaning |
 | --- | --- |
 | `done` | A writer completed the assignment with zero findings. |
-| `clean` | An independent checker accepted the candidate with zero findings. Verify also requires at least one nonblank check. |
+| `clean` | An independent checker accepted the candidate with zero findings. Verify also requires a passing run of every declared final check on the verified candidate. The `checks` strings are optional notes. |
 | `findings` | An independent checker identified one or more actionable issues. |
 | `blocked` | The worker cannot proceed and reports the reason. |
 

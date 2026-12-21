@@ -1,0 +1,9 @@
+{
+  "checks": [
+    { "id": "unit", "command": "sh tests/pinned-node.sh npm test", "timeoutMs": 600000 },
+    { "id": "typecheck", "command": "sh tests/pinned-node.sh npm run typecheck", "timeoutMs": 120000 },
+    { "id": "plugin-types", "command": "bb plugin types --check", "timeoutMs": 120000 },
+    { "id": "docs-archived", "command": "sh tests/pinned-node.sh npm run test:docs:archived", "timeoutMs": 120000 },
+    { "id": "stock", "command": "sh tests/pinned-node.sh npm run test:stock", "timeoutMs": 3600000 }
+  ]
+}
