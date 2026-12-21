@@ -124,6 +124,11 @@ The loop SHALL use BB's inherited effective permission policy and give each assi
 - **WHEN** a read-only checker returns and its recorded inputs have changed during its turn
 - **THEN** the loop discards the verdict, surfaces the unexpected changes, and pauses if the checker may have made them
 
+#### Scenario: An Apply or Repair worker receives an assignment
+- **WHEN** Loop starts Apply or Repair
+- **THEN** the assignment directs the worker to prefer available provider-native file-editing tools for authorized writes
+- **AND** the assignment directs the worker to run checks separately in the foreground using direct commands or existing helpers
+
 ### Requirement: Independent plan review
 The loop SHALL give the plan reviser and the read-only reviewer distinct workflow calls in the pinned workspace. Review SHALL accept a clean verdict only with zero findings, including when consuming a saved result. The reviewer SHALL independently assess the complete plan against applicable canonical requirements and scenarios and for consistency among its own artifacts.
 
@@ -229,7 +234,8 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 
 #### Scenario: BB presents a permission interaction
 - **WHEN** BB presents a native approval for a worker action
-- **THEN** the parent links to that original approval and the loop waits for BB's resolution
+- **THEN** BB presents the approval in the original worker and the operation waits for BB's resolution
+- **AND** stock call history identifies that worker. The human uses the original interaction to approve or deny the action, and a Loop scope answer cannot resolve it.
 
 #### Scenario: BB denies an action or escalation is unavailable
 - **WHEN** BB denies a worker action or the effective policy makes escalation unavailable

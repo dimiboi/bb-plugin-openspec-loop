@@ -345,6 +345,11 @@ function assertReviewedPlanDirections(prompt: string) {
   assert.doesNotMatch(prompt, /for the owner/);
 }
 
+function assertToolGuidance(prompt: string) {
+  assert.match(prompt, /Prefer available provider-native file-editing tools for authorized writes/);
+  assert.match(prompt, /run checks separately in the foreground using direct commands or existing helpers/);
+}
+
 function assertTestPreparation(prompt: string) {
   assert.match(prompt, /select and verify the repository-declared runtime.*version child processes resolve.*dependencies are usable in the actual test environment/);
   assert.match(prompt, /focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix/);
@@ -367,6 +372,10 @@ test("the initial Apply assignment protects the reviewed plan", async () => {
   assert.equal(apply.title, "Apply: return-after-workflow-handoff");
   assertReviewedPlanDirections(apply.prompt);
   assertTestPreparation(apply.prompt);
+  assertToolGuidance(apply.prompt);
+  for (const { stage, prompt } of calls.filter(({ stage }) => stage !== "Apply")) {
+    assert.doesNotMatch(prompt, /provider-native file-editing tools/, stage);
+  }
 });
 
 test("Repair assignments protect the reviewed plan and carry outstanding Verify findings", async () => {
@@ -387,6 +396,7 @@ test("Repair assignments protect the reviewed plan and carry outstanding Verify 
     assert.match(prompt, /repair outstanding findings even if all tasks are checked/);
     assertReviewedPlanDirections(prompt);
     assertTestPreparation(prompt);
+    assertToolGuidance(prompt);
     assert.equal(run.outcome.kind, "done");
   }
 });

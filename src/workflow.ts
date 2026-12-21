@@ -67,6 +67,7 @@ const directions = {
     "The only permitted plan edit is marking an existing checkbox complete in tasks.md by changing [ ] to [x]. " +
     "Record implementation notes, repair details, and test evidence in the phase result. " +
     "If the work requires a plan revision, submit a blocked phase result with the proposed revision and set planRevision to true before editing the plan; Loop routes the request. " +
+    "Prefer available provider-native file-editing tools for authorized writes, and run checks separately in the foreground using direct commands or existing helpers. " +
     testPreparation,
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks. " +
     testPreparation + " " +

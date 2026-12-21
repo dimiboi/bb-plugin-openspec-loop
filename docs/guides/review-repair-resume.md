@@ -20,7 +20,7 @@ Review classifies each revised plan as `within-scope` or `beyond-scope` with a r
 
 ## Answer a decision or stop a run
 
-When a worker needs new authority or different acceptance criteria, the parent presents the question, evidence and consequence. Answer the exact pending [handoff and attempt](../concepts.md#terms) and decision in the owning parent. For BB-native questions and permission approvals, use the original interaction. The Loop answer records a scoped decision. For an Apply decision, a fresh owner-authorized bound attempt carries the answer after settlement. Material plan changes require Revise to record completion for that decision and independent Review to clear it.
+When a worker needs new authority or different acceptance criteria, the parent presents the question, evidence and consequence. Answer the exact pending [handoff and attempt](../concepts.md#terms) and decision in the owning parent. For BB-native questions and permission approvals, use the original interaction. BB presents a permission approval in the worker that requested it, and stock call history identifies that worker. Approve or deny it there: a Loop answer cannot resolve it, and the owning parent does not mirror it. Apply and Repair workers are told to prefer native file-editing tools for authorized writes and to run checks as separate foreground commands. The Loop answer records a scoped decision. For an Apply decision, a fresh owner-authorized bound attempt carries the answer after settlement. Material plan changes require Revise to record completion for that decision and independent Review to clear it.
 
 ```text
 bb openspec-loop answer <handoff> <attempt> <decision> --answer <text> --json
