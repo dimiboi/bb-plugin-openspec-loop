@@ -1209,19 +1209,40 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
     }
   }
-  async function reconcileIntent(r: Handoff, owner = false) {
-    try {
-      await intentProof(r, owner);
-      if (!r.outcome) {
-        const observation = await host.call("observe", { intent: r.intent! }, options(r));
-        r = records.finish(r, observation);
-        if (!r.outcome) return report(r);
-        await intentProof(r, owner);
+  // One archive settlement per handoff at a time in this process. The parent's advance and status, the background
+  // reconcile and resolve all settle through here, so none of them races another over the same intent.
+  const settlements = new Map<string, Promise<unknown>>();
+  function exclusiveSettlement<T>(id: string, settle: (waited: boolean) => Promise<T>): Promise<T> {
+    const prior = settlements.get(id);
+    // The earlier caller reports its own result or error. A later caller only waits for it to end.
+    const run = prior ? prior.then(() => settle(true), () => settle(true)) : settle(false);
+    settlements.set(id, run);
+    const done = () => { if (settlements.get(id) === run) settlements.delete(id); };
+    run.then(done, done);
+    return run;
+  }
+  function reconcileIntent(r: Handoff, owner = false) {
+    return exclusiveSettlement(r.id, async waited => {
+      if (waited) {
+        // A row another caller closed or settled while this one waited is reported as it is.
+        const fresh = records.get(r.id);
+        if (fresh.closed || !isDeepStrictEqual(fresh.outcome, r.outcome) || !isDeepStrictEqual(fresh.inspection, r.inspection))
+          return report(fresh);
+        r = fresh;
       }
-      return report(records.release(r));
-    } catch (error) {
-      return report(r, error);
-    }
+      try {
+        await intentProof(r, owner);
+        if (!r.outcome) {
+          const observation = await host.call("observe", { intent: r.intent! }, options(r));
+          r = records.finish(r, observation);
+          if (!r.outcome) return report(r);
+          await intentProof(r, owner);
+        }
+        return report(records.release(r));
+      } catch (error) {
+        return report(r, error);
+      }
+    });
   }
   function failedLiveCall(r: Handoff, h: History) {
     const call = h.calls.at(-1);
@@ -3362,20 +3383,23 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return { accepted: true };
     },
     async resolve(owner: string, id: string, intentId: string, observation: string) {
-      const r = records.owner(owner, id);
-      if (r.closed && r.decision?.id === intentId && r.decision.answer === observation && r.inspection?.observation === observation)
-        return report(r);
-      if (r.closed || r.outcome || !r.intent || r.intent.id !== intentId || !observation || r.inspection?.observation !== observation)
-        throw new Error("Inspect the exact open and unconfirmed intent and disk observation first.");
-      await intentProof(r, true);
-      const current = await host.call("observe", { intent: r.intent }, options(r));
-      if (!isDeepStrictEqual(current, r.inspection))
-        throw new Error("Observed disk changed since inspection.");
-      // A deleted owner or new activity after the re-observation must keep the holds.
-      await intentProof(r, true);
-      if (await ownerState(r.owner) !== "live") throw new Error("The owning parent is no longer live; the holds stay.");
-      records.resolve(r, intentId, observation);
-      return status(owner, id);
+      // The row is read once any other settlement of this handoff has ended. Status runs after, since it settles too.
+      const resolved = await exclusiveSettlement(id, async () => {
+        const r = records.owner(owner, id);
+        if (r.closed && r.decision?.id === intentId && r.decision.answer === observation && r.inspection?.observation === observation)
+          return report(r);
+        if (r.closed || r.outcome || !r.intent || r.intent.id !== intentId || !observation || r.inspection?.observation !== observation)
+          throw new Error("Inspect the exact open and unconfirmed intent and disk observation first.");
+        await intentProof(r, true);
+        const current = await host.call("observe", { intent: r.intent }, options(r));
+        if (!isDeepStrictEqual(current, r.inspection))
+          throw new Error("Observed disk changed since inspection.");
+        // A deleted owner or new activity after the re-observation must keep the holds.
+        await intentProof(r, true);
+        if (await ownerState(r.owner) !== "live") throw new Error("The owning parent is no longer live; the holds stay.");
+        records.resolve(r, intentId, observation);
+      });
+      return resolved ?? status(owner, id);
     },
   };
 }

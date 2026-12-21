@@ -10712,6 +10712,79 @@ test("an unrelated storage error keeps saved evidence, both holds and reaches st
   assert.equal(held(), r.id);
 });
 
+// The parent's advance and the background reconcile settle one archive intent of a completed run, as when the Archive
+// worker settles just as the parent gets the completion notice. The first observation is held until the other caller ran.
+function racingArchive(t: TestContext) {
+  const f = closeFixture(t, "Archive");
+  f.store.reserve(f.r, { id: "intent", destination: "/archive/feature" } as NonNullable<typeof f.r.intent>, 4321,
+    f.store.rootGeneration(f.r));
+  const held = () => f.db.prepare("SELECT handoff FROM workflow_archive_holds").pluck().get();
+  let release!: () => void, observing!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { observing = resolve; });
+  let observed = 0;
+  f.hooks.observe = async () => {
+    observed++;
+    observing();
+    await released;
+    return archiveOutcome(f.store.get(f.r.id), "success");
+  };
+  // The mocks settle in microtasks, so one timer turn lets the other caller run as far as it can.
+  const turn = () => new Promise(resolve => setTimeout(resolve, 20));
+  return { ...f, held, started, release, turn, observed: () => observed, generation: f.store.rootGeneration(f.r) };
+}
+for (const first of ["background reconcile", "parent advance"] as const) {
+  test("when the " + first + " settles first, the other caller reports the closed archive and nothing settles twice", async t => {
+    const { api, store, r, h, held, started, release, turn, observed, generation } = racingArchive(t);
+    const parent = () => api.advance(r.owner, h.run.id);
+    const leading = first === "parent advance" ? parent() : api.reconcile();
+    await started;
+    const trailing = first === "parent advance" ? api.reconcile() : parent();
+    await turn();
+    release();
+    const [a, b] = await Promise.all([leading, trailing]);
+    const report = (first === "parent advance" ? a : b) as Awaited<ReturnType<typeof parent>>;
+    assert.equal(report.settlement, undefined);
+    assert.equal(report.disposition, "confirmed-archive");
+    assert.equal(report.checkoutReleased, true);
+    assert.equal(observed(), 1);
+    const row = store.get(r.id);
+    assert.equal(row.closed, true);
+    assert.equal(row.outcome?.kind, "success");
+    assert.equal(held(), undefined);
+    // Release advances the root generation once.
+    assert.equal(store.rootGeneration(r), generation + 1);
+  });
+}
+test("a conflicting disposition saved outside the settlement while the parent observes still fails and keeps both holds", async t => {
+  const { api, store, r, h, held, started, release } = racingArchive(t);
+  const parent = api.advance(r.owner, h.run.id);
+  await started;
+  const winner = { ...archiveOutcome(store.get(r.id), "inspection"), observation: "disk-winner" };
+  store.finish(store.get(r.id), winner);
+  release();
+  const report = await parent;
+  assert.match(report.settlement ?? "", /changed concurrently/);
+  assert.equal(report.checkoutReleased, false);
+  assert.equal(held(), r.id);
+  assert.deepEqual(store.get(r.id).inspection, winner);
+  assert.equal(store.get(r.id).outcome, undefined);
+});
+test("an observe error reaches the settling caller, and the caller that waited observes again and reports its own error", async t => {
+  const { api, store, r, h, hooks, held, turn } = racingArchive(t);
+  let calls = 0;
+  hooks.observe = async () => {
+    const call = ++calls;
+    await turn();
+    throw new Error("observe failed " + call);
+  };
+  const [advanced, status] = await Promise.all([api.advance(r.owner, h.run.id), api.status(r.owner, r.id)]);
+  // Whichever caller settles first, each reports the error of its own observation.
+  assert.deepEqual([advanced.settlement, status?.settlement].sort(), ["Error: observe failed 1", "Error: observe failed 2"]);
+  assert.equal(calls, 2);
+  assert.equal(store.get(r.id).closed, undefined);
+  assert.equal(held(), r.id);
+});
 // The persistence boundary alone: only the identical inspection is reusable after the row moved.
 test("finish reuses only an identical inspection on an otherwise unchanged open handoff", t => {
   const { store, r } = expiredArchive(t);

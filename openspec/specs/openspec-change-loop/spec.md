@@ -876,6 +876,13 @@ After an uncertain closeout Loop SHALL inspect recorded evidence and disk before
 - **WHEN** one records an inspection and the other tries to record the identical inspection while the rest of the handoff is unchanged, ignoring only the independently written reconciliation and quarantine records that a background pass may write or clear
 - **THEN** Loop SHALL atomically recognize the saved inspection, report its discrepancies without a spurious settlement error and retain both holds
 
+#### Scenario: Parent and background settle one archive intent together
+
+- **GIVEN** the owning parent's advance or status, a background pass or an owner resolution settles a handoff's archive intent
+- **WHEN** another of them starts settling the same handoff in the same Loop process before the first ends
+- **THEN** Loop SHALL settle one at a time, and the caller that waited SHALL re-read the handoff and report a record the other closed or settled as it is, without a spurious settlement error or another observation
+- **AND** a caller whose wait ends with the record's disposition unchanged settles it itself and reports its own blocker or error
+
 #### Scenario: Concurrent archive observations conflict
 
 - **WHEN** one observer saves success and the other has an inspection, in either order, or the observers have different inspections
