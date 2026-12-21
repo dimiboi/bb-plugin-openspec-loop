@@ -686,10 +686,25 @@ def run(root, case):
             write_greeting_plan(root_spec/"changes"/"reuse-checkout","Reuse greeting","reuse")
             reused=bb("openspec-loop","start","reuse-checkout",context=ctx)
             assert reused["workflowId"] and reused["handoff"]!=submission["handoff"]
-            until(lambda:parent_event("parent-report",notification=reused["workflowId"]))
+            reuse_started=time.monotonic()
+            try:
+                # The full delivery gets the same wait as the shorter successor.
+                reuse=until(lambda:parent_event("parent-report",notification=reused["workflowId"]),120)
+                assert reuse["disposition"]=="confirmed-archive" and reuse["checkoutReleased"] is True,reuse
+            except (RuntimeError,AssertionError):
+                # Capture status while the disposable BB is still reachable.
+                try:
+                    status=bb("openspec-loop","status",reused["handoff"],context=ctx)
+                except (RuntimeError,subprocess.TimeoutExpired) as error:
+                    status={"statusError":str(error)}
+                (root/"reused-status.json").write_text(json.dumps(status,indent=1))
+                raise
             print(json.dumps(dict(case=case,predecessor=workflow,successor=successor,phases=expected,
                                   disposition=completed["disposition"],nativeArchives=1,bothHoldsReleased=True,
-                                  checkoutReused=True,originalFailurePreserved=True)))
+                                  checkoutReused=True,reusedDisposition=reuse["disposition"],
+                                  reusedCheckoutReleased=reuse["checkoutReleased"],
+                                  reusedWaitSeconds=round(time.monotonic()-reuse_started,2),
+                                  originalFailurePreserved=True)))
             return
 
         if case=="missing-exit":
@@ -2044,7 +2059,9 @@ if __name__=="__main__":
             root=Path(temp).resolve()
             try: run(root, case)
             except Exception:
-                print("Fixture events",events(root)[-8:])
+                print("Fixture events",events(root)[-40:])
+                reused=root/"reused-status.json"
+                if reused.exists(): print("Reused handoff status",reused.read_text())
                 pattern="*.log" if case=="node-free-path" else "*stdio.log"
                 for file in [root/"daemon.log",root/"server.log",*(root/"instance/logs").glob(pattern)]:
                     if file.exists(): print(file.name,file.read_text(errors="replace")[-1100:])

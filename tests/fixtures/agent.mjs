@@ -282,15 +282,17 @@ async function turn(prompt, update) {
     while (existsSync(proposal)) await delay(50);
   }
   let clearance;
+  let waitingOn;
+  const waiting = (kind, reason) => {
+    if (waitingOn?.kind !== kind || waitingOn.reason !== reason)
+      log("waiting", { stage, runId, kind, reason });
+    waitingOn = { kind, reason };
+  };
   for (let i = 0; i < 45; i++) {
     try {
       clearance = phase("begin", { roots: [checkout] });
-      // A pending begin grants nothing yet: wait read-only and ask again.
-      if (!clearance?.pending) break;
-      await delay(250);
-      if (i === 44) throw new Error("Begin stayed pending: " + clearance.reason);
     } catch (e) {
-      if (i === 0) log("waiting", { stage, runId });
+      waiting("gate-error", (String(e.stderr ?? "").trim() || String(e.message)).slice(0, 600));
       if (revisionConfig && stage === "Apply" && existsSync(join(root, "accepted-revision.json")) &&
           /owning parent must advance|Owner decision or independent plan review pending/.test(String(e.stderr))) {
         log("revision-retry-denied", { runId, stage });
@@ -306,7 +308,13 @@ async function turn(prompt, update) {
       }
       if (i === 44) throw e;
       await delay(250);
+      continue;
     }
+    // A pending begin grants nothing yet: wait read-only and ask again.
+    if (!clearance?.pending) break;
+    waiting("pending", clearance.reason);
+    if (i === 44) throw new Error("Begin stayed pending: " + clearance.reason);
+    await delay(250);
   }
   log("cleared", { stage, runId, nextAction: clearance.nextAction });
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
