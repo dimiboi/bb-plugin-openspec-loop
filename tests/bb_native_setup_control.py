@@ -10,7 +10,7 @@ import time
 
 from bb_live_probe import classify_interventions, preflight
 from bb_live_revision import (FIXTURE_SELECTION, PERMISSION_MODE, _rpc, prepare,
-                              capture_acceptances, acknowledgement_audit, canonical_digest)
+                              capture_acceptances, receipt_audit, canonical_digest)
 from bb_trial import fixture_events, greeting_outputs
 
 
@@ -27,8 +27,6 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
     auth = {}
     check('nativeCatalogStillAvailable', preflight(instance, diagnostics=auth) is None)
     prepare(instance)
-    if retry_enabled:
-        (instance.root/'mcp-phase-forward').touch()
     opened_hold = instance.root/'hold-opened-correction'
     if retry_enabled:
         opened_hold.touch()
@@ -63,8 +61,7 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
                     'verifyClearanceBound':clearance.get('phase')=='Verify',
                     'skillOpened':clearance.get('opened') is True,
                     'currentCallHasAcceptedResult':record.get('latest',{}).get('call')==clearance.get('call'),
-                    'currentCallHasDurableVerifyEvidence':record.get('evidence',{}).get('Verify',{}).get('call')==clearance.get('call'),
-                    'currentCallHasContinuationAcceptance':any(witness.get('call')==clearance.get('call') for witness in record.get('continuation',{}).get('accepted',[]))}
+                    'currentCallHasDurableVerifyEvidence':record.get('evidence',{}).get('Verify',{}).get('call')==clearance.get('call')}
                 state=control['beforeOpenedCorrection']
                 check('noVerifyAcceptanceBeforeOpenedCorrection',state['verifyClearanceBound'] and not any(
                     value for key,value in state.items() if key!='verifyClearanceBound'))
@@ -127,15 +124,15 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
         if retry_enabled:
             check('exactPositiveDecline', decision_available and decision.get('requestId') in request_ids
                   and decision.get('decision',{}).get('kind')=='decline')
-            check('sixRunsEightCalls', len(runs)==6 and len(calls)==8)
+            check('originalRunAndReviseSuccessorEightCalls', len(runs)==2 and len(calls)==8)
             check('archiveConfirmedReleased', final['disposition']=='confirmed-archive' and final['checkoutReleased'] is True)
             check('oneNativeArchive', control['nativeArchiveInvocations']==1)
             witnessed={'calls':calls,'runs':[row for row in history if row.get('type')=='run']}
             witnessed['acceptances']=capture_acceptances(instance,witnessed)
-            acks=acknowledgement_audit(witnessed)
-            control['acknowledgements']=acks
-            check('fourExactSavedAcceptanceAcks',len(acks)==4 and all(row['identityCorrelated'] and row['stockAckMatchesFullAcceptance'] for row in acks))
-            verify=next(row for row in acks if row['phase']=='Verify')
+            receipts=receipt_audit(witnessed)
+            control['receipts']=receipts
+            check('fiveExactSavedAcceptanceReceipts',len(receipts)==5 and all(row['identityCorrelated'] and row['stockReceiptMatchesFullAcceptance'] for row in receipts))
+            verify=next(row for row in receipts if row['phase']=='Verify')
             check('sevenAcceptedVerifyChecks',verify['acceptedCheckCount']==7)
             accepted_verify=next(value['context']['result'] for value in witnessed['acceptances'].values() if value['context']['phase']=='Verify')
             check('finalArtifactPreservesAllVerifyChecks',final.get('outcome',{}).get('checks')==accepted_verify.get('checks'))
@@ -155,18 +152,6 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
                 and correction.get('correction',{}).get('missing')==['digest'])
             control['sameWorkerOpenedCorrection']={'missingField':'digest','verifyStockCalls':1,
                 'sameWorker':True,'acceptedAfterCorrection':True}
-            if retry_enabled:
-                envelopes=[row for row in observations if row.get('action')=='phase-result-envelope']
-                issued=[row for row in observations if row.get('action')=='mcp-phase-receipt-issued']
-                submitted=[row for row in observations if row.get('action')=='mcp-phase-receipt-submitted']
-                check('actualMcpTextEnvelopeParsed',len(envelopes)==1 and envelopes[0].get('parsedFromText') is True
-                    and 'content' in envelopes[0].get('outerKeys',[]))
-                check('sameBridgeExactSingletonReceiptSubmitted',len(issued)==len(submitted)==1
-                    and issued[0]['value']==submitted[0]['value']=={'receipt':verify['stockReceipt']}
-                    and set(issued[0]['value'])=={'receipt'} and submitted[0].get('accepted') is True
-                    and envelopes[0]['thread']==issued[0]['thread']==submitted[0]['thread']==verify_calls[0]['childThreadId'])
-                control['mcpPhaseForwarding']={'parsedFromText':True,'outerKeys':envelopes[0]['outerKeys'],
-                    'issued':issued[0]['value'],'submitted':submitted[0]['value'],'accepted':True,'sameStockWorker':True}
         else:
             check('sameMissingDeclineBlocker', not decision_available and 'Unresolved automatic retry' in str(final.get('settlement')))
             check('noSuccessorAndClaimHeld', len(runs)==1 and len(calls)==3 and final['checkoutReleased'] is False)

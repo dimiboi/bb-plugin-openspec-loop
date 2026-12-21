@@ -15,7 +15,6 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `automaticSteps` | Retries and re-routes Loop made on its own. See below. | Always, possibly empty | No |
 | `recoverySummary` | One read-only summary of what recovery is doing and what happens next. See [Recovery summary](#recovery-summary). | Always | No |
 | `dispatches` | Every retry dispatch Loop observed, whether or not its worker obtained clearance. See below. | Always, possibly empty | No |
-| `continuation` | Revision coordinator version and activity, consumed stock run IDs in `runs`, and available checker progress, accepted call identities or repair `limit`. | When recorded | No |
 | `inspectionReason` | First recorded difference, suppressed once archive is confirmed. | When available | No |
 | `stockStatus` | Stock run status or a Loop fallback. See below. | Always | No |
 | `handoff` | Stable Loop handoff ID. | Always | No |
@@ -56,7 +55,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 
 During live reporting, `phase` and `stockResult` fall through when the run value is null or absent. A null last-call value survives the fallback. Without that call value, the key is omitted. `runPhase` and `runResult` preserve explicit run nulls. On owner close, the fields use the saved evidence, which can retain nulls even if stock history becomes unavailable. Ordinary close saves null call IDs and phases when no call exists. Abandonment saves null phase and child with call IDs and phases omitted.
 
-On full runs and single-phase revision runs, the issued stock result is a receipt that identifies a verdict already committed by Loop. A full run's receipt adds only the typed routing fields `kind`, `retryable`, `reroute` and `stop`. `stockResult`, `runResult` and `callResult` therefore describe stock transport and never replace the accepted verdict: read `latest` for the accepted phase verdict and `outcome.checks` for the checks carried into confirmed archive.
+On every run, the issued stock result is a receipt that identifies a verdict already committed by Loop. The receipt adds only the typed routing fields `kind`, `retryable`, `reroute` and `stop`. `stockResult`, `runResult` and `callResult` therefore describe stock transport and never replace the accepted verdict: read `latest` for the accepted phase verdict and `outcome.checks` for the checks carried into confirmed archive.
 
 ## Settling
 
@@ -169,11 +168,11 @@ A fact with no saved evidence is `unavailable`, never a successful check. Where 
 | `verify-only` | Direct Verify qualifies. Includes the exact command, accepted Apply result and checkpoint. |
 | `missing-exit` | One missing exit is the sole qualifying settlement gap. Includes the witness, instructions and a command template requiring an explicit owner rationale. |
 | `blocked` | The assessment found a blocker. Includes the diagnostic and available writer details. |
-| `advance` | Completion-driven revision recovery. The owning parent uses the completed stock run ID from the notice and reports the successor or settlement evidence. |
 | `scheduled` | A deferred infrastructure failure will get an automatic successor. Includes `dueAt`, the time it is due, and the exact `advance` command for the completed run. Nothing launches before then and no owner action is required. Once it is due, background reconciliation starts the successor, and the owning parent may also run the command. Status shows `advance` with the same command until then. |
-| `resume` | An attempt stopped on an automatic plan revision that it could not route itself, such as a direct Verify attempt. Includes the exact ordinary `resume` command. No decision is waiting. The resume enters at Revise, then Review, Apply and Verify. |
+| `advance` | Use the completed run ID in the returned command. For a saved automatic revision after a lost reply or direct Verify, one settled successor enters at Revise, then Review, Apply and Verify. A due infrastructure recovery can also return this action. |
+| `resume` | An automatic recovery needs owner-directed resume. |
 
-`resume` is also the advice when automatic recovery is exhausted (three successors have been dispatched for the handoff) or no longer applies, and when a recovery reservation was never dispatched. A dispatched successor slot is never refunded or replenished: a reload, a repeated `advance`, an explicit resume and progress do not reset it, and an ambiguous launch still charges one slot. Observation, including status, spends nothing.
+Loop advises `resume` when automatic recovery is exhausted (three successors have been dispatched for the handoff) or no longer applies, and when a recovery reservation was never dispatched. A dispatched successor slot is never refunded or replenished: a reload, a repeated `advance`, an explicit resume and progress do not reset it, and an ambiguous launch still charges one slot. Observation, including status, spends nothing.
 
 See [Review, repair and resume](../guides/review-repair-resume.md) for what to do with the advice.
 
@@ -185,7 +184,7 @@ Each card reason maps to saved fields. The first row that applies wins.
 
 | Card reason | Saved field | Related status |
 | --- | --- | --- |
-| Waiting for an owner decision | A `decision` with no answer that Loop did not pre-answer automatically. An automatic plan revision is progress and is not shown. | `decision` |
+| Waiting for an owner decision | A `decision` with no answer. An automatic plan revision is progress, has no answer and is not shown. | `decision` |
 | Archive confirmed, settling | `outcome` on an open handoff | `disposition: confirmed-archive`, with `settlement` while a writer is unsettled |
 | Inspection required | `inspection`, shown with its first difference | `disposition: inspection`, `inspectionReason` |
 | Archive hold | An archive `intent` | Held archive intent |

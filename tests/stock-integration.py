@@ -1075,17 +1075,15 @@ def run(root, case):
             report=until(final_drift_report,180)
             runs=bb("workflows","list","--limit","50",context=ctx)
             ordered=sorted(runs,key=lambda run:run["createdAt"])
-            assert ordered[0]["id"]==workflow
-            assert all(child.get("resumedFromRunId")==parent_run["id"]
-                       for parent_run,child in zip(ordered,ordered[1:])),ordered
+            # A validated plan revision continues inside the same run: no successor run, no per-phase dispatch.
+            assert len(ordered)==1 and ordered[0]["id"]==workflow,ordered
             calls=[calls_for(run["id"]) for run in ordered]
-            assert all(len(batch)==1 for batch in calls[1:]),calls
             phases=[call["phase"] for batch in calls for call in batch]
             record,_=stored()
             drift_events=[event for event in events(root) if event["action"] in ("apply-drift","apply-restored")]
             assert len(drift_events)==(6 if limit else 2),drift_events
             # The full run relays Loop's compact receipt, whose typed fields carry the block and its reroute.
-            first=[event["verdict"].get("workflowResult",event["verdict"]) for event in drift_events if event["runId"]==workflow]
+            first=[event["verdict"].get("workflowResult",event["verdict"]) for event in drift_events if event["runId"]==workflow][:2]
             assert len(first)==2 and all(v["kind"]=="blocked" and v.get("reroute")=="revise" for v in first),first
             decision=record["decision"]
             if limit:
@@ -1094,21 +1092,14 @@ def run(root, case):
                 assert record["autoRevisions"]==2 and decision["planRevision"] is True,record
                 assert "answer" not in decision and "automatic" not in decision,decision
                 assert "Earlier automatic revisions" in decision["evidence"],decision
-                for run,batch in zip(ordered[1:],calls[1:]):
-                    if batch[0]["phase"] != "Apply":
-                        continue
-                    receipts=[event["verdict"]["workflowResult"] for event in drift_events if event["runId"]==run["id"]]
-                    assert len(receipts)==2 and all(set(r)=={"receipt"} and re.fullmatch(
-                        r"loop-ack-v1:[0-9a-f]{64}",r["receipt"]) for r in receipts),receipts
-                    assert receipts[-1]==batch[0]["result"],batch
                 blocked=record["latest"]["result"]
                 assert blocked["kind"]=="blocked" and "reroute" not in blocked,blocked
-                assert report["runResult"]==calls[-1][0]["result"],report
+                assert report["runResult"]["applied"]==calls[-1][-1]["result"],report
                 assert (change/"tasks.md").read_bytes()==b"- [ ] Create greeting.txt\n"
             else:
                 # The revised plan passes independent Review before delivery and verified archive.
                 assert phases==["Review","Apply","Revise","Review","Apply","Verify","Archive"],phases
-                assert record["autoRevisions"]==1 and decision["automatic"] is True and decision["answer"],record
+                assert record["autoRevisions"]==1 and decision["automatic"] is True and "answer" not in decision,record
                 assert record["reviewedDecision"]==decision["id"]==record["revisedDecision"],record
                 status=bb("openspec-loop","status",submission["handoff"],context=ctx)
                 assert not status.get("decision") and [step["kind"] for step in status["automaticSteps"]]==["plan-revision"],status

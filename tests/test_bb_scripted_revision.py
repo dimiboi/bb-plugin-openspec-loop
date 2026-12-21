@@ -18,12 +18,13 @@ class RevisionFixtureTests(unittest.TestCase):
         latest = dict(phase="Verify", attempt="attempt-fixture", call="call-fixture", child="thr_fixture_worker",
             fingerprint="fixture-fingerprint", result=result)
         record = dict(id="handoff-fixture", latest=latest, checks=checks, evidence={"Verify": {"result": result}})
-        run = dict(id="run-fixture", args=dict(handoff=record["id"], attempt=latest["attempt"], step="Verify"))
-        payload = dict(version=1, handoff=record["id"], attempt=latest["attempt"], run=run["id"], call=latest["call"],
-            worker=latest["child"], phase="Verify", fingerprint=latest["fingerprint"], result=result)
+        run = dict(id="run-fixture", args=dict(handoff=record["id"], attempt=latest["attempt"]))
+        route = dict(kind="clean")
+        payload = dict(version=2, handoff=record["id"], attempt=latest["attempt"], run=run["id"], call=latest["call"],
+            worker=latest["child"], phase="Verify", fingerprint=latest["fingerprint"], result=result, route=route)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         call = dict(id=latest["call"], childThreadId=latest["child"], phase="Verify", source="live",
-            result=dict(receipt="loop-ack-v1:" + digest))
+            result=dict(receipt="loop-rc-v1:" + digest, **route))
         return record, run, call, dict(checks=checks)
 
     def test_compact_receipt_binds_all_seven_accepted_checks(self):
@@ -49,12 +50,11 @@ class RevisionFixtureTests(unittest.TestCase):
         call["childThreadId"] = "thr_fixture_other"
         self.assertFalse(compact_verify_artifact(record, run, call, outcome)["verifyReceiptIdentity"])
 
-    def test_retry_prefix_and_old_multifield_ack_are_not_interchangeable(self):
+    def test_old_acknowledgement_prefix_is_not_a_receipt(self):
         record, run, call, outcome = self.verify_artifact()
-        receipt = call["result"]["receipt"]
-        call["result"] = dict(receipt=receipt.replace("loop-ack-v1:", "loop-retry-v1:"))
+        call["result"] = dict(receipt=call["result"]["receipt"].replace("loop-rc-v1:", "loop-ack-v1:"), kind="clean")
         self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
-        call["result"] = dict(kind="loop-ack", version=1, digest=receipt.split(":")[1], retryable=False)
+        call["result"] = dict(kind="loop-ack", version=1, digest="0" * 64, retryable=False)
         self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
 
     def test_missing_digest_cannot_grant_opened_or_result_authority(self):
@@ -69,9 +69,6 @@ class RevisionFixtureTests(unittest.TestCase):
         accepted["latest"]["call"] = "call-fixture"
         self.assertFalse(unopened_verify_artifact(accepted, "thr_fixture_worker", "run-fixture"))
         self.assertFalse(unopened_verify_artifact(record, "thr_fixture_other", "run-fixture"))
-        witnessed = copy.deepcopy(record)
-        witnessed["continuation"] = dict(accepted=[dict(call="call-fixture")])
-        self.assertFalse(unopened_verify_artifact(witnessed, "thr_fixture_worker", "run-fixture"))
 
     def test_worker_configuration_does_not_launch_or_inject(self):
         class Instance:

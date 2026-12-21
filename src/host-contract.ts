@@ -106,6 +106,7 @@ export const hostContract = defineRpcContract({
   },
   openspec: { input: z.object({}), output: z.object({ path: z.string() }) },
   snapshot: { input: workspace, output: evidence },
+  approvedPlan: { input: workspace, output: z.array(z.object({ path: z.string(), content: z.string() })) },
   identity: { input: workspace, output: z.string().nullable() },
   review: {
     input: args.extend({ unstarted: z.boolean() }),

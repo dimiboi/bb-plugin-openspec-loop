@@ -40,7 +40,7 @@ npm run test:stock -- --case fresh
 npm run test:stock
 ```
 
-The `fresh` case exercises packaged prompt delivery and the clean lifecycle, including the compact receipt a full run relays to stock and the original evidence in Loop's record. Coordinator tests run on the receipt protocol: a full run relays only Loop's receipt and a single phase only its acknowledgement, and a stock result that is a copied verdict never clears a successor. Select a different case when it better matches the change. The stock harness uses a disposable BB server and host with separate storage and a deterministic ACP provider. It exercises the installed parent skill, CLI, worker skill reads, stock history and native closeout. On SIGTERM, for example from `timeout`, or SIGINT, the harness and the contributor trial stop their disposable server and host and remove their scratch folder. Set `BB_APP_PACKAGE` to the local bb-app package directory if the harness cannot infer it from `BB_CLI`.
+The `fresh` case exercises packaged prompt delivery and the clean lifecycle, including the compact receipt a full run relays to stock and the original evidence in Loop's record. Coordinator tests run on the receipt protocol: every run relays only Loop's receipt, and a stock result that is a copied verdict never clears a successor. Select a different case when it better matches the change. The stock harness uses a disposable BB server and host with separate storage and a deterministic ACP provider. It exercises the installed parent skill, CLI, worker skill reads, stock history and native closeout. On SIGTERM, for example from `timeout`, or SIGINT, the harness and the contributor trial stop their disposable server and host and remove their scratch folder. Set `BB_APP_PACKAGE` to the local bb-app package directory if the harness cannot infer it from `BB_CLI`.
 
 When the full stock matrix runs longer than an agent's foreground command limit, run each case in the foreground with `npm run test:stock -- --case <name>`. `npm run test:stock -- --help` lists the cases.
 
@@ -105,7 +105,7 @@ npm run test:trial -- --revision beyond --source . --report /tmp/revision-beyond
 npm run test:trial -- --revision delivered --source . --report /tmp/revision-delivered.json
 ```
 
-The lost-response cases drop Apply's response after Loop accepts its revision. Inspect the receipt for successor identities, the single simulated owner answer in the beyond-scope case, plain and JSON greeting outputs, archive and checkout release. Injected notices are identified separately from owner inputs and BB notifications.
+The delivered case stays in one run. The two lost-response cases drop Apply's reply after Loop accepts the revision and check one settled successor at Revise. The beyond-scope case then records one simulated owner answer and uses ordinary resume for a third run. Inspect the report for the receipt and phase sequence, plain and JSON outputs, one archive and checkout release. Injected notices are identified separately from owner inputs and BB notifications.
 
 To exercise the installed parent skill on the same fault, run the native revision trial with local Codex login:
 

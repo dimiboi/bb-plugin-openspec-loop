@@ -58,7 +58,7 @@ export interface OwnerDecision {
   consequence: string;
   planRevision: boolean;
   answer?: string;
-  // Loop pre-answered this plan revision. It is progress, not an owner answer.
+  // Loop recorded this plan revision as progress. It has no answer and never waits for the owner.
   automatic?: boolean;
 }
 export type Answer = OwnerDecision & { answer: string };
@@ -149,8 +149,6 @@ export interface Submission {
   coordinatorVersion?: 1;
   // Pinned on new admissions only; an absent field keeps recovery owner-controlled.
   recovery?: { version: 1 };
-  // After an automatic revision, the parent advances one settled phase at a time.
-  step?: "Review" | "Revise" | "Apply" | "Verify" | "Archive";
   verifyCheckpoint?: VerifyCheckpoint;
   change: string;
   workspace: Workspace;
@@ -280,6 +278,8 @@ export interface Record {
   reviewedDecision?: string;
   // The interrupted call whose partial work no accepted Apply has accounted for yet. The attempt's args carry a copy.
   interrupted?: Interrupted;
+  // The change files as first admitted, for comparison when a later revision changes the plan.
+  approved?: { path: string; content: string }[];
   reviewed?: Evidence;
   // The accepted clean Verify, which Archive needs in whatever attempt it continues.
   verified?: Evidence;
@@ -332,11 +332,8 @@ export interface Record {
   autoRevisions?: number;
   continuation?: {
     version: 1;
-    active: boolean;
     // Consumed notices stay recognizable after binding a successor or reloading.
     runs: string[];
-    accepted?: { run: string; call: string; worker: string }[];
-    limit?: string;
   };
   ownerStopped?: boolean;
   // Why the background pass could not reconcile this handoff, and when it next tries. Written alone, never compared.

@@ -20,7 +20,8 @@ from bb_stock_corrections import classify_trial_interventions, may_resample_stoc
 
 FIXTURE_SELECTION = {"provider": "acp-loop-fixture", "model": "fixture", "reasoningLevel": "medium"}
 PHASES = ["Review", "Apply", "Revise", "Review", "Apply", "Verify", "Archive"]
-MAX_RUNS = 6
+# An accepted revision whose reply is lost leaves the original run and one successor that enters at Revise.
+MAX_RUNS = 2
 PERMISSION_MODE = "accept-edits"
 ROLE_PROVIDERS = {"parent": "codex", "Review": "acp-loop-fixture", "Apply": "acp-loop-fixture",
                   "Revise": "acp-loop-fixture", "Verify": "codex", "Archive": "acp-loop-fixture"}
@@ -69,7 +70,7 @@ def prepare(instance):
         "Do not edit files. Record exactly seven check entries: pinned Node version; child Node version; "
         "focused test; plain greeting; JSON greeting; reviewed plan and completed tracker; read-only verification. "
         "Record commands and results in a clean Loop phase result only after success. "
-        "For this single-phase assignment, the result response contains workflowResult, a one-field opaque receipt. "
+        "The result response contains workflowResult, a compact receipt with its typed routing fields. "
         "The tool returns MCP text content, which the provider may render as JSON text; do not assume the raw "
         "JavaScript tool return is the parsed phase response. First inspect the actual result, for example: "
         "const toolReply = await tools.openspec_loop_phase(finalResultArguments); text(toolReply); "
@@ -95,9 +96,15 @@ def canonical_digest(value):
                                     separators=(",", ":")).encode()).hexdigest()
 
 
-def acknowledgement(context):
-    prefix = "loop-retry-v1:" if context["result"].get("retryable") is True else "loop-ack-v1:"
-    return {"receipt": prefix + canonical_digest(context)}
+def route_of(result, stop=None):
+    return {"kind": result.get("kind"), **({"retryable": True} if result.get("retryable") is True else {}),
+            **({"reroute": result["reroute"]} if result.get("reroute") else {}), **({"stop": True} if stop else {})}
+
+
+def phase_receipt(context):
+    """The compact receipt Loop issues: a digest of the saved acceptance plus its typed routing fields."""
+    route = route_of(context["result"], context.get("stop"))
+    return {"receipt": "loop-rc-v1:" + canonical_digest({**context, "route": route}), **route}
 
 
 def capture_acceptances(instance, evidence):
@@ -119,30 +126,31 @@ def capture_acceptances(instance, evidence):
             run = by_run.get(call.get("runId")) if call else None
             if not call or not run or record.get("id") != run.get("args", {}).get("handoff") or entry.get("attempt") != run.get("args", {}).get("attempt"):
                 continue
-            context = {"version": 1, "handoff": record["id"], "attempt": entry["attempt"], "run": run["id"],
+            context = {"version": 2, "handoff": record["id"], "attempt": entry["attempt"], "run": run["id"],
                        "call": call["id"], "worker": call.get("childThreadId"), "phase": phase,
-                       "fingerprint": entry.get("full"), "result": entry.get("result")}
+                       "fingerprint": entry.get("full"), "result": entry.get("result"),
+                       **({"stop": True} if entry.get("stop") else {})}
             previous = captured.get(call["id"], {})
             captured[call["id"]] = {"context": context, "acceptedAt": accepted_at if accepted_at is not None else previous.get("acceptedAt")}
     return captured
 
 
-def acknowledgement_audit(evidence):
+def receipt_audit(evidence):
     by_run = {run["id"]: run for run in evidence.get("runs", [])}
     audits = []
     for call in evidence.get("calls", []):
         run = by_run.get(call.get("runId"), {})
-        if run.get("args", {}).get("step") in (None, "Archive"):
+        # Archive forwards Loop's result unchanged and a lost reply has no result to relay.
+        # A denied retry relays the unrecorded receipt, which grants nothing and has no acceptance.
+        if (call.get("phase") == "Archive" or call.get("status") != "succeeded"
+                or (isinstance(call.get("result"), dict) and call["result"].get("receipt") == "unrecorded")):
             continue
         saved = evidence.get("acceptances", {}).get(call.get("id"), {})
         context = saved.get("context")
         available = (isinstance(context, dict) and isinstance(context.get("result"), dict)
                      and isinstance(context.get("fingerprint"), str))
-        expected = acknowledgement(context) if available else None
+        expected = phase_receipt(context) if available else None
         actual = call.get("result")
-        exact_ack_shape = (isinstance(actual, dict) and set(actual) == {"receipt"}
-            and isinstance(actual.get("receipt"), str)
-            and re.fullmatch(r"loop-(?:ack|retry)-v1:[0-9a-f]{64}", actual["receipt"]) is not None)
         result = context.get("result", {}) if available else {}
         evidence_text = result.get("evidence")
         audits.append({"phase": call.get("phase"), "available": available,
@@ -152,12 +160,11 @@ def acknowledgement_audit(evidence):
                 and context.get("attempt") == run.get("args", {}).get("attempt") and context.get("run") == run.get("id")
                 and context.get("call") == call.get("id") and context.get("worker") == call.get("childThreadId")
                 and context.get("phase") == call.get("phase")),
-            "stockAckMatchesFullAcceptance": bool(available and exact_ack_shape and actual == expected),
+            "stockReceiptMatchesFullAcceptance": bool(available and actual == expected),
             "acceptedKind": result.get("kind") if result.get("kind") in ("done", "clean", "findings", "blocked") else None,
             "acceptedCheckCount": len(result.get("checks", [])),
             "acceptedResultSha256": canonical_digest(result) if available else None,
             "acceptedEvidenceSha256": hashlib.sha256(evidence_text.encode()).hexdigest() if isinstance(evidence_text, str) else None,
-            "expectedAckDigest": canonical_digest(context) if expected else None,
             "expectedReceipt": expected["receipt"] if expected else None})
     return audits
 
@@ -186,10 +193,9 @@ def _objects(value, depth=0):
 
 def redact_diagnostic(value):
     # Only fixed plugin diagnostics may be copied into a portable report.
-    for field in ("acknowledgement", "evidence", "checks", "kind", "scope"):
-        known = f"Completed stock result conflicts with saved phase acceptance at {field}."
-        if known in value:
-            return known
+    known = "Saved phase acceptance conflicts with the completed stock run."
+    if known in value:
+        return known
     opened_error = "Opened skill source differs from the selected installation."
     if opened_error in value:
         return opened_error
@@ -200,10 +206,10 @@ def _wire_shape(value):
     if not isinstance(value, dict):
         return {"type": type(value).__name__}
     receipt = value.get("receipt")
-    shape = {"type": "object", "fields": sorted(key if key in ("receipt", "reason", "digest", "version", "kind", "retryable")
+    shape = {"type": "object", "fields": sorted(key if key in ("receipt", "reason", "digest", "version", "kind", "retryable", "reroute", "stop")
              else "unrecognized" for key in value), "receiptType": type(receipt).__name__}
     if isinstance(receipt, str):
-        if receipt == "unrecorded" or re.fullmatch(r"loop-(?:ack|retry)-v1:[0-9a-f]{64}", receipt):
+        if receipt == "unrecorded" or re.fullmatch(r"loop-rc-v1:[0-9a-f]{64}", receipt):
             shape["receipt"] = receipt
         else:
             shape["receiptSha256"] = hashlib.sha256(receipt.encode()).hexdigest()
@@ -484,29 +490,27 @@ def assess(evidence):
           evidence.get("archiveArtifacts") is not None)
     check("selectedWorkflowSource", bool(runs) and all(r.get("sourceHash") == evidence.get("sourceHash") for r in runs))
     check("sameOwner", bool(runs) and all(r.get("originThreadId") == parent for r in runs))
-    check("compactSuccessorTransport", len(runs) == MAX_RUNS and all(
-        (run.get("args", {}).get("step") not in (None, "Archive")) == (index in (1, 2, 3, 4))
-        for index, run in enumerate(runs)))
-    ack_audit = acknowledgement_audit(evidence)
-    check("ackBoundToFullAcceptance", len(ack_audit) == 4 and all(
-        row["identityCorrelated"] and row["stockAckMatchesFullAcceptance"] for row in ack_audit),
-        all(row["available"] for row in ack_audit) and (len(ack_audit) == 4 or len(runs) < MAX_RUNS))
-    verify_ack = next((row for row in ack_audit if row["phase"] == "Verify"), {})
+    # The successor is one full attempt that enters at Revise. No run is a single-phase step.
+    check("successorEntersAtRevise", len(runs) == MAX_RUNS and runs[1].get("args", {}).get("entry") == "revise"
+          and not any("step" in run.get("args", {}) for run in runs))
+    receipts = receipt_audit(evidence)
+    check("receiptBoundToFullAcceptance", bool(receipts) and all(
+        row["identityCorrelated"] and row["stockReceiptMatchesFullAcceptance"] for row in receipts),
+        all(row["available"] for row in receipts) and (len(receipts) == 5 or len(runs) < MAX_RUNS))
+    verify_ack = next((row for row in receipts if row["phase"] == "Verify"), {})
     wire_proof = public_wire_evidence(evidence)
     if evidence.get("requirePublicWireProof"):
         wire = next(iter(wire_proof["workers"]), {})
         available = bool(wire.get("issued") and wire.get("submitted"))
         check("nativePublicWireCaptured", available and wire.get("submittedMatchesIssued") is True, available)
     check("sevenAcceptedVerifyChecksPreserved", verify_ack.get("acceptedKind") == "clean" and
-          verify_ack.get("acceptedCheckCount") == 7 and verify_ack.get("stockAckMatchesFullAcceptance") is True,
+          verify_ack.get("acceptedCheckCount") == 7 and verify_ack.get("stockReceiptMatchesFullAcceptance") is True,
           bool(verify_ack) if len(runs) == MAX_RUNS else True)
     full_verify = next((saved.get("context", {}).get("result", {}) for saved in evidence.get("acceptances", {}).values()
                         if saved.get("context", {}).get("phase") == "Verify"), {})
     final_checks = final.get("outcome", {}).get("checks")
     check("finalArtifactPreservesAcceptedVerifyChecks", bool(full_verify.get("checks")) and
           final_checks == full_verify["checks"], bool(final) if len(runs) == MAX_RUNS else True)
-    check("reservedPhaseLineage", len(runs) == MAX_RUNS and
-          [r.get("args", {}).get("step") for r in runs[1:]] == PHASES[2:])
     handoff = runs[0].get("args", {}).get("handoff") if runs else None
     revision = runs[1].get("args", {}).get("revisionId") if len(runs) > 1 else None
     check("sameHandoffAndAcceptedRevision", bool(handoff and revision) and all(
@@ -597,7 +601,7 @@ def assess(evidence):
     outcomes = []
     for call in calls:
         value = call.get("result")
-        if isinstance(value, dict) and isinstance(value.get("receipt"), str) and value["receipt"].startswith(("loop-ack-v1:", "loop-retry-v1:")):
+        if isinstance(value, dict) and isinstance(value.get("receipt"), str) and value["receipt"].startswith("loop-rc-v1:"):
             value = evidence.get("acceptances", {}).get(call.get("id"), {}).get("context", {}).get("result")
         kind = value.get("kind") if isinstance(value, dict) else None
         outcomes.append({"phase": call.get("phase") if call.get("phase") in PHASES else "unexpected",
@@ -626,7 +630,7 @@ def assess(evidence):
         cause = "evidence-assertion-failed"
     return {"status": status, "assertions": assertions, "missingEvidence": missing,
             "observedCause": cause, "callOutcomes": outcomes,
-            "acknowledgements": ack_audit,
+            "receipts": receipts,
             "publicWireEvidence": wire_proof,
             "finalVerifyChecksSha256": canonical_digest(final_checks) if isinstance(final_checks, list) else None,
             "completionProof": completion_proof,

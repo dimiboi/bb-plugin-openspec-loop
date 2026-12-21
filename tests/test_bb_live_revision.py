@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from bb_live_revision import (PHASES, CHILD, PARENT, FIXTURE_SELECTION, PERMISSION_MODE, ROLE_PROVIDERS,
                               assess, assignment, parent_archive_receipt, permission_compatibility, run_live_revision,
-                              terminal_settlement_blocker, verification_timing, acknowledgement, acknowledgement_audit,
+                              terminal_settlement_blocker, verification_timing, phase_receipt, receipt_audit,
                               canonical_digest, capture_acceptances, public_wire_evidence)
 from test_bb_live_probe import event, notice
 from bb_test_instance import NODE
@@ -29,7 +29,7 @@ def valid_evidence():
         event("turn/completed", 20)]}
     runs, calls, acceptances = [], [], {}
     cursor = 0
-    for index in range(6):
+    for index in range(2):
         run = "wfr_fixture_run_" + str(index)
         created, finished, received, wake, advanced, ended = (10 + index * 100, 30 + index * 100,
                                                               40 + index * 100, 50 + index * 100,
@@ -37,28 +37,28 @@ def valid_evidence():
         runs.append(dict(id=run, status="succeeded" if index else "failed", createdAt=created, finishedAt=finished,
             originThreadId=parent, notificationOutcome="delivered", sourceHash="fixture-source",
             args={"handoff": "fixture-handoff", "attempt":"fixture-attempt-"+str(index),
-                  **({"step": PHASES[index + 1], "revisionId": "fixture-revision"} if index else {})},
+                  **({"entry": "revise", "revisionId": "fixture-revision"} if index else {})},
             resumedFromRunId="wfr_fixture_run_" + str(index - 1) if index else None))
         turn = "turn-fixture-" + str(index + 2)
         events[parent].extend([notice(run, received), event("turn/started", wake, turn),
             command("bb openspec-loop advance " + run + " --json", advanced, turn),
             event("turn/completed", ended, turn)])
-        if index == 5:
+        if index == 1:
             events[parent][-2]["data"]["item"]["aggregatedOutput"] = "Final output:\n" + json.dumps({
                 "workflowId": run, "disposition": "confirmed-archive", "checkoutReleased": True})
-        for phase in (["Review", "Apply"] if index == 0 else [PHASES[index + 1]]):
+        for phase in (["Review", "Apply"] if index == 0 else PHASES[2:]):
             child = "thr_fixture_child_" + str(cursor)
             selected = CHILD if phase == "Verify" else FIXTURE_SELECTION
             calls.append(dict(id="fixture-call-" + str(cursor), runId=run, phase=phase, createdAt=created + cursor / 10,
                 status="failed" if index == 0 and phase == "Apply" else "succeeded", childThreadId=child, resolvedProvider=selected["provider"],
                 resolvedModel=selected["model"], resolvedReasoningLevel=selected["reasoningLevel"]))
-            if index in (1,2,3,4):
+            if phase != 'Archive' and not (index == 0 and phase == 'Apply'):
                 result={'kind':'clean' if phase in ('Review','Verify') else 'done','evidence':phase+' accepted evidence',
                         'findings':[],'checks':['fixture-check-'+str(n) for n in range(7)] if phase=='Verify' else []}
-                context={'version':1,'handoff':'fixture-handoff','attempt':runs[-1]['args']['attempt'],'run':run,
+                context={'version':2,'handoff':'fixture-handoff','attempt':runs[-1]['args']['attempt'],'run':run,
                          'call':calls[-1]['id'],'worker':child,'phase':phase,'fingerprint':'f'*64,'result':result}
                 acceptances[calls[-1]['id']]={'context':context,'acceptedAt':finished-1}
-                calls[-1]['result']=acknowledgement(context)
+                calls[-1]['result']=phase_receipt(context)
             events[child] = [event("client/turn/requested", created + 1), event("turn/started", created + 2),
                              event("turn/completed", finished - 1)]
             cursor += 1
@@ -77,30 +77,27 @@ def valid_evidence():
             {"action": "scope-reviewed", "thread": "thr_fixture_child_3", "scope": "within-scope"},
             {"action": "native-invocation"},
             {"action": "cleared", "stage": "Apply", "runId": runs[0]["id"]},
-            {"action": "cleared", "stage": "Apply", "runId": runs[3]["id"]}])
+            {"action": "cleared", "stage": "Apply", "runId": runs[1]["id"]}])
 
 
 def coalesced_evidence():
     observed=valid_evidence()
     parent=observed['parent']
     original=observed['events'][parent]
-    rows=[*original[:4],event('turn/started',50,'turn-fixture-2'),
-          event('turn/completed',420,'turn-fixture-2'),event('turn/started',450,'turn-fixture-3'),
-          event('turn/completed',620,'turn-fixture-3')]
+    rows=[*original[:4],event('turn/started',50,'turn-fixture-2'),event('turn/completed',420,'turn-fixture-2')]
     for index,run in enumerate(observed['runs']):
         incoming=copy.deepcopy(next(row for row in original if row.get('type')=='client/turn/requested' and
                                     run['id'] in json.dumps(row.get('data',{}))))
         request='creq_fixture_notice_'+str(index)
         incoming['data']['requestId']=request
-        turn='turn-fixture-2' if index<4 else 'turn-fixture-3'
-        when=(51 if index==0 else 451 if index==4 else incoming['createdAt']+1)
-        accepted=event('turn/input/accepted',when,turn,clientRequestId=request)
+        when=51 if index==0 else incoming['createdAt']+1
+        accepted=event('turn/input/accepted',when,'turn-fixture-2',clientRequestId=request)
         executed=copy.deepcopy(next(row for row in original if row.get('type')=='item/completed' and
                                     run['id'] in row.get('data',{}).get('item',{}).get('command','')))
-        executed['scope']['turnId']=turn
+        executed['scope']['turnId']='turn-fixture-2'
         rows.extend([incoming,accepted,executed])
     observed['events'][parent]=sorted(rows,key=lambda row:row['seq'])
-    observed['effective'][parent]=[PARENT.copy() for _ in range(3)]
+    observed['effective'][parent]=[PARENT.copy() for _ in range(2)]
     observed['strictNoticeBindings']=True
     return observed
 
@@ -129,8 +126,8 @@ class EvidenceTests(unittest.TestCase):
         rows[-2]['data']['item']['arguments']['value']={'receipt':'unrecorded','reason':'Opened skill source differs.'}
         self.assertFalse(public_wire_evidence(observed)['workers'][0]['submittedMatchesIssued'])
 
-    def test_ack_is_exact_and_bound_to_full_saved_evidence(self):
-        for field,value in (('digest','0'*64),('version',True),('retryable',0),('evidence','unexpected')):
+    def test_receipt_is_exact_and_bound_to_full_saved_evidence(self):
+        for field,value in (('digest','0'*64),('version',True),('retryable',True),('evidence','unexpected')):
             self.reject(lambda e,field=field,value=value:e['calls'][5]['result'].update({field:value}))
         for field in ('handoff','attempt','run','call','worker','phase','fingerprint'):
             self.reject(lambda e,field=field:e['acceptances']['fixture-call-5']['context'].update({field:'fixture-other'}))
@@ -139,25 +136,28 @@ class EvidenceTests(unittest.TestCase):
         observed=valid_evidence()
         context=observed['acceptances']['fixture-call-5']['context']
         context['result']['checks'].pop()
-        observed['calls'][5]['result']=acknowledgement(context)
+        observed['calls'][5]['result']=phase_receipt(context)
         self.assertNotEqual(assess(observed)['status'],'passed')
 
-    def test_opaque_receipt_encodes_retry_semantics_without_extra_fields(self):
+    def test_receipt_carries_typed_routing_and_rejects_the_old_prefixes(self):
         observed=valid_evidence()
         context=observed['acceptances']['fixture-call-5']['context']
-        self.assertEqual(set(acknowledgement(context)),{'receipt'})
-        self.assertTrue(acknowledgement(context)['receipt'].startswith('loop-ack-v1:'))
-        context['result']['retryable']=True
+        receipt=phase_receipt(context)
+        self.assertEqual(set(receipt),{'receipt','kind'})
+        self.assertTrue(receipt['receipt'].startswith('loop-rc-v1:'))
         context['result']['kind']='blocked'
-        observed['calls'][5]['result']=acknowledgement(context)
-        self.assertTrue(observed['calls'][5]['result']['receipt'].startswith('loop-retry-v1:'))
-        verify=next(row for row in acknowledgement_audit(observed) if row['phase']=='Verify')
-        self.assertTrue(verify['stockAckMatchesFullAcceptance'])
-        observed['calls'][5]['result']['receipt']=observed['calls'][5]['result']['receipt'].replace('loop-retry-v1:','loop-ack-v1:')
-        self.assertFalse(next(row for row in acknowledgement_audit(observed) if row['phase']=='Verify')['stockAckMatchesFullAcceptance'])
-        for value in ('unrecorded','loop-ack-v1:'+'0'*64,True):
-            observed['calls'][5]['result']={'receipt':value}
-            self.assertFalse(next(row for row in acknowledgement_audit(observed) if row['phase']=='Verify')['stockAckMatchesFullAcceptance'])
+        context['result']['retryable']=True
+        context['result']['reroute']='revise'
+        routed=phase_receipt(context)
+        self.assertEqual({key:routed[key] for key in routed if key!='receipt'},{'kind':'blocked','retryable':True,'reroute':'revise'})
+        observed['calls'][5]['result']=routed
+        verify=next(row for row in receipt_audit(observed) if row['phase']=='Verify')
+        self.assertTrue(verify['stockReceiptMatchesFullAcceptance'])
+        observed['calls'][5]['result']={key:value for key,value in routed.items() if key!='reroute'}
+        self.assertFalse(next(row for row in receipt_audit(observed) if row['phase']=='Verify')['stockReceiptMatchesFullAcceptance'])
+        for value in ({'receipt':'loop-ack-v1:'+'0'*64},{'receipt':'loop-rc-v1:'+'0'*64,'kind':'clean'},True):
+            observed['calls'][5]['result']=value
+            self.assertFalse(next(row for row in receipt_audit(observed) if row['phase']=='Verify')['stockReceiptMatchesFullAcceptance'])
 
     def test_ack_canonical_json_matches_native_node_unicode_encoding(self):
         observed=valid_evidence()
@@ -177,7 +177,7 @@ class EvidenceTests(unittest.TestCase):
         result = assess(observed)
         self.assertEqual(result["status"], "passed", result)
         self.assertEqual(result["childDispatches"], 7)
-        self.assertEqual(result["stockRuns"], 6)
+        self.assertEqual(result["stockRuns"], 2)
         self.assertEqual(result["interventionCount"], 0)
         self.assertEqual(result["effectiveSelections"][0]["observed"][0], PARENT)
         self.assertEqual(result["effectiveSelections"][1]["observed"], [CHILD])
@@ -196,11 +196,13 @@ class EvidenceTests(unittest.TestCase):
         self.reject(lambda e: e["fault"][1].update(runId="wfr_fixture_other"))
         self.reject(lambda e: e["fault"].insert(0, copy.deepcopy(e["fault"][0])))
         self.reject(lambda e: e["calls"].append(copy.deepcopy(e["calls"][2])))
-        self.reject(lambda e: e["runs"][2].update(resumedFromRunId=e["runs"][0]["id"]))
+        self.reject(lambda e: e["runs"][1].update(resumedFromRunId="wfr_fixture_other"))
         self.reject(lambda e: e["calls"][2].update(phase="Apply"))
-        self.reject(lambda e: e["runs"][2]["args"].update(handoff="fixture-other"))
-        self.reject(lambda e: e["runs"][2]["args"].update(revisionId="fixture-other"))
-        self.reject(lambda e: e["runs"][2]["args"].update(step="Apply"))
+        self.reject(lambda e: e["runs"][1]["args"].update(handoff="fixture-other"))
+        self.reject(lambda e: e["runs"][1]["args"].pop("revisionId"))
+        self.reject(lambda e: e["runs"][1]["args"].update(entry="review"))
+        # The deleted per-phase step lineage is refused.
+        self.reject(lambda e: e["runs"][1]["args"].update(step="Revise"))
 
     def test_exactly_one_attributable_denied_stock_retry_is_counted(self):
         observed = valid_evidence()
@@ -214,7 +216,7 @@ class EvidenceTests(unittest.TestCase):
         result = assess(observed)
         self.assertEqual(result["status"], "passed", result)
         self.assertEqual(result["childDispatches"], 8)
-        self.assertEqual(result["stockCallsByRun"], [3, 1, 1, 1, 1, 1])
+        self.assertEqual(result["stockCallsByRun"], [3, 5])
         self.assertEqual(result["deniedStockApplyRetries"], 1)
         observed["fault"].append({"action": "cleared", "stage": "Apply", "runId": observed["runs"][0]["id"]})
         self.assertNotEqual(assess(observed)["status"], "passed")
@@ -323,8 +325,8 @@ class EvidenceTests(unittest.TestCase):
         observed=coalesced_evidence()
         result=assess(observed)
         self.assertEqual(result['status'],'passed',result)
-        self.assertEqual(result['parentTurns'],3)
-        self.assertEqual([row['delivery'] for row in result['completionProof']],['wake','steer','steer','steer','wake','steer'])
+        self.assertEqual(result['parentTurns'],2)
+        self.assertEqual([row['delivery'] for row in result['completionProof']],['wake','steer'])
         self.assertTrue(all(row['inputAccepted'] for row in result['completionProof']))
         parent_events=observed['events'][observed['parent']]
         accepted=next(row for row in parent_events if row.get('data',{}).get('clientRequestId')=='creq_fixture_notice_1')
@@ -433,27 +435,28 @@ class BoundaryTests(unittest.TestCase):
             from test_bb_stock_corrections import TEXT
             worker = 'thr_fixture_child_5'
             call = next(call for call in observed['calls'] if call['childThreadId'] == worker)
-            call.update(source='live', repairAttempts=1, providerRetryAttempts=0, startedAt=410, finishedAt=435)
-            observed['runs'][4]['finishedAt'] = 436
+            # The native Verify worker runs inside the successor, after its Revise, Review and Apply and before Archive.
+            call.update(source='live', repairAttempts=1, providerRetryAttempts=0, startedAt=110.55, finishedAt=126)
+            observed['runs'][1]['finishedAt'] = 129
             for run in observed['runs']:
                 run.update(projectId='fixture-project', environmentId='fixture-environment')
             mode = {'permissionMode': PERMISSION_MODE}
             observed['events'][worker] = [
-                event('client/turn/requested',411,requestId='creq_fixture_first_verify',source='spawn',
+                event('client/turn/requested',111,requestId='creq_fixture_first_verify',source='spawn',
                       originPluginId='workflows',target={'kind':'thread-start'},execution=mode),
-                event('turn/started',412,'turn-fixture-verify-first'),
-                event('turn/input/accepted',413,'turn-fixture-verify-first',clientRequestId='creq_fixture_first_verify'),
-                event('item/completed',417,item={'type':'toolCall','tool':'openspec_loop_phase',
+                event('turn/started',112,'turn-fixture-verify-first'),
+                event('turn/input/accepted',113,'turn-fixture-verify-first',clientRequestId='creq_fixture_first_verify'),
+                event('item/completed',114,item={'type':'toolCall','tool':'openspec_loop_phase',
                       'arguments':{'action':'result'},'result':{'workflowResult':receipt}}),
-                event('turn/completed',429,'turn-fixture-verify-first',status='completed'),
-                event('client/turn/requested',430,requestId='creq_fixture_verify_fix',source='tell',
+                event('turn/completed',119,'turn-fixture-verify-first',status='completed'),
+                event('client/turn/requested',120,requestId='creq_fixture_verify_fix',source='tell',
                       originPluginId='workflows',initiator='user',target={'kind':'new-turn'},
                       input=[{'type':'text','text':TEXT}],execution=mode),
-                event('turn/started',431,'turn-fixture-verify-second'),
-                event('turn/input/accepted',432,'turn-fixture-verify-second',clientRequestId='creq_fixture_verify_fix'),
-                event('item/completed',434,item={'type':'toolCall','tool':'bb_workflow_result',
+                event('turn/started',121,'turn-fixture-verify-second'),
+                event('turn/input/accepted',122,'turn-fixture-verify-second',clientRequestId='creq_fixture_verify_fix'),
+                event('item/completed',123,item={'type':'toolCall','tool':'bb_workflow_result',
                       'arguments':{'value':receipt},'result':{'accepted':True}}),
-                event('turn/completed',439,'turn-fixture-verify-second',status='completed')]
+                event('turn/completed',127,'turn-fixture-verify-second',status='completed')]
             observed['effective'][worker] = [CHILD.copy(), CHILD.copy()]
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -503,10 +506,10 @@ class BoundaryTests(unittest.TestCase):
                 nonlocal verify_reads
                 rows = [dict(type='run', **next(run for run in observed['runs'] if run['id'] == run_id)),
                         *[dict(type='call', **call) for call in observed['calls'] if call['runId'] == run_id]]
-                if stale_reads and run_id == observed['runs'][4]['id']:
+                if stale_reads and run_id == observed['runs'][1]['id']:
                     verify_reads += 1
                     if verify_reads <= stale_reads:
-                        rows[1]['repairAttempts'] = 0
+                        next(row for row in rows if row.get('phase') == 'Verify')['repairAttempts'] = 0
                 return rows
             instance = SimpleNamespace(root=root, checkout=root, project_id="fixture-project", machine={"id": "fixture-machine"},
                 bb=bb, thread_events=lambda t: observed["events"][t], history=history)
@@ -521,7 +524,7 @@ class BoundaryTests(unittest.TestCase):
             self.assertFalse(any(c[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run"),
                                          ("openspec-loop", "advance"), ("openspec-loop", "resume")) for c in calls))
             self.assertEqual(sum(c[:2] == ("thread", "stop") for c in calls), 8)
-            self.assertEqual(sum(c[:2] == ("workflows", "stop") for c in calls), 6)
+            self.assertEqual(sum(c[:2] == ("workflows", "stop") for c in calls), 2)
             self.assertEqual(sum(c[:2] == ("openspec-loop", "status") for c in calls), 1)
             self.assertIn(("plugin", "enable", "provider-retry"), calls)
             self.assertNotIn(("plugin", "disable", "provider-retry"), calls)

@@ -57,7 +57,7 @@ A brief preparation is stale only when its owning parent thread was deleted. Aft
 
 ## Recover a handoff blocked by a receipt refusal
 
-Phase clearance accepts only the receipt or acknowledgement Loop issued for the preceding call. A stock result that is anything else, including a copy of Loop's saved verdict, is refused with `Stock result differs from the independently recorded phase evidence` and names `receipt` or `acknowledgement` as the differing part. A worker whose `begin` is refused stops without editing and returns the unrecorded result with the exact refusal ([Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)).
+Phase clearance accepts only the receipt Loop issued for the preceding call. A stock result that is anything else, including a copy of Loop's saved verdict, is refused with `Stock result differs from the independently recorded phase evidence` and names `receipt` as the differing part. A worker whose `begin` is refused stops without editing and returns the unrecorded result with the exact refusal ([Worker stops on refused clearance](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-stops-on-refused-clearance)).
 
 A handoff blocked this way recovers through ordinary resume, which starts a fresh attempt whose first clearance has no predecessor to compare and whose settlement proof does not compare stock and recorded results — no data migration is needed ([Recovery from an evidence-mismatch block](../../openspec/specs/openspec-change-loop/spec.md#requirement-recovery-from-an-evidence-mismatch-block)). `--verify-only` is available only where its exact Apply checkpoint qualifies; otherwise ordinary resume is the path.
 

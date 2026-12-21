@@ -52,6 +52,14 @@ export async function snapshot(workspace: Workspace, archivePath?: string, signa
     completedTasks, gitStatus: delivery.gitStatus };
 }
 
+// The change's own text as it stands, kept so a later Review can compare a revision with what was approved.
+export async function approvedPlan(workspace: Workspace) {
+  const captured = new Map<string, Buffer>();
+  await readTree(workspace.changeDir, "", captured);
+  return [...captured].map(([path, bytes]) => ({ path, content: bytes.toString("utf8") }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+}
+
 export function normalizeCheckboxes(tasks: string) {
   // Keep source offsets stable while letting Markdown recognize bare CR line
   // breaks. OpenSpec itself matches checkbox markers one LF-delimited line at a time.

@@ -193,6 +193,8 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
             }
             case "openspec":
               return { path: "/fixture/openspec" };
+            case "approvedPlan":
+              return [{ path: "proposal.md", content: "approved proposal" }];
             case "identity":
               return "admitted";
             case "review":

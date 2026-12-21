@@ -37,18 +37,19 @@ def compact_verify_artifact(record, run, call, outcome):
     latest = record.get("latest", {})
     result = latest.get("result", {})
     expected_checks = json.loads((REPO / "tests/fixtures/greeting-verify-checks.json").read_text())
-    payload = dict(version=1, handoff=record.get("id"), attempt=latest.get("attempt"), run=run.get("id"),
+    route = dict(kind=result.get("kind"), **({"retryable": True} if result.get("retryable") is True else {}),
+        **({"reroute": result["reroute"]} if result.get("reroute") else {}), **({"stop": True} if latest.get("stop") else {}))
+    payload = dict(version=2, handoff=record.get("id"), attempt=latest.get("attempt"), run=run.get("id"),
         call=latest.get("call"), worker=latest.get("child"), phase=latest.get("phase"),
-        fingerprint=latest.get("fingerprint"), result=result)
+        fingerprint=latest.get("fingerprint"), result=result, route=route)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
-    prefix = "loop-retry-v1:" if result.get("retryable") is True else "loop-ack-v1:"
-    expected_ack = dict(receipt=prefix + digest)
+    expected_receipt = dict(receipt="loop-rc-v1:" + digest, **route)
     return dict(
-        compactVerifyReceipt=call.get("result") == expected_ack and run.get("args", {}).get("step") == "Verify",
+        compactVerifyReceipt=call.get("result") == expected_receipt,
         verifyReceiptIdentity=latest.get("phase") == call.get("phase") == "Verify"
             and latest.get("call") == call.get("id") and latest.get("child") == call.get("childThreadId")
             and latest.get("attempt") == run.get("args", {}).get("attempt")
-            and call.get("source") == "live" and run.get("args", {}).get("step") == "Verify"
+            and call.get("source") == "live"
             and record.get("id") == run.get("args", {}).get("handoff"),
         allAcceptedVerifyChecksPreserved=len(expected_checks) == 7 and result.get("checks") == expected_checks
             and record.get("evidence", {}).get("Verify", {}).get("result") == result
@@ -66,7 +67,6 @@ def unopened_verify_artifact(record, worker, run):
         and clearance.get("child") == worker and bool(call) and not clearance.get("opened")
         and record.get("latest", {}).get("call") != call
         and record.get("evidence", {}).get("Verify", {}).get("call") != call
-        and not any(witness.get("call") == call for witness in record.get("continuation", {}).get("accepted", []))
         and len(grants) == 1 and grants[0].get("child") == worker and grants[0].get("phase") == "Verify")
 
 
@@ -94,7 +94,9 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
     hold = root / "hold-revision-response"
     hold.touch()
     revise_hold = root / "hold-first-revise"
-    revise_hold.touch()
+    # Only a lost reply ends the first run before Revise. Holding an in-run Revise would block its own notice.
+    if delivery == "lost":
+        revise_hold.touch()
     opened_hold = root / "hold-opened-correction"
     opened_hold.touch()
     parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
@@ -119,15 +121,16 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         finally:
             hold.unlink(missing_ok=True)
         report["milestone"] = "accepted-response-released"
-        genuine_first = until(lambda: next((e for e in _events(instance) if e["action"] == "parent-report"
-            and e["notification"] == first and not e.get("injected")), None), timeout)
-        reports_before_active = sum(e["action"] == "parent-report" and e.get("injected") for e in _events(instance))
-        summary["controls"].append("duplicate of genuine completion while successor is active")
-        bb("thread", "tell", parent_id, "LOOP_FIXTURE_INJECTED_NOTICE " + genuine_first["notice"], context=ctx)
-        until(lambda: sum(e["action"] == "parent-report" and e.get("injected") for e in _events(instance)) > reports_before_active, timeout)
-        active_runs = bb("workflows", "list", "--limit", "50", context=ctx)
-        check("activeDuplicateKeepsOneSuccessor", sum(run.get("resumedFromRunId") == first for run in active_runs) == 1)
-        revise_hold.unlink(missing_ok=True)
+        if delivery == "lost":
+            genuine_first = until(lambda: next((e for e in _events(instance) if e["action"] == "parent-report"
+                and e["notification"] == first and not e.get("injected")), None), timeout)
+            reports_before_active = sum(e["action"] == "parent-report" and e.get("injected") for e in _events(instance))
+            summary["controls"].append("duplicate of genuine completion while successor is active")
+            bb("thread", "tell", parent_id, "LOOP_FIXTURE_INJECTED_NOTICE " + genuine_first["notice"], context=ctx)
+            until(lambda: sum(e["action"] == "parent-report" and e.get("injected") for e in _events(instance)) > reports_before_active, timeout)
+            active_runs = bb("workflows", "list", "--limit", "50", context=ctx)
+            check("activeDuplicateKeepsOneSuccessor", sum(run.get("resumedFromRunId") == first for run in active_runs) == 1)
+            revise_hold.unlink(missing_ok=True)
         if scope == "beyond":
             decision = until(lambda: next((e for e in _events(instance) if e["action"] == "parent-report"
                 and e.get("decision") and not e["decision"].get("answer")), None), timeout)
@@ -175,15 +178,23 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         for run in ordered_runs:
             rows = instance.history(run["id"], ctx)
             histories.extend(rows)
-            steps.append(rows[0]["args"].get("step"))
-            if rows[0]["args"].get("step") == "Verify":
-                verify_artifact = (rows[0], next(row for row in rows if row.get("type") == "call" and row.get("phase") == "Verify"))
+            steps.append(rows[0]["args"].get("entry"))
+            verify_call = next((row for row in rows if row.get("type") == "call" and row.get("phase") == "Verify"), None)
+            if verify_call:
+                verify_artifact = (rows[0], verify_call)
             summary["stockCallsByRun"].append([[row["phase"], row["status"]] for row in rows if row.get("type") == "call"])
-        expected_steps = [None, "Revise", "Review", *(["Revise", "Review"] if scope == "beyond" else []), "Apply", "Verify", "Archive"]
-        check("orderedSuccessorSteps", steps == expected_steps and ordered_runs[0]["id"] == first
-            and all(run.get("resumedFromRunId") == ordered_runs[index - 1]["id"] for index, run in enumerate(ordered_runs) if index))
-        check("singlePhaseSuccessors", all(len(calls) == 1 and calls[0][0] == step
-            for calls, step in zip(summary["stockCallsByRun"][1:], steps[1:])))
+        # The refused retry of the lost call has no write grant. An owner answer starts an ordinary resume.
+        expected = [["Review", "Apply"]]
+        if delivery == "lost":
+            expected[0].append("Apply")
+            expected.append([])
+        expected[-1].extend(["Revise", "Review"])
+        if scope == "beyond":
+            expected.append(["Revise", "Review"])
+        expected[-1].extend(["Apply", "Verify", "Archive"])
+        check("revisionContinuesWithoutPerPhaseRuns",
+            [[phase for phase, status in calls] for calls in summary["stockCallsByRun"]] == expected
+            and steps == ["review"] + ["revise"] * (len(expected) - 1))
         summary["orderedSteps"] = steps
         check("allStockRunsSettled", all(run["status"] in ("succeeded", "failed", "cancelled") for run in runs))
         events = _events(instance)
@@ -200,9 +211,18 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         for name, passed in compact_verify_artifact(record, verify_run, verify_call, final["outcome"]).items():
             check(name, passed)
         compact = [event for event in events if event["action"] == "compact-result-submitted"]
-        check("compactSuccessorsWithoutRenderedText", [event["stage"] for event in compact] == [step for step in expected_steps[1:] if step != "Archive"]
-            and all(event.get("rendered") is False and set(event["value"]) == {"receipt"}
-                and not any(render["action"] == "text-rendered" and render["thread"] == event["thread"] for render in events) for event in compact))
+        calls = [row for row in histories if row.get("type") == "call" and row["phase"] != "Archive"]
+        submitted = [call for call in calls if call["status"] == "succeeded"]
+        check("compactResultsWithoutRenderedText", len(compact) == len(submitted) == len(calls) - int(delivery == "lost")
+            and all(event["thread"] == call["childThreadId"] and event["value"] == call["result"]
+                and event["rendered"] is False
+                and not any(render["action"] == "text-rendered" and render["thread"] == event["thread"] for render in events)
+                for event, call in zip(compact, submitted)))
+        if delivery == "lost":
+            check("lostReplyAndRefusedRetry", calls[1]["status"] == "failed" and calls[1].get("result") is None
+                and calls[2]["result"]["receipt"] == "unrecorded" and calls[2]["result"]["kind"] == "blocked")
+        else:
+            check("deliveredRevisionReceipt", calls[1]["result"]["reroute"] == "revise")
         summary["verifyReceipt"] = verify_call["result"]
         summary["acceptedVerifyChecks"] = record["checks"]
         summary["compactSubmissionCount"] = len(compact)
@@ -217,9 +237,8 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         for run in runs:
             if run.get("resumedFromRunId"):
                 successors.setdefault(run["resumedFromRunId"], []).append(run["id"])
-        check("oneSuccessorPerCompletedRun", bool(successors.get(first)) and all(len(ids) == 1 for ids in successors.values())
-            and sum(map(len, successors.values())) == len(runs) - 1
-            and all(predecessor in {run["id"] for run in runs} for predecessor in successors))
+        check("oneSuccessorPerCompletedRun", ordered_runs[0]["id"] == first and successors == {
+            prior["id"]: [child["id"]] for prior, child in zip(ordered_runs, ordered_runs[1:])})
         check("oldNoticeDoesNotDispatch", len(runs) == runs_before_duplicate)
         reviews = [e for e in events if e["action"] == "scope-reviewed"]
         revise = next(e for e in events if e["action"] == "plan-revised")
@@ -302,7 +321,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             if report["status"] == "passed":
                 check("genuineCompletionNotice", genuine_notices > 0)
                 check("noUnplannedInterventions", complete and attribution["count"] == 0
-                    and owner_inputs == (1 if scope == "beyond" else 0) and excluded == (4 if scope == "beyond" else 3))
+                    and owner_inputs == (1 if scope == "beyond" else 0) and excluded == len(summary["controls"]) - owner_inputs)
         except Exception:
             if report["status"] == "passed":
                 report["status"] = "failed"
