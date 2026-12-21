@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { hostContract, maxProcessProbe, missingRuns, passed, sameAssessment, sameWorkspace, workspace, type CheckRun, type Evidence } from "./host-contract.ts";
+import { hostContract, maxProcessProbe, sameAssessment, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
   matches,
   openHandoffs,
@@ -535,7 +535,6 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
 
 const acceptanceWindow = 24;
 const acceptanceKeep = 48;
-const checkRunKeep = 8;
 const autoRounds = 8;
 export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb.storage.kv, bb.sdk)) {
   // A failed refresh must never fail the write that caused it.
@@ -699,7 +698,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     });
     if (r.cancellation?.token !== token) return r;
     try {
-      await host.call("stopChecks", { handoff: id }, options(r));
       const reply = await stockFor(r).stop(runId);
       const saved = records.cancel(id, v => {
         if (v.cancellation?.token !== token) return;
@@ -1542,7 +1540,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       latest: r.latest,
       decision: r.decision?.automatic ? undefined : r.decision,
       outcome: r.outcome,
-      checkRuns: (r.verified?.checkRuns ?? r.checkRuns?.at(-1)?.runs)?.map(({ outputTail: _, ...run }) => run),
       inspection,
       active: r.workspace.changeDir,
       archive: r.intent?.destination,
@@ -1992,8 +1989,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function releaseProof(r: Handoff, recovery: MissingExitEvidence | undefined = r.missingExitException, boundId = r.workflowId,
     scope: "full" | "partial" | "deleted" = "full") {
     if (!boundId && scope !== "deleted") throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
-    // Loop's own check processes are no worker's, so nothing else would find them. A failure keeps the checkout held.
-    if (scope !== "deleted" && boundId === r.workflowId) await host.call("stopChecks", { handoff: r.id }, options(r));
     if (scope !== "full") recovery = undefined;
     if (recovery) await checkExceptionHost(r, recovery);
     const { chain, callRuns, childCalls } = scope === "deleted"
@@ -2732,41 +2727,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         " were not proven settled within 10 minutes: " + error + failure);
     }
   }
-  const recordedRuns = (r: Handoff, fingerprint: string) =>
-    records.get(r.id).checkRuns?.find(e => e.attempt === r.args.attempt && e.fingerprint === fingerprint)?.runs ?? [];
-  // Runs the declared checks on the candidate unless this attempt already recorded them. Returns the pending answer while they
-  // run, or the step that saves the finished runs.
-  async function verifyChecks(r: Handoff, before: Evidence, opts: { hostId: string }) {
-    const missing = r.admitted.checks.filter(check => !recordedRuns(r, before.full).some(run => run.id === check.id));
-    if (!missing.length) return {};
-    const progress = await host.call("runChecks", {
-      workspace: r.workspace, handoff: r.id, attempt: r.args.attempt, fingerprint: before.full, checks: missing,
-    }, opts);
-    if (progress.state === "mismatch")
-      throw new Error("Inputs changed before the final checks started. Resume for a fresh independent check.");
-    if (progress.state === "error") throw new Error("The final checks could not run: " + progress.error);
-    const save = (v: Handoff) => {
-      const entries = v.checkRuns ?? [];
-      let entry = entries.find(e => e.attempt === r.args.attempt && e.fingerprint === before.full);
-      if (!entry) entries.push(entry = { attempt: r.args.attempt, fingerprint: before.full, runs: [] });
-      for (const run of progress.runs) if (!entry.runs.some(x => x.id === run.id)) entry.runs.push(run);
-      v.checkRuns = entries.slice(-checkRunKeep);
-    };
-    if (progress.state === "running") {
-      records.update(r, save);
-      return { pending: true as const, reason: "Loop is running the declared final checks: " +
-        progress.runs.map(run => run.id).join(", ") + " finished" + (progress.current ? ", " + progress.current + " running" : "") + "." };
-    }
-    // The finished runs are saved with the clearance grant, which needs the record as read here.
-    return { save };
-  }
-  const checkFinding = (run: CheckRun) => ({
-    location: "check " + run.id + ": " + run.command,
-    evidence: (run.timedOut ? "Timed out" : run.exitCode === null ? "Ended by signal " + run.signal : "Exited " + run.exitCode) +
-      " after " + run.durationMs + " ms." + (run.before !== run.after ? " The checkout changed during the run (" + run.before + " to " + run.after + ")." : "") +
-      " Output tail:\n" + run.outputTail,
-    expected: "The check exits zero within its timeout and leaves the checkout unchanged.",
-  });
   function evidenceView(r: Handoff, current: Evidence) {
     return Object.entries(r.evidence ?? {}).map(([phase, entry]) => ({
       phase, attempt: entry.attempt, call: entry.call, result: entry.result,
@@ -2859,10 +2819,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
       if (stage === "Archive" && !r.intent && (!r.assessed || before.full !== r.verified?.full))
         throw new Error("Fresh clean Verify is required.");
-      if (stage === "Archive" && !r.intent) {
-        const absent = missingRuns(r.admitted.checks.map(check => check.id), r.verified?.checkRuns ?? [], r.verified?.full ?? "");
-        if (absent.length) throw new Error("The accepted Verify lacks a passing run of: " + absent.join(", ") + ". Fresh clean Verify is required.");
-      }
       if (stage !== "Review" && stage !== "Verify" && !(stage === "Archive" && r.intent)) {
         await host.call(
           "writable",
@@ -2887,12 +2843,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         throw new Error("The prior worker for this call may have edited the workspace.");
       }
       if (source) await checkPlanningRoot(r);
-      let saveRuns: ((v: Handoff) => void) | undefined;
-      if (stage === "Verify" && !(r.clearance?.call === call.id && r.clearance.child === thread)) {
-        const ran = await verifyChecks(r, before, opts);
-        if ("pending" in ran) return ran;
-        saveRuns = ran.save;
-      }
       const checks =
         stage === "Review"
           ? await host.call(
@@ -2918,7 +2868,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           const prior = v.clearance;
           const original = retry && prior?.call === retry.id && prior.phase === stage ? prior.original ?? prior.before : undefined;
           v.clearance = { child: thread, phase: stage, call: call.id, before, ...(original && { original }) };
-          saveRuns?.(v);
           if (step && !v.automatic?.some(item => item.call === step.call)) (v.automatic ??= []).push(step);
         });
       }
@@ -2935,7 +2884,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           answers: ownerAnswers(current),
           instruction: "Treat accepted, rechecks and answers as the original evidence for this call. The prompt carries only a compact routing result.",
         }),
-        ...(stage === "Verify" && { checkRuns: recordedRuns(current, before.full) }),
         skill: source,
         findings: checks,
         workspace: r.workspace,
@@ -3010,8 +2958,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
             change: r.request.change,
             id: randomUUID(),
             checks: assessed.checks,
-            declared: assessed.declared,
-            checkRuns: r.verified.checkRuns ?? [],
             verified: r.verified,
           }, opts);
           if (!sameAssessment(assessed, refreshed))
@@ -3046,19 +2992,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       verifyRetryInputs(r, after, r.args.verifyCheckpoint?.fingerprint);
     if ((stage === "Verify" || stage === "Review") && c.before.full !== after.full)
       throw new Error("The checked inputs changed during " + stage);
-    // Loop's own runs decide the declared checks, whatever the verdict's notes claim.
-    let gated: { runs: CheckRun[] } | undefined;
-    if (stage === "Verify" && result.kind !== "blocked") {
-      const declared = r.admitted.checks.map(check => check.id);
-      const runs = recordedRuns(r, after.full).filter(run => declared.includes(run.id));
-      const failed = runs.filter(run => !passed(run, after.full)).map(checkFinding);
-      if (failed.length) result = { ...result, kind: "findings", findings: [...result.findings, ...failed] };
-      else if (result.kind === "clean") {
-        const absent = missingRuns(declared, runs, after.full);
-        if (absent.length) throw new Error("Clean Verify requires a passing run of each declared check on this candidate. Missing: " + absent.join(", "));
-      }
-      gated = { runs };
-    }
     if (stage === "Review" && result.kind !== "blocked") {
       const issues = await host.call(
         "review",
@@ -3142,8 +3075,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
             change: r.request.change,
             id: randomUUID(),
             checks: result.checks,
-            declared: r.admitted.checks.map(check => check.id),
-            checkRuns: gated?.runs ?? [],
             verified: after,
           },
           opts,
@@ -3249,7 +3180,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
       if (stage === "Apply" && result.kind === "done") v.applied = after;
       if (assessed) {
-        v.verified = { ...after, checkRuns: gated?.runs ?? [] };
+        v.verified = after;
         v.checks = result.checks;
         v.assessed = assessed;
       }

@@ -1,7 +1,7 @@
 import { workspaceEvidence } from "../src/evidence-reader.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cp, mkdir, readFile, mkdtemp, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, mkdtemp, readdir, realpath, rename, rm, rmdir, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -30,9 +30,6 @@ async function addPlanningRoot(root: string) {
   await writeFile(join(root, "openspec", "config.yaml"), "schema: spec-driven\n");
 }
 
-const declared = [{ id: "unit", command: "true", timeoutMs: 1000 }];
-const writeDeclaration = (root: string, contents: unknown = { checks: declared }) =>
-  writeFile(join(root, "openspec-loop.json"), typeof contents === "string" ? contents : JSON.stringify(contents));
 
 async function createRepo(root: string, planning = false) {
   await mkdir(root, { recursive: true });
@@ -351,9 +348,8 @@ test("existing plan admission requires active, complete, unchecked work on the c
   await writeFile(tasks, source);
   await assert.rejects(admitPlan(input), /incomplete or incompatible/);
   await writeFile(meta, "schema: spec-driven\nskip_specs: true\n");
-  await writeDeclaration(cwd);
   const { workspace, handoff } = await admitPlan(input);
-  assert.deepEqual(handoff.checks, declared);
+  assert.equal("checks" in handoff, false);
   const evidence = await snapshot(workspace);
   assert.equal(handoff.plan, evidence.plan);
   assert.equal(handoff.mainSpecs, evidence.mainSpecs);
@@ -433,7 +429,6 @@ test("existing plan admission requires active, complete, unchecked work on the c
   await writeFile(join(store, "openspec", "changes", change, "specs", "greeting", "spec.md"), invalid + extra);
   const implementation = join(temp, "implementation");
   await createRepo(implementation);
-  await writeDeclaration(implementation);
   const stored = { ...input, cwd: implementation, checkout: implementation, store: "fixture" };
   const register = (root: string) => command("openspec", ["store", "register", root, "--id", stored.store, "--yes", "--json"], implementation);
   const remap = async (root: string) => {
@@ -569,7 +564,7 @@ test("preparation resolves an absent changes directory without writes and requir
   await assert.rejects(resolvePlanningWorkspace(input), /pinned planning root/);
 });
 
-test("start refuses a missing, unreadable, invalid or empty final-check declaration and shows the expected shape", async (t) => {
+test("start admits a checkout with no final-check file and never reads a leftover one", async (t) => {
   const temp = await tempFixture(t);
   const cwd = join(temp, "code");
   await createRepo(cwd, true);
@@ -582,28 +577,12 @@ test("start refuses a missing, unreadable, invalid or empty final-check declarat
   await writeFile(join(changeDir, "design.md"), "## Decisions\nUse a plain text file.\n");
   await writeFile(join(changeDir, "tasks.md"), "- [ ] Create greeting.txt\n");
   await writeFile(join(changeDir, ".openspec.yaml"), "schema: spec-driven\nskip_specs: true\n");
-  const shape = /"checks": \[\{ "id": "unit", "command": "npm test", "timeoutMs": 600000 \}\]/;
-  await assert.rejects(admitPlan(input), /missing[\s\S]*openspec-loop\.json/);
-  await assert.rejects(admitPlan(input), shape);
-  const refusals: [unknown, RegExp][] = [
-    ["not json", /not valid JSON/],
-    [{ checks: [] }, /checks/],
-    [{ checks: [{ id: "Unit Tests", command: "true", timeoutMs: 1000 }] }, /checks\.0\.id/],
-    [{ checks: [{ id: "unit", command: "  ", timeoutMs: 1000 }] }, /command/],
-    [{ checks: [{ id: "unit", command: "true", timeoutMs: 0 }] }, /timeoutMs/],
-    [{ checks: [{ id: "unit", command: "true", timeoutMs: 1.5 }] }, /timeoutMs/],
-    [{ checks: [declared[0], declared[0]] }, /unique/],
-  ];
-  for (const [contents, reason] of refusals) {
-    await writeDeclaration(cwd, contents);
-    await assert.rejects(admitPlan(input), reason);
-    await assert.rejects(admitPlan(input), shape);
+  const marker = join(temp, "ran");
+  const leftovers: unknown[] = [undefined, "not json", { checks: [] }, { checks: [{ id: "unit", command: "touch " + marker, timeoutMs: 1000 }] }];
+  for (const contents of leftovers) {
+    if (contents !== undefined) await writeFile(join(cwd, "openspec-loop.json"), typeof contents === "string" ? contents : JSON.stringify(contents));
+    const { handoff } = await admitPlan(input);
+    assert.deepEqual(Object.keys(handoff).sort(), ["identity", "mainSpecs", "plan"]);
   }
-  // A directory in the file's place cannot be read.
-  await rm(join(cwd, "openspec-loop.json"));
-  await mkdir(join(cwd, "openspec-loop.json"));
-  await assert.rejects(admitPlan(input), /Cannot read the final checks/);
-  await rm(join(cwd, "openspec-loop.json"), { recursive: true });
-  await writeDeclaration(cwd);
-  assert.deepEqual((await admitPlan(input)).handoff.checks, declared);
+  await assert.rejects(stat(marker), { code: "ENOENT" });
 });

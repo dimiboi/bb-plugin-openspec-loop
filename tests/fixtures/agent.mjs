@@ -383,7 +383,7 @@ async function turn(prompt, update) {
         ...testPreparation,
         "expected correction once your commands settle",
         "return blocked and identify the prerequisite and affected checks",
-        "Begin may stay pending while Loop runs the repository's declared final checks",
+        "run all agreed final checks on the final candidate",
       ],
     }[stage];
     if (expected) {

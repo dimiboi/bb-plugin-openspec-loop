@@ -47,8 +47,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `ownerClosure` | Durable execution evidence saved on owner close, including any abandonment reason. | When recorded | No |
 | `latest` | Last accepted Loop phase result with attempt, worker, call and fingerprint. | When recorded | No |
 | `decision` | Scoped owner decision record, including its answer when recorded. | When recorded | No |
-| `checkRuns` | Loop's own runs of the declared final checks, without output tails: the runs of the accepted clean Verify, or else those of the latest Verify attempt. Each names its check ID, command, exit code or signal, timeout flag, duration and the fingerprints before and after the run. See [Clean Verify requires recorded passing runs](../../openspec/specs/openspec-change-loop/spec.md#requirement-clean-verify-requires-recorded-passing-runs). | When Loop has run checks | No |
-| `outcome` | Confirmed archive record with archive path, checks, the recorded check runs and Git status. | When confirmed | No |
+| `outcome` | Confirmed archive record with archive path, checks and Git status. | When confirmed | No |
 | `inspection` | Unresolved or retained closeout observation, including its differences. | When recorded | No |
 | `active` | Pinned path of the active change directory, even after it moves. | Always | No |
 | `archive` | Archive destination reserved by the intent. Before authorization a changed date refreshes the dated assessment only when every other verified input is identical. Once the intent exists the destination never changes. | When an intent exists | No |

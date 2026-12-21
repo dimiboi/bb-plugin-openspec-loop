@@ -104,7 +104,6 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 Current behaviour that doesn't follow this page yet. Each needs its own OpenSpec change.
 
-- Start requires a final-checks file in every repository. It is being removed.
 - Automatic plan revision writes a canned owner answer and drives separate step runs instead of routing inside the run.
 - Workers compute the skill digest, report their writable roots, copy refusal text and relay a receipt whose fields Loop deep-compares. The receipt itself stays, as one opaque token, until BB can carry results.
 - Loop folds its own facts into the checker's verdict, and parses the headings of model-written spec deltas.

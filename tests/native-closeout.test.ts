@@ -73,9 +73,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     command(file, args, cwd, signal, privateEnv ?? env);
   const evidence = await snapshot(workspace);
   const checks = ["npm test passed"];
-  const declared = ["unit"];
-  const runs = [{ id: "unit", command: "true", exitCode: 0, timedOut: false, durationMs: 1, outputTail: "", before: evidence.full, after: evidence.full }];
-  const intent = await prepare(workspace, change, "exact-intent", checks, declared, runs, evidence, wrapped);
+  const intent = await prepare(workspace, change, "exact-intent", checks, evidence, wrapped);
   const db = new Database(join(root, "records.db"));
   t.after(() => {
     if (db.open) db.close();
@@ -87,7 +85,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     environmentId: "env",
     hostId: "host",
     workspace,
-    admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs", checks: [{ id: "unit", command: "true", timeoutMs: 1000 }] },
+    admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs" },
     skills: {},
   };
   const { record } = records.create(target, { change }, fixturePhaseModels);
@@ -126,8 +124,6 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     evidence,
     intent,
     checks,
-    declared,
-    runs,
     db,
     records,
     id: record.id,
@@ -137,12 +133,12 @@ async function fixture(t: TestContext, store = false, populated = true, existing
 }
 
 function interruptionFixture(t: TestContext) {
-  return fixture(t, false, true, false, async (workspace, change, id, checks, declared, checkRuns, verified) => {
+  return fixture(t, false, true, false, async (workspace, change, id, checks, verified) => {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const baseline = await readTree(join(workspace.planningRoot, "openspec", "specs"));
     // These launchers never complete a live archive. Seed the settlement intent directly.
     return {
-      id, change, workspace, checks, declared, checkRuns, verified, timeZone, baseline, expected: baseline,
+      id, change, workspace, checks, verified, timeZone, baseline, expected: baseline,
       destination: archiveDestination(workspace, change, new Date(), timeZone),
       invocation: ["archive", change, "--yes", "--json"],
       lastAction: "Native Archive invocation authorized",
@@ -172,7 +168,6 @@ function settledLoop(
         if (method === "processes") return processes(input as unknown as number[]);
         if (method === "observe") return reconcile(input.intent);
         if (method === "detached") return [];
-        if (method === "stopChecks") return true;
         throw Error(method);
       },
     }) },
@@ -239,9 +234,7 @@ for (const lost of [false, true])
     const observed = await reconcile(r.intent!);
     assert.equal(observed.kind, "success", JSON.stringify(observed));
     assert.deepEqual(observed.checks, f.checks);
-    // The confirmed outcome lists each recorded run, without its output tail.
-    assert.deepEqual(observed.checkRuns, f.runs.map(({ outputTail: _, ...run }) => run));
-    assert.deepEqual(observed.checkRuns.map(({ id, command, exitCode, durationMs }) => [id, command, exitCode, durationMs]), [["unit", "true", 0, 1]]);
+    assert.equal("checkRuns" in observed, false);
     assert.ok(observed.gitStatus.length);
     assert.deepEqual(await readTree(f.specs), f.intent.expected);
     await assert.rejects(realpath(f.workspace.changeDir), { code: "ENOENT" });
@@ -251,16 +244,12 @@ for (const lost of [false, true])
     assert.equal(f.count(), 1);
   });
 
-test("an intent without free-text checks is prepared from passing runs, and a missing or failing run withholds it", async (t) => {
+test("an intent without free-text checks is prepared, and it carries no check-run data", async (t) => {
   const f = await fixture(t);
-  const intent = await prepareIntent(f.workspace, f.change, "no-notes", [], f.declared, f.runs, f.evidence, f.wrapped);
+  const intent = await prepareIntent(f.workspace, f.change, "no-notes", [], f.evidence, f.wrapped);
   assert.deepEqual(intent.checks, []);
+  assert.equal("checkRuns" in intent || "declared" in intent, false);
   assert.equal(await checkGate(intent, f.wrapped), true);
-  assert.ok(intent.checkRuns.every(run => !("outputTail" in run)));
-  for (const runs of [[], [{ ...f.runs[0], exitCode: 1 }], [{ ...f.runs[0], timedOut: true }], [{ ...f.runs[0], after: "changed" }]])
-    await assert.rejects(prepareIntent(f.workspace, f.change, "x", ["unit passed"], f.declared, runs, f.evidence, f.wrapped), /passing run of each declared check: unit/);
-  await assert.rejects(checkGate({ ...intent, checkRuns: [] }, f.wrapped), /Archive gates changed/);
-  assert.ok((await reconcile({ ...intent, checkRuns: [] })).differences.some(d => d.includes("Missing passing runs of declared checks")));
   assert.equal(await f.launch().then(() => true), true);
 });
 
@@ -434,14 +423,14 @@ test("owner status rechecks a saved formatting inspection and releases both hold
   assertHeld();
 
   busy = false;
-  records.update(records.get(f.id), (r) => { r.intent!.checkRuns = []; });
+  records.update(records.get(f.id), (r) => { r.intent!.baseline = undefined as never; });
   const incomplete = await api.status("parent", f.id);
   assert.equal(incomplete?.disposition, "inspection");
-  assert.match(incomplete?.inspectionReason ?? "", /Missing passing runs of declared checks/);
+  assert.match(incomplete?.inspectionReason ?? "", /Missing baseline inventory/);
   assert.equal(incomplete?.checkoutReleased, false);
   assertHeld();
 
-  records.update(records.get(f.id), (r) => { r.intent!.checkRuns = f.runs; });
+  records.update(records.get(f.id), (r) => { r.intent!.baseline = f.intent.baseline; });
   probes = 0;
   blockRelease = true;
   const confirmed = await api.status("parent", f.id);
@@ -804,7 +793,7 @@ test("partial multi-spec write holds the physical root across reload and peer in
       checkout: join(f.root, "peer"),
       changeDir: join(dirname(f.workspace.changeDir), "peer-change"),
     },
-    admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs", checks: [{ id: "unit", command: "true", timeoutMs: 1000 }] },
+    admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs" },
     skills: {},
   };
   const peer = f.records.create(peerTarget, { change: "peer-change" }, fixturePhaseModels).record;
@@ -847,7 +836,7 @@ test("partial multi-spec write holds the physical root across reload and peer in
 
 test("closed gates refuse unchecked tasks, missing checks, collision and duplicate intent", async (t) => {
   const f = await fixture(t);
-  await assert.rejects(prepareIntent(f.workspace, f.change, "x", [], f.declared, [], f.evidence), /passing run/);
+  await assert.rejects(prepareIntent(f.workspace, f.change, "x", [], { ...f.evidence, full: "stale" }), /verified inputs changed/);
   const tasks = join(f.workspace.changeDir, "tasks.md");
   await writeFile(tasks, "- [ ] Show greeting\n");
   await assert.rejects(checkGate(f.intent), /Show greeting/);
@@ -957,8 +946,6 @@ test("contradictory paths and missing verified evidence remain in place until ex
   assert.equal(r.kind, "inspection");
   assert.ok(r.observation);
   assert.equal(r.archive, f.intent.destination);
-  const missing = await reconcile({ ...f.intent, checkRuns: [] });
-  assert.ok(missing.differences.some((s) => s.includes("Missing passing runs of declared checks")));
   assert.deepEqual(await readTree(f.workspace.planningRoot), initial);
   f.records.finish(f.records.get(f.id), r);
   assert.throws(() => f.records.resolve(f.records.get(f.id), f.intent.id, "stale-observation"), /must match/);
@@ -1089,8 +1076,6 @@ test("reconcile distinguishes absent proof, recorded baseline mismatch and disk 
   await f.launch();
   for (const [missing, reason] of [
     [{ verified: undefined }, "Incomplete verified snapshot"],
-    [{ checkRuns: [] }, "Missing passing runs of declared checks"],
-    [{ declared: undefined }, "Missing declared checks"],
     [{ baseline: undefined }, "Missing baseline inventory"],
     [{ expected: undefined }, "Missing expected inventory"],
   ] satisfies [Partial<typeof f.intent>, string][]) {
@@ -1239,7 +1224,7 @@ test("a gate 36 hours later reports the moved date and a refreshed assessment di
   const later = new Date(Date.now() + 36 * 3_600_000);
   assert.equal(await checkGate(f.intent, f.wrapped, later), false);
   assert.equal(await checkGate(f.intent, f.wrapped), true);
-  const refreshed = await prepareIntent(f.workspace, f.change, "refreshed", f.checks, f.declared, f.runs, f.evidence, f.wrapped, later);
+  const refreshed = await prepareIntent(f.workspace, f.change, "refreshed", f.checks, f.evidence, f.wrapped, later);
   assert.notEqual(refreshed.destination, f.intent.destination);
   assert.equal(refreshed.destination, archiveDestination(f.workspace, f.change, later, f.intent.timeZone));
   assert.equal(sameAssessment(f.intent, refreshed), true);

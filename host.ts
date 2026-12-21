@@ -2,7 +2,6 @@ import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { basename } from "node:path";
 import { detached, processIdentity, running } from "./src/host-detached.ts";
 import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
-import { runChecks, stopChecks } from "./src/host-checks.ts";
 import { snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
 import { confirmWritable, directoryIdentity, nativeSkill, resolveOpenSpec, resolvePlanningWorkspace, resolveWorkspace } from "./src/host-workspace.ts";
@@ -36,10 +35,7 @@ export default experimental_defineHostEntry({
     nativeSkill: ({ checkout, provider, name }) => nativeSkill(checkout, provider, name),
     identity: directoryIdentity,
     review: ({ workspace, change, unstarted }) => reviewPlan(workspace, change, unstarted),
-    prepare: ({ workspace, change, id, checks, declared, checkRuns, verified }) =>
-      prepareIntent(workspace, change, id, checks, declared, checkRuns, verified),
-    runChecks: (input) => runChecks(input),
-    stopChecks: ({ handoff }) => stopChecks(handoff),
+    prepare: ({ workspace, change, id, checks, verified }) => prepareIntent(workspace, change, id, checks, verified),
     gate: (intent) => checkGate(intent),
     observe: ({ intent }) => reconcile(intent),
     writable: ({ workspace, roots, unrestricted }) => confirmWritable(workspace, roots, unrestricted),

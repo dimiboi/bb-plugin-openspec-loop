@@ -22,7 +22,7 @@ export const target = {
   projectId: "project",
   environmentId: "environment",
   workspace,
-  admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs", checks: [{ id: "unit", command: "true", timeoutMs: 1000 }] },
+  admitted: { identity: "admitted", plan: "plan", mainSpecs: "specs" },
   skills: {},
 };
 export const request = { change: "feature" };
@@ -34,10 +34,8 @@ export const domainEvidence = {
   implementation: "code",
   gitStatus: [],
 } as unknown as Evidence;
-export const passingRun = (full: string, id = "unit") =>
-  ({ id, command: "true", exitCode: 0, timedOut: false, durationMs: 1, outputTail: "", before: full, after: full });
-// Evidence of an accepted clean Verify, with the passing run of the one declared check.
-export const verifiedEvidence = { ...domainEvidence, checkRuns: [passingRun(domainEvidence.full)] };
+// Evidence of an accepted clean Verify.
+export const verifiedEvidence = domainEvidence;
 export function harness(t: Pick<TestContext, "after">, db = new Database(":memory:")) {
   const hooks: { [method: string]: (input: any) => unknown } = {};
   const published = new Map<string, History>();
@@ -190,20 +188,13 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
               return {
                 workspace: hooks.preflight ? await hooks.preflight(input) : workspace,
                 change: intake.change ?? hooks.intakeChange?.(input) ?? "feature",
-                ...(!intake.identify && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs", checks: [{ id: "unit", command: "true", timeoutMs: 1000 }] } }),
+                ...(!intake.identify && { handoff: { identity: "admitted", plan: "plan", mainSpecs: "specs" } }),
               };
             }
             case "openspec":
               return { path: "/fixture/openspec" };
             case "identity":
               return "admitted";
-            case "runChecks": {
-              const request = input as unknown as { fingerprint: string; checks: { id: string; command: string }[] };
-              return { state: "finished", runs: request.checks.map(check => ({ id: check.id, command: check.command, exitCode: 0,
-                timedOut: false, durationMs: 1, outputTail: "", before: request.fingerprint, after: request.fingerprint })) };
-            }
-            case "stopChecks":
-              return true;
             case "review":
             case "processes":
             case "detached":
