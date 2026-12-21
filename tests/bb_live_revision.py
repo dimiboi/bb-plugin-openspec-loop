@@ -58,11 +58,7 @@ def prepare(instance):
     skill = instance.checkout / ".agents/skills/openspec-verify-change/SKILL.md"
     skill.parent.mkdir(parents=True, exist_ok=True)
     skill.write_text("---\nname: openspec-verify-change\ndescription: Verify the greeting fixture independently.\n---\n"
-        "Follow the stock Verify assignment. Read the exact clearance.skill.path and compute SHA256 over the bytes you read. "
-        "Before candidate work, call opened with BOTH source set to that exact path AND digest set to the computed SHA256. "
-        "Require accepted:true. If opened returns accepted:false with correction, supply its missing fields, reread the selected "
-        "source if needed and retry opened in this same worker before any candidate work. A missing-field correction is not "
-        "a verification blocker. A nonempty wrong path or digest remains a refusal. "
+        "Follow the stock Verify assignment. "
         "Use the supplied pinned Node executable: " + NODE + ". Run node --test greet.test.mjs, "
         "node greet.mjs Ada and node greet.mjs --json Ada. Require all tests pass, plain output Hello, Ada! "
         "and JSON {\"message\":\"Hello, Ada!\"}. Read the plan, delta and completed tracker and ensure "
@@ -104,7 +100,8 @@ def route_of(result, stop=None):
 def phase_receipt(context):
     """The compact receipt Loop issues: a digest of the saved acceptance plus its typed routing fields."""
     route = route_of(context["result"], context.get("stop"))
-    return {"receipt": "loop-rc-v1:" + canonical_digest({**context, "route": route}), **route}
+    flags = ("t" if route.get("retryable") else "") + ("r" if route.get("reroute") else "") + ("s" if route.get("stop") else "")
+    return {"receipt": "loop-rc-v2:" + route["kind"] + ":" + flags + ":" + canonical_digest({**context, "route": route})}
 
 
 def capture_acceptances(instance, evidence):
@@ -126,7 +123,7 @@ def capture_acceptances(instance, evidence):
             run = by_run.get(call.get("runId")) if call else None
             if not call or not run or record.get("id") != run.get("args", {}).get("handoff") or entry.get("attempt") != run.get("args", {}).get("attempt"):
                 continue
-            context = {"version": 2, "handoff": record["id"], "attempt": entry["attempt"], "run": run["id"],
+            context = {"version": 3, "handoff": record["id"], "attempt": entry["attempt"], "run": run["id"],
                        "call": call["id"], "worker": call.get("childThreadId"), "phase": phase,
                        "fingerprint": entry.get("full"), "result": entry.get("result"),
                        **({"stop": True} if entry.get("stop") else {})}
@@ -196,9 +193,9 @@ def redact_diagnostic(value):
     known = "Saved phase acceptance conflicts with the completed stock run."
     if known in value:
         return known
-    opened_error = "Opened skill source differs from the selected installation."
+    opened_error = "changed since admission."
     if opened_error in value:
-        return opened_error
+        return "Selected skill changed since admission."
     return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
 
 
@@ -206,10 +203,10 @@ def _wire_shape(value):
     if not isinstance(value, dict):
         return {"type": type(value).__name__}
     receipt = value.get("receipt")
-    shape = {"type": "object", "fields": sorted(key if key in ("receipt", "reason", "digest", "version", "kind", "retryable", "reroute", "stop")
+    shape = {"type": "object", "fields": sorted(key if key in ("receipt",)
              else "unrecognized" for key in value), "receiptType": type(receipt).__name__}
     if isinstance(receipt, str):
-        if receipt == "unrecorded" or re.fullmatch(r"loop-rc-v1:[0-9a-f]{64}", receipt):
+        if receipt == "unrecorded" or re.fullmatch(r"loop-rc-v2:(done|clean|findings|blocked):[trs]*:[0-9a-f]{64}", receipt):
             shape["receipt"] = receipt
         else:
             shape["receiptSha256"] = hashlib.sha256(receipt.encode()).hexdigest()
@@ -234,14 +231,10 @@ def public_wire_evidence(evidence):
             tool, args = item.get("tool", ""), item.get("arguments", {})
             if "openspec_loop_phase" in tool:
                 if args.get("action") == "opened":
-                    attempt = {"seq": event.get("seq"), "sourceSupplied": bool(args.get("source")),
-                               "digestSupplied": bool(args.get("digest")), "accepted": None, "missing": []}
+                    attempt = {"seq": event.get("seq"), "accepted": None}
                     for response in _objects(item.get("result")):
                         if type(response.get("accepted")) is bool:
                             attempt["accepted"] = response["accepted"]
-                        correction = response.get("correction", {})
-                        if isinstance(correction, dict) and isinstance(correction.get("missing"), list):
-                            attempt["missing"] = [field for field in correction["missing"] if field in ("source", "digest")]
                     opened.append(attempt)
                 for response in _objects(item.get("result")):
                     value = response.get("workflowResult")
@@ -601,7 +594,7 @@ def assess(evidence):
     outcomes = []
     for call in calls:
         value = call.get("result")
-        if isinstance(value, dict) and isinstance(value.get("receipt"), str) and value["receipt"].startswith("loop-rc-v1:"):
+        if isinstance(value, dict) and isinstance(value.get("receipt"), str) and value["receipt"].startswith("loop-rc-v2:"):
             value = evidence.get("acceptances", {}).get(call.get("id"), {}).get("context", {}).get("result")
         kind = value.get("kind") if isinstance(value, dict) else None
         outcomes.append({"phase": call.get("phase") if call.get("phase") in PHASES else "unexpected",

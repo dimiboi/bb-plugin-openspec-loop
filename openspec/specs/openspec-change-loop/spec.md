@@ -102,6 +102,7 @@ The loop SHALL operate on a pinned implementation checkout and a writable OpenSp
 - **WHEN** a Revise, Apply or Archive assignment directs the worker to request begin clearance
 - **THEN** the assignment tells the worker to report its working folder in the pinned environment, which is the pinned checkout, and every additional writable folder it was given, such as a registered store's folder
 - **AND** it tells the worker to report an unrestricted policy only when its permission policy has no folder limit
+- **AND** reported scope can identify a missing root but cannot grant permissions. Host access alone cannot establish that the worker can write a separate store
 
 #### Scenario: A reported writable scope misses a required root
 - **WHEN** a worker requests begin clearance and its reported scope covers neither the pinned checkout nor the planning root, or misses one of them
@@ -253,7 +254,7 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **GIVEN** Loop recorded an Apply decision during a clearance request or when accepting a result
 - **WHEN** Apply retries clearance or submits another result, including after exact restoration of the reviewed files, repeated drift, or a repeated decision request
 - **THEN** Loop keeps the decision's original ID, question, evidence and consequence
-- **AND** Loop denies clearance and refuses to acknowledge opening the selected Apply skill under any earlier clearance
+- **AND** Loop denies clearance and an earlier skill delivery cannot authorize new Apply work
 - **AND** for a valid result submitted under an existing clearance, Loop accepts a blocked verdict, retains valid process reports on the call, and records zero new applied snapshots
 
 #### Scenario: The owner answers before the Apply worker settles
@@ -263,7 +264,7 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **AND** for a material answer, accepted Revise work and an independent clean Review for the decision are required before Apply can proceed
 
 #### Scenario: Stock Workflows receives the accepted Apply block
-- **WHEN** an Apply or Repair worker forwards Loop's issued blocked receipt and routing fields and that verdict stops the run (Loop forced it from a pending Apply decision or drift, it requests a plan revision that Loop recorded as an owner decision, or it is the block of a retry call)
+- **WHEN** an Apply or Repair worker forwards Loop's issued opaque receipt for a blocked verdict and that verdict stops the run (Loop forced it from a pending Apply decision or drift, it requests a plan revision that Loop recorded as an owner decision, or it is the block of a retry call)
 - **THEN** the workflow stops at that call and dispatches no subsequent Verify for that attempt
 - **AND** a plan-revision block that Loop recorded as an automatic revision does not stop the workflow in an attempt that can run Revise and Review: the workflow reroutes through Revise, independent Review, Apply and Verify in the same attempt, and only a revision past the automatic limit or ruled beyond-scope stops it
 - **AND** a first retryable block instead proceeds to the one fresh retry of that step and dispatches no Verify before it
@@ -280,12 +281,12 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 Loop records automatic revision progress separately from owner decisions.
 - **GIVEN** Loop recorded an automatic plan revision during the current attempt
 - **WHEN** Revise and a fresh independent Review have handled that revision's ID and Review cleared it
-- **THEN** Apply's begin and opened clearance, and Apply's retryability, recognize the reviewed revision without any owner answer
+- **THEN** Apply clearance and retryability recognize the reviewed revision without any owner answer
 - **AND** before that Review, Apply stays blocked on the unreviewed revision
 
 #### Scenario: The rerouted Revise and Review are cleared
 - **GIVEN** Loop recorded an automatic plan revision during the current attempt
-- **WHEN** the rerouted Revise or Review requests begin or opened clearance
+- **WHEN** the rerouted Revise or Review requests clearance
 - **THEN** Loop compares the call against the handoff's current automatic revision ID, not the attempt's `revisionId`, and grants clearance
 
 #### Scenario: Progress follows the checked workspace
@@ -420,12 +421,12 @@ The owner SHALL be able to inspect, stop, and explicitly resume their run throug
 
 ### Requirement: OpenSpec skill selection by worker phase
 
-After clearance, each live skill-backed worker SHALL resolve and open the selected installed OpenSpec skill itself before phase work and follow its instructions for the exact change name, pinned workspace and selected store when applicable. Review SHALL be an independent, read-only plan assessment in a separate workflow call. Archive SHALL use the native CLI directly.
+At use, Loop SHALL check the selected installed OpenSpec source against its pin and deliver the matching content before phase work. Each skill-backed worker SHALL read it and follow its instructions for the exact change name, pinned workspace and selected store when applicable. Review SHALL be an independent, read-only plan assessment in a separate workflow call. Archive SHALL use the native CLI directly.
 
 #### Scenario: A child receives a skill-backed assignment
 
 - **WHEN** a workflow starts a live Revise, Apply, repair or Verify call
-- **THEN** the child receives the selected skill identity and named change, opens the matching installed source after clearance, and carries out its instructions within the assignment
+- **THEN** the child receives the selected skill identity and named change, reads the checked source supplied by Loop, and carries out its instructions within the assignment
 - **AND** each new round carries the findings, decisions and authorized work relevant to its phase
 
 | Phase | Skill |
@@ -441,8 +442,8 @@ After clearance, each live skill-backed worker SHALL resolve and open the select
 
 #### Scenario: A skill is unavailable
 
-- **WHEN** the cleared worker cannot resolve or open the required installed source, or its identity differs from the assignment
-- **THEN** the worker reports a blocked result identifying the phase, skill and reason before making any edits
+- **WHEN** the selected source is missing, unreadable or changed since admission
+- **THEN** Loop blocks phase work before edits and identifies the phase, skill and reason
 
 #### Scenario: A retry or reload occurs during closeout
 
@@ -451,9 +452,8 @@ After clearance, each live skill-backed worker SHALL resolve and open the select
 - **AND** the parent receives the classified closeout outcome, including when the earlier response was lost
 
 #### Scenario: The worker opens the skill but omits an identity field
-- **WHEN** a skill-backed worker reports opening the selected installation with the source or its digest omitted
-- **THEN** Loop identifies the missing field and instructs the same worker to resubmit after reading the selected source
-- **AND** phase work remains gated until both values match, and a conflicting supplied value is refused
+- **WHEN** a worker requests the selected source without supplying a path or digest
+- **THEN** Loop checks the identity and digest itself and supplies the checked bytes, without asking for a worker digest or treating an acknowledgment as proof of reading
 
 ### Requirement: Verification findings across repair rounds
 
@@ -492,7 +492,7 @@ The loop SHALL carry each round’s actionable findings to the implementation re
 #### Scenario: A resumed repair receives outstanding findings
 
 - **WHEN** a resumed workflow assigns Apply outstanding Verify findings from an earlier attempt
-- **THEN** its repair assignment delivers the outstanding findings through the prompt or authenticated clearance with the same editing, reporting and plan-revision instructions as initial Apply
+- **THEN** its repair assignment delivers the outstanding findings through authenticated begin clearance with the same editing, reporting and plan-revision instructions as initial Apply
 
 #### Scenario: A long repair report needs no second copy
 - **WHEN** an implementer records a long repair explanation and checks after an independent Verify found defects
@@ -1064,6 +1064,11 @@ Archive begin clearance SHALL supply exactly one explicit `nextAction` selected 
 - **THEN** stock and the parent retain the exact available helper diagnostic and exit status as Archive execution evidence
 - **AND** recovery observes disk after settlement and performs zero further native archive invocations
 - **AND** a fresh discrepancy is reported with its exact evidence and both claims remain held, or a fresh matching observation confirms the archive subject to the existing release proof
+
+#### Scenario: The helper cannot report an exit
+- **WHEN** an Archive helper is interrupted and its exit is unknown
+- **THEN** Loop preserves available diagnostics and requires independent process settlement and native archive proof before confirmation
+- **AND** uncertainty retains the applicable holds and an existing intent permits observation only
 
 ### Requirement: Owner closure of a settled handoff
 
@@ -1933,6 +1938,11 @@ Apply, Repair and Verify assignments SHALL direct workers not to install into, r
 ### Requirement: Accepted evidence across steps and attempts
 Loop SHALL keep the latest accepted result of each phase across all attempts of a handoff and give that record to every later worker call, including calls in the same attempt that follow an accepted result, alongside the immediate prior evidence. Each entry SHALL identify its phase, attempt and whether the inputs it was accepted on still match the current inputs.
 
+#### Scenario: Context arrives at begin
+- **WHEN** a worker requests clearance
+- **THEN** its prompt retains the instructions and identifiers needed to reach clearance, without duplicating assignment data, rechecks, prior evidence or owner answers
+- **AND** successful begin supplies that context once for the call, preserving the order of actual owner answers and distinguishing automatic revisions
+
 #### Scenario: A later attempt follows an Apply block
 - **GIVEN** an earlier attempt's accepted Apply result records checks that passed
 - **WHEN** a later attempt runs Review, Revise, Apply or Verify
@@ -2143,12 +2153,12 @@ Loop SHALL record when each handoff closes and SHALL delete a closed handoff 30 
 
 ### Requirement: Worker stops on refused clearance
 
-A worker whose `begin` clearance is refused SHALL stop without editing any file and return blocked with the exact refusal error. Stock Workflows does not enforce this; the instruction is prompt-level and the next clearance still refuses unrecorded work.
+Loop SHALL record a begin refusal at its source. A refused worker SHALL stop without edits or copying the error to stock. The refusal SHALL confer no authority.
 
 #### Scenario: Refused begin ends the call
 
 - **WHEN** a worker's `begin` is refused
-- **THEN** the worker edits nothing, returns blocked quoting the refusal, and the run stops at Archive at the latest
+- **THEN** the original error remains available without a worker transcription, the worker stops blocked and no clearance, writer grant or accepted verdict follows from the refusal
 
 ### Requirement: Recovery from an evidence-mismatch block
 
@@ -2203,7 +2213,7 @@ When an accepted automatic Apply or Repair revision cannot continue because its 
 
 #### Scenario: An independent worker acknowledges its committed verdict
 - **WHEN** Loop accepts a verdict in the revision workflow
-- **THEN** the worker returns the full workflow receipt and typed routing fields for the exact acceptance
+- **THEN** the worker returns only the opaque receipt for the exact acceptance
 - **AND** all checks from a clean Verify reach archive and existing blocked, retry and Archive observation rules apply
 
 #### Scenario: A worker must return only the issued receipt
@@ -2217,7 +2227,7 @@ When an accepted automatic Apply or Repair revision cannot continue because its 
 #### Scenario: Clearance for a revision and its retry
 - **WHEN** a revision continues within a run or after settlement
 - **THEN** Loop preserves the saved proposal, outstanding findings, repair history and checker progress
-- **AND** an absent or invalid required predecessor, receipt or routing field grants no clearance, including on retry
+- **AND** an absent or invalid required predecessor, receipt or bound route grants no clearance, including on retry
 - **AND** a failed call with a genuinely lost response still requires the existing exact saved acceptance and settlement proof
 
 ### Requirement: Ownership during brief preparation
@@ -2632,19 +2642,20 @@ For Review, Revise, Apply including Repair, and Verify, a stock result SHALL cle
 #### Scenario: Full runs route on the committed verdict
 - **WHEN** Loop accepts a Review, Revise, Apply including Repair, or Verify result on a newly submitted full workflow
 - **THEN** Loop validates and saves the full structured verdict once before issuing a compact receipt bound to its version, handoff, attempt, run, phase, call, worker, checked workspace fingerprint, verdict and routing decisions
-- **AND** the worker returns only that receipt, verdict kind and essential typed routing fields to stock, without evidence, findings, checks or scope prose
+- **AND** the worker returns only that single opaque receipt unchanged to stock, without evidence, findings, checks or scope prose
 - **AND** decisions about the next phase, retry, revision or checker progress use structured facts, never parsing, comparing or regenerating evidence prose
+- **AND** decoding a route grants no authority. The full saved verdict remains authoritative after reload and a lost reply remains recoverable under existing settlement rules
 
 #### Scenario: A receipt or routing field does not match
-- **WHEN** a result is missing, altered, substituted from another acceptance, replayed against a different identity, or accompanied by missing, extra or changed routing fields
+- **WHEN** a result is missing, altered, substituted from another acceptance, replayed against a different identity, carries altered routing or supplies extra fields
 - **THEN** Loop refuses successor clearance on that result, including after reload and a retry of the refused clearance
 - **AND** neither a full verdict nor checker correction can replace the missing proof, and no such result enables a write, archive or release
 
 #### Scenario: A worker fails before it can return a receipt refusal
 
-- **GIVEN** a full receipt run where a successor fails before returning its refused clearance to stock
+- **GIVEN** a full receipt run where a successor fails after clearance refusal without a stock result
 - **WHEN** its retry requests clearance
-- **THEN** Loop SHALL check the actual predecessor's identity, entire receipt and routing fields against the durable acceptance again, including after reload
+- **THEN** Loop SHALL check the actual predecessor's identity, entire receipt and bound routing against the durable acceptance again, including after reload
 - **AND** a missing or mismatched proof leaves the handoff and grants unchanged and cannot authorize a write, Verify, Archive or release
 - **AND** a valid predecessor allows the ordinary settled retry, preserving the existing rules for a first call without a predecessor and for a result already accepted before its return was lost
 

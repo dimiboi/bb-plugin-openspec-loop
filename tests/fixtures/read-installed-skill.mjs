@@ -1,17 +1,9 @@
-// The fixture worker uses its own catalog and reads the same installed file a
-// provider would open. Return the bytes only after Loop accepts their identity.
-import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
-
-export function readInstalledSkill(stage, selected, catalog, phase) {
+// The fixture worker asks Loop for the selected skill at use. Loop checks the installed bytes against its pin
+// and returns them; a refusal becomes the worker's blocked result before any edit.
+export function readInstalledSkill(stage, selected, phase) {
   try {
-    const source = catalog.find((item) => item.id === selected.skillId && item.name === selected.name);
-    if (!source) throw new Error("missing from the worker catalog");
-    if (source.filePath !== selected.path) throw new Error("installed path differs from the selected path");
-    const bytes = readFileSync(source.filePath);
-    const digest = createHash("sha256").update(bytes).digest("hex");
-    phase("opened", { source: source.filePath, digest });
-    return { bytes };
+    const { skill } = phase("opened", {});
+    return { bytes: Buffer.from(skill.content) };
   } catch (error) {
     const evidence =
       stage + " could not open " + selected.name + " at " + selected.path + ". " + error.message;

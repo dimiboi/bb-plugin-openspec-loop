@@ -186,17 +186,27 @@ export async function nativeSkillOrigin(checkout: string, provider: string, name
   return source ? (inside(checkout, source.path) ? "project" as const : "user" as const) : null;
 }
 
-export async function nativeSkill(checkout: string, provider: string, name: string) {
+async function nativeSkillBytes(checkout: string, provider: string, name: string) {
   if (provider !== "codex" || !Object.values(phaseSkills).some(skill => skill === name)) return null;
   const roots = [join(checkout, ".agents", "skills"), join(homedir(), ".agents", "skills"), join(process.env.CODEX_HOME || join(homedir(), ".codex"), "skills")];
   for (const root of roots) {
     const path = join(root, name, "SKILL.md");
     if (await exists(path)) {
       const bytes = await readFile(path);
-      return { name, path: await realpath(path), digest: workspaceEvidence.digest(bytes) };
+      return { name, path: await realpath(path), digest: workspaceEvidence.digest(bytes), bytes };
     }
   }
   return null;
+}
+
+export async function nativeSkill(checkout: string, provider: string, name: string) {
+  const found = await nativeSkillBytes(checkout, provider, name);
+  return found && { name: found.name, path: found.path, digest: found.digest };
+}
+
+export async function nativeSkillContent(checkout: string, provider: string, name: string) {
+  const found = await nativeSkillBytes(checkout, provider, name);
+  return found && { path: found.path, digest: found.digest, content: found.bytes.toString("utf8") };
 }
 
 export async function directoryIdentity({ changeDir }: Workspace) {

@@ -4,7 +4,7 @@ import { detached, processIdentity, running } from "./src/host-detached.ts";
 import { hostContract, type ClaimKeys } from "./src/host-contract.ts";
 import { approvedPlan, snapshot } from "./src/host-evidence.ts";
 import { admitPlan, checkGate, prepareIntent, reconcile, reviewPlan } from "./src/native-closeout.ts";
-import { confirmWritable, directoryIdentity, nativeSkill, resolveOpenSpec, resolvePlanningWorkspace, resolveWorkspace } from "./src/host-workspace.ts";
+import { confirmWritable, directoryIdentity, nativeSkill, nativeSkillContent, resolveOpenSpec, resolvePlanningWorkspace, resolveWorkspace } from "./src/host-workspace.ts";
 
 export default experimental_defineHostEntry({
   contract: hostContract,
@@ -34,6 +34,7 @@ export default experimental_defineHostEntry({
     snapshot: (workspace, { signal }) => snapshot(workspace, undefined, signal),
     approvedPlan,
     nativeSkill: ({ checkout, provider, name }) => nativeSkill(checkout, provider, name),
+    skillContent: ({ checkout, provider, name }) => nativeSkillContent(checkout, provider, name),
     identity: directoryIdentity,
     review: ({ workspace, change, unstarted }) => reviewPlan(workspace, change, unstarted),
     prepare: ({ workspace, change, id, checks, verified }) => prepareIntent(workspace, change, id, checks, verified),

@@ -66,8 +66,6 @@ export const phaseInput = z.object({
   processes: z.array(z.string()).optional(),
   decision: decision.optional(),
   pid: z.number().int().min(2).optional(),
-  // Workers may name the call they retry. Loop reads retries from stock history and never trusts this.
-  retryOf: z.string().optional(),
 }).overwrite((input) => {
   // Workflows may store the worker's original clean Verify report.
   if (input.result && (input.phase !== "Verify" || input.result.kind !== "clean"))
@@ -357,24 +355,22 @@ function evidenceDigest(value: unknown) {
 
 type AcceptedPhase = NonNullable<Handoff["latest"]>;
 type TransportArgs = Pick<Submission, "handoff" | "attempt">;
-// A run relays every non-Archive phase as a compact receipt plus typed routing fields.
-function receiptTransport(_args: TransportArgs, phase: string) {
-  return phase !== "Archive";
-}
 // Only these fields route a full run. They are derived from the saved acceptance, never from worker text.
 function routingFields(accepted: AcceptedPhase) {
   const result = accepted.result as { kind: string; retryable?: boolean; reroute?: "revise" };
   return { kind: result.kind, ...(result.retryable === true && { retryable: true as const }),
     ...(result.reroute && { reroute: result.reroute }), ...(accepted.stop && { stop: true as const }) };
 }
-// The receipt covers the whole saved acceptance and the call's identity. Like the acknowledgement it transports
-// identity, never authority: only an already saved acceptance can produce or validate it.
+// The receipt covers the whole saved acceptance and the call's identity. It transports identity, never authority:
+// only an already saved acceptance can produce or validate it.
 function phaseReceipt(r: Pick<Handoff, "id">, args: TransportArgs, run: string, accepted: AcceptedPhase) {
   const route = routingFields(accepted);
-  const digest = evidenceDigest({ version: 2, handoff: r.id, attempt: args.attempt, run,
+  const digest = evidenceDigest({ version: 3, handoff: r.id, attempt: args.attempt, run,
     call: accepted.call, worker: accepted.child, phase: accepted.phase,
     fingerprint: accepted.fingerprint, result: accepted.result, route });
-  return { receipt: "loop-rc-v1:" + digest, ...route };
+  // One opaque token: kind, routing flags (t retry, r revise, s stop) and the digest. Stock decodes the route from it only.
+  const flags = (route.retryable ? "t" : "") + (route.reroute ? "r" : "") + (route.stop ? "s" : "");
+  return { receipt: "loop-rc-v2:" + route.kind + ":" + flags + ":" + digest };
 }
 // The verdict Loop accepted for a stock call. A receipt run's stock result is only a receipt.
 function savedResult(r: Handoff, call: StockCall): unknown {
@@ -386,7 +382,7 @@ function acceptanceMismatch(r: Pick<Handoff, "id">, args: TransportArgs, run: st
   if (args.handoff !== r.id || args.attempt !== accepted.attempt || call.id !== accepted.call ||
       call.childThreadId !== accepted.child || call.phase !== accepted.phase || call.source !== "live" ||
       (call.runId !== undefined && call.runId !== run)) return "identity";
-  if (receiptTransport(args, accepted.phase))
+  if (accepted.phase !== "Archive")
     return isDeepStrictEqual(call.result, phaseReceipt(r, args, run, accepted)) ? undefined : "receipt";
   // Archive forwards Loop's workflowResult unchanged.
   return isDeepStrictEqual(call.result, accepted.result) ? undefined : "result";
@@ -1472,6 +1468,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         "Stock submission acknowledgement unavailable: dispatch began and no acknowledgement was saved. " +
         "The reservation stays held and is never resent." + heldClaims(r)),
       rejectedResume: r.rejectedResume,
+      ...(r.beginRefusal && !r.closed && r.beginRefusal.attempt === r.args.attempt && { beginRefusal: r.beginRefusal }),
       ...(r.reconciliation && !r.closed && { reconciliation: r.reconciliation }),
       ...(quarantined && !r.closed && { quarantine: quarantined }),
       ...(r.cancellation && { cancellation: { ...r.cancellation,
@@ -2421,6 +2418,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         // A background reason belongs to the attempt it was recorded for.
         delete v.reconciliation;
         delete v.submissionDiagnostic;
+        delete v.beginRefusal;
         delete v.clearance;
         delete v.ownerStopped;
         delete v.cancellation;
@@ -2547,12 +2545,13 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       throw error;
     }
   }
-  async function live(r: Handoff, thread: string, input: Input) {
+  async function live(r: Handoff, thread: string, input: Input, bound: { call?: string } = {}) {
     if (r.quarantine && !r.closed) throw new Error("Clearance refused." + quarantineNote(r));
     if (r.args.attempt !== input.attempt || !r.workflowId || r.closed || r.outcome || r.ownerStopped)
       throw new Error("Wait read-only for a current, bound Loop submission.");
     const h = await stockFor(r).history(r.workflowId);
     const call = assertLive(r, h, thread, input.phase);
+    bound.call = call.id;
     const index = h.calls.findIndex((c) => c.id === call.id);
     if (r.args.entry === "verify" && !verifyEntryPhases(h.calls.slice(0, index + 1).map(c => c.phase)))
       throw new Error("The stock call is outside the Verify-only phase sequence.");
@@ -2622,10 +2621,45 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       match: { meaning: entry.meaning !== undefined && entry.meaning === current.meaning, full: entry.full === current.full },
     }));
   }
+  async function checkedSkill(r: Handoff, stage: SkillPhase, source: NonNullable<Selections[SkillPhase]>,
+    opts: ReturnType<typeof options>) {
+    const found = source.skillId
+      ? await bb.sdk.skills.getContent({ projectId: r.projectId, environmentId: r.environmentId, skillId: source.skillId, path: "SKILL.md" })
+        .then(({ content }) => ({ path: source.path, content, digest: createHash("sha256").update(content).digest("hex") }),
+          (error: unknown) => { throw new Error(stage + " cannot read " + source.name + " at " + source.path + ": " + (error instanceof Error ? error.message : String(error))); })
+      : await host.call("skillContent", { checkout: r.workspace.checkout, provider: r.args.phaseModels[stage].provider, name: source.name }, opts);
+    if (!found) throw new Error(stage + " cannot read " + source.name + " at " + source.path + ": the installed skill is unavailable.");
+    if (found.path !== source.path || found.digest !== source.digest)
+      throw new Error(stage + " found " + source.name + " at " + source.path + " changed since admission.");
+    return found.content;
+  }
+  // A refused begin is recorded as Loop saw it, so the error never depends on a worker copying it. Only the live worker
+  // stock attributes to the current call can leave a record, one per call, and it confers nothing.
   async function phase(thread: string, input: Input) {
+    const bound: { call?: string } = {};
+    try {
+      return await phaseStep(thread, input, bound);
+    } catch (error) {
+      if (input.action === "begin" && bound.call) {
+        const known = records.get(input.handoff);
+        if (!known.closed && known.args.attempt === input.attempt && (!known.beginRefusal || known.beginRefusal.call === bound.call))
+          try {
+            records.update(known, v => {
+              v.beginRefusal = { attempt: input.attempt, phase: input.phase, call: bound.call!, worker: thread,
+                error: error instanceof Error ? error.message : String(error), at: Date.now() };
+            });
+          } catch (conflict) {
+            // Only a concurrent change to the handoff is expected; it wins and the original error still reaches the worker.
+            if (!(conflict instanceof Error && conflict.message.startsWith("Loop evidence changed concurrently"))) throw conflict;
+          }
+      }
+      throw error;
+    }
+  }
+  async function phaseStep(thread: string, input: Input, bound: { call?: string }) {
     const { action, phase: stage } = input;
     const r = records.get(input.handoff);
-    const { call, index, retry, calls, run } = await live(r, thread, input);
+    const { call, index, retry, calls, run } = await live(r, thread, input, bound);
     if (r.missingExitException &&
         ((stage === "Verify" && action === "begin" && r.args.entry !== "verify") ||
           (stage === "Archive" && (action === "begin" || action === "authorize")))) {
@@ -2741,8 +2775,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         ? await host.call("approvedPlan", r.workspace, opts) : undefined;
       const final = await live(r, thread, input);
       // Everything that can fail is prepared from the final live read before the handoff changes.
-      const rechecks = receiptTransport(r.args, stage)
-        ? outstandingRechecks(r, { calls: final.calls }) : undefined;
+      const rechecks = stage !== "Archive" ? outstandingRechecks(r, { calls: final.calls }) : undefined;
       if (r.clearance?.call === call.id && r.clearance.child === thread) {
         records.current(r);
         if (before.full !== r.clearance.before.full && !r.intent)
@@ -2756,6 +2789,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           const prior = v.clearance;
           const original = retry && prior?.call === retry.id && prior.phase === stage ? prior.original ?? prior.before : undefined;
           v.clearance = { child: thread, phase: stage, call: call.id, before, ...(original && { original }) };
+          delete v.beginRefusal;
           if (step && !v.automatic?.some(item => item.call === step.call)) (v.automatic ??= []).push(step);
           if (approved) v.approved ??= approved;
         });
@@ -2766,13 +2800,14 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         phase: stage,
         evidence: evidenceView(current, before),
         // Original findings, checks, repairs and decisions come from Loop's records, never from a stock copy.
-        ...(receiptTransport(r.args, stage) && {
+        ...(stage !== "Archive" && {
           accepted: (current.acceptances ?? []).slice(-acceptanceWindow).map(a =>
             ({ phase: a.phase, attempt: a.attempt, call: a.call, fingerprint: a.fingerprint, result: a.result })),
           rechecks,
           answers: ownerAnswers(current),
+          ...(current.args.revision && { revision: current.args.revision }),
           ...(current.approved && (stage === "Review" || stage === "Revise") && { approved: current.approved }),
-          instruction: "Treat accepted, rechecks and answers as the original evidence for this call. The prompt carries only a compact routing result.",
+          instruction: "Treat accepted, rechecks, answers and any automatic revision as the original evidence for this call. The prompt carries only identifiers.",
         }),
         skill: source,
         findings: checks,
@@ -2784,19 +2819,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!c || c.call !== call.id || c.child !== thread || c.phase !== stage)
       throw new Error("Begin this live call before continuing.");
     if (action === "opened") {
-      const hasSource = !!input.source?.trim();
-      const hasDigest = !!input.digest?.trim();
-      if (!source || (hasSource && input.source !== source.path) || (hasDigest && input.digest !== source.digest))
-        throw new Error("Opened skill source differs from the selected installation.");
-      if (!hasSource || !hasDigest) {
-        records.current(r);
-        return { accepted: false, correction: {
-          action: "opened" as const,
-          missing: [...(!hasSource ? ["source"] : []), ...(!hasDigest ? ["digest"] : [])],
-          source: source.path,
-          instruction: "Read the exact selected skill source bytes and compute their SHA-256 digest. Retry action opened in this same worker and call with source set to the selected path and digest set to the lowercase SHA-256 of the bytes read. Do no phase work until opened returns accepted: true.",
-        } };
-      }
+      if (!source) throw new Error("This phase has no selected skill.");
+      // A worker digest cannot prove reading. Loop checks the installed bytes against the pin and supplies them.
+      const content = await checkedSkill(r, stage as SkillPhase, source, opts);
       if ((await host.call("snapshot", r.workspace, opts)).full !== c.before.full)
         throw new Error("Inputs changed before phase work. Repeat the independent check.");
       await checkPlanningRoot(r);
@@ -2804,7 +2829,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         v.clearance!.opened = true;
         if (stage === "Apply") v.started = true;
       });
-      return { accepted: true };
+      return { accepted: true, skill: { path: source.path, content } };
     }
     if (source && !c.opened && !(action === "result" && input.result?.kind === "blocked"))
       throw new Error("Open the selected installed skill before phase work.");
@@ -3076,7 +3101,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
     });
     const saved = records.get(r.id);
-    if (receiptTransport(r.args, stage)) return { workflowResult: phaseReceipt(saved, r.args, run.id, saved.latest!) };
+    if (stage !== "Archive") return { workflowResult: phaseReceipt(saved, r.args, run.id, saved.latest!) };
     return recorded;
   }
   function automaticStep(r: Handoff, calls: StockCall[], index: number, retry: StockCall | undefined,

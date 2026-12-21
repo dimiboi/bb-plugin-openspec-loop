@@ -133,8 +133,8 @@ def run_scripted(instance, report, timeout=180):
         return {a["call"]: a["result"] for a in body["acceptances"]}
     accepted = saved_acceptances()
     assertions["compactReceipts"] = rows[0]["args"].get("step") is None and all(
-        isinstance(call.get("result"), dict) and set(call["result"]) <= {"receipt", "kind"}
-        and call["result"]["receipt"].startswith("loop-rc-v1:") and call["id"] in accepted
+        isinstance(call.get("result"), dict) and set(call["result"]) == {"receipt"}
+        and call["result"]["receipt"].startswith("loop-rc-v2:") and call["id"] in accepted
         and "checks" in accepted[call["id"]] and "evidence" in accepted[call["id"]]
         for call in calls if call.get("phase") != "Archive")
     verified = next(accepted[call["id"]] for call in calls if call.get("phase") == "Verify")

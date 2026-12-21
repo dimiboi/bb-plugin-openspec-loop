@@ -104,7 +104,7 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 Current behaviour that doesn't follow this page yet. Each needs its own OpenSpec change.
 
-- Workers compute the skill digest, report their writable roots, copy refusal text and relay a receipt whose fields Loop deep-compares. The receipt itself stays, as one opaque token, until BB can carry results.
+- Workers report their writable roots, because the BB SDK and stock CLI expose no inventory of a worker's effective write roots. Workers also relay Loop's opaque receipt, which stays until BB can carry results directly. An Archive helper's exit and diagnostics are visible only to the worker that ran it.
 - Loop folds its own facts into the checker's verdict, and parses the headings of model-written spec deltas.
 - Several catch blocks in claim, handoff and archive code catch every error.
 - Automatic infrastructure recovery chooses between different actions in the background. It is a deliberate exception. Revisit it when ordinary deliveries show how it handled an infrastructure failure.

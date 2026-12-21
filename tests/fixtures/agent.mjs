@@ -308,47 +308,14 @@ async function turn(prompt, update) {
       kind: "blocked", evidence: "Reuse fixture blocked Review", checks: [], findings: [] } });
       return { stockResult: issuedResult(reuse), stage, runId }; }
   let evidence = stage + " complete";
-  let correctedSkillOpening = false;
   if (clearance.skill) {
     const expected = clearance.skill;
-    if (revisionConfig && stage === "Verify" && !existsSync(join(root, "opened-digest-omitted"))) {
-      writeFileSync(join(root, "opened-digest-omitted"), "once");
-      const correction = phase("opened", { source: expected.path });
-      if (correction.accepted !== false || correction.workflowResult || correction.correction?.action !== "opened" ||
-          !correction.correction.missing?.includes("digest") || correction.correction.source !== expected.path ||
-          !correction.correction.instruction?.trim())
-        throw Error("Missing explicit same-worker correction for omitted skill digest");
-      log("opened-missing-digest", { stage, runId, correction });
-      let denied = false;
-      try {
-        const refusal = phase("result", { result: { kind: "clean", findings: [], checks: ["Unopened skill probe"],
-          evidence: "This result must be refused until the selected skill is opened." } });
-        denied = refusal.accepted === false && !refusal.workflowResult && refusal.correction?.action === "opened";
-      } catch (error) {
-        if (!/Open the selected installed skill before phase work/.test(String(error.stderr))) throw error;
-        denied = true;
-      }
-      if (!denied) throw Error("Omitted skill digest incorrectly granted phase result acceptance");
-      log("opened-before-correction-denied", { stage, runId });
-      while (existsSync(join(root, "hold-opened-correction"))) await delay(50);
-      correctedSkillOpening = true;
-    }
-    let openedResponse;
-    const readPhase = correctedSkillOpening ? (action, fields) => {
-      const response = phase(action, fields);
-      if (action === "opened") {
-        if (response.accepted !== true) throw Error("Corrected skill opening was not accepted");
-        openedResponse = response;
-      }
-      return response;
-    } : phase;
-    const read = readInstalledSkill(stage, expected, bb("skill", "list").skills, readPhase);
+    const read = readInstalledSkill(stage, expected, phase);
     if (read.blocked) {
       if (existsSync(proposal)) log("error", { message: read.blocked.evidence });
       return { stockResult: issuedResult(read.blocked), stage, runId };
     }
     const content = read.bytes;
-    if (correctedSkillOpening) log("opened-corrected", { stage, runId, accepted: openedResponse.accepted });
     log("opened", { stage, path: expected.path });
     const instruction = /^Record the evidence word (\S+)\.$/m.exec(content.toString());
     // The accepted evidence record can carry an earlier worker's word, so check the instruction sentence.
@@ -394,7 +361,8 @@ async function turn(prompt, update) {
         consequence: "Revise the plan and independently review its scope.", planRevision: true },
     }));
     writeFileSync(join(root, "accepted-revision.json"), JSON.stringify(report));
-    log("accepted-revision", { runId, kind: report.kind, reroute: report.reroute });
+    const [, kind, flags] = report.receipt.split(":");
+    log("accepted-revision", { runId, kind, reroute: flags.includes("r") ? "revise" : undefined });
     // The driver can deliver an early duplicate while stock is provably still waiting on this response.
     while (existsSync(join(root, "hold-revision-response"))) await delay(50);
     return revisionConfig.delivery === "lost" ? lostRevisionResponse : { stockResult: report, stage, runId };
@@ -545,13 +513,12 @@ async function turn(prompt, update) {
 // itself is being relayed.
 // A worker denied clearance has no Loop verdict to relay, so its unrecorded receipt grants nothing.
 function refusedResult(evidence, stage, runId) {
-  return { stockResult: { receipt: "unrecorded", kind: "blocked", reason: evidence }, stage, runId };
+  return { stockResult: { receipt: "unrecorded" }, stage, runId };
 }
 function issuedResult(response) {
   const value = response.workflowResult;
-  if (!value || !/^loop-rc-v1:[a-f0-9]{64}$/.test(value.receipt) ||
-      !Object.keys(value).every(key => ["receipt", "kind", "retryable", "reroute", "stop"].includes(key)) ||
-      !["done", "clean", "findings", "blocked"].includes(value.kind))
+  if (!value || !/^loop-rc-v2:(done|clean|findings|blocked):[trs]*:[a-f0-9]{64}$/.test(value.receipt) ||
+      Object.keys(value).length !== 1)
     throw Error("Missing compact Loop receipt");
   return value;
 }

@@ -27,9 +27,6 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
     auth = {}
     check('nativeCatalogStillAvailable', preflight(instance, diagnostics=auth) is None)
     prepare(instance)
-    opened_hold = instance.root/'hold-opened-correction'
-    if retry_enabled:
-        opened_hold.touch()
     _rpc(instance, 'savePreferences', {'projectId': instance.project_id, 'phases': ['Verify'],
                                      'selection': FIXTURE_SELECTION})
     for key, value in (('maxActiveRuns',1), ('maxAgentCalls',7), ('maxConcurrentAgents',1), ('totalRunTimeoutMs',300000)):
@@ -50,22 +47,6 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
             if barrier.exists() and any(e.get('type')=='turn/completed' for e in parent_events):
                 barrier.unlink()
             rows = fixture_events(instance.root)
-            denied = next((row for row in rows if row.get('action')=='opened-before-correction-denied'),None)
-            if retry_enabled and denied and opened_hold.exists():
-                path=instance.root/'instance/plugins/openspec-loop/data.db'
-                with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True) as db:
-                    records=[json.loads(row[0]) for row in db.execute('SELECT body FROM workflow_handoffs')]
-                record=next(record for record in records if record.get('clearance',{}).get('child')==denied['thread'])
-                clearance=record['clearance']
-                control['beforeOpenedCorrection']={
-                    'verifyClearanceBound':clearance.get('phase')=='Verify',
-                    'skillOpened':clearance.get('opened') is True,
-                    'currentCallHasAcceptedResult':record.get('latest',{}).get('call')==clearance.get('call'),
-                    'currentCallHasDurableVerifyEvidence':record.get('evidence',{}).get('Verify',{}).get('call')==clearance.get('call')}
-                state=control['beforeOpenedCorrection']
-                check('noVerifyAcceptanceBeforeOpenedCorrection',state['verifyClearanceBound'] and not any(
-                    value for key,value in state.items() if key!='verifyClearanceBound'))
-                opened_hold.unlink()
             reports = [r for r in rows if r.get('action')=='parent-report']
             final = (next((r for r in reversed(reports) if
                 r.get('disposition')=='confirmed-archive' and r.get('checkoutReleased') is True),None) if retry_enabled else
@@ -139,26 +120,14 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
             control['finalVerifyChecksSha256']=canonical_digest(final['outcome']['checks'])
             greeting_outputs(instance.checkout)
             check('bothGreetingModes',True)
-            omitted=[row for row in observations if row.get('action')=='opened-missing-digest']
-            refused=[row for row in observations if row.get('action')=='opened-before-correction-denied']
-            corrected=[row for row in observations if row.get('action')=='opened-corrected']
             verify_calls=[call for call in calls if call.get('phase')=='Verify']
-            check('missingDigestCorrectedInSameWorker',len(omitted)==len(refused)==len(corrected)==len(verify_calls)==1
-                and omitted[0]['thread']==refused[0]['thread']==corrected[0]['thread']==verify_calls[0]['childThreadId']
-                and corrected[0].get('accepted') is True)
-            correction=omitted[0].get('correction',{})
-            check('explicitMissingDigestCorrection',correction.get('accepted') is False
-                and 'workflowResult' not in correction and correction.get('correction',{}).get('action')=='opened'
-                and correction.get('correction',{}).get('missing')==['digest'])
-            control['sameWorkerOpenedCorrection']={'missingField':'digest','verifyStockCalls':1,
-                'sameWorker':True,'acceptedAfterCorrection':True}
+            check('oneVerifyStockCall',len(verify_calls)==1)
         else:
             check('sameMissingDeclineBlocker', not decision_available and 'Unresolved automatic retry' in str(final.get('settlement')))
             check('noSuccessorAndClaimHeld', len(runs)==1 and len(calls)==3 and final['checkoutReleased'] is False)
             check('noArchive',control['nativeArchiveInvocations']==0)
         report['status']='passed'
     finally:
-        opened_hold.unlink(missing_ok=True)
         for run in known_runs:
             try: instance.bb('workflows','stop',run,context=ctx)
             except Exception: pass

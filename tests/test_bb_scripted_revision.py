@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from bb_scripted_revision import compact_verify_artifact, configure_revision_fixture, unopened_verify_artifact
+from bb_scripted_revision import compact_verify_artifact, configure_revision_fixture
 from bb_test_instance import REPO
 
 
@@ -20,11 +20,11 @@ class RevisionFixtureTests(unittest.TestCase):
         record = dict(id="handoff-fixture", latest=latest, checks=checks, evidence={"Verify": {"result": result}})
         run = dict(id="run-fixture", args=dict(handoff=record["id"], attempt=latest["attempt"]))
         route = dict(kind="clean")
-        payload = dict(version=2, handoff=record["id"], attempt=latest["attempt"], run=run["id"], call=latest["call"],
+        payload = dict(version=3, handoff=record["id"], attempt=latest["attempt"], run=run["id"], call=latest["call"],
             worker=latest["child"], phase="Verify", fingerprint=latest["fingerprint"], result=result, route=route)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         call = dict(id=latest["call"], childThreadId=latest["child"], phase="Verify", source="live",
-            result=dict(receipt="loop-rc-v1:" + digest, **route))
+            result=dict(receipt="loop-rc-v2:clean::" + digest))
         return record, run, call, dict(checks=checks)
 
     def test_compact_receipt_binds_all_seven_accepted_checks(self):
@@ -52,23 +52,10 @@ class RevisionFixtureTests(unittest.TestCase):
 
     def test_old_acknowledgement_prefix_is_not_a_receipt(self):
         record, run, call, outcome = self.verify_artifact()
-        call["result"] = dict(receipt=call["result"]["receipt"].replace("loop-rc-v1:", "loop-ack-v1:"), kind="clean")
+        call["result"] = dict(receipt=call["result"]["receipt"].replace("loop-rc-v2:", "loop-ack-v1:"))
         self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
         call["result"] = dict(kind="loop-ack", version=1, digest="0" * 64, retryable=False)
         self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
-
-    def test_missing_digest_cannot_grant_opened_or_result_authority(self):
-        record = dict(workflowId="run-fixture", clearance=dict(phase="Verify", call="call-fixture", child="thr_fixture_worker"),
-            latest=dict(call="earlier-call"), writerEvidence=dict(grants=[dict(run="run-fixture", call="call-fixture",
-                child="thr_fixture_worker", phase="Verify")]))
-        self.assertTrue(unopened_verify_artifact(record, "thr_fixture_worker", "run-fixture"))
-        opened = copy.deepcopy(record)
-        opened["clearance"]["opened"] = True
-        self.assertFalse(unopened_verify_artifact(opened, "thr_fixture_worker", "run-fixture"))
-        accepted = copy.deepcopy(record)
-        accepted["latest"]["call"] = "call-fixture"
-        self.assertFalse(unopened_verify_artifact(accepted, "thr_fixture_worker", "run-fixture"))
-        self.assertFalse(unopened_verify_artifact(record, "thr_fixture_other", "run-fixture"))
 
     def test_worker_configuration_does_not_launch_or_inject(self):
         class Instance:

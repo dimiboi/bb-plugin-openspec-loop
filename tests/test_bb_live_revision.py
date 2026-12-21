@@ -55,7 +55,7 @@ def valid_evidence():
             if phase != 'Archive' and not (index == 0 and phase == 'Apply'):
                 result={'kind':'clean' if phase in ('Review','Verify') else 'done','evidence':phase+' accepted evidence',
                         'findings':[],'checks':['fixture-check-'+str(n) for n in range(7)] if phase=='Verify' else []}
-                context={'version':2,'handoff':'fixture-handoff','attempt':runs[-1]['args']['attempt'],'run':run,
+                context={'version':3,'handoff':'fixture-handoff','attempt':runs[-1]['args']['attempt'],'run':run,
                          'call':calls[-1]['id'],'worker':child,'phase':phase,'fingerprint':'f'*64,'result':result}
                 acceptances[calls[-1]['id']]={'context':context,'acceptedAt':finished-1}
                 calls[-1]['result']=phase_receipt(context)
@@ -108,15 +108,12 @@ class EvidenceTests(unittest.TestCase):
         receipt=observed['calls'][5]['result']
         rows=observed['events']['thr_fixture_child_5']
         rows[2:2]=[
-            event('item/completed',415,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'opened','source':'fixture-path'},
-                'result':{'accepted':False,'correction':{'action':'opened','missing':['digest']}}}),
-            event('item/completed',416,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'opened','source':'fixture-path','digest':'f'*64},'result':{'accepted':True}}),
+            event('item/completed',416,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'opened'},'result':{'accepted':True}}),
             event('item/completed',417,item={'type':'toolCall','tool':'openspec_loop_phase','arguments':{'action':'result'},'result':{'workflowResult':receipt}}),
             event('item/completed',418,item={'type':'toolCall','tool':'bb_workflow_result','arguments':{'value':receipt},'result':{'accepted':True}})]
         proof=public_wire_evidence(observed)
         worker=proof['workers'][0]
-        self.assertEqual(worker['opened'][0]['missing'],['digest'])
-        self.assertTrue(worker['opened'][1]['accepted'])
+        self.assertTrue(worker['opened'][0]['accepted'])
         self.assertTrue(worker['submittedMatchesIssued'])
         self.assertEqual(worker['issued'][0]['wire']['receipt'],receipt['receipt'])
         rows[-1]=event('item/completed',419,item={'type':'agentMessage','text':'private diagnostic for fixture@example.invalid'})
@@ -143,19 +140,19 @@ class EvidenceTests(unittest.TestCase):
         observed=valid_evidence()
         context=observed['acceptances']['fixture-call-5']['context']
         receipt=phase_receipt(context)
-        self.assertEqual(set(receipt),{'receipt','kind'})
-        self.assertTrue(receipt['receipt'].startswith('loop-rc-v1:'))
+        self.assertEqual(set(receipt),{'receipt'})
+        self.assertTrue(receipt['receipt'].startswith('loop-rc-v2:clean:'))
         context['result']['kind']='blocked'
         context['result']['retryable']=True
         context['result']['reroute']='revise'
         routed=phase_receipt(context)
-        self.assertEqual({key:routed[key] for key in routed if key!='receipt'},{'kind':'blocked','retryable':True,'reroute':'revise'})
+        self.assertTrue(routed['receipt'].startswith('loop-rc-v2:blocked:tr:'))
         observed['calls'][5]['result']=routed
         verify=next(row for row in receipt_audit(observed) if row['phase']=='Verify')
         self.assertTrue(verify['stockReceiptMatchesFullAcceptance'])
-        observed['calls'][5]['result']={key:value for key,value in routed.items() if key!='reroute'}
+        observed['calls'][5]['result']={'receipt':routed['receipt'].replace(':tr:',':t:')}
         self.assertFalse(next(row for row in receipt_audit(observed) if row['phase']=='Verify')['stockReceiptMatchesFullAcceptance'])
-        for value in ({'receipt':'loop-ack-v1:'+'0'*64},{'receipt':'loop-rc-v1:'+'0'*64,'kind':'clean'},True):
+        for value in ({'receipt':'loop-ack-v1:'+'0'*64},{'receipt':'loop-rc-v2:clean::'+'0'*64,'kind':'clean'},True):
             observed['calls'][5]['result']=value
             self.assertFalse(next(row for row in receipt_audit(observed) if row['phase']=='Verify')['stockReceiptMatchesFullAcceptance'])
 

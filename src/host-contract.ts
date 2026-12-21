@@ -104,6 +104,10 @@ export const hostContract = defineRpcContract({
     input: z.object({ checkout: z.string(), provider: z.string(), name: z.string() }),
     output: z.object({ name: z.string(), path: z.string(), digest: z.string() }).nullable(),
   },
+  skillContent: {
+    input: z.object({ checkout: z.string(), provider: z.string(), name: z.string() }),
+    output: z.object({ path: z.string(), digest: z.string(), content: z.string() }).nullable(),
+  },
   openspec: { input: z.object({}), output: z.object({ path: z.string() }) },
   snapshot: { input: workspace, output: evidence },
   approvedPlan: { input: workspace, output: z.array(z.object({ path: z.string(), content: z.string() })) },

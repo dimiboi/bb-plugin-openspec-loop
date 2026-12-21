@@ -1,6 +1,7 @@
 """Real BB accepted Apply response-loss regressions on the portable greeting repo."""
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 
@@ -39,11 +40,12 @@ def compact_verify_artifact(record, run, call, outcome):
     expected_checks = json.loads((REPO / "tests/fixtures/greeting-verify-checks.json").read_text())
     route = dict(kind=result.get("kind"), **({"retryable": True} if result.get("retryable") is True else {}),
         **({"reroute": result["reroute"]} if result.get("reroute") else {}), **({"stop": True} if latest.get("stop") else {}))
-    payload = dict(version=2, handoff=record.get("id"), attempt=latest.get("attempt"), run=run.get("id"),
+    payload = dict(version=3, handoff=record.get("id"), attempt=latest.get("attempt"), run=run.get("id"),
         call=latest.get("call"), worker=latest.get("child"), phase=latest.get("phase"),
         fingerprint=latest.get("fingerprint"), result=result, route=route)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
-    expected_receipt = dict(receipt="loop-rc-v1:" + digest, **route)
+    flags = ("t" if route.get("retryable") else "") + ("r" if route.get("reroute") else "") + ("s" if route.get("stop") else "")
+    expected_receipt = dict(receipt="loop-rc-v2:" + route["kind"] + ":" + flags + ":" + digest)
     return dict(
         compactVerifyReceipt=call.get("result") == expected_receipt,
         verifyReceiptIdentity=latest.get("phase") == call.get("phase") == "Verify"
@@ -55,19 +57,6 @@ def compact_verify_artifact(record, run, call, outcome):
             and record.get("evidence", {}).get("Verify", {}).get("result") == result
             and record.get("checks") == expected_checks and outcome.get("checks") == expected_checks,
     )
-
-
-def unopened_verify_artifact(record, worker, run):
-    """The read clearance exists, but an omitted digest authorizes no phase work."""
-    clearance = record.get("clearance", {})
-    call = clearance.get("call")
-    grants = [grant for grant in record.get("writerEvidence", {}).get("grants", [])
-              if grant.get("run") == run and grant.get("call") == call]
-    return (record.get("workflowId") == run and clearance.get("phase") == "Verify"
-        and clearance.get("child") == worker and bool(call) and not clearance.get("opened")
-        and record.get("latest", {}).get("call") != call
-        and record.get("evidence", {}).get("Verify", {}).get("call") != call
-        and len(grants) == 1 and grants[0].get("child") == worker and grants[0].get("phase") == "Verify")
 
 
 def _handoff_record(instance, handoff):
@@ -97,8 +86,6 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
     # Only a lost reply ends the first run before Revise. Holding an in-run Revise would block its own notice.
     if delivery == "lost":
         revise_hold.touch()
-    opened_hold = root / "hold-opened-correction"
-    opened_hold.touch()
     parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
         "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",
         "--prompt", "LOOP_FIXTURE_START")
@@ -149,14 +136,6 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             check("beyondNotArchivedBeforeAnswer", not any(e["action"] == "native-invocation" for e in events))
             summary["controls"].append("one owner scope answer")
             bb("thread", "tell", parent_id, "LOOP_FIXTURE_SCOPE_REPLY", context=ctx)
-        denied_open = until(lambda: next((event for event in _events(instance)
-            if event["action"] == "opened-before-correction-denied"), None), timeout)
-        before_correction = _handoff_record(instance, submission["handoff"])
-        correction_call = before_correction.get("clearance", {}).get("call")
-        check("missingDigestGrantsNoSkillAuthority", unopened_verify_artifact(
-            before_correction, denied_open["thread"], denied_open["runId"]))
-        report["milestone"] = "missing-opened-digest-denied"
-        opened_hold.unlink(missing_ok=True)
         def archived():
             return next((e for e in _events(instance) if e["action"] == "parent-report"
                 and e.get("disposition") == "confirmed-archive"), None)
@@ -201,13 +180,6 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         record = _handoff_record(instance, submission["handoff"])
         check("verifyAcceptanceArtifact", verify_artifact is not None)
         verify_run, verify_call = verify_artifact
-        missing_open = [event for event in events if event["action"] == "opened-missing-digest"]
-        corrected_open = [event for event in events if event["action"] == "opened-corrected"]
-        check("sameCallSkillOpeningCorrection", len(missing_open) == len(corrected_open) == 1
-            and missing_open[0]["thread"] == corrected_open[0]["thread"] == verify_call["childThreadId"]
-            and missing_open[0]["runId"] == corrected_open[0]["runId"] == verify_run["id"]
-            and correction_call == verify_call["id"] and events.index(missing_open[0]) < events.index(denied_open) < events.index(corrected_open[0]))
-        summary["skillOpeningCorrections"] = len(corrected_open)
         for name, passed in compact_verify_artifact(record, verify_run, verify_call, final["outcome"]).items():
             check(name, passed)
         compact = [event for event in events if event["action"] == "compact-result-submitted"]
@@ -220,9 +192,9 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
                 for event, call in zip(compact, submitted)))
         if delivery == "lost":
             check("lostReplyAndRefusedRetry", calls[1]["status"] == "failed" and calls[1].get("result") is None
-                and calls[2]["result"]["receipt"] == "unrecorded" and calls[2]["result"]["kind"] == "blocked")
+                and calls[2]["result"] == {"receipt": "unrecorded"})
         else:
-            check("deliveredRevisionReceipt", calls[1]["result"]["reroute"] == "revise")
+            check("deliveredRevisionReceipt", bool(re.fullmatch(r"loop-rc-v2:blocked:r:[0-9a-f]{64}", calls[1]["result"]["receipt"])))
         summary["verifyReceipt"] = verify_call["result"]
         summary["acceptedVerifyChecks"] = record["checks"]
         summary["compactSubmissionCount"] = len(compact)
@@ -275,7 +247,6 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
     finally:
         hold.unlink(missing_ok=True)
         revise_hold.unlink(missing_ok=True)
-        opened_hold.unlink(missing_ok=True)
         observed = fixture_events(root)
         summary.update(acceptedRevisions=sum(e["action"] == "accepted-revision" for e in observed),
             droppedResponses=sum(e["action"] == "response-dropped-before-stock" for e in observed),

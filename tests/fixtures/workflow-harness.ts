@@ -177,6 +177,8 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
           switch (method) {
             case "nativeSkill":
               return { name: input.name, path: "/" + input.name, digest: "abc" };
+            case "skillContent":
+              return { path: "/" + input.name, digest: "abc", content: "skill " + input.name };
             case "planning":
               return { workspace: hooks.preflight ? await hooks.preflight(input) : workspace, identity: null };
             case "preflight":

@@ -26,13 +26,16 @@ const archiveSchema = {
   ...schema,
   properties: { ...schema.properties, kind: { enum: ["awaiting-writer-settlement", "blocked"] } }
 };
-// A run gets only Loop's compact receipt back from each call. Loop keeps the verdict;
-// the typed fields are the only routing input. A worker denied clearance reports unrecorded with its reason.
-const receiptSchema = { type: "object", additionalProperties: false, required: ["receipt", "kind"],
-  properties: { receipt: { type: "string", minLength: 1, maxLength: 96 },
-    kind: { enum: ["done", "clean", "findings", "blocked"] },
-    retryable: { type: "boolean" }, reroute: { enum: ["revise"] }, stop: { type: "boolean" }, reason: text }
+// A run gets back one opaque Loop receipt from each call. Loop keeps the verdict; the route encoded in the receipt
+// is the only routing input and decoding it grants nothing. A worker denied clearance submits "unrecorded".
+const receiptSchema = { type: "object", additionalProperties: false, required: ["receipt"],
+  properties: { receipt: { type: "string", minLength: 1, maxLength: 96 } }
 };
+const receiptPattern = /^loop-rc-v2:(done|clean|findings|blocked):(t?)(r?)(s?):[0-9a-f]{64}$/;
+function decode(result) {
+  const m = result && typeof result.receipt === "string" ? receiptPattern.exec(result.receipt) : null;
+  return m ? { receipt: result.receipt, kind: m[1], ...(m[2] && { retryable: true }), ...(m[3] && { reroute: "revise" }), ...(m[4] && { stop: true }) } : undefined;
+}
 const skills = { Revise: "openspec-update-change",
   Apply: "openspec-apply-change", Verify: "openspec-verify-change" };
 const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
@@ -79,7 +82,9 @@ const interruptedReview = "An earlier writer was interrupted before it returned 
   "List checked tasks you cannot verify in evidence, not as findings: the next writer verifies or redoes them.";
 const interruptedWriter = "An earlier writer was interrupted. Before editing, inspect the existing diff and checked tasks against tasks.md and the findings. " +
   "Verify or redo any partial work. Do not rely on a checkbox you did not verify.";
-const { rechecks: savedRechecks, prior: previousResult, phaseModels, evidence: evidenceRecord, ...assignment } = args;
+// Owner answers and the automatic revision reach a worker only through begin clearance; the prompt keeps identifiers.
+const { rechecks: savedRechecks, prior: previousResult, phaseModels, evidence: _evidence, answers: _answers, decision: _decision, revision: _revision, ...assignment } = args;
+const revisit = !!(args.decision || args.revision || args.revisionId);
 let interrupted = args.interrupted;
 const rechecks = { ...savedRechecks };
 let revised = false;
@@ -105,55 +110,52 @@ async function call(stage, prior) {
   const prompt = note => [
     stage + " " + args.change,
     directions[stage],
-    stage === "Apply" && (args.decision || args.revision || args.revisionId || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
+    stage === "Apply" && (revisit || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
     carried && stage === "Review" ? interruptedReview : "",
     carried && stage === "Apply" ? interruptedWriter : "",
     "Assignment " + JSON.stringify(assignment),
-    "Follow the recorded owner answers in order. A newer answer governs where answers conflict.",
-    outstanding ? "Outstanding findings and repair evidence for independent recheck " + JSON.stringify(outstanding) : "",
-    "Prior evidence " + JSON.stringify(prior),
-    "Accepted evidence record " + JSON.stringify(evidenceRecord || {}),
     note || "",
-    "Call openspec_loop_phase begin with handoff, attempt and phase, your working folder, which is the pinned checkout, and every additional writable folder you were given, such as a registered store's folder, as roots. Pass unrestricted: true only when your permission policy has no folder limit. Obtain clearance before accessing the change. Wait read-only for binding if pending.",
+    "Call openspec_loop_phase begin with handoff, attempt and phase, your working folder, which is the pinned checkout, and every additional writable folder you were given, such as a registered store's folder, as roots. Pass unrestricted: true only when your permission policy has no folder limit. Obtain clearance before accessing the change. Wait read-only for binding if pending. Successful begin delivers this call's assignment evidence once: the accepted evidence record, outstanding rechecks, prior findings, the recorded owner answers in order (a newer answer governs) and any automatic plan revision.",
     stage === "Archive"
-      ? "If openspec_loop_phase begin clearance is refused, stop without editing any file and return blocked with the exact refusal error."
-      : 'If openspec_loop_phase begin clearance is refused, stop without editing any file and submit {receipt:"unrecorded",kind:"blocked",reason:<exact refusal error>} via bb_workflow_result.',
-    skills[stage] ? "After begin clearance resolve " + skills[stage] + " in your installed catalog and read the exact selected skill source bytes using your normal file or provider resource reader. Compute the lowercase SHA-256 digest of those exact bytes. Call openspec_loop_phase with action: opened, source: the selected skill.path, and digest: the computed digest. If accepted is false and a correction is returned, supply its missing fields and retry opened in this same worker and call. Do no phase work or edits until opened returns accepted: true; then follow the skill's instructions for the named change. Missing, unreadable or mismatched source: record a blocked result naming the phase, selected skill and reason before editing." : "",
+      ? "If openspec_loop_phase begin clearance is refused, stop without editing any file and return blocked. Loop records the refusal itself; do not copy it."
+      : 'If openspec_loop_phase begin clearance is refused, stop without editing any file and submit {receipt:"unrecorded"} via bb_workflow_result. Loop records the refusal itself; do not copy it.',
+    skills[stage] ? "After begin clearance call openspec_loop_phase with action: opened. Loop checks the installed " + skills[stage] + " source against its pin and returns its content as skill.content. Do no phase work or edits until opened returns accepted: true; then follow that content for the named change. If opened is refused, record a blocked result naming the phase, selected skill and reason before editing." : "",
     "Use the pinned checkout and store. Run commands in the foreground. Report any uncertain process. If a required skill is missing, report blocked before edits.",
     stage === "Archive" ? "" : "Never end a turn before submitting the workflow result. Split a command that cannot finish within the foreground limit into smaller foreground commands, or wait for it inside this same call. Stop a command you cannot wait for, then report blocked and name it. If the phase result returns a correction, follow it and submit again in this same call.",
     stage === "Archive"
       ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
-      : "Submit your complete findings, checks, evidence and any scope classification with openspec_loop_phase result. On owner scope decisions include the question, evidence, consequence and planRevision. Loop saves the full verdict and returns a compact workflowResult receipt with its routing fields. Pass only that returned workflowResult object, unchanged, to bb_workflow_result; never copy, shorten or restate the verdict. The begin clearance delivers the original accepted evidence, outstanding rechecks and owner answers for this call; the prior values in this prompt are only routing summaries."
+      : "Submit your complete findings, checks, evidence and any scope classification with openspec_loop_phase result. On owner scope decisions include the question, evidence, consequence and planRevision. Loop saves the full verdict and returns one opaque workflowResult receipt. Pass only that returned workflowResult object, unchanged, to bb_workflow_result; never copy, shorten or restate the verdict."
   ].filter(Boolean).join("\n");
   const selection = phaseModels[stage];
+  const ask = async (text, opts) => stage === "Archive" ? await agent(text, opts) : decode(await agent(text, opts));
   const options = {
     phase: stage, title: action + ": " + args.change, schema: stage === "Archive" ? archiveSchema : receiptSchema,
     provider: selection.provider, model: selection.model, reasoningLevel: selection.reasoningLevel
   };
-  if (!retried[stage]) return await agent(prompt(), options);
+  if (!retried[stage]) return await ask(prompt(), options);
   let first;
   try {
-    first = await agent(prompt(), options);
+    first = await ask(prompt(), options);
   } catch (error) {
     const earlier = reason(error);
     const signal = transportSignal(earlier);
     if (signal) return { kind: "blocked", findings: [], checks: [], infrastructure: { signal, stage: action },
       evidence: "Infrastructure failure deferred under the recovery policy: the " + action + " call failed in stock with " + signal + ". No retry worker started. Stock error: " + earlier };
     try {
-      return await agent(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which failed in stock with: " + earlier +
+      return await ask(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which failed in stock with: " + earlier +
         ". Redo the call with a fresh start. Check the workspace for partial changes from the failed worker before you rely on it."), options);
     } catch (second) {
       throw new Error("Retry of the " + action + " call failed. First stock error: " + earlier + ". Retry stock error: " + reason(second));
     }
   }
   if (first && first.kind === "blocked" && first.retryable === true)
-    return await agent(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which reported blocked. Its report: " + JSON.stringify(first) +
+    return await ask(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which reported blocked. Its report: " + JSON.stringify(first) +
       ". Begin clearance includes Loop's accepted evidence for that report. Redo the call with a fresh start; report blocked again only if you cannot work around the block."), options);
   return first;
 }
 // A receipt run routes only on Loop's typed fields; an unrecorded receipt grants nothing.
 function valid(result, checker) {
-  return !!result && typeof result.receipt === "string" && result.receipt !== "unrecorded" &&
+  return !!result && typeof result.receipt === "string" &&
     (result.kind === "blocked" || (checker ? result.kind === "clean" || result.kind === "findings" : result.kind === "done"));
 }
 // Loop's typed reroute sends a validated plan revision through Revise and a fresh independent Review in this run, whether

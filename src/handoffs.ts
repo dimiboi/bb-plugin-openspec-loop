@@ -273,6 +273,8 @@ export interface Record {
   // Absent on a record written before the journal existed. It is read as it always was.
   submission?: SubmissionJournal;
   rejectedResume?: { attempt: string; diagnostic: string };
+  // The exact error a worker's refused begin received. A diagnostic only: it carries no clearance, grant or verdict.
+  beginRefusal?: { attempt: string; phase: string; call: string; worker: string; error: string; at: number };
   admitted: Handoff;
   revisedDecision?: string;
   reviewedDecision?: string;

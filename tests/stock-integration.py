@@ -26,6 +26,13 @@ WORKER_REASONING = "medium"
 MIXED_PROVIDER = "acp-loop-mixed"
 UNKNOWN_PROVIDER = "acp-loop-unknown"
 
+RECEIPT=r"loop-rc-v2:(done|clean|findings|blocked):([trs]*):[0-9a-f]{64}"
+def route(result):
+    """The typed route inside a Loop receipt; any other result is returned unchanged."""
+    m=re.fullmatch(RECEIPT,result["receipt"]) if isinstance(result,dict) and set(result)=={"receipt"} else None
+    if not m: return result
+    return {"kind":m[1],**({"retryable":True} if "t" in m[2] else {}),**({"reroute":"revise"} if "r" in m[2] else {}),**({"stop":True} if "s" in m[2] else {})}
+
 def worker_selection(provider=WORKER_PROVIDER):
     return dict(provider=provider, model=WORKER_MODEL, reasoningLevel=WORKER_REASONING)
 
@@ -70,7 +77,7 @@ def fixture_package(root, launch_control=False, case=None):
     if case == "archive-dispatch":
         workflow = package / "src/workflow.ts"
         source = workflow.read_text()
-        anchor = "  if (!retried[stage]) return await agent(prompt(), options);"
+        anchor = "  if (!retried[stage]) return await ask(prompt(), options);"
         assert source.count(anchor) == 1
         workflow.write_text(source.replace(anchor,
             '  if (stage === "Archive") options.model = "unavailable-fixture-model";\n' + anchor))
@@ -602,7 +609,7 @@ def run(root, case):
         def saved_result(call):
             # A full run's stock result is only Loop's receipt. The accepted verdict is in Loop's record.
             if "receipt" not in (call["result"] or {}): return call["result"]
-            assert re.fullmatch(r"loop-rc-v1:[0-9a-f]{64}",call["result"]["receipt"]),call["result"]
+            assert re.fullmatch(RECEIPT,call["result"]["receipt"]),call["result"]
             return next(a for a in stored()[0]["acceptances"] if a["call"]==call["id"])["result"]
         def inspect_recovery():
             before=stored(), fixture_dispatches(root)
@@ -667,7 +674,7 @@ def run(root, case):
             run=history_for(successor)[0]
             assert run["resumedFromRunId"]==workflow
             assert run["args"]["prior"]==accepted["result"]
-            assert calls_for(successor)[-2]["result"]["kind"]=="clean"
+            assert route(calls_for(successor)[-2]["result"])["kind"]=="clean"
             if case=="verify-only":
                 assert run["args"]["verifyCheckpoint"]["fingerprint"]==accepted["fingerprint"]
                 assert run["args"]["phaseModels"]==original["args"]["phaseModels"]
@@ -1083,7 +1090,7 @@ def run(root, case):
             drift_events=[event for event in events(root) if event["action"] in ("apply-drift","apply-restored")]
             assert len(drift_events)==(6 if limit else 2),drift_events
             # The full run relays Loop's compact receipt, whose typed fields carry the block and its reroute.
-            first=[event["verdict"].get("workflowResult",event["verdict"]) for event in drift_events if event["runId"]==workflow][:2]
+            first=[route(event["verdict"].get("workflowResult",event["verdict"])) for event in drift_events if event["runId"]==workflow][:2]
             assert len(first)==2 and all(v["kind"]=="blocked" and v.get("reroute")=="revise" for v in first),first
             decision=record["decision"]
             if limit:
@@ -1094,7 +1101,7 @@ def run(root, case):
                 assert "Earlier automatic revisions" in decision["evidence"],decision
                 blocked=record["latest"]["result"]
                 assert blocked["kind"]=="blocked" and "reroute" not in blocked,blocked
-                assert report["runResult"]["applied"]==calls[-1][-1]["result"],report
+                assert report["runResult"]["applied"]=={**calls[-1][-1]["result"],**route(calls[-1][-1]["result"])},report
                 assert (change/"tasks.md").read_bytes()==b"- [ ] Create greeting.txt\n"
             else:
                 # The revised plan passes independent Review before delivery and verified archive.
@@ -1173,8 +1180,8 @@ def run(root, case):
             closed=int(time.time()*1000)
             assert status["disposition"]=="owner-closed" and status["stockStatus"]=="succeeded", status
             assert status["checkoutReleased"] is True
-            assert status["phase"]==phase and status["ownerClosure"]["callResult"]["kind"]=="blocked"
-            assert status["callResult"]["kind"]=="blocked" and status["runPhase"]==phase
+            assert status["phase"]==phase and route(status["ownerClosure"]["callResult"])["kind"]=="blocked"
+            assert route(status["callResult"])["kind"]=="blocked" and status["runPhase"]==phase
             if phase=="Archive":
                 assert status["callResult"]==dict(kind="blocked", evidence="Stopped before authorization", checks=[], findings=[])
             saved,hold=stored()
@@ -1198,7 +1205,7 @@ def run(root, case):
             calls=calls_for(workflow)
             assert [call["phase"] for call in calls]==["Review","Apply","Verify"],calls
             verify=calls[-1]
-            assert verify["result"]["kind"]=="clean"
+            assert route(verify["result"])["kind"]=="clean"
             status=bb("openspec-loop","status",workflow,context=ctx)
             assert status["failedDispatch"] is True and status["runResult"] is None
             assert report["workerReport"]=="No Archive worker started"
@@ -1394,7 +1401,7 @@ def run(root, case):
         assert [c["phase"] for c in calls]==["Review","Apply","Verify","Archive"]
         if case=="verify-settlement":
             same_failed_call()
-            assert calls[-2]["source"]=="live" and calls[-2]["result"]["kind"]=="clean"
+            assert calls[-2]["source"]=="live" and route(calls[-2]["result"])["kind"]=="clean"
             assert not (root/"unexpected-worker-control").exists()
         else:
             assert len({c["childThreadId"] for c in calls})==4
@@ -1404,8 +1411,8 @@ def run(root, case):
             assert [e["action"] for e in worker][:2]==["cleared","opened"]
             # Stock relays only Loop's compact receipt. The original evidence is read from Loop's saved acceptance.
             if "receipt" in call["result"]:
-                assert re.fullmatch(r"loop-rc-v1:[0-9a-f]{64}",call["result"]["receipt"]),call["result"]
-                assert set(call["result"])<={"receipt","kind"} and call["result"]["kind"]==("clean" if phase=="Verify" else "done"),call["result"]
+                assert re.fullmatch(RECEIPT,call["result"]["receipt"]),call["result"]
+                assert set(call["result"])=={"receipt"} and route(call["result"])["kind"]==("clean" if phase=="Verify" else "done"),call["result"]
                 saved=next(a for a in stored()[0]["acceptances"] if a["call"]==call["id"])
                 assert saved["result"]["evidence"].endswith("fixture-"+phase.lower()+"-change"),saved
             else:
