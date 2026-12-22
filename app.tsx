@@ -244,7 +244,6 @@ function CloseoutBanner() {
             <span className="font-medium">{row.change}</span>
             {" · "}{reasonLabels[row.reason]}
             {row.detail ? <div className="text-muted-foreground">{row.detail}</div> : null}
-            {row.recovery?.map(line => <div key={line} className="text-muted-foreground">{line}</div>)}
           </li>
         ))}
       </ul>

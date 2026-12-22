@@ -171,7 +171,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     },
     hosts: {
       experimental_client: () => ({
-        call: async (method: string, input: { name?: string }, options: {hostId: string}) => {
+        call: async (method: string, input: any, options: {hostId: string}) => {
           if (method === "processes") assert.equal(options.hostId, target.hostId);
           reads.push(method);
           if (hooks[method]) return hooks[method](input);
@@ -209,6 +209,24 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
               return {};
             case "writable":
               return true;
+            case "prepare":
+              return {
+                id: input.id, change: input.change, workspace: input.workspace,
+                destination: "/archive/" + input.change, timeZone: "UTC",
+                checks: input.checks, verified: input.verified,
+                baseline: [], expected: [],
+                invocation: ["openspec", "archive", input.change, "--yes", "--json"],
+                lastAction: "Native Archive invocation authorized",
+              };
+            case "gate":
+              return true;
+            case "observe":
+              return {
+                kind: "success", change: input.intent.change, intentId: input.intent.id,
+                checks: input.intent.checks ?? [], active: input.intent.workspace.changeDir,
+                archive: input.intent.destination, specRoot: "/specs", differences: [],
+                lastAction: input.intent.lastAction ?? "observed", gitStatus: [], observation: "disk",
+              };
             default:
               throw Error(method);
           }
@@ -226,6 +244,8 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     durable.create(record, input, fixturePhaseModels) };
   function publish(id: string, phase: string) {
     const r = store.get(id);
+    const callId = "call-" + r.args.attempt;
+    const childThreadId = "child-" + r.args.attempt;
     history = {
       run: stockRun.parse({
         type: "run",
@@ -242,20 +262,20 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       calls: [
         {
           type: "call",
-          id: "call",
+          id: callId,
           providerRetryAttempts: 0,
           repairAttempts: 0,
           runId: "stock-" + r.args.attempt,
           phase,
           source: "live",
           status: "running",
-          childThreadId: "child",
+          childThreadId,
           result: null,
         },
       ],
     };
     published.set(history.run.id, history);
-    workers.set("child", { callId: "call", runId: history.run.id });
+    workers.set(childThreadId, { callId, runId: history.run.id });
     return history;
   }
   function bindFixture(id: string) {

@@ -119,10 +119,10 @@ async function turn(prompt, update) {
         throw Error("Parent skill is missing the completion follow-up instructions.");
       if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the stock reporting instructions.");
-      if (!["historical stock evidence", "recorded writer identifiers", "end automatic settlement polling"].every(rule => skill.includes(rule)))
-        throw Error("Parent skill is missing the current closeout reporting instructions.");
-      if (!["recovery", "--verify-only", "--accept-missing-exit", "--risk-acceptance ''", "missingExitException", "exact replay"].every(field => skill.includes(field)))
-        throw Error("Parent skill is missing the Verify recovery instructions.");
+      if (!["Verify-only owner action", "--verify-only"].every(field => skill.includes(field)))
+        throw Error("Parent skill is missing the Verify-only instructions.");
+      if (!["advance <completed-stock-run-id>", "three-destination"].some(rule => skill.includes(rule)))
+        throw Error("Parent skill is missing Loop-owned transition instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
       if (existsSync(join(root, "brief-control.json"))) {
@@ -273,7 +273,7 @@ async function turn(prompt, update) {
   };
   for (let i = 0; i < 45; i++) {
     try {
-      clearance = phase("begin", { roots: [checkout] });
+      clearance = phase("begin");
     } catch (e) {
       waiting("gate-error", (String(e.stderr ?? "").trim() || String(e.message)).slice(0, 600));
       if (revisionConfig && stage === "Apply" && existsSync(join(root, "accepted-revision.json")) &&

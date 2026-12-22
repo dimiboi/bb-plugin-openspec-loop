@@ -8,7 +8,6 @@ type Fixture = ReturnType<typeof harness>;
 const brief = "agreed brief";
 const question = { id: "d1", question: "Revise the criterion?", evidence: "e", consequence: "c", planRevision: true };
 let sequence = 0;
-// One open handoff for an owner, bound to a stock run unless told otherwise, then shaped by `shape`.
 function handoff(f: Fixture, owner: string, shape: (r: Record) => void = () => {}, bound = true) {
   const n = ++sequence;
   const ws = { ...workspace, checkout: "/" + owner + n, changeDir: workspace.changeDir + owner + n };
@@ -40,8 +39,7 @@ test("each hold reason maps from the saved handoff, with its detail", t => {
   for (const [expected, shape, detail, bound] of cases) {
     const owner = "owner-" + expected;
     const r = handoff(f, owner, shape, bound);
-    // The recovery lines are covered separately: they never change the reason or its detail.
-    const { recovery: _lines, ...row } = only(held(f, owner));
+    const row = only(held(f, owner));
     assert.deepEqual(row, { kind: "handoff", id: r.id, change: r.request.change, reason: expected, ...(detail && { detail }) });
   }
 });
@@ -62,14 +60,10 @@ test("the first reason in the fixed order wins", t => {
   assert.equal(only(held(f, "stopped")).reason, "submission-unproven");
 });
 
-test("an answered or automatic decision is not shown as waiting for the owner", t => {
+test("an answered decision is not shown as waiting for the owner", t => {
   const f = harness(t);
   handoff(f, "answered", r => { r.decision = { ...question, answer: "yes" }; });
   assert.equal(only(held(f, "answered")).reason, "delivery");
-  handoff(f, "auto", r => { r.decision = { ...question, answer: "proceed", automatic: true }; });
-  assert.equal(only(held(f, "auto")).reason, "delivery");
-  handoff(f, "auto-unanswered", r => { r.decision = { ...question, automatic: true }; });
-  assert.equal(only(held(f, "auto-unanswered")).reason, "delivery");
 });
 
 test("the card reasons agree with the status disposition", async t => {
@@ -159,14 +153,15 @@ test("an owner answer, a phase-tool write and an owner close each invalidate exa
   const out = await f.api.start("parent", request);
   const r = f.store.get(out!.handoff);
   const h = f.publish(r.id, "Review");
+  const thread = h.calls[0].childThreadId!;
   await f.api.status("parent", r.id);
   f.invalidated.length = 0;
   const scope = { handoff: r.id, attempt: r.args.attempt, phase: "Review" as const };
-  await f.api.phase("child", { ...scope, action: "begin" });
+  await f.api.phase(thread, { ...scope, action: "begin" });
   assert.ok(f.invalidated.length > 0);
   assert.ok(f.invalidated.every(tags => tags.length === 1 && tags[0] === "loop-closeout:parent"));
-  await f.api.phase("child", { ...scope, action: "result",
-    result: { kind: "blocked", findings: [], checks: ["c"], evidence: "input-hash" },
+  await f.api.phase(thread, { ...scope, action: "result",
+    result: { destination: "escalate", reason: "question", findings: [], checks: [] },
     decision: { kind: "scope", question: question.question, evidence: "e", consequence: "c", planRevision: true } });
   h.run.status = h.calls[0].status = "succeeded";
   const decision = f.store.get(r.id).decision!;
@@ -189,61 +184,4 @@ test("a failing invalidation leaves the saved record intact", async t => {
     const out = await f.api.start("owner-" + failure, request);
     assert.ok(out && f.store.get(out.handoff).owner === "owner-" + failure);
   }
-});
-
-const deferral = (run: string, dueAt: number) => ({ at: 1, kind: "deferral" as const, reason: "Retry deferred for ENOTFOUND. Stock error: getaddrinfo ENOTFOUND secret.example.com",
-  signal: "ENOTFOUND", confirmed: true, dueAt, run });
-
-test("saved recovery detail sits under the unchanged reason and carries no raw error or extra identifier", t => {
-  const f = harness(t);
-  const r = handoff(f, "scheduled", r => {
-    r.automatic = [deferral(r.workflowId!, 1_700_000_060_000)];
-    r.latest = { phase: "Verify", fingerprint: "fp-secret", result: null, child: "c", call: "k", attempt: "a" } as Record["latest"];
-    r.recoveryBudget = { used: 1, slots: [] };
-  });
-  const row = only(held(f, "scheduled"));
-  assert.equal(row.reason, "delivery");
-  assert.deepEqual(row.recovery, [
-    "Recovery: scheduled (Retry deferred for ENOTFOUND)", "Checkpoint: Verify",
-    "Next check: 2023-11-14T22:14:20.000Z", "Recovery budget: 1 used, 2 left", "Action: unavailable",
-  ]);
-  const text = JSON.stringify(row);
-  for (const hidden of ["secret", "fp-secret", "/scheduled", r.workspace.checkout]) assert.ok(!text.includes(hidden), hidden);
-});
-
-test("recovery detail never reorders or adds a hold reason, and shows quarantine, stop and exhausted budget", t => {
-  const f = harness(t);
-  const decided = handoff(f, "d", r => { r.decision = { ...question }; r.ownerStopped = true; });
-  const rowD = only(held(f, "d"));
-  assert.equal(rowD.reason, "decision");
-  assert.equal(rowD.recovery?.[0], "Recovery: owner-action (decision)");
-  const quarantine = { at: 1, reason: "ambiguous-dispatch" as const, missing: ["run"], recheck: { command: "bb openspec-loop status X --json", instruction: "i" } };
-  handoff(f, "q", r => { r.quarantine = { ...quarantine, restored: { at: 2, evidence: "e" } }; });
-  const q = only(held(f, "q"));
-  assert.equal(q.reason, "delivery");
-  assert.match(q.recovery!.at(-1)!, /^Action: bb openspec-loop resume \S+ --json$/);
-  handoff(f, "s", r => { r.ownerStopped = true; });
-  const s = only(held(f, "s"));
-  assert.deepEqual([s.reason, s.recovery?.[0]], ["owner-stopped", "Recovery: stopped (ownerStopped)"]);
-  handoff(f, "x", r => { r.automatic = [deferral(r.workflowId!, 5)]; r.recoveryBudget = { used: 3, slots: [] }; });
-  assert.deepEqual(only(held(f, "x")).recovery?.slice(0, 1).concat(only(held(f, "x")).recovery!.slice(3, 4)),
-    ["Recovery: owner-action (Retry deferred for ENOTFOUND)", "Recovery budget: 3 used, 0 left"]);
-  assert.equal(decided.id, rowD.id);
-});
-
-test("a plain running handoff and a closed one show no recovery detail, and the card read is offline and read-only", t => {
-  const f = harness(t);
-  handoff(f, "plain");
-  assert.equal(only(held(f, "plain")).recovery, undefined);
-  handoff(f, "legacy", r => { r.reconciliation = { at: 1, reason: "boom: raw", nextCheckAt: 9 }; });
-  const legacy = only(held(f, "legacy"));
-  assert.ok(legacy.recovery!.some(line => line === "Checkpoint: unavailable"));
-  assert.ok(!JSON.stringify(legacy).includes("boom"));
-  const before = f.db.prepare("SELECT total_changes()").pluck().get();
-  f.api.closeout("legacy");
-  assert.equal(f.db.prepare("SELECT total_changes()").pluck().get(), before);
-  const gone = handoff(f, "gone", r => { r.reconciliation = { at: 1, reason: "r", nextCheckAt: 9 }; });
-  assert.ok(only(held(f, "gone")).recovery);
-  f.store.close(gone, "gone", { phase: null, child: null });
-  assert.deepEqual(held(f, "gone"), []);
 });

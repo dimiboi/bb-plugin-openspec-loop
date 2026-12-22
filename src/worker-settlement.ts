@@ -177,14 +177,6 @@ function isSpawn(event: Request) {
     data.target.kind === "thread-start" && data.retryOfRequestId === undefined;
 }
 
-function correctiveOrdinal(event: Request) {
-  if (event.data.originPluginId !== "workflows" || event.data.source !== "tell") return undefined;
-  const text = event.data.input.length === 1 && event.data.input[0];
-  if (!text || text.type !== "text") return undefined;
-  const ordinal = /^Structured result missing or invalid \([\s\S]+\)\. Call bb_workflow_result with one value matching the required schema\. Corrective turn ([12]) of 2\.$/.exec(text.text);
-  return ordinal ? Number(ordinal[1]) : undefined;
-}
-
 const retryDecision = z.object({
   requestId: z.string().min(1),
   decision: z.object({ kind: z.enum(["decline", "retry"]) }),
@@ -233,17 +225,10 @@ export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[
   const spawn = [...requests.values()].filter(request => isSpawn(request.event));
   if (spawn.length !== 1) throw new Error("Missing or conflicting Workflows spawn dispatch for the worker");
   const retried = checkRetryLineage(requests);
-  const repairOrdinals = new Set<number>();
-  let lastOrdinal = 0;
   for (const [id, { event }] of requests) {
     const { originPluginId, source } = event.data;
-    if (originPluginId === "workflows" && source === "tell") {
-      const ordinal = correctiveOrdinal(event);
-      if (!ordinal || event.seq <= spawn[0].event.seq || ordinal <= lastOrdinal)
-        throw new Error("Unresolved Workflows corrective send for request " + id);
-      repairOrdinals.add(ordinal);
-      lastOrdinal = ordinal;
-    }
+    if (originPluginId === "workflows" && source === "tell")
+      throw new Error("Unresolved Workflows corrective send for request " + id);
   }
   const failures = [...requests].filter(([id, request]) => !retried.has(id) &&
     (request.rejected || request.turn?.runtimeFailed || request.turn?.outcome?.data.status === "failed"));
@@ -271,27 +256,13 @@ export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[
     event.data.clientRequestId === spawn[0].event.data.requestId);
   const singleTurn = requests.size === 1 && acceptance && outcome?.data.status === "completed" &&
     !possibleContinuation ? { acceptedAt: acceptance.createdAt, completedAt: outcome.createdAt } : undefined;
-  return { repairOrdinals, singleTurn, declines, restartUnproven: possibleContinuation && !archived };
+  return { singleTurn, declines, restartUnproven: possibleContinuation && !archived };
 }
 
-export function checkRepairs(call: History["calls"][number], ordinals: Set<number>,
-  singleTurn?: { acceptedAt: number; completedAt: number }) {
-  const count = call.repairAttempts;
-  // The idle handler can increment only after a completed turn. A result accepted
-  // during the sole turn closes the counter before that handler could send.
-  if ((count === 1 || count === 2) && ordinals.size === 0 && singleTurn &&
-      call.source === "live" && call.status === "succeeded" && call.result != null &&
-      typeof call.startedAt === "number" && typeof call.lastActivityAt === "number" &&
-      typeof call.finishedAt === "number" && call.startedAt <= singleTurn.acceptedAt &&
-      singleTurn.acceptedAt < call.lastActivityAt && call.lastActivityAt <= call.finishedAt &&
-      call.finishedAt < singleTurn.completedAt) return;
-  // Both pinned Workflows repair paths return before sending beyond ordinal 2.
-  const exhaustedWithoutSend = call.status === "failed" && count === 3 && ordinals.has(1) && ordinals.has(2) &&
-    /^Structured output failed after 2 corrective (retries|turns): /.test(call.error ?? "");
-  if ((!exhaustedWithoutSend && count !== ordinals.size) || [...ordinals].some(ordinal => ordinal > Number(count)))
-    throw new Error("Unresolved corrective send coverage for repair count " + count);
+export function checkRepairs(call: History["calls"][number]) {
+  if (call.repairAttempts !== 0)
+    throw new Error("Unresolved corrective send coverage for repair count " + call.repairAttempts);
 }
-
 export function failedCallTurn(events: Event[], call: History["calls"][number]) {
   const requests = workerLifecycle(events);
   const roots = [...requests.values()].filter(request => isSpawn(request.event));
@@ -303,15 +274,10 @@ export function failedCallTurn(events: Event[], call: History["calls"][number]) 
     return undefined;
   const spawn = roots[0].event;
   const workflowRequests = new Set([spawn.data.requestId]);
-  const repairs = new Set<number>();
   for (const { event } of requests.values()) {
-    if (event.data.originPluginId !== "workflows" || event.data.source !== "tell") continue;
-    const ordinal = correctiveOrdinal(event);
-    if (!ordinal || repairs.has(ordinal)) return undefined;
-    repairs.add(ordinal);
-    workflowRequests.add(event.data.requestId);
+    if (event.data.originPluginId === "workflows" && event.data.source === "tell") return undefined;
   }
-  checkRepairs(call, repairs);
+  checkRepairs(call);
   const related = [...requests.values()].filter(({ event }) =>
     workflowRequests.has(event.data.retryOfRequestId ?? event.data.requestId));
   const activity = call.lastActivityAt;
@@ -339,29 +305,4 @@ export function failureCause(failed: ReturnType<typeof failedCallTurn>) {
   const { errors, finishedAt } = failed;
   const causes = [...errors].filter(([, createdAt]) => createdAt <= finishedAt);
   return causes.length === 1 ? causes[0][0] : undefined;
-}
-
-// Temporary infrastructure signals. ETIMEDOUT and other ambiguous timeouts are deliberately absent.
-const transportCodes = ["ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED"];
-// delayMs is the provider's own structured retry delay, when the error carries one.
-export type Classification = { kind: "infrastructure"; signal: string; delayMs?: number } | { kind: "other" };
-const other: Classification = { kind: "other" };
-const refusal = /authentication failed|unauthori[sz]ed|forbidden|permission denied/i;
-// Reads only the worker's matched terminal provider error, never tool output or model text.
-export function classifyFailure(failed: ReturnType<typeof failedCallTurn>): Classification {
-  if (!failed) return other;
-  const errors = failed.providerErrors.filter(error => error.createdAt <= failed.finishedAt);
-  if (errors.length !== 1) return other;
-  const { cause, errorInfo } = errors[0];
-  const status = errorInfo?.httpStatusCode ?? null, code = errorInfo?.providerCode ?? null;
-  // An explicit authentication or permission refusal overrides incidental transport tokens and structured facts.
-  if (status === 401 || status === 403 || /auth|permission/i.test(String(errorInfo?.category ?? "")) || refusal.test(cause)) return other;
-  // Structured metadata decides alone; the category never qualifies by itself.
-  if (status !== null || code !== null) {
-    const delay = typeof errorInfo?.retryAfterMs === "number" && errorInfo.retryAfterMs > 0 ? { delayMs: errorInfo.retryAfterMs } : {};
-    if (status === 429) return { kind: "infrastructure", signal: "HTTP 429", ...delay };
-    return code && transportCodes.includes(code) && (status === null) ? { kind: "infrastructure", signal: code, ...delay } : other;
-  }
-  const tokens = transportCodes.filter(token => new RegExp("(?<![A-Za-z0-9_])" + token + "(?![A-Za-z0-9_])").test(cause));
-  return tokens.length === 1 ? { kind: "infrastructure", signal: tokens[0] } : other;
 }

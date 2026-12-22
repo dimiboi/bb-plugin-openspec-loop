@@ -64,7 +64,7 @@ test("host preflight resolves the checkout and registered store without writing 
   const local = await resolveWorkspace({ cwd: checkout, change }, undefined, run);
   assert.equal(local.checkout, checkout);
   assert.equal(local.planningRoot, checkout);
-  assert.equal(await confirmWritable(local, [checkout], false), true);
+  assert.equal(await confirmWritable(local), true);
   await mkdir(local.changeDir);
   // A plan already on disk is the expected state: resolution succeeds.
   assert.equal((await resolveWorkspace({ cwd: checkout, change }, undefined, run)).changeDir, local.changeDir);
@@ -89,17 +89,11 @@ test("host preflight resolves the checkout and registered store without writing 
   const stored = await resolveWorkspace({ cwd: implementation, change, store: "one", checkout: implementation }, undefined, run);
   assert.equal(stored.planningRoot, store);
   assert.equal(stored.store, "one");
-  await assert.rejects(confirmWritable(stored, [implementation], false), (error: Error) => {
-    assert.match(error.message, /writable scope does not include .*store-one/);
-    assert.ok(error.message.includes(`Reported roots: ${implementation}.`));
-    return true;
-  });
-  await assert.rejects(confirmWritable(stored, [], false), (error: Error) => {
-    assert.match(error.message, /writable scope does not include .*code/);
-    assert.match(error.message, /Reported roots: none\./);
-    return true;
-  });
-  assert.equal(await confirmWritable(stored, [implementation, store], false), true);
+  assert.equal(await confirmWritable(stored), true);
+  await assert.rejects(confirmWritable({ ...stored, planningRoot: join(temp, "missing-store") }),
+    /pinned path changed or is unavailable: .*missing-store/);
+  await assert.rejects(confirmWritable({ ...stored, checkout: join(temp, "missing-code") }),
+    /pinned path changed or is unavailable: .*missing-code/);
 
   const declaration = join(temp, "declared");
   const nested = join(declaration, "other-checkout");

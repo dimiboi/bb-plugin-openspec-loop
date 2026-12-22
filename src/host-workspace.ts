@@ -298,17 +298,10 @@ export async function resolveWorkspace(
   return workspace;
 }
 
-export async function confirmWritable(workspace: Workspace, roots: string[], unrestricted: boolean): Promise<true> {
-  const canonicalRoots = await Promise.all(roots.filter(isAbsolute).map(async (root) => {
-    if (await exists(root)) return realpath(root);
-    return null;
-  }));
+export async function confirmWritable(workspace: Workspace): Promise<true> {
   for (const path of [workspace.checkout, workspace.planningRoot]) {
-    if (await realpath(path) !== path) throw new Error(`The pinned path changed: ${path}`);
-    if (!unrestricted && !canonicalRoots.some((root) => root && inside(root, path))) {
-      const reported = roots.length ? roots.join(", ") : "none";
-      throw new Error(`The worker's effective writable scope does not include ${path}. Reported roots: ${reported}. Report your working folder, which is the pinned checkout, plus any additional writable folder that contains ${path}, or unrestricted only when your permission policy has no folder limit.`);
-    }
+    if (await realpath(path).catch(() => null) !== path)
+      throw new Error(`The pinned path changed or is unavailable: ${path}`);
     await access(path, constants.R_OK | constants.W_OK | constants.X_OK);
   }
   return true;

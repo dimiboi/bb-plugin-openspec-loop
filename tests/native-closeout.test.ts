@@ -71,7 +71,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     );
   const wrapped: typeof command = (file, args, cwd, signal, privateEnv) =>
     command(file, args, cwd, signal, privateEnv ?? env);
-  const evidence = await snapshot(workspace);
+  const evidence = await snapshot(workspace, undefined, undefined, wrapped);
   const checks = ["npm test passed"];
   const intent = await prepare(workspace, change, "exact-intent", checks, evidence, wrapped);
   const db = new Database(join(root, "records.db"));
@@ -258,8 +258,9 @@ function purposeGap(markdown: string, gap: string) {
 }
 
 function expectedGreeting(intent: Awaited<ReturnType<typeof prepareIntent>>, markdown: string) {
+  const canonical = digest(markdown.replace(/^## Purpose\n\n?/m, "## Purpose\n\n"));
   return { ...intent, expected: intent.expected.map((entry) =>
-    entry.path === greetingSpec ? { ...entry, content: digest(markdown) } : entry) };
+    entry.path === greetingSpec ? { ...entry, content: digest(markdown), canonical } : entry) };
 }
 
 test("a new canonical spec may differ by one empty LF line after Purpose", async (t) => {

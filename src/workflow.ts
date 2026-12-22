@@ -1,5 +1,6 @@
 // Inline source is bundled with the server. Stock Workflows resolves file selectors
 // against the origin project, which usually does not contain the Loop plugin.
+// Each stock run performs one fixed phase assignment. Loop owns the transition from its saved outcome.
 export const workflowSource = String.raw`export const meta = {
   name: "openspec-change-loop",
   description: "Take an agreed OpenSpec change through independent checks and native archive",
@@ -7,186 +8,71 @@ export const workflowSource = String.raw`export const meta = {
     { title: "Review" }, { title: "Revise" }, { title: "Apply" }, { title: "Verify" }, { title: "Archive" }
   ]
 };
-const text = { type: "string", minLength: 1 };
-const findings = { type: "array", items: {
-  type: "object", additionalProperties: false, required: ["location", "evidence", "expected"],
-  properties: { location: text, evidence: text, expected: text }
-} };
-const archiveSchema = {
-  type: "object", additionalProperties: false,
-  required: ["kind", "findings", "checks", "evidence"],
-  properties: {
-    kind: { enum: ["awaiting-writer-settlement", "blocked"] },
-    findings, checks: { type: "array", items: text }, evidence: text
-  }
-};
-// A run gets back one opaque Loop receipt from each call. Loop keeps the verdict; the route encoded in the receipt
-// is the only routing input and decoding it grants nothing. A worker denied clearance submits "unrecorded".
-const receiptSchema = { type: "object", additionalProperties: false, required: ["receipt"],
-  properties: { receipt: { type: "string", minLength: 1, maxLength: 96 } }
-};
-const receiptPattern = /^loop-rc-v2:(done|clean|findings|blocked):(t?)(r?)(s?):[0-9a-f]{64}$/;
-function decode(result) {
-  const m = result && typeof result.receipt === "string" ? receiptPattern.exec(result.receipt) : null;
-  return m ? { receipt: result.receipt, kind: m[1], ...(m[2] && { retryable: true }), ...(m[3] && { reroute: "revise" }), ...(m[4] && { stop: true }) } : undefined;
-}
+const stages = { review: "Review", revise: "Revise", apply: "Apply", verify: "Verify", archive: "Archive" };
+const stage = stages[args.entry] || "Review";
 const skills = { Revise: "openspec-update-change",
   Apply: "openspec-apply-change", Verify: "openspec-verify-change" };
 const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
   "Run a relevant focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix when the focused check can expose a candidate defect. " +
   "Do not install into, reconfigure or otherwise change the owner's running applications, installed plugins or user configuration. " +
-  "Make live checks on an isolated instance that you start and stop yourself. If no isolated instance can provide the observation, report blocked naming the check and leave the owner's environment unchanged.";
+  "Make live checks on an isolated instance that you start and stop yourself. If no isolated instance can provide the observation, return escalate naming the check and leave the owner's environment unchanged.";
 const planningRules = "Plan within Loop's phase rules: no tracked task may require Apply to edit planning artifacts (proposal, design, spec deltas or task wording) beyond marking its checkbox complete, " +
   "and no tracked task may need the change archived first. Put work that can happen only after archive in the plan's workflow follow-up, outside the tracked tasks.";
-const evidenceNote = "Results kept only in the Accepted evidence record are not missing evidence; do not report their absence from the planning artifacts.";
-const scopeCriteria = "Measure the revision against the approved proposal (its Why and What Changes, plus acceptance criteria named in the design or tasks) and the recorded owner answers. " +
-  "Owner constraints count only where the approved plan or a recorded owner answer states them. " +
-  "A revision is beyond-scope when a named acceptance criterion changes, a requirement the approved proposal covers is added or dropped, the write scope widens, or it contradicts a recorded owner answer. " +
-  "When unsure, report beyond-scope and state what is unclear. " +
-  "Judge a revision against the approved files delivered in begin clearance as approved, never only the live plan: a criterion missing from the live plan but present there was removed.";
 const directions = {
   Review: "Read-only independent review. Independently check the entire plan against the applicable canonical requirements and scenarios and for consistency among the proposal, design, spec deltas and tasks. " +
     "Use the native assessment from this call's begin clearance for strict validation and isolated native archive, and address any clearance findings. " +
     "Run any agreed additional check whose expected result the clearance assessment does not establish. " +
-    "Loop checks input freshness and repeats its native assessment when recording a non-blocked Review result. " +
+    "Return destination next with zero findings when the plan is acceptable, iterate with located findings when it needs revision, and escalate when the change needs authority, an owner decision, or cannot be assessed. " +
     "Report as findings any tracked task that requires Apply to edit planning artifacts (proposal, design, spec deltas or task wording) beyond marking its checkbox complete, with the expected correction that Apply reports the result in its phase result. " +
-    "Report as findings any tracked task whose acceptance needs the change to be archived first, with the expected correction to sequence the work so the check passes before archive or move it to the plan's workflow follow-up. " +
-    "When this Review follows a plan revision, a clean verdict must also set scope to within-scope or beyond-scope and give scopeReason. " + scopeCriteria + " " + evidenceNote,
+    "Report as findings any tracked task whose acceptance needs the change to be archived first, with the expected correction to sequence the work so the check passes before archive or move it to the plan's workflow follow-up.",
   Revise: "Resolve the located findings in the planning artifacts. Preserve every unaffected requirement and scenario. " +
     "When the finding offers alternatives, choose one that keeps the approved plan's named acceptance criteria. " +
-    "For an observed plan edit, keep, rewrite or undo it, and say which in the result. " + planningRules + " " + evidenceNote,
+    "Return next when the revision is complete, or escalate if the change needs new authority or a human decision. " + planningRules,
   Apply: "Implement the reviewed plan and repair outstanding findings even if all tasks are checked. " +
     "Preserve every reviewed artifact, including proposal.md, design.md, spec deltas, and all task wording. " +
     "The only permitted plan edit is marking an existing checkbox complete in tasks.md by changing [ ] to [x]. " +
     "Record implementation notes, repair details, and test evidence in the phase result. " +
-    "If the work requires a plan revision, submit a blocked phase result with the proposed revision and set planRevision to true before editing the plan; Loop routes the request. " +
+    "Return next when implementation is complete, or escalate if the work requires a plan change, new authority, or a human decision before editing the plan. " +
     "Prefer available provider-native file-editing tools for authorized writes, and run checks separately in the foreground using direct commands or existing helpers. " +
     testPreparation,
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks. " +
     testPreparation + " " +
+    "Return next with zero findings only when the candidate is accepted, iterate with findings when repairs are needed, or escalate if a prerequisite prevents verification. " +
     "If a check exposes a defect that prevents acceptance, report all actionable failures already established by that check together. " +
     "Give the location, reproduction evidence, and expected correction for each finding. Submit promptly once your commands settle. " +
     "Do not expand the investigation merely to collect more findings. Skip the remaining expensive checks on that candidate. " +
-    "If an unmet test prerequisite prevents you from verifying the candidate or establishing a candidate defect, return blocked and identify the prerequisite and affected checks. " +
-    "Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
-  Archive: "Follow the single nextAction returned by Archive begin clearance."
+    "If an unmet test prerequisite prevents you from verifying the candidate or establishing a candidate defect, return escalate and identify the prerequisite and affected checks. " +
+    "Before returning next, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
+  Archive: "Follow the single nextAction returned by Archive begin clearance. After helper success, or directly for observe, call openspec_loop_phase observe. If an early observe returns a corrective nextAction, follow it in this same call. After the observation, end the turn without forwarding an observation. The owning parent checks Loop status for closeout after writer settlement."
 };
 const repairGuidance = "Reproduce the reported failure and trace it to the code that owns the decision. Check its direct callers for the same failure under the same rule. " +
   "Fix demonstrated related defects together and verify both the failing and normal success paths. " +
   "Stay within the approved scope. Avoid speculative fixes, unrelated refactoring and exhaustive edge-case exploration.";
-// A Review, Revise or Apply call ended without an accepted result: its edits and checked boxes stay untrusted until a writer accounts for them.
-const interruptedReview = "An earlier writer was interrupted before it returned a result; the assignment names its phase, call, worker and last write grant. " +
-  "Its edits and checked tasks are untrusted. Compare the live plan, task checkboxes and implementation diff with the last trusted inputs, the snapshot named interrupted.trusted in the assignment, and the write grant history. " +
-  "Set scope and scopeReason on every non-blocked result: within-scope only when every change stays inside the approved plan and its authority and its effects are understood, otherwise beyond-scope with the reason. " +
-  "List checked tasks you cannot verify in evidence, not as findings: the next writer verifies or redoes them.";
-const interruptedWriter = "An earlier writer was interrupted. Before editing, inspect the existing diff and checked tasks against tasks.md and the findings. " +
-  "Verify or redo any partial work. Do not rely on a checkbox you did not verify.";
-// Owner answers and the automatic revision reach a worker only through begin clearance; the prompt keeps identifiers.
-const { handoff, attempt, change, rechecks: savedRechecks, prior: previousResult, phaseModels } = args;
-const assignment = { handoff, attempt, change };
-const revisit = !!(args.decision || args.revision || args.revisionId);
-let interrupted = args.interrupted;
-const rechecks = { ...savedRechecks };
-let revised = false;
-async function call(stage, prior) {
-  phase(stage);
-  if (stage === "Revise") revised = true;
-  const outstanding = stage === "Review" || stage === "Revise" ? rechecks.Review :
-    stage === "Apply" || stage === "Verify" ? rechecks.Verify : undefined;
-  const carried = interrupted;
-  if (stage === "Apply") interrupted = undefined;
-  let action = stage;
-  if (stage === "Apply" && (prior?.kind === "findings" || outstanding)) action = "Repair";
-  if (stage === "Archive" && args.entry === "reconcile") action = "Inspect";
-  const prompt = note => [
-    stage + " " + args.change,
-    directions[stage],
-    action === "Repair" ? repairGuidance : "",
-    stage === "Apply" && (revisit || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
-    carried && stage === "Review" ? interruptedReview : "",
-    carried && stage === "Apply" ? interruptedWriter : "",
-    "Assignment " + JSON.stringify(assignment),
-    note || "",
-    "Call openspec_loop_phase begin with handoff, attempt and phase, your working folder, which is the pinned checkout, and every additional writable folder you were given, such as a registered store's folder, as roots. Pass unrestricted: true only when your permission policy has no folder limit. Obtain clearance before accessing the change. Wait read-only if pending. Successful begin supplies the pinned workspace, selected skill, original accepted verdicts, owner answers in order and any automatic revision. Resolve verdict references to acceptanceId when present, otherwise to call in accepted.",
-    stage === "Archive"
-      ? "If openspec_loop_phase begin clearance is refused, stop without editing any file and return blocked. Loop records the refusal itself; do not copy it."
-      : 'If openspec_loop_phase begin clearance is refused, stop without editing any file and submit {receipt:"unrecorded"} via bb_workflow_result. Loop records the refusal itself; do not copy it.',
-    skills[stage] ? "After begin clearance call openspec_loop_phase with action: opened. Loop checks the installed " + skills[stage] + " source against its pin and returns its content as skill.content. Do no phase work or edits until opened returns accepted: true; then follow that content for the named change. If opened is refused, record a blocked result naming the phase, selected skill and reason before editing." : "",
-    "Use the pinned checkout and store. Run commands in the foreground. Report any uncertain process. If a required skill is missing, report blocked before edits.",
-    stage === "Archive" ? "" : "Never end a turn before submitting the workflow result. Split a command that cannot finish within the foreground limit into smaller foreground commands, or wait for it inside this same call. Stop a command you cannot wait for, then report blocked and name it. If the phase result returns a correction, follow it and submit again in this same call.",
-    stage === "Archive"
-      ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
-      : "Submit your complete findings, checks, evidence and any scope classification with openspec_loop_phase result. Use retryable: true on an Apply, Repair or Verify block only if a fresh worker can try this same assignment under existing authority. For a decision include kind, question, evidence, consequence and planRevision. Use routine for a question within existing authority, scope for new authority or a plan revision, and permission for a required native BB permission. Only scope can set planRevision: true. Loop returns one opaque workflowResult receipt. Pass only that returned object, unchanged, to bb_workflow_result."
-  ].filter(Boolean).join("\n");
-  const selection = phaseModels[stage];
-  const ask = async (text, opts) => stage === "Archive" ? await agent(text, opts) : decode(await agent(text, opts));
-  const options = {
-    phase: stage, title: action + ": " + args.change, schema: stage === "Archive" ? archiveSchema : receiptSchema,
-    provider: selection.provider, model: selection.model, reasoningLevel: selection.reasoningLevel
-  };
-  const first = await ask(prompt(), options);
-  if ((stage === "Apply" || stage === "Verify") && first?.kind === "blocked" && first.retryable === true)
-    return await ask(prompt("This is the one fresh replacement for the earlier blocked call. Begin clearance supplies the accepted report and grants authority only after settlement."), options);
-  return first;
+const prompt = [
+  stage + " " + args.change,
+  directions[stage],
+  stage === "Apply" && args.repair ? repairGuidance : "",
+  "Assignment " + JSON.stringify({ handoff: args.handoff, attempt: args.attempt, change: args.change }),
+  "Call openspec_loop_phase begin with handoff, attempt and phase. Obtain clearance before accessing the change. Wait read-only if pending. Successful begin supplies the pinned workspace, selected skill, prior accepted outcomes, owner answers and any pending revision. Resolve outcome references to acceptanceId when present, otherwise to call in accepted.",
+  sourceInstruction(stage),
+  "Use the pinned checkout and store. Run commands in the foreground. If a required skill is missing, escalate before edits.",
+  stage === "Archive" ? ""
+    : "Never end a turn before calling openspec_loop_phase with your result. Split a command that cannot finish within the foreground limit into smaller foreground commands, or wait for it inside this same call. Stop a command you cannot wait for, then return escalate naming it. If the phase result returns a correction, follow it and submit again in this same call.",
+  stage === "Archive" ? ""
+    : "Submit your complete reason, findings and checks with openspec_loop_phase result and destination next, iterate or escalate. Use next to advance to the fixed next phase, iterate only from Review or Verify to send findings to the fixed corrective phase and be checked again, and escalate to end the run for the parent. Only with escalate, you may include a decision with kind routine, scope or permission, question, evidence, consequence and planRevision. Only kind scope may set planRevision: true. Loop records the result itself; do not copy it to stock."
+].filter(Boolean).join("\n");
+function sourceInstruction(current) {
+  if (current === "Archive") return "";
+  return skills[current] ? "After begin clearance call openspec_loop_phase with action: opened. Loop checks the installed " + skills[current] +
+    " source against its pin and returns its content as skill.content. Do no phase work or edits until opened returns accepted: true; then follow that content for the named change. If opened is refused, return escalate naming the phase, selected skill and reason before editing." : "";
 }
-// A receipt run routes only on Loop's typed fields; an unrecorded receipt grants nothing.
-function valid(result, checker) {
-  return !!result && typeof result.receipt === "string" &&
-    (result.kind === "blocked" || (checker ? result.kind === "clean" || result.kind === "findings" : result.kind === "done"));
-}
-// Loop's typed reroute sends a validated plan revision through Revise and a fresh independent Review in this run, whether
-// Apply or Repair asked. Loop alone counts revisions: past its limit the receipt carries no reroute and the run stops.
-async function rerouted(applied) {
-  while (valid(applied, false) && applied.reroute === "revise") {
-    const revision = await call("Revise", applied);
-    if (!valid(revision, false) || revision.kind === "blocked" || revision.stop) return { stop: { kind: "blocked", revision } };
-    const rereview = await assess("Review", "Revise", revision);
-    if (rereview.kind !== "clean") return { stop: rereview };
-    applied = await call("Apply", rereview);
-  }
-  return { applied };
-}
-async function assess(stage, writer, prior) {
-  let checkerInput = prior;
-  for (let round = 1; round <= 8; round++) {
-    const verdict = await call(stage, checkerInput);
-    if (!valid(verdict, true)) return { kind: "blocked", reason: "Loop recorded no " + stage + " result for this call", verdict };
-    if (verdict.stop) return { kind: "blocked", verdict,
-      ...(verdict.kind === "findings" && { reason: "Review or repair made insufficient progress, or a phase prerequisite failed" }) };
-    if (verdict.kind !== "blocked") delete rechecks[stage];
-    if (verdict.kind !== "findings") return verdict;
-    // Loop's typed stop decision is the only progress check.
-    if (round === 8) return { kind: "blocked", reason: "Review or repair made insufficient progress", verdict };
-    let repair = await call(writer, verdict);
-    if (writer === "Apply") {
-      const next = await rerouted(repair);
-      if (next.stop) return next.stop;
-      repair = next.applied;
-    }
-    if (!valid(repair, false) || repair.kind === "blocked" || repair.stop) return { kind: "blocked", repair };
-    prior = { verdict, repair };
-    checkerInput = prior;
-  }
-  return { kind: "blocked", reason: "Checker did not produce a valid verdict in eight rounds", prior: checkerInput };
-}
-if (args.entry === "reconcile") return await call("Archive", args.intent);
-if (args.entry === "verify") {
-  const verified = await assess("Verify", "Apply", previousResult);
-  if (verified.kind !== "clean") return verified;
-  return await call("Archive", verified);
-}
-let prior = { decision: args.decision || null, revision: args.revision || null, prior: previousResult || null };
-if (args.entry === "revise") {
-  prior = await call("Revise", prior);
-  if (!valid(prior, false) || prior.kind === "blocked") return { kind: "blocked", prior };
-}
-const review = await assess("Review", "Revise", prior);
-if (review.kind !== "clean") return review;
-const first = await rerouted(await call("Apply", review));
-if (first.stop) return first.stop;
-const applied = first.applied;
-if (!valid(applied, false) || applied.kind === "blocked" || applied.stop) return { kind: "blocked", applied };
-const verified = await assess("Verify", "Apply", applied);
-if (verified.kind !== "clean") return verified;
-return await call("Archive", verified);
+const selection = args.phaseModels[stage];
+await agent(prompt, {
+  phase: stage,
+  title: stage + ": " + args.change,
+  provider: selection.provider,
+  model: selection.model,
+  reasoningLevel: selection.reasoningLevel
+});
+return { phase: stage };
 `;

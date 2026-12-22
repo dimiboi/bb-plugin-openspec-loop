@@ -141,7 +141,7 @@ export async function admitPlan(
   return { workspace, handoff: { identity, plan: inputs.planDigest, mainSpecs: inputs.baselineDigest } };
 }
 
-type Inventory = Awaited<ReturnType<typeof readTree>>;
+type Inventory = (Awaited<ReturnType<typeof readTree>>[number] & { canonical?: string })[];
 export interface ArchiveIntent {
   id: string;
   change: string;
@@ -219,7 +219,13 @@ export async function assessNative(
       const isolated: Command = (file, args, cwd, signal) => run(file, args, cwd, signal, env);
       await planStatus(copy, change, complete, undefined, isolated);
       await isolated("openspec", ["archive", change, "--yes", "--json"], copy.checkout);
-      return readTree(join(copy.planningRoot, "openspec", "specs"));
+      const captured = new Map<string, Buffer>();
+      const tree = await readTree(join(copy.planningRoot, "openspec", "specs"), "", captured);
+      return tree.map(entry => {
+        const bytes = captured.get(entry.path);
+        const canonical = bytes && entry.path.endsWith("spec.md") ? purposeCanonicalDigest(bytes.toString("utf8")) : undefined;
+        return { ...entry, ...(canonical && canonical !== entry.content && { canonical }) };
+      });
     });
   });
   const after = await capturePlanningInputs(workspace, false);
@@ -239,7 +245,7 @@ export async function prepareIntent(
   now = new Date(),
 ): Promise<ArchiveIntent> {
   const assessment = await assessNative(workspace, change, true, run);
-  const current = await snapshot(workspace);
+  const current = await snapshot(workspace, undefined, undefined, run);
   assertDelivery(verified, current);
   if (
     current.full !== verified.full ||
@@ -275,7 +281,7 @@ export async function checkGate(intent: ArchiveIntent, run: Command = command, n
   await withPlanCopy(change, captured, async (copy) => {
     await planStatus(copy, change, true, undefined, run);
   });
-  if ((await snapshot(workspace)).full !== intent.verified.full)
+  if ((await snapshot(workspace, undefined, undefined, run)).full !== intent.verified.full)
     throw new Error("Archive gates changed before invocation.");
   return (await checkDestination(workspace, change, now, intent.timeZone)) === intent.destination;
 }
@@ -307,16 +313,7 @@ export async function reviewPlan(workspace: Workspace, change: string, unstarted
 
 type Proof = Pick<ArchiveIntent, "verified" | "checks" | "expected" | "baseline">;
 
-async function matchesPurposeSpacing(path: string, entry: Inventory[number], expectedContent: string) {
-  const info = await workspaceEvidence.fileInfo(path);
-  if (!info?.isFile() || info.mode !== entry.mode) return false;
-  const capture = new Map<string, Buffer>();
-  const observedContent = await workspaceEvidence.rawFile(path, info, capture);
-  const bytes = capture.get(path);
-  if (observedContent !== entry.content || !bytes) return false;
-  const markdown = bytes.toString("utf8");
-  if (!bytes.equals(Buffer.from(markdown))) return false;
-
+function purposeCanonicalDigest(markdown: string): string | undefined {
   const headings = [];
   for (let node = parser.parse(markdown).topNode.firstChild; node; node = node.nextSibling) {
     if (node.name === "ATXHeading2" && /^##[ \t]+Purpose(?:[ \t]+#+)?[ \t\r]*$/.test(markdown.slice(node.from, node.to))) {
@@ -326,12 +323,26 @@ async function matchesPurposeSpacing(path: string, entry: Inventory[number], exp
   const [heading] = headings;
   if (headings.length !== 1 || heading.nextSibling?.name !== "Paragraph" ||
       markdown.slice(heading.from, heading.to) !== "## Purpose" ||
-      (heading.from > 0 && markdown[heading.from - 1] !== "\n")) return false;
+      (heading.from > 0 && markdown[heading.from - 1] !== "\n")) return undefined;
   const paragraph = heading.nextSibling.from;
   const gap = markdown.slice(heading.to, paragraph);
-  if (gap !== "\n" && gap !== "\n\n") return false;
-  // The saved digest proves the rest of the spec byte for byte.
-  return digest(markdown.slice(0, heading.to) + (gap === "\n" ? "\n\n" : "\n") + markdown.slice(paragraph)) === expectedContent;
+  if (gap !== "\n" && gap !== "\n\n") return undefined;
+  // One canonical form: exactly one blank line between the Purpose heading and its first paragraph.
+  return digest(markdown.slice(0, heading.to) + "\n\n" + markdown.slice(paragraph));
+}
+
+async function matchesPurposeSpacing(path: string, entry: Inventory[number], wanted: Inventory[number]) {
+  const expected = wanted.canonical ?? wanted.content;
+  if (!expected) return false;
+  const info = await workspaceEvidence.fileInfo(path);
+  if (!info?.isFile() || info.mode !== entry.mode) return false;
+  const capture = new Map<string, Buffer>();
+  const observedContent = await workspaceEvidence.rawFile(path, info, capture);
+  const bytes = capture.get(path);
+  if (observedContent !== entry.content || !bytes) return false;
+  const markdown = bytes.toString("utf8");
+  if (!bytes.equals(Buffer.from(markdown))) return false;
+  return purposeCanonicalDigest(markdown) === expected;
 }
 
 export async function reconcile(
@@ -406,7 +417,7 @@ export async function reconcile(
           (entry.mode & constants.S_IFMT) === constants.S_IFREG &&
           basename(entry.path) === "spec.md" && dirname(entry.path) !== "." &&
           baselinePaths?.has(entry.path) === false &&
-          await differencesFor(() => matchesPurposeSpacing(path, entry, wanted.content))
+          await differencesFor(() => matchesPurposeSpacing(path, entry, wanted))
         ))
           differences.push(`${path} expected content ${wanted.content}, observed ${entry.content}`);
         if (wanted.mode !== entry.mode)

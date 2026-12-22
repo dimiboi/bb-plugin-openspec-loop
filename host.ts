@@ -41,7 +41,7 @@ export default experimental_defineHostEntry({
     prepare: ({ workspace, change, id, checks, verified }) => prepareIntent(workspace, change, id, checks, verified),
     gate: (intent) => checkGate(intent),
     observe: ({ intent }) => reconcile(intent),
-    writable: ({ workspace, roots, unrestricted }) => confirmWritable(workspace, roots, unrestricted),
+    writable: ({ workspace }) => confirmWritable(workspace),
     detached: ({ roots, since }) => detached(roots, since),
     processes: async (probes) => {
       const live: number[] = [];

@@ -60,8 +60,6 @@ export interface OwnerDecision {
   consequence: string;
   planRevision: boolean;
   answer?: string;
-  // Loop recorded this plan revision as progress. It has no answer and never waits for the owner.
-  automatic?: boolean;
 }
 export type Answer = OwnerDecision & { answer: string };
 export interface DecisionSource {
@@ -91,83 +89,31 @@ export interface EvidenceEntry {
   full: string;
 }
 export type EvidenceRecord = { [phase: string]: EvidenceEntry };
-export type AutomaticStep = RunStep | ReleaseStep;
 export interface ReleaseStep {
   kind: "stale-release";
   reason: string;
   // The handoff or preparation that was released.
   released: string;
   at: number;
-  // Release steps have no stock run, call or worker.
-  run?: undefined;
-  call?: undefined;
-  worker?: undefined;
-  request?: undefined;
-  missing?: undefined;
-  verdict?: undefined;
-  signal?: undefined;
-  confirmed?: undefined;
-  unconfirmed?: undefined;
-  dueAt?: undefined;
 }
-export interface RunStep {
-  kind: "failed-call-retry" | "blocked-retry" | "verify-repair" | "plan-revision" | "deferral";
-  reason: string;
-  // Identifiers that were never observed are omitted and named in `missing`.
-  run?: string;
-  call?: string;
-  worker?: string;
-  // The request of the dispatches entry this step was backfilled from.
-  request?: string;
-  missing?: ("run" | "call" | "worker")[];
-  at: number;
-  // The clean Review verdict that cleared a plan revision.
-  verdict?: string;
-  revisionId?: string;
-  // A deferral's classified signal, whether the coordinator reconfirmed it, and why not when it could not.
-  signal?: string;
-  confirmed?: boolean;
-  unconfirmed?: string;
-  // The terminal event and timing inputs that supported the deferral.
-  deferredFailure?: { eventId: string; finishedAt: number; providerDelayMs: number };
-  // A deferral's absolute due time for its recovery successor.
-  dueAt?: number;
+export type AutomaticStep = ReleaseStep;
+export interface ProcessEntry {
+  pid: number;
+  label?: string;
 }
-// One observed retry dispatch, recorded whether or not its worker ever obtained clearance.
-export interface Dispatch {
-  kind: "provider-retry" | "stock-replacement" | "loop-retry";
-  run: string;
-  call?: string;
-  worker?: string;
-  request?: string;
-  missing?: ("call" | "worker" | "request")[];
-  failure?: string;
-  cleared: boolean;
-  completed: boolean;
-}
-// A Review, Revise or Apply call that ended without an accepted result. Its edits and checked boxes are untrusted.
 export interface Interrupted {
   phase: "Review" | "Revise" | "Apply";
   call: string;
   worker?: string;
-  // The last write grant of that worker, when it had one.
   grant?: Writer;
-  // The inputs last trusted before the first untrusted write. Review compares against them, and they survive every
-  // further interruption until the interruption clears.
   trusted?: Evidence;
-  // The interrupted Revise's own inputs before it wrote: the baseline of the Revise write-scope guard.
   before?: Evidence;
-  // The owner decision that holds this interruption at resume. Once it is answered, the next resume records the live
-  // inputs as the accepted baseline.
   hold?: string;
 }
 export interface Submission {
   handoff: string;
   attempt: string;
-  entry: "review" | "reconcile" | "revise" | "verify";
-  coordinatorVersion?: 1;
-  // Pinned on new admissions only; an absent field keeps recovery owner-controlled.
-  recovery?: { version: 1 };
+  entry: "review" | "revise" | "apply" | "verify" | "archive";
   verifyCheckpoint?: VerifyCheckpoint;
   change: string;
   workspace: Workspace;
@@ -191,9 +137,7 @@ export interface SubmissionJournal {
   state: "reserved" | "dispatching" | "acknowledged" | "bound";
   attempt: string;
   sourceHash: string;
-  reason: "start" | "resume" | "verify-only" | "advance" | "recovery";
-  // The inputs at the time a recovery was reserved. The dispatch step refuses if they changed.
-  inputs?: Evidence;
+  reason: "start" | "resume" | "advance";
   // Retained until the run is bound, so a crash cannot lose the previous binding.
   predecessor?: Record;
   checkpoint?: VerifyCheckpoint;
@@ -229,40 +173,7 @@ export interface Writer {
   call: string;
   child: string;
   phase: string;
-  processes?: string[];
-}
-export interface MissingExitException {
-  owner: string;
-  acceptedAt: number;
-  riskAcceptance: string;
-  attempt: string;
-  sourceHash: string;
-  recordedExitCode: null;
-  commandSequence: number;
-  execFamily: string;
-  applyFingerprint: string;
-  runError: string | null;
-  callError: string | null;
-  host: string;
-  run: string;
-  call: string;
-  worker: string;
-  command: string;
-  archiveTime: number;
-  eventDigest: string;
-  observations: {
-    commandLine: string;
-    cwd: string;
-    providerSession: string;
-    turn: string;
-    commandStartSequence: number;
-    interruptedSequence: number;
-    linkedTask: string;
-    taskStopSequence: number;
-    failedTurnSequence: number;
-  };
-  limits: string;
-  materialEventDigest: string;
+  processes?: ProcessEntry[];
 }
 export interface Acceptance {
   run: string;
@@ -277,8 +188,6 @@ export interface Acceptance {
   fingerprint: string;
   meaning?: string;
   result: unknown;
-  retryable?: true;
-  reroute?: "revise";
   blocker?: { kind: "native-review" | "native-archive" | "decision" | "revision" | "permission" | "checker-progress"; evidence: string };
   // Provenance for the worker view of a revision or Review decision blocker. A pending revision has no new source.
   revision?: { id: string; source?: "requested" | "blocker" | "review"; firstBlock?: string };
@@ -339,9 +248,7 @@ export interface Record {
   started?: boolean;
   applied?: Evidence;
   writerEvidence: { grants: Writer[] };
-  missingExitException?: MissingExitException;
   latest?: Omit<Acceptance, "run"> & {
-    // The acceptance time starts the settlement window for a retryable block.
     at?: number;
   };
   // Latest accepted verdicts and earlier verdicts referenced by decisions, newest last.
@@ -350,19 +257,13 @@ export interface Record {
   progress?: { [stage in "Review" | "Verify"]?: { rounds: number; fingerprint: string; repaired: boolean } };
   evidence?: EvidenceRecord;
   automatic?: AutomaticStep[];
-  dispatches?: Dispatch[];
-  // Automatic recovery successors: a slot is claimed at reservation and counts as used once dispatched.
-  recoveryBudget?: { used: number; slots: { attempt: string; run: string; reservedAt: number; dispatchedAt?: number }[] };
-  autoRevisions?: number;
   continuation?: {
     version: 1;
     // Consumed notices stay recognizable after binding a successor or reloading.
     runs: string[];
   };
   ownerStopped?: boolean;
-  // Why the background pass could not reconcile this handoff, and when it next tries. Written alone, never compared.
-  reconciliation?: { at: number; reason: string; nextCheckAt: number };
-  // A delivery whose outcome Loop cannot resolve. Written alone and never compared, like `reconciliation`. It blocks every
+  // A delivery whose outcome Loop cannot resolve. Written alone and never compared. It blocks every
   // automatic path and stale release until `restored` exact evidence lets an explicit owner resume reactivate delivery.
   quarantine?: { at: number; reason: "ambiguous-dispatch" | "conflicting-identity"; missing: string[];
     recheck: { command: string; instruction: string }; restored?: { at: number; evidence: string } };
@@ -374,10 +275,9 @@ export interface Record {
     phase: string;
     call: string;
     before: Evidence;
-    // Inputs from before the first writer of this step wrote, kept across an automatic same-run retry.
     original?: Evidence;
     opened?: boolean;
-    processes?: string[];
+    processes?: ProcessEntry[];
   };
   decision?: OwnerDecision;
   decisionSources?: { [id: string]: DecisionSource };
@@ -538,7 +438,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       >,
       request: Request,
       phaseModels: PhasePreferences,
-      coordinatorVersion?: 1,
       expectedPreparation?: Preparation,
       released: AutomaticStep[] = [],
     ) => {
@@ -572,8 +471,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           skills: target.skills,
           phaseModels,
           entry: "review",
-          ...(coordinatorVersion && { coordinatorVersion }),
-          recovery: { version: 1 },
         },
       };
       r.submission = reservation(r, "start");
@@ -582,11 +479,10 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return { record: r, submit: true };
     },
   );
-  // Whole-row comparison that ignores the background reconciliation record, which a pass writes between reads and writes.
+  // Whole-row comparison that ignores the quarantine record, which status may write on its own.
   function sameRow(row: Record, expected: Record) {
     const bare = (r: Record) => {
       const c = JSON.parse(JSON.stringify(r)) as Record;
-      delete c.reconciliation;
       delete c.quarantine;
       return c;
     };
@@ -603,7 +499,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       const c = JSON.parse(JSON.stringify(r)) as Record;
       delete c.ownerStopped;
       delete c.cancellation;
-      delete c.reconciliation;
       delete c.quarantine;
       return c;
     };
@@ -726,12 +621,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           !sameRow(row, expected) ||
           (expired && row.submission.leaseUntil > Date.now())) return undefined;
       row.submission.state = "dispatching";
-      const budget = row.recoveryBudget;
-      const slot = row.submission.reason === "recovery" ? budget?.slots.find(s => s.attempt === row.submission!.attempt) : undefined;
-      if (budget && slot) {
-        slot.dispatchedAt = Date.now();
-        budget.used = budget.slots.filter(s => s.dispatchedAt !== undefined).length;
-      }
       save(row);
       return row;
     }).immediate,
@@ -758,16 +647,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     cancel: db.transaction((id: string, change: (r: Record) => void) => {
       const row = get(id);
       change(row);
-      save(row);
-      return row;
-    }).immediate,
-    // Writes only the background reconciliation record of an open handoff; undefined removes it. With `expected`, the
-    // write applies only while the row still has the attempt and run the caller observed.
-    reconciliation: db.transaction((id: string, value: Record["reconciliation"], expected?: { attempt: string; run?: string }) => {
-      const row = get(id);
-      if (row.closed) return row;
-      if (expected && (row.args.attempt !== expected.attempt || row.workflowId !== expected.run)) return row;
-      if (value) row.reconciliation = value; else delete row.reconciliation;
       save(row);
       return row;
     }).immediate,

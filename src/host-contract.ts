@@ -58,7 +58,7 @@ export const processIdentity = z.object({ started: z.string().optional(), boot: 
 export type ProcessIdentity = z.infer<typeof processIdentity>;
 const handoff = z.object({ identity: z.string(), plan: z.string(), mainSpecs: z.string() });
 export type Handoff = z.infer<typeof handoff>;
-const inventory = z.array(z.object({ path: z.string(), content: z.string(), mode: z.number() }));
+const inventory = z.array(z.object({ path: z.string(), content: z.string(), mode: z.number(), canonical: z.string().optional() }));
 const args = z.object({ workspace, change: changeName });
 const intent = args.extend({
   id: z.string(),
@@ -140,7 +140,7 @@ export const hostContract = defineRpcContract({
     output: outcome,
   },
   writable: {
-    input: z.object({ workspace, roots: z.array(z.string()), unrestricted: z.boolean() }),
+    input: z.object({ workspace }),
     output: z.literal(true),
   },
   // A bare ID asks only whether it is alive. An object also names the identity recorded for it.

@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { digest, normalizeCheckboxes, planStatus, snapshot } from "../src/host-evidence.ts";
+import { digest, planStatus, snapshot } from "../src/host-evidence.ts";
 import { command, resolveWorkspace } from "../src/host-workspace.ts";
 import { archiveDestination } from "../src/native-closeout.ts";
 import { gitExclusions } from "../src/evidence-reader.ts";
@@ -56,36 +56,6 @@ async function initEvidence(checkout: string) {
   await command("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"], checkout);
 }
 
-test("plan meaning preserves literal checkbox examples and changes only list task markers", () => {
-  const source = [
-    "- [x] first task",
-    "  1. [X] nested task",
-    "-[X] compact task",
-    "",
-    "~~~md",
-    "- [A] status\rmore sample output",
-    "~~~",
-    "",
-    "    - [x] indented example",
-    "",
-    "Expected output is ``the following:",
-    "-[A] status",
-    "including the brackets``.",
-    "",
-    "<!--",
-    "- [x] quoted example",
-    "-->",
-    "",
-    "- [A](https://example.org)",
-    "- [B] linked label",
-    "",
-    "[B]: /reference",
-    "",
-  ].join("\r\n");
-  assert.equal(normalizeCheckboxes(source), source.replace("[x] first", "[ ] first")
-    .replace("[X] nested", "[ ] nested").replace("[X] compact", "[ ] compact"));
-});
-
 test("host evidence covers staged, unstaged, untracked, missing and store-resident inputs", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "bb-loop-evidence-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -98,30 +68,45 @@ test("host evidence covers staged, unstaged, untracked, missing and store-reside
   await writeFile(join(checkout, "tracked"), "original\n");
   await command("git", ["add", "."], checkout);
   await command("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], checkout);
+  const taskRun: typeof command = async (file, args) => {
+    assert.equal(file, "openspec");
+    assert.deepEqual(args.slice(0, 2), ["instructions", "apply"]);
+    const taskPath = join(changeDir, "tasks.md");
+    const source = await readFile(taskPath, "utf8");
+    const tasks = source.split("\n").flatMap((line, index) => {
+      const marker = /^(\s*(?:[-*+]|\d{1,9}[.)])\s*)\[([ xX])\]/.exec(line);
+      return marker ? [{ line: index + 1, done: marker[2].toLowerCase() === "x",
+        description: line.slice(marker[0].length), sourcePath: taskPath }] : [];
+    });
+    return JSON.stringify({ state: "ready", taskTrackingConfigured: true,
+      progress: { total: tasks.length, remaining: tasks.filter((task) => !task.done).length },
+      contextFiles: { tasks: [taskPath] }, tasks });
+  };
   await writeFile(join(changeDir, "tasks.md"), "- [ ] check one\n\n```\n- [A] literal\n```\n");
   const workspace = { checkout, planningRoot, changeDir };
-  const initial = await snapshot(workspace);
+  const initial = await snapshot(workspace, undefined, undefined, taskRun);
   await writeFile(join(changeDir, "tasks.md"), "- [x] check one\n\n```\n- [A] literal\n```\n");
-  const checked = await snapshot(workspace);
+  const checked = await snapshot(workspace, undefined, undefined, taskRun);
   assert.equal(checked.meaning, initial.meaning);
+  assert.deepEqual(checked.completedTasks, ["- [x] check one"]);
   assert.notEqual(checked.plan, initial.plan);
   await writeFile(join(changeDir, "tasks.md"), "- [x] check one\n\n```\n- [B] literal\n```\n");
-  assert.notEqual((await snapshot(workspace)).meaning, initial.meaning);
+  assert.notEqual((await snapshot(workspace, undefined, undefined, taskRun)).meaning, initial.meaning);
   await writeFile(join(checkout, "tracked"), "staged\n");
   await command("git", ["add", "."], checkout);
-  const staged = await snapshot(workspace);
+  const staged = await snapshot(workspace, undefined, undefined, taskRun);
   assert.notEqual(staged.implementation, initial.implementation);
   await writeFile(join(checkout, "tracked"), "unstaged\n");
-  const unstaged = await snapshot(workspace);
+  const unstaged = await snapshot(workspace, undefined, undefined, taskRun);
   assert.notEqual(unstaged.implementation, staged.implementation);
   await writeFile(join(checkout, "new"), "untracked\n");
-  const newFile = await snapshot(workspace);
+  const newFile = await snapshot(workspace, undefined, undefined, taskRun);
   assert.notEqual(newFile.implementation, unstaged.implementation);
   await rm(join(checkout, "tracked"));
-  const removed = await snapshot(workspace);
+  const removed = await snapshot(workspace, undefined, undefined, taskRun);
   assert.notEqual(removed.implementation, newFile.implementation);
   await writeFile(join(specsDir, "baseline.txt"), "baseline unrelated to Git\n");
-  const storeEdit = await snapshot(workspace);
+  const storeEdit = await snapshot(workspace, undefined, undefined, taskRun);
   assert.notEqual(storeEdit.full, removed.full);
   assert.notEqual(storeEdit.mainSpecs, removed.mainSpecs);
   assert.equal(storeEdit.implementation, removed.implementation);

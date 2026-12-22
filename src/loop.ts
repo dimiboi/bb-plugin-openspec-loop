@@ -12,13 +12,10 @@ import {
   type DecisionSource,
   type Rechecks,
   type Interrupted,
-  type MissingExitException,
   type VerifyCheckpoint,
   type Request,
   type Writer,
   type AutomaticStep,
-  type Dispatch,
-  type RunStep,
   type EvidenceRecord,
   type Acceptance,
   type OwnerDecision,
@@ -32,24 +29,21 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { isUnknownRun, stockCli, type History } from "./stock.ts";
-import { checkDispatches, checkRepairs, classifyFailure, failedCallTurn, failureCause, lifecycleWitnesses, recheckDeclines, Settling, settlingCause, workerEvents, workerLifecycle } from "./worker-settlement.ts";
+import { checkDispatches, checkRepairs, failedCallTurn, failureCause, recheckDeclines, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
 import { workflowSource } from "./workflow.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
-import { adviseRecovery, recoveryDelays, recoverySummary } from "./recovery-summary.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
 
 const prose = z.string().regex(/\S/);
 const finding = z.object({ location: prose, evidence: prose, expected: prose });
-export const verdict = z.object({
-  kind: z.enum(["done", "clean", "findings", "blocked"]),
-  findings: z.array(finding),
-  checks: z.array(z.string()),
-  evidence: prose,
-  retryable: z.boolean().optional(),
-  scope: z.enum(["within-scope", "beyond-scope"]).optional(),
-  scopeReason: prose.optional(),
+export const destination = z.enum(["next", "iterate", "escalate"]);
+export const verdict = z.strictObject({
+  destination,
+  reason: prose,
+  findings: z.array(finding).default([]),
+  checks: z.array(z.string()).default([]),
 });
 const decision = z.object({
   kind: z.enum(["routine", "scope", "permission"]),
@@ -58,22 +52,25 @@ const decision = z.object({
   consequence: prose,
   planRevision: z.boolean(),
 }).refine(value => !value.planRevision || value.kind === "scope", "A plan revision requires a scope decision.");
-export const phaseInput = z.object({
+export const processEntry = z.strictObject({
+  pid: z.number().int().min(2),
+  label: z.string().optional(),
+});
+export const phaseInput = z.strictObject({
   action: z.enum(["begin", "opened", "result", "observe", "archive-info", "authorize"]),
   handoff: z.string(),
   attempt: z.string(),
   phase: z.enum(phases),
-  roots: z.array(z.string()).optional(),
-  unrestricted: z.boolean().optional(),
   result: verdict.optional(),
-  processes: z.array(z.string()).optional(),
+  processes: z.array(processEntry).optional(),
   decision: decision.optional(),
   pid: z.number().int().min(2).optional(),
 });
 type Input = z.infer<typeof phaseInput>;
 type Verdict = z.infer<typeof verdict>;
+type Destination = z.infer<typeof destination>;
+type ProcessEntry = z.infer<typeof processEntry>;
 type BackgroundActivity = { label: string; count: number; matches: (taskType: string) => boolean };
-type MissingExitEvidence = Omit<MissingExitException, "riskAcceptance" | "acceptedAt">;
 const isBackgroundAgentTaskType = (type: string) => type === "local_agent" || type === "local_subagent";
 // Stock behavior Loop relies on for submission, worker inventory and resume rejection.
 const minimumBbVersion = [0, 52, 0];
@@ -84,92 +81,38 @@ export function supportedBbVersion(version: string | undefined) {
   const diff = parts.map((part, index) => part - minimumBbVersion[index]).find(value => value !== 0) ?? 0;
   return diff >= 0;
 }
-const retryWindow = 10 * 60_000;
-const autoRevisionLimit = 2;
-const retryStages = new Set(["Review", "Revise", "Apply", "Verify"]);
+const settlingWindow = 10 * 60_000;
 type StockCall = History["calls"][number];
 type VerdictLike = {
-  kind?: unknown; findings?: unknown; checks?: unknown; evidence?: unknown;
-  scope?: unknown; scopeReason?: unknown; reroute?: unknown; retryable?: unknown;
+  destination?: unknown; findings?: unknown; checks?: unknown; reason?: unknown;
 };
 function asVerdict(value: unknown): VerdictLike | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as VerdictLike : undefined;
 }
-// A step lists the run, call and worker identifiers that were observed and names the rest in `missing`.
-function runStep(step: Omit<RunStep, "run" | "call" | "worker" | "missing">,
-    ids: { run?: string; call?: string; worker?: string; request?: string }): RunStep {
-  const missing = (["run", "call", "worker"] as const).filter(key => !ids[key]);
-  return { ...step, ...(ids.run && { run: ids.run }), ...(ids.call && { call: ids.call }),
-    ...(ids.worker && { worker: ids.worker }), ...(ids.request && { request: ids.request }),
-    ...(missing.length && { missing }) };
-}
-function retryReason(r: Handoff, retry: StockCall) {
-  return retry.status === "failed"
-    ? "Call " + retry.id + " failed in stock: " + (retry.error ?? "no error recorded")
-    : "Call " + retry.id + " reported blocked: " + String((r.latest?.result as { evidence?: string } | undefined)?.evidence);
-}
-// One stock call is one dispatch, so worker and request are facts a later read adds, not part of its identity.
-// Only provider retries share a call, and they differ by request; one saved without a request is upgraded in place.
-function sameDispatch(a: Dispatch, b: Dispatch) {
-  if (a.kind !== b.kind || a.run !== b.run || a.call !== b.call) return false;
-  return a.kind !== "provider-retry" || !a.request || !b.request || a.request === b.request;
-}
-// Every retry dispatch the bound run's history shows, from the run's calls alone. Loop's clearance is a
-// separate fact, so a replacement that failed before any worker was cleared is still listed.
-function observeDispatches(r: Handoff, h: History): Dispatch[] {
-  const found: Dispatch[] = [];
-  const cleared = (call: StockCall) => r.writerEvidence.grants.some(g => g.run === h.run.id && g.call === call.id);
-  for (const [index, call] of h.calls.entries()) {
-    const entry = (kind: Dispatch["kind"], failure?: string | null): Dispatch => {
-      const missing = (["call", "worker", "request"] as const).filter(key => key === "request" || !(key === "call" ? call.id : call.childThreadId));
-      return { kind, run: h.run.id, call: call.id, ...(call.childThreadId && { worker: call.childThreadId }),
-        ...(missing.length && { missing }), ...(failure && { failure }),
-        cleared: cleared(call), completed: terminal(call.status) };
-    };
-    const retry = retriedCall(h.calls, index, r);
-    if (retry) found.push(entry(retry.status === "failed" ? "stock-replacement" : "loop-retry",
-      call.status === "failed" ? call.error ?? h.run.error ?? "no error recorded" : undefined));
-    if (call.providerRetryAttempts) found.push(entry("provider-retry", call.status === "failed" ? call.error : undefined));
-  }
-  return found;
-}
-// A call is a retry when the call just before it in the run has the same phase and either
-// failed or carries Loop's accepted retryable block. Nothing the worker reports takes part.
-function retriedCall(calls: StockCall[], index: number, r: Handoff): StockCall | undefined {
-  const call = calls[index];
-  const previous = calls[index - 1];
-  if (!call || !previous || previous.phase !== call.phase || !retryStages.has(call.phase ?? "")) return undefined;
-  if (previous.status === "failed") return previous;
-  const accepted = r.latest?.call === previous.id ? r.latest : r.acceptances?.find(a => a.call === previous.id && !a.superseded);
-  if (previous.status !== "succeeded" || !accepted?.retryable || !r.workflowId ||
-      acceptanceMismatch(r, r.args, r.workflowId, previous, accepted))
-    return undefined;
-  return previous;
+export const allowedDestinations: Record<Input["phase"], readonly Destination[]> = {
+  Review: ["next", "iterate", "escalate"],
+  Revise: ["next", "escalate"],
+  Apply: ["next", "escalate"],
+  Verify: ["next", "iterate", "escalate"],
+  Archive: ["escalate"],
+};
+export function transition(phase: Input["phase"], to: Destination): Input["phase"] | "escalate" | "closeout" {
+  if (to === "escalate") return "escalate";
+  const table: Record<Input["phase"], Partial<Record<Destination, Input["phase"] | "closeout">>> = {
+    Review: { next: "Apply", iterate: "Revise" },
+    Revise: { next: "Review" },
+    Apply: { next: "Verify" },
+    Verify: { next: "Archive", iterate: "Apply" },
+    Archive: { next: "closeout" },
+  };
+  const target = table[phase][to];
+  if (!target) throw new Error("The " + phase + " phase does not allow destination " + to + ".");
+  return target;
 }
 // The entry checkpoint binds until Loop grants the first clearance of this bound attempt, however many failed calls came before.
 function initialVerifyGrant(r: Handoff, call: string) {
   const first = r.writerEvidence.grants.find(w => w.run === r.workflowId && w.attempt === r.args.attempt);
   return !first || first.call === call;
-}
-// Direct Verify attempts run Verify, then optional repair rounds, then Archive. A retry repeats a phase.
-const verifyEntryNext: { [phase: string]: string[] } = {
-  "": ["Verify"], Verify: ["Verify", "Apply", "Archive"], Apply: ["Apply", "Verify"], Archive: [],
-};
-function verifyEntryPhases(phases: (string | null)[]) {
-  let last = "";
-  for (const phase of phases) {
-    if (!phase || !verifyEntryNext[last]?.includes(phase)) return false;
-    last = phase;
-  }
-  return true;
-}
-const reconcileBatch = 10;
-const reconcileTimeout = 120_000;
-const reconcileRetry = 60_000;
-// A failed Verify and its automatic retry count as one failed Verify disposition.
-function failedVerifyTail(calls: StockCall[]) {
-  const failed = (call: StockCall | undefined) => call?.phase === "Verify" && call.status === "failed";
-  return failed(calls.at(-1)) && failed(calls.at(-2)) ? 2 : 1;
 }
 function archiveNextAction(r: Handoff) {
   if (r.intent) return { kind: "observe" as const, instruction: "Call openspec_loop_phase observe." };
@@ -181,18 +124,17 @@ function archiveNextAction(r: Handoff) {
   };
 }
 export function checkVerdict(phase: Input["phase"], result: Verdict) {
-  if (result.retryable !== undefined && result.kind !== "blocked")
-    throw new Error("A retry request requires a blocked verdict.");
-  if (result.kind === "blocked") return;
-  if (phase === "Review" || phase === "Verify") {
-    if (result.kind === "findings" && result.findings.length) return;
-    if (result.kind === "clean" && !result.findings.length) return;
-  } else if (result.kind === "done" && !result.findings.length) return;
-  throw new Error(
-    "Invalid " +
-      phase +
-      " verdict: supply located findings or a clean checker verdict with no findings.",
-  );
+  if (!allowedDestinations[phase].includes(result.destination))
+    throw new Error("Invalid " + phase + " outcome: destination " + result.destination + " is not allowed for this phase.");
+  if (result.destination === "iterate") {
+    if (phase !== "Review" && phase !== "Verify")
+      throw new Error("Invalid " + phase + " outcome: only a checker may iterate.");
+    if (!result.findings.length)
+      throw new Error("Invalid " + phase + " outcome: iterate requires one or more findings.");
+    return;
+  }
+  if (result.destination === "next" && result.findings.length)
+    throw new Error("Invalid " + phase + " outcome: next requires zero findings.");
 }
 // Stock owns the call history. Fold the accepted prefix over the evidence
 // carried into this attempt, including a Loop result whose stock response was lost.
@@ -211,15 +153,15 @@ function outstandingRechecks(r: Handoff, history: Pick<History, "calls">): Reche
     if (!accepted) continue;
     const result = asVerdict(accepted.result);
     if (stage === "Review" || stage === "Verify") {
-      if (result?.kind === "clean") delete open[stage];
-      if (result?.kind === "findings") open[stage] = { verdict: accepted, repairs: [] };
-    } else if (result?.kind === "done") open[stage === "Apply" ? "Verify" : "Review"]?.repairs.push(accepted);
+      if (result?.destination === "next") delete open[stage];
+      if (result?.destination === "iterate") open[stage] = { verdict: accepted, repairs: [] };
+    } else if (result?.destination === "next") open[stage === "Apply" ? "Verify" : "Review"]?.repairs.push(accepted);
   }
   return open;
 }
 
 // An automatic revision is progress Loop records. It has no answer and never waits for the owner.
-const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision.answer && !decision.automatic;
+const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision.answer;
 
 function ownerAnswers(r: Handoff): Answer[] {
   const answers = [...(r.answers ?? r.args.answers ?? [])];
@@ -246,77 +188,13 @@ function verifyRetryInputs(r: Handoff, current: Evidence, fingerprint: string | 
     throw new Error("Verify-only resume requires an independently reviewed plan on the current main specs.");
 }
 
-function exceptionForWorker(recovery: MissingExitEvidence | undefined, run: string, call: string, worker: string) {
-  return recovery?.run === run && recovery.call === call && recovery.worker === worker ? recovery : undefined;
-}
-
 function settledWorker(status: string, display: string | undefined, archivedAt: number | null | undefined,
-  recovery: MissingExitEvidence | undefined, failed = false) {
-  if (recovery) return archivedAt === recovery.archiveTime &&
-    ((status === "idle" && display === "idle") || (status === "error" && display === "error"));
+  failed = false) {
   return (status === "idle" && display === "idle") || (failed && status === "error" && display === "error");
 }
 
 const activeWorker = (status: string, display: string | undefined) =>
   status === "running" || status === "active" || display === "running" || display === "active";
-
-function workerEventDigest(events: Awaited<ReturnType<typeof workerEvents>>) {
-  return createHash("sha256").update(JSON.stringify(lifecycleWitnesses(events))).digest("hex");
-}
-
-function missingExitWitness(events: Awaited<ReturnType<typeof workerEvents>>, command: string, cwd: string) {
-  const completions = events.filter(event => event.type === "item/completed" &&
-    event.data.item.type === "commandExecution" && event.data.item.id === command);
-  const [completion] = completions;
-  if (completions.length !== 1 || completion.type !== "item/completed" || completion.scope.kind !== "turn" ||
-      completion.data.item.type !== "commandExecution" || completion.data.item.status !== "interrupted" ||
-      completion.data.item.exitCode !== undefined || completion.data.item.cwd !== cwd ||
-      !completion.data.item.command?.trim()) return;
-
-  const session = completion.data.providerThreadId;
-  const commandLine = completion.data.item.command;
-  const turn = completion.scope.turnId;
-  if (!session) return;
-  const starts = events.filter(event => event.type === "item/started" &&
-    event.data.item.type === "commandExecution" && event.data.item.id === command &&
-    event.data.providerThreadId === session && event.scope.kind === "turn" && event.scope.turnId === turn);
-  const [start] = starts;
-  const tasks = events.filter(event => event.type === "item/backgroundTask/completed" &&
-    event.data.item.type === "backgroundTask" && event.data.item.taskType === "local_bash" &&
-    event.data.item.parentToolCallId === command && event.data.item.taskStatus === "stopped");
-  const failedTurns = events.filter(event => event.type === "turn/completed" && event.data.status === "failed" &&
-    event.data.providerThreadId === session && isDeepStrictEqual(event.scope, completion.scope));
-  const [task] = tasks;
-  if (starts.length !== 1 || tasks.length !== 1 || failedTurns.length !== 1 ||
-      start.type !== "item/started" || start.data.item.type !== "commandExecution" ||
-      start.seq >= completion.seq || start.data.item.cwd !== cwd || start.data.item.command !== commandLine ||
-      task.type !== "item/backgroundTask/completed" || task.data.item.type !== "backgroundTask" ||
-      task.data.providerThreadId !== session || task.seq <= completion.seq || !task.data.item.familyId?.trim()) return;
-
-  return {
-    commandSequence: completion.seq,
-    execFamily: task.data.item.familyId,
-    observations: {
-      commandLine, cwd, providerSession: session, turn,
-      commandStartSequence: start.seq, interruptedSequence: completion.seq,
-      linkedTask: task.data.item.id, taskStopSequence: task.seq, failedTurnSequence: failedTurns[0].seq,
-    },
-  };
-}
-
-function checkExceptionHistory(r: Handoff, history: History, recovery: MissingExitEvidence) {
-  const { run } = history;
-  const args = historicalArgs.safeParse(run.args).data;
-  const call = history.calls.at(-1);
-  if (recovery.recordedExitCode !== null || (r.missingExitException && !r.missingExitException.riskAcceptance?.trim()) || !args ||
-      args.handoff !== r.id || args.change !== r.request.change || args.attempt !== recovery.attempt ||
-      !sameWorkspace(args.workspace, r.workspace) || run.id !== recovery.run || run.sourceHash !== recovery.sourceHash ||
-      run.originThreadId !== r.owner || run.environmentId !== r.environmentId || run.projectId !== r.projectId ||
-      run.status !== "failed" || run.phase !== "Verify" || (run.error ?? null) !== recovery.runError ||
-      call?.id !== recovery.call || call.status !== "failed" || call.phase !== "Verify" || call.source !== "live" ||
-      call.childThreadId !== recovery.worker || (call.error ?? null) !== recovery.callError)
-    throw new Error("Missing-exit exception conflicts with the original failed Verify history.");
-}
 
 export function assertLive(record: Handoff, history: History, thread: string, phase: string) {
   const calls = history.calls.filter((c) => c.status === "running" && c.source === "live");
@@ -338,8 +216,7 @@ const historicalArgs = z.object({
   attempt: z.string().min(1),
   change: z.string(),
   workspace,
-  entry: z.enum(["revise", "review", "reconcile", "verify"]),
-  coordinatorVersion: z.literal(1).optional(),
+  entry: z.enum(["review", "revise", "apply", "verify", "archive"]),
   verifyCheckpoint: z.object({ fingerprint: z.string().min(1), historyDigest: z.string().min(1) }).optional(),
 });
 type SettlementArgs = z.infer<typeof historicalArgs>;
@@ -352,69 +229,31 @@ function evidenceDigest(value: unknown) {
 }
 
 type AcceptedPhase = NonNullable<Handoff["latest"]>;
-type TransportArgs = Pick<Submission, "handoff" | "attempt">;
-// Only these fields route a full run. They are derived from the saved acceptance, never from worker text.
-function routingFields(accepted: AcceptedPhase) {
-  const result = accepted.result as { kind: string };
-  return { kind: result.kind, ...(accepted.retryable && { retryable: true as const }),
-    ...(accepted.reroute && { reroute: accepted.reroute }), ...(accepted.stop && { stop: true as const }) };
-}
-// The receipt covers the whole saved acceptance and the call's identity. It transports identity, never authority:
-// only an already saved acceptance can produce or validate it.
-function phaseReceipt(r: Pick<Handoff, "id">, args: TransportArgs, run: string, accepted: AcceptedPhase) {
-  const route = routingFields(accepted);
-  const digest = evidenceDigest({ version: 3, handoff: r.id, attempt: args.attempt, run,
-    call: accepted.call, worker: accepted.child, phase: accepted.phase,
-    fingerprint: accepted.fingerprint, result: accepted.result, blocker: accepted.blocker, requested: accepted.requested, route });
-  // One opaque token: kind, routing flags (t retry, r revise, s stop) and the digest. Stock decodes the route from it only.
-  const flags = (route.retryable ? "t" : "") + (route.reroute ? "r" : "") + (route.stop ? "s" : "");
-  return { receipt: "loop-rc-v2:" + route.kind + ":" + flags + ":" + digest };
-}
-function acceptanceMismatch(r: Pick<Handoff, "id">, args: TransportArgs, run: string,
-  call: StockCall, accepted: AcceptedPhase): string | undefined {
-  if (args.handoff !== r.id || args.attempt !== accepted.attempt || call.id !== accepted.call ||
-      call.childThreadId !== accepted.child || call.phase !== accepted.phase || call.source !== "live" ||
-      (call.runId !== undefined && call.runId !== run)) return "identity";
-  if (accepted.phase !== "Archive")
-    return isDeepStrictEqual(call.result, phaseReceipt(r, args, run, accepted)) ? undefined : "receipt";
-  // Archive forwards Loop's workflowResult unchanged.
-  return isDeepStrictEqual(call.result, accepted.result) ? undefined : "result";
-}
 
 function verifyRetryCheckpoint(r: Handoff, chain: { history: History; args: SettlementArgs }[]): VerifyCheckpoint {
   const accepted = r.latest;
   if (!accepted || accepted.phase !== "Apply" || accepted.fingerprint !== r.applied?.full ||
-      verdict.safeParse(accepted.result).data?.kind !== "done")
-    throw new Error("Verify-only resume requires an accepted Apply checkpoint and no later accepted verdict.");
+      verdict.safeParse(accepted.result).data?.destination !== "next")
+    throw new Error("Verify-only resume requires an accepted Apply checkpoint and no later accepted outcome.");
   const appliedIndex = chain.findIndex(({ args }) => args.attempt === accepted.attempt);
   if (appliedIndex < 0) throw new Error("The accepted Apply checkpoint is missing from stock history.");
-  const appliedCalls = chain[appliedIndex].history.calls;
-  const apply = appliedCalls.at(-1 - failedVerifyTail(appliedCalls));
-  if (apply?.id !== accepted.call || apply.phase !== "Apply" || apply.source !== "live" ||
-      apply.status !== "succeeded" || apply.childThreadId !== accepted.child ||
-      (!!acceptanceMismatch(r, chain[appliedIndex].args, chain[appliedIndex].history.run.id, apply, accepted)))
+  const appliedHistory = chain[appliedIndex].history;
+  const apply = appliedHistory.calls.find(call => call.id === accepted.call);
+  if (!apply || apply.phase !== "Apply" || apply.source !== "live" || apply.status !== "succeeded" ||
+      apply.childThreadId !== accepted.child)
     throw new Error("The prior stock Apply call differs from the accepted Apply checkpoint.");
-  // Each successor binds the settled history it inherited from its predecessor.
   let historyDigest = evidenceDigest(accepted);
-  for (let index = chain.length - 1; index >= 0; index--) {
+  for (let index = appliedIndex - 1; index >= 0; index--) {
     const { history, args } = chain[index];
-    if (index > appliedIndex) {
-      historyDigest = evidenceDigest([historyDigest, history]);
-      continue;
-    }
-    const last = history.calls.at(-1);
     const submitted = history.run.args as Handoff["args"];
     if (!isDeepStrictEqual(submitted.answers ?? [], ownerAnswers(r)))
       throw new Error("Owner decisions changed. Use ordinary resume to deliver them.");
-    // A confirmed deferral ends its stock run succeeded with a blocked result, so its failed Verify call qualifies too.
-    if (history.run.status !== "failed" || history.run.phase !== "Verify" || last?.phase !== "Verify" ||
-        last.status !== "failed" || last.source !== "live" || !last.childThreadId || last.result != null)
+    const last = history.calls.at(-1);
+    if (args.entry !== "verify" || history.run.status !== "failed" || history.run.phase !== "Verify" ||
+        last?.phase !== "Verify" || last.status !== "failed" || last.source !== "live" ||
+        !last.childThreadId || last.result != null)
       throw new Error("Verify-only resume requires a failed live Verify call.");
-    if (index === appliedIndex && (args.entry === "verify" || args.entry === "reconcile"))
-      throw new Error("The accepted Apply is outside the stock implementation entry.");
-    if (index < appliedIndex && (args.entry !== "verify" ||
-        history.calls.length !== failedVerifyTail(history.calls) || !isDeepStrictEqual(submitted.prior, accepted.result) ||
-        !isDeepStrictEqual(args.verifyCheckpoint, { fingerprint: accepted.fingerprint, historyDigest })))
+    if (args.verifyCheckpoint && args.verifyCheckpoint.fingerprint !== accepted.fingerprint)
       throw new Error("The stock Verify retry history does not match the accepted Apply checkpoint.");
     historyDigest = evidenceDigest([historyDigest, history]);
   }
@@ -439,9 +278,7 @@ function checkSettlementHistory(args: SettlementArgs, h: History, inventory: Map
     if (!calls.has(callId)) throw new Error("Missing call " + callId + " for worker " + threadId + " in run " + h.run.id);
     workerCounts.set(callId, (workerCounts.get(callId) ?? 0) + 1);
   }
-  const firstPhase = { revise: "Revise", review: "Review", reconcile: "Archive", verify: "Verify" }[args.entry];
-  if (args.entry === "verify" && !verifyEntryPhases(h.calls.map(call => call.phase)))
-    throw new Error("Stock calls are outside the Verify-only phase sequence in run " + h.run.id);
+  const firstPhase = { review: "Review", revise: "Revise", apply: "Apply", verify: "Verify", archive: "Archive" }[args.entry];
   if (!h.calls.length && (h.run.status === "succeeded" || (h.run.phase !== null && h.run.phase !== firstPhase)))
     throw new Error("Missing calls for run " + h.run.id + " in phase " + h.run.phase);
   if (!h.calls.length && !h.run.error?.trim()) {
@@ -577,16 +414,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const saved = records.get(r.id);
     if (saved.ownerStopped || saved.closed) return report(saved);
     const client = stockFor(r);
-    // A recovery reservation is rechecked just before the dispatch transaction. The expired path rechecked in completeUnbound.
-    if (!expired && r.submission?.reason === "recovery" && r.submission.state === "reserved") {
-      const why = await recoveryRefusal(r);
-      if (why) return { ...await report(refuseRecovery(r), undefined, true), submissionDiagnostic: why };
-    }
-    // Every trigger passes this gate immediately before the dispatch transaction, so a refusal sends nothing and charges no slot.
+    // Every trigger passes this gate immediately before the dispatch transaction, so a refusal sends nothing.
     if (r.submission) {
       const why = await launchGate(r);
       if (why) {
-        if (r.submission.reason === "recovery") return { ...await report(refuseRecovery(r), undefined, true), submissionDiagnostic: why };
         const kept = records.submission(r, v => { v.submissionDiagnostic = why; }, true);
         return { ...await report(kept), submissionDiagnostic: why };
       }
@@ -706,10 +537,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   function settle(r: Handoff, run: History["run"] | undefined, diagnostic: string, rejection?: string) {
     const predecessor = r.submission?.predecessor;
     return records.submission(r, (v) => {
-      // A dispatched recovery slot is never refunded: the restored record keeps the current budget.
       if (rejection && predecessor) return {
-        ...predecessor, missingExitException: r.missingExitException, rejectedResume: { attempt: r.args.attempt, diagnostic: rejection },
-        ...(r.recoveryBudget && { recoveryBudget: r.recoveryBudget }),
+        ...predecessor, rejectedResume: { attempt: r.args.attempt, diagnostic: rejection },
         ...(v.ownerStopped && { ownerStopped: true }),
         ...(v.cancellation && { cancellation: v.cancellation }),
         ...(v.quarantine && { quarantine: restoredProof(v.quarantine, "definitive stock rejection: " + rejection) }),
@@ -719,72 +548,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         if (v.quarantine) v.quarantine = restoredProof(v.quarantine, "verified acknowledgement of run " + run.id);
       } else v.submissionDiagnostic = diagnostic;
     }, true);
-  }
-  // The shared dispatch-time recheck of a recovery reservation: fresh eligibility of the retained predecessor, and the
-  // inputs the reservation recorded. Undefined means the dispatch may proceed.
-  async function recoveryRefusal(r: Handoff) {
-    const before = r.submission?.predecessor;
-    if (r.submission?.reason !== "recovery" || !before?.workflowId) return "A recovery reservation has no predecessor run.";
-    try {
-      const prior = await stockFor(r).history(before.workflowId, true);
-      const now = await recoveryEligibility(before, prior, Date.now());
-      if (now.kind !== "eligible")
-        return "Recovery is no longer eligible: " + (now.kind === "ineligible" ? now.reason : "it is " + now.kind) + ".";
-      const current = await host.call("snapshot", r.workspace, options(r));
-      if (r.args.entry === "verify") verifyRetryInputs(r, current, r.args.verifyCheckpoint?.fingerprint);
-      else if (r.submission.inputs && current.full !== r.submission.inputs.full)
-        return "Inputs changed after the recovery was reserved.";
-    } catch (error) {
-      return "Recovery cannot be rechecked: " + String(error instanceof Error ? error.message : error);
-    }
-  }
-  // Before the dispatch transaction a refusal restores the predecessor exactly, without the claimed budget slot.
-  const refuseRecovery = (r: Handoff) => records.submission(r, v => ({ ...v.submission!.predecessor! }));
-  // The one eligibility decision, always evaluated fresh from the exact worker, call and failed turn.
-  async function recoveryEligibility(r: Handoff, h: History, now: number): Promise<
-      { kind: "ineligible"; reason: string } | { kind: "scheduled"; dueAt: number } | { kind: "exhausted" } | { kind: "eligible"; dueAt: number }> {
-    const no = (reason: string) => ({ kind: "ineligible" as const, reason });
-    if (!r.args.recovery) return no("The handoff has no recovery policy");
-    if (r.closed || r.staleRelease || r.ownerStopped || r.intent || r.outcome) return no("The handoff is closed, stopped or archiving");
-    if (r.quarantine) return no("The handoff is quarantined (" + r.quarantine.reason + ")");
-    if (awaitingOwner(r.decision)) return no("A decision is pending");
-    if (!r.workflowId || h.run.id !== r.workflowId || !matches(r, h.run) || h.run.status !== "failed")
-      return no("The bound run is not a completed run of this reservation");
-    // A dispatched slot naming the bound run is only left there by stock's definitive rejection of its successor.
-    if (r.recoveryBudget?.slots.some(s => s.dispatchedAt && s.run === h.run.id))
-      return no("Stock rejected the automatic recovery of this run" +
-        (r.rejectedResume?.diagnostic ? " (" + r.rejectedResume.diagnostic + ")" : ""));
-    const call = recoverableFailure(r, h);
-    const step = r.automatic?.find(s => s.kind === "deferral" && s.run === h.run.id);
-    if (!step || call?.status !== "failed" || call.runId !== h.run.id || call.source !== "live" || !call.childThreadId ||
-        call.finishedAt == null || step.call !== call.id || step.worker !== call.childThreadId)
-      return no("No deferral matches the failed live call");
-    const used = r.recoveryBudget?.used ?? 0;
-    if (!supportedBbVersion(await detectedVersion())) return no("The BB version does not support worker attribution");
-    const evidence = await callWorkerEvidence(r, h.run.id, call, call.childThreadId);
-    if (evidence.unavailable !== undefined) return no(evidence.unavailable);
-    if (evidence.permission) return no("Native BB permission controls the failed call");
-    const terminal = terminalCallEvidence(evidence.events, call);
-    if (terminal.unavailable !== undefined) return no(terminal.unavailable);
-    const fresh = recoveryFailure(terminal.turn, used);
-    if (!fresh || fresh.signal !== step.signal || !isDeepStrictEqual(fresh.deferredFailure, step.deferredFailure) ||
-        fresh.dueAt !== step.dueAt)
-      return no("The terminal failure or backoff evidence no longer matches the recorded deferral");
-    const { dueAt } = fresh;
-    if (dueAt === undefined) return { kind: "exhausted" };
-    if (now < dueAt) return { kind: "scheduled", dueAt };
-    try { await releaseProof(r); } catch (error) {
-      return no("Settlement is not proven: " + String(error instanceof Error ? error.message : error).slice(0, 300));
-    }
-    return { kind: "eligible", dueAt };
-  }
-  // A due recovery reserves one successor through resume's shared transition, then dispatches it once.
-  async function recover(owner: string, r: Handoff, history: History) {
-    r = await syncDeferral(r, history);
-    const decision = await recoveryEligibility(r, history, Date.now());
-    if (decision.kind === "scheduled" || decision.kind === "exhausted") return report(r, undefined, true);
-    if (decision.kind !== "eligible") return undefined;
-    return resume(owner, r.id, false, undefined, true);
   }
   const heldMissing = ["acknowledged run ID", "exact terminal completion notice"];
   // Records, once, that this delivery's outcome is uncertain. Only an unbound submission in the matching state is quarantined.
@@ -810,17 +573,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       r.environmentId + ", observed " + observed.environmentId + ".";
   }
   // An owner resume finishes a launch the original invocation could not. Undefined means ordinary resume rules apply.
-  async function completeUnbound(r: Handoff, verifyOnly: boolean) {
+  async function completeUnbound(r: Handoff) {
     const j = r.submission;
     if (!j || r.workflowId || r.closed || r.intent) return;
-    // A recovery reservation completes by plain resume, or by --verify-only when it entered at Verify.
-    if (j.reason === "recovery") {
-      if (verifyOnly && r.args.entry !== "verify") {
-        if (j.state === "reserved" && j.leaseUntil <= Date.now())
-          throw new Error("Cannot complete the recovery reservation for handoff " + r.id + " with --verify-only: it enters at Apply. Use plain resume." + heldClaims(r));
-        return;
-      }
-    } else if ((j.reason === "verify-only") !== verifyOnly) return;
     if (j.state === "acknowledged" && j.runId && j.attempt === r.args.attempt) {
       if (j.leaseUntil > Date.now()) return;
       let run: History["run"] | undefined;
@@ -845,19 +600,16 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (!prior || prior.run.id !== before.workflowId || !matches(before, prior.run) || !terminal(prior.run.status))
         throw fail("the predecessor run is not settled.");
       // The same settlement proof phase clearance runs, so no successor is sent while predecessor work is outstanding.
-      try { await releaseProof(r, r.missingExitException, before.workflowId); }
+      try { await releaseProof(r, before.workflowId); }
       catch (error) { throw fail(String(error instanceof Error ? error.message : error)); }
     }
     // Re-run the input gate of the operation that reserved: advance compares the accepted fingerprint, a Verify checkpoint its own.
     const current = await host.call("snapshot", r.workspace, options(r));
     if (j.reason === "advance" && current.full !== r.latest?.fingerprint)
       throw fail("inputs changed after the accepted phase.");
-    // A recovery reservation leaves its Verify checkpoint to recoveryRefusal, which restores the predecessor on refusal.
-    if (r.args.verifyCheckpoint && j.reason !== "recovery")
+    if (r.args.verifyCheckpoint)
       try { verifyRetryInputs(r, current, r.args.verifyCheckpoint.fingerprint); }
       catch (error) { throw fail(String(error instanceof Error ? error.message : error)); }
-    // The shared recheck of a recovery reservation. A refusal restores the predecessor and resume continues from it.
-    if (j.reason === "recovery" && await recoveryRefusal(r)) { refuseRecovery(r); return; }
     return launch(r, true);
   }
   async function identifyStart(owner: string, request: Partial<Request>) {
@@ -999,7 +751,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       },
       request,
       phaseModels,
-      1,
       pending,
       released,
     );
@@ -1012,7 +763,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       const thread = await bb.sdk.threads.get({ threadId: owner });
       return thread.deletedAt != null ? "deleted" : thread.archivedAt ? "archived" : "live";
     } catch (error) {
-      return /thread[_ ]not[_ ]found/i.test(String(error)) ? "deleted" : "unknown";
+      const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+      return code === "thread_not_found" || /thread[_ ]not[_ ]found/i.test(String(error)) ? "deleted" : "unknown";
     }
   }
   // Releases the blocker of a refused claim when it is stale and provably settled. Returns the recorded step,
@@ -1058,7 +810,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       scope = "partial";
     } else return;
     try {
-      await releaseProof(b, undefined, b.workflowId, scope);
+      await releaseProof(b, b.workflowId, scope);
     } catch (error) {
       throw new Error(c.message + " The handoff is stale (" + reason + ") but cannot be proven settled: " + error, { cause: error });
     }
@@ -1117,48 +869,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     let r = id ? records.owner(owner, id) : records.latest(owner);
     if (!r) return null;
     if (r.intent && r.workflowId && !r.closed) return reconcileIntent(r, inspect && id !== undefined);
-    r = await recordFailedRetry(r);
     r = await reconcileCancellation(r);
     return report(r, undefined, true);
-  }
-  // The retry of a retryable block can fail in stock with no verdict for Loop to accept. Loop then records
-  // the first block's requested decision itself, once, from the saved first report and before any settlement proof.
-  async function recordFailedRetry(r: Handoff) {
-    const first = r.latest;
-    if (!first?.retryable || !first.requested || pendingPhaseDecision(r) ||
-        !r.workflowId || r.closed || first.attempt !== r.args.attempt) return r;
-    const h = await stockFor(r).history(r.workflowId);
-    const last = h.calls.length - 1;
-    const retry = h.calls[last];
-    if (!matches(r, h.run) || !["failed", "succeeded"].includes(h.run.status) || !retry || !["failed", "succeeded"].includes(retry.status) || retry.phase !== first.phase ||
-        h.calls[last - 1]?.id !== first.call || retriedCall(h.calls, last, r)?.id !== first.call) return r;
-    if (retry.childThreadId) {
-      const evidence = await callWorkerEvidence(r, h.run.id, retry, retry.childThreadId);
-      if ("unavailable" in evidence || evidence.permission) return r;
-    }
-    const requested = first.requested;
-    try {
-      return records.update(r, (v) => {
-        const report = (first.result as { evidence: string }).evidence;
-        const id = randomUUID();
-        const evidence = "Retry stock error: " + (retry.error ?? h.run.error ??
-          (retry.result ? JSON.stringify(retry.result) : "no Loop-accepted verdict"));
-        v.decision = { ...requested, id,
-          evidence: requested.evidence + "\nFirst blocked report: " + report + "\n" + evidence };
-        (v.decisionSources ??= {})[id] = { fromRequest: acceptanceKey(first), firstBlock: acceptanceKey(first), evidence };
-        return v;
-      });
-    } catch (error) {
-      if (!(error instanceof EvidenceConflict)) throw error;
-      return records.get(r.id);
-    }
   }
   // Targeted inspection only: when the run's history expired and the owner is live, the history-free proof stands in for the
   // missing part. Any other failure, a timeout included, keeps the holds. Only named-handoff status and exact resolve opt in.
   async function intentProof(r: Handoff, owner: boolean) {
     try { return await releaseProof(r); } catch (error) {
       if (!owner || !isUnknownRun(error) || await ownerState(r.owner) !== "live") throw error;
-      try { return await releaseProof(r, undefined, r.workflowId, "partial"); } catch (failed) {
+      try { return await releaseProof(r, r.workflowId, "partial"); } catch (failed) {
         throw new Error("archive run " + r.workflowId + " expired from Workflows; history-free proof failed: " +
           (failed instanceof Error ? failed.message : failed), { cause: failed });
       }
@@ -1250,87 +969,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!("unavailable" in evidence)) return failureCause(terminalCallEvidence(evidence.events, call).turn);
   }
 
-  // The provider-retry requests a worker's lifecycle shows, by request ID, where its events are readable.
-  async function retryRequests(worker: string) {
-    const events = await workerEvents(bb.sdk, worker).catch(() => []);
-    return [...workerLifecycle(events).values()].map(({ event }) => event.data)
-      .filter(data => data.retryOfRequestId).map(data => data.requestId);
-  }
-  // Merges the dispatches the bound run's history shows into the record, and backfills the automatic step of a
-  // logical retry, once. A saved entry only gains facts, so a repeat read, a duplicate event or a reload changes nothing.
-  async function syncDispatches(r: Handoff, h: History) {
-    if (r.closed || r.staleRelease || h.run.id !== r.workflowId || !matches(r, h.run)) return r;
-    const observed: Dispatch[] = [];
-    for (const entry of observeDispatches(r, h)) {
-      const requests = entry.kind === "provider-retry" && entry.worker ? await retryRequests(entry.worker) : [];
-      if (!requests.length) observed.push(entry);
-      else for (const request of requests) {
-        const { missing, ...rest } = entry;
-        const left = missing?.filter(key => key !== "request") ?? [];
-        observed.push({ ...rest, request, ...(left.length && { missing: left }) });
-      }
-    }
-    const saved = r.dispatches ?? [];
-    const merged = saved.map(entry => ({ ...entry }));
-    for (const entry of observed) {
-      const known = merged.find(item => sameDispatch(item, entry) && item.request === entry.request) ??
-        merged.find(item => sameDispatch(item, entry) && !(entry.request && item.request));
-      if (!known) merged.push(entry);
-      else {
-        // Assign only a learned fact: an own `undefined` property would differ from the saved row, which has no such key.
-        if (!known.worker && entry.worker) known.worker = entry.worker;
-        if (!known.request && entry.request) known.request = entry.request;
-        const missing = (["call", "worker", "request"] as const).filter(key => !known[key]);
-        if (missing.length) known.missing = missing;
-        else delete known.missing;
-        known.cleared ||= entry.cleared;
-        known.completed ||= entry.completed;
-        if (entry.failure) known.failure = entry.failure;
-      }
-    }
-    // A backfilled step learns the worker its dispatch later shows.
-    const automatic = r.automatic?.map(step => ({ ...step }));
-    for (const step of automatic ?? []) {
-      const entry = step.worker || !["failed-call-retry", "blocked-retry"].includes(step.kind) ? undefined :
-        merged.find(item => item.kind !== "provider-retry" && item.run === step.run && item.call === step.call && item.worker);
-      if (!entry) continue;
-      step.worker = entry.worker;
-      const left = step.missing?.filter(key => key !== "worker");
-      if (left?.length) step.missing = left;
-      else delete step.missing;
-    }
-    const steps = merged.filter(entry => entry.kind !== "provider-retry" && entry.call &&
-      !r.automatic?.some(step => step.call === entry.call))
-      .map(entry => {
-        const retry = h.calls.find(call => call.id === entry.call);
-        const previous = retry && h.calls[h.calls.indexOf(retry) - 1];
-        return runStep({ at: Date.now(), kind: entry.kind === "stock-replacement" ? "failed-call-retry" : "blocked-retry",
-          reason: previous ? retryReason(r, previous) : "Retry dispatched for call " + entry.call },
-        { run: entry.run, call: entry.call, worker: entry.worker, request: entry.request });
-      });
-    const stepsLearned = !isDeepStrictEqual(automatic, r.automatic);
-    if (isDeepStrictEqual(merged, saved) && !steps.length && !stepsLearned) return r;
-    try {
-      return records.update(r, v => {
-        v.dispatches = merged;
-        if (stepsLearned) v.automatic = automatic;
-        if (steps.length) (v.automatic ??= []).push(...steps);
-        return v;
-      });
-    } catch (error) {
-      if (!(error instanceof EvidenceConflict)) throw error;
-      return records.get(r.id);
-    }
-  }
-  function recoverableFailure(r: Handoff, h: History) {
-    const call = failedLiveCall(r, h);
-    const previous = h.calls.at(-2);
-    if (!call || call.phase === "Archive" || call.result != null || r.beginRefusal?.call === call.id ||
-        r.latest?.call === call.id || r.acceptances?.some(a => a.run === h.run.id && a.call === call.id) ||
-        previous?.phase === call.phase)
-      return undefined;
-    return call;
-  }
   function terminalCallEvidence(events: Awaited<ReturnType<typeof workerEvents>>, call: StockCall) {
     try {
       return { turn: failedCallTurn(events, call) } as const;
@@ -1338,49 +976,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return { unavailable: "The terminal failed turn could not be established: " + String(error).slice(0, 300) } as const;
     }
   }
-  function recoveryFailure(failed: ReturnType<typeof failedCallTurn>, used: number) {
-    const classified = classifyFailure(failed);
-    if (!failed || classified.kind !== "infrastructure") return;
-    const { signal, delayMs: providerDelayMs = 0 } = classified;
-    const { finishedAt, outcome } = failed;
-    const delay = recoveryDelays[used];
-    return {
-      signal,
-      deferredFailure: { eventId: outcome.id, finishedAt, providerDelayMs },
-      ...(delay !== undefined && { dueAt: finishedAt + Math.max(delay, providerDelayMs) }),
-    };
-  }
-  // Only an exactly attributed initial failure can reserve delayed infrastructure recovery.
-  async function syncDeferral(r: Handoff, h: History) {
-    if (r.closed || r.staleRelease || r.ownerStopped || r.quarantine || r.intent || awaitingOwner(r.decision) ||
-        !r.args.recovery || r.automatic?.some(step => step.kind === "deferral" && step.run === h.run.id)) return r;
-    const call = recoverableFailure(r, h);
-    if (!call || call.finishedAt == null || !supportedBbVersion(await detectedVersion())) return r;
-    const evidence = await callWorkerEvidence(r, h.run.id, call, call.childThreadId);
-    if ("unavailable" in evidence || evidence.permission) return r;
-    const failure = recoveryFailure(terminalCallEvidence(evidence.events, call).turn, r.recoveryBudget?.used ?? 0);
-    if (!failure) return r;
-    const step = runStep({ at: Date.now(), kind: "deferral", ...failure, confirmed: true,
-      reason: "Retry deferred for " + failure.signal + (call.error ? ". Stock error: " + call.error : "") },
-    { run: h.run.id, call: call.id, worker: call.childThreadId });
-    try {
-      return records.update(r, v => {
-        (v.automatic ??= []).push(step);
-        return v;
-      });
-    } catch (error) {
-      if (!(error instanceof EvidenceConflict)) throw error;
-      return records.get(r.id);
-    }
-  }
   async function report(r: Handoff, failure?: unknown, inspectSettlement = false) {
     let settlement = failure === undefined ? undefined : String(failure);
     let settling: { run: string; call?: string; worker?: string; since: number } | undefined;
     // A stale-released handoff's runs may be gone and its owner deleted, so status keeps the recorded summary.
     const h = r.workflowId && !r.staleRelease ? await stockFor(r).history(r.workflowId).catch(() => undefined) : undefined;
-    if (h) r = await syncDispatches(r, h);
-    if (h) r = await syncDeferral(r, h);
-    let recovery: Awaited<ReturnType<typeof assessVerifyRecovery>> | { kind: "resume" | "advance" | "scheduled"; command: string; instruction: string; dueAt?: number } | undefined;
+    let verifyAdvice: Awaited<ReturnType<typeof assessVerifyRecovery>> | undefined;
     let settled: History | undefined;
     if (inspectSettlement && !r.closed && h && terminal(h.run.status)) {
       const failed = failedLiveCall(r, h);
@@ -1394,7 +995,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         settlement = String(error);
         failure = error;
       }
-      if (eligible && !settlingOf(failure, h)) recovery = await assessVerifyRecovery(r, h, failed, chain, settlement);
+      if (eligible && !settlingOf(failure, h)) verifyAdvice = await assessVerifyRecovery(r, h, failed, chain, settlement);
     }
     const waiting = h && settlingOf(failure, h);
     if (waiting) {
@@ -1418,57 +1019,9 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const providerCause = failureCause(terminalEvidence?.turn);
     const latest = records.get(r.id);
     const unchanged = isDeepStrictEqual(latest, r);
-    if (!unchanged) recovery = undefined;
+    if (!unchanged) verifyAdvice = undefined;
     // Include closeout recorded during inspection only for the same bound attempt.
     if (latest.args.attempt === r.args.attempt && latest.workflowId === r.workflowId) r = latest;
-    // A stop on an automatic plan revision needs no owner answer: after settlement the successor starts at Revise.
-    if (h && terminal(h.run.status) && h.run.status !== "cancelled" && !r.closed && !r.ownerStopped && !r.intent && reroutedStop(r))
-      recovery = { kind: "advance", command: "bb openspec-loop advance " + h.run.id + " --json",
-        instruction: "Plan revision recorded automatically. After its workers settle, advance starts a successor that runs Revise, Review, Apply and Verify. There is no decision to answer." };
-    if (!recovery && inspectSettlement && !r.closed && r.args.recovery) {
-      const resumeCommand = "bb openspec-loop resume " + r.id + " --json";
-      if (!r.workflowId && r.submission?.reason === "recovery" && r.submission.state === "reserved")
-        recovery = { kind: "resume", command: resumeCommand,
-          instruction: "A recovery reservation was never dispatched. Plain resume completes it after its lease, or ordinary routing continues if the recheck refuses." };
-      else if (h && r.workflowId === h.run.id && r.automatic?.some(step => step.kind === "deferral" && step.confirmed && step.run === h.run.id)) {
-        const advice = await recoveryEligibility(r, h, Date.now());
-        const command = "bb openspec-loop advance " + h.run.id + " --json";
-        if (advice.kind === "scheduled")
-          recovery = { kind: "scheduled", dueAt: advice.dueAt, command,
-            instruction: "Automatic recovery is scheduled for " + new Date(advice.dueAt).toISOString() + ". Background reconciliation starts it once due; the owning parent may also run this command then. No owner action is required before then." };
-        else if (advice.kind === "eligible")
-          recovery = { kind: "advance", command, instruction: "Automatic recovery is due. The owning parent runs this command to start the successor." };
-        else recovery = { kind: "resume", command: resumeCommand, instruction: advice.kind === "exhausted"
-          ? "Automatic recovery is exhausted after " + recoveryDelays.length + " successors. Resume explicitly once the cause is fixed."
-          : "Automatic recovery does not apply (" + advice.reason + "). Resume explicitly when the cause is fixed." };
-      }
-    }
-    if (!recovery && inspectSettlement && failed && failed.phase !== "Verify" && !failedPermission && !settlement && !settling &&
-        !r.closed && !r.ownerStopped && !r.intent && !awaitingOwner(r.decision) && !r.quarantine)
-      recovery = { kind: "resume", command: "bb openspec-loop resume " + r.id + " --json",
-        instruction: "Explicitly resume after resolving the failed call." };
-    const nativeBlocker = r.latest?.attempt === r.args.attempt && r.latest.stop &&
-      (r.latest.blocker?.kind === "native-review" || r.latest.blocker?.kind === "native-archive");
-    if (!recovery && inspectSettlement && h && terminal(h.run.status) && nativeBlocker &&
-        !settlement && !settling && !r.closed && !r.intent && !r.ownerStopped && !awaitingOwner(r.decision) && !r.quarantine)
-      recovery = { kind: "resume", command: "bb openspec-loop resume " + r.id + " --json",
-        instruction: "Resolve the native prerequisite and explicitly resume for an independent check." };
-    // Use the same complete history that proved settlement to identify the terminal acceptance.
-    const finalCall = settled?.calls.at(-1);
-    const accepted = r.latest;
-    const acceptedKind = asVerdict(accepted?.result)?.kind;
-    const checkerStop = acceptedKind === "findings" && accepted?.stop && accepted.blocker?.kind === "checker-progress";
-    const revision = pendingRevision(r);
-    if (!recovery && unchanged && settled?.run.status === "succeeded" && asVerdict(settled.run.result)?.kind === "blocked" &&
-        finalCall?.status === "succeeded" && finalCall.phase === settled.run.phase &&
-        accepted && !accepted.retryable && !accepted.reroute &&
-        (checkerStop || (acceptedKind === "blocked" && !accepted.blocker)) &&
-        !acceptanceMismatch(r, r.args, settled.run.id, finalCall, accepted) &&
-        !r.intent && !r.ownerStopped && !r.quarantine && !awaitingOwner(r.decision) &&
-        (!revision || (checkerStop && (revision.automatic || revision.answer))))
-      recovery = { kind: "resume", command: "bb openspec-loop resume " + r.id + " --json",
-        instruction: checkerStop ? "Review the outstanding findings before explicitly resuming." : "Resolve the block, then resume explicitly." };
-    if (failedPermission) recovery = undefined;
     const stale = r.staleRelease;
     const execution = r.ownerClosure ?? (stale && {
       phase: stale.phase ?? null,
@@ -1501,10 +1054,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     // Status reads no exact evidence for an unbound dispatch, so an expired lease leaves the outcome uncertain.
     const quarantined = held && !r.quarantine && r.submission!.leaseUntil <= Date.now()
       ? quarantine(r, "ambiguous-dispatch", heldMissing).quarantine : r.quarantine;
-    // The summary reads the quarantine as this read computed it, including an expired dispatch lease.
     const permissionStop = failedPermission || (r.latest?.attempt === r.args.attempt && r.latest.blocker?.kind === "permission");
-    const summary = adviseRecovery(recoverySummary({ ...r, ...(quarantined && { quarantine: quarantined }) }),
-      recovery ?? (permissionStop ? { kind: "permission" } : undefined));
     const stockStatus = h?.run.status ?? (r.workflowId ? "unavailable" : r.closed ? "submission-outcome-unknown" : "submission-pending");
     const inspection = r.inspection;
     const disposition = r.outcome ? "confirmed-archive"
@@ -1521,19 +1071,21 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       const previous = checker ? previousCheck.get(phase) : undefined;
       if (checker) previousCheck.set(phase, fingerprint);
       const findings = verdict.safeParse(accepted.result);
-      return { phase, attempt, worker: child, call, ...(acceptanceId && { acceptanceId }), kind: result?.kind,
+      return { phase, attempt, worker: child, call, ...(acceptanceId && { acceptanceId }),
+        destination: result?.destination,
         findingLocations: findings.success ? findings.data.findings.map(item => item.location) : [],
         sameWorkspace: previous === undefined ? null : previous === fingerprint,
         ...(blocker && { stopReason: blocker }) };
     });
+    const processes = [
+      ...reportedProcesses(r).map(entry => "pid:" + entry.pid + (entry.label ? " " + entry.label : "")),
+      ...(r.nativePid && !r.closed ? ["pid:" + r.nativePid + " native OpenSpec Archive"] : []),
+    ];
     return {
       disposition,
       checkoutReleased: r.closed === true,
       settlement: r.closed ? undefined : settlement,
       ...(settling && !r.closed && { settling }),
-      automaticSteps: r.automatic ?? [],
-      recoverySummary: summary,
-      dispatches: r.dispatches ?? [],
       inspectionReason: r.outcome ? undefined : inspection?.differences[0],
       stockStatus,
       handoff: r.id,
@@ -1546,14 +1098,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         "The reservation stays held and is never resent." + heldClaims(r)),
       rejectedResume: r.rejectedResume,
       ...(r.beginRefusal && !r.closed && r.beginRefusal.attempt === r.args.attempt && { beginRefusal: r.beginRefusal }),
-      ...(r.reconciliation && !r.closed && { reconciliation: r.reconciliation }),
       ...(quarantined && !r.closed && { quarantine: quarantined }),
       ...(r.cancellation && { cancellation: { ...r.cancellation,
         state: r.cancellation.state ?? "pending",
         ...(cancellationRetryable(r.cancellation) && { retry: "bb openspec-loop stop " + r.id + " --json" }) } }),
       ...(held && { submissionHold: held }),
-      missingExitException: r.missingExitException,
-      ...(recovery && { recovery }),
+      ...(verifyAdvice && { recovery: verifyAdvice }),
       ...(r.workflowId || r.closed ? {} : {
         submissionBlocker: "Stock cannot prove retention coverage for this pending submission. Inspect the owning handoff.",
       }),
@@ -1577,29 +1127,26 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         : r.beginRefusal?.attempt === r.args.attempt ? { kind: "clearance", evidence: r.beginRefusal.error }
         : r.latest?.attempt === r.args.attempt && r.latest.blocker ? r.latest.blocker
         : failed ? { kind: "failed-call", evidence: failed.error ?? "No stock call error recorded." }
-        : r.latest?.attempt === r.args.attempt && asVerdict(r.latest.result)?.kind === "blocked"
-          ? { kind: "blocked", evidence: asVerdict(r.latest.result)?.evidence } : undefined,
+        : r.latest?.attempt === r.args.attempt && asVerdict(r.latest.result)?.destination === "escalate"
+          ? { kind: "escalated", result: r.latest.result } : undefined,
       failedDispatch,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }),
       ...(stale && { staleRelease: stale }),
       latest: r.latest,
-      decision: r.decision?.automatic ? undefined : r.decision,
+      decision: r.decision,
       outcome: r.outcome,
       inspection,
       active: r.workspace.changeDir,
       archive: r.intent?.destination,
       lastAction: r.intent?.lastAction,
-      processes: [
-        ...reportedProcesses(r),
-        ...(r.nativePid && !r.closed ? ["pid:" + r.nativePid + " native OpenSpec Archive"] : []),
-      ],
+      processes,
     };
   }
   // A worker still finishing its reporting turn is progress for 10 minutes after the run ended.
   function settlingOf(failure: unknown, h: History) {
     const cause = settlingCause(failure);
     const since = h.run.finishedAt;
-    if (!cause || !terminal(h.run.status) || typeof since !== "number" || Date.now() - since > retryWindow) return undefined;
+    if (!cause || !terminal(h.run.status) || typeof since !== "number" || Date.now() - since > settlingWindow) return undefined;
     return { call: cause.detail?.call, worker: cause.detail?.worker, since };
   }
   // The SDK takes a boolean `archived` filter and has no include-archived option (checked against its types).
@@ -1747,8 +1294,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   type ListedWorker = Awaited<ReturnType<typeof listWorkers>>[number];
   // The per-worker state checks that inventory and the history-free proof share. The caller decides
   // whether a worker whose turn ended in error is acceptable.
-  async function checkListedWorker(r: Handoff, worker: ListedWorker, call: string, acceptError: () => Promise<boolean>,
-    exception?: MissingExitEvidence) {
+  async function checkListedWorker(r: Handoff, worker: ListedWorker, call: string, acceptError: () => Promise<boolean>) {
     const { id, environmentId, status, runtime, queuedWork, activity, hasPendingInteraction, archivedAt } = worker;
     if (worker.lifecycleOwnerThreadId !== r.owner)
       throw new Error("Conflicting lifecycle owner for worker " + id + " in call " + call);
@@ -1769,7 +1315,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const unknown = counts.find(({ count }) => count !== 0);
     if (unknown) throw new Error("Background task coverage unavailable: " + unknown.label + unknown.count);
     const failed = await acceptError();
-    if (!settledWorker(status, runtime?.displayStatus, archivedAt, exception, failed)) {
+    if (!settledWorker(status, runtime?.displayStatus, archivedAt, failed)) {
       const message = "Worker " + id + " for call " + call + " is not settled (" + status + "/" + runtime?.displayStatus + ")";
       throw activeWorker(status, runtime?.displayStatus) ? new Settling(message, { call, worker: id }) : new Error(message);
     }
@@ -1782,7 +1328,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   // Restart recovery can replace the stock call's child without counting a provider retry.
   // Stock seeds each worker with its run and call at spawn, before attaching it to the call.
   async function workerInventory(r: Handoff, inventories: Map<string, Map<string, string>>,
-    callRuns: Map<string, string>, childCalls: Map<string, string>, failedCalls: Map<string, StockCall>, recovery?: MissingExitEvidence,
+    callRuns: Map<string, string>, childCalls: Map<string, string>, failedCalls: Map<string, StockCall>,
     // History-free proof: every other worker the owner owns is state-checked, and an errored turn is acceptable.
     owned?: string[]) {
     const listed = await listWorkers(r);
@@ -1824,8 +1370,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         try {
           const callId = m.callId;
           await checkListedWorker(r, worker, callId, async () =>
-            !!(await terminalWorkerFailure(r, failedCalls.get(callId), id, status, runtime?.displayStatus)),
-            exceptionForWorker(recovery, runId, callId, id));
+            !!(await terminalWorkerFailure(r, failedCalls.get(callId), id, status, runtime?.displayStatus)));
           workers.set(id, m.callId);
         } catch (error) {
           throw new Error("Cannot verify worker inventory for run " + runId + ": " + error, { cause: error });
@@ -1840,21 +1385,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const active = sessions.find(session => session.status !== "exited");
     if (active) throw new Error("Unsettled terminal command " + active.id + " (" + active.status + ")");
   }
-  async function checkCommands(r: Handoff, threadId: string, call: History["calls"][number] | undefined,
-    recovery?: MissingExitEvidence) {
+  async function checkCommands(r: Handoff, threadId: string) {
     await checkTerminals(threadId);
     const pending = new Map<string, { id: string; seq: number }>();
     const background = new Map<string, string>();
     const events = await workerEvents(bb.sdk, threadId);
-    const witness = recovery && missingExitWitness(events, recovery.command, r.workspace.checkout);
-    if (recovery) {
-      if (!witness || witness.commandSequence !== recovery.commandSequence || witness.execFamily !== recovery.execFamily ||
-          !call || failedCallTurn(events, call)?.outcome.seq !== witness.observations.failedTurnSequence ||
-          workerEventDigest(events) !== recovery.eventDigest ||
-          evidenceDigest(lifecycleWitnesses(events, true)) !== recovery.materialEventDigest ||
-          !isDeepStrictEqual(witness.observations, recovery.observations))
-        throw new Error("Archived worker history changed since the missing-exit exception was recorded.");
-    }
     for (const event of events) {
       if (event.type === "item/backgroundTask/completed") {
         background.delete(event.data.item.id);
@@ -1874,12 +1409,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       const key = JSON.stringify([
         event.data.providerThreadId, event.scope.kind === "turn" ? event.scope.turnId : null, item.type, item.id,
       ]);
-      if (witness && event.seq === witness.commandSequence) {
-        if (pending.get(key)?.seq !== witness.observations.commandStartSequence)
-          throw new Error("Interrupted command differs from the accepted missing-exit exception.");
-        pending.delete(key);
-        continue;
-      }
       // Interruption alone cannot prove the underlying operation stopped.
       if (event.type === "item/started" || item.status === "pending" ||
           (item.status === "interrupted" && (item.type !== "commandExecution" || item.exitCode === undefined)))
@@ -1903,19 +1432,16 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   async function terminalWorkerFailure(r: Handoff, call: StockCall | undefined, threadId: string,
     status: string, display: string | undefined) {
-    if (r.args.coordinatorVersion !== 1 || status !== "error" || display !== "error" || call?.status !== "failed" ||
+    if (status !== "error" || display !== "error" || call?.status !== "failed" ||
         call.source !== "live" || call.childThreadId !== threadId || call.result != null)
       return false;
     return !!failedCallTurn(await workerEvents(bb.sdk, threadId), call);
   }
-  async function checkWorkers(r: Handoff, history: History, inventory: Map<string, string>, recovery?: MissingExitEvidence) {
+  async function checkWorkers(r: Handoff, history: History, inventory: Map<string, string>) {
     const runId = history.run.id;
-    const repairs = new Map<string, Set<number>>();
-    const singleTurns = new Map<string, Awaited<ReturnType<typeof checkDispatches>>["singleTurn"]>();
     let restartBlocker: string | undefined;
     for (const [threadId, callId] of inventory) {
       try {
-        const exception = exceptionForWorker(recovery, runId, callId, threadId);
         const child = await getStockWorker(r, threadId);
         await checkBackgroundTasks(threadId, child.activeBackgroundAgentCount > 0
           ? [{ label: "Unsettled background agents, count ", count: child.activeBackgroundAgentCount, matches: isBackgroundAgentTaskType }]
@@ -1924,7 +1450,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           throw new Error("Background agent count unavailable");
         const failed = await terminalWorkerFailure(r, history.calls.find(call => call.id === callId), threadId,
           child.status, child.runtime?.displayStatus);
-        if (!settledWorker(child.status, child.runtime?.displayStatus, child.archivedAt, exception, failed))
+        if (!settledWorker(child.status, child.runtime?.displayStatus, child.archivedAt, failed))
   {
           const message = "worker is not settled (" + child.status + "/" + child.runtime?.displayStatus + ")";
           throw activeWorker(child.status, child.runtime?.displayStatus) ? new Settling(message) : new Error(message);
@@ -1936,26 +1462,19 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         });
         if (!Array.isArray(interactions)) throw new Error("interaction status unavailable");
         if (interactions.length) throw new Error("pending or resolving interaction");
-        const events = await checkCommands(r, threadId, exception ? history.calls.at(-1) : undefined, exception);
+        const events = await checkCommands(r, threadId);
         const archived = typeof child.archivedAt === "number" && child.archivedAt > 0;
         const dispatch = await checkDispatches(bb.sdk, threadId, events, archived);
-        singleTurns.set(threadId, dispatch.singleTurn);
         if (dispatch.restartUnproven)
           restartBlocker ??= "Cannot verify run " + runId + " while checking worker " + threadId +
             " for call " + callId + ": Unresolved host-daemon restart continuation";
-        const ordinals = repairs.get(callId) ?? new Set<number>();
-        for (const ordinal of dispatch.repairOrdinals) {
-          if (ordinals.has(ordinal)) throw new Error("Conflicting corrective send for repair " + ordinal);
-          ordinals.add(ordinal);
-        }
-        repairs.set(callId, ordinals);
         if ((await bb.sdk.threads.queue.list({ threadId })).length !== 0)
           throw new Error("queued work or retry appeared during the worker recheck");
         await checkBackgroundTasks(threadId);
         if (archived || failed) {
           const current = await bb.sdk.threads.get({ threadId });
           if (current.archivedAt !== child.archivedAt ||
-              !settledWorker(current.status, current.runtime?.displayStatus, current.archivedAt, exception, failed) ||
+              !settledWorker(current.status, current.runtime?.displayStatus, current.archivedAt, failed) ||
               current.queuedMessageCount !== 0)
             throw new Error("Worker state changed during dispatch verification");
         }
@@ -1970,14 +1489,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
     }
     for (const call of history.calls) {
-      if (!call.childThreadId) continue;
-      const callWorkers = [...inventory].filter(([, callId]) => callId === call.id).map(([id]) => id);
       try {
-        checkRepairs(call, repairs.get(call.id) ?? new Set(),
-          callWorkers.length === 1 ? singleTurns.get(call.childThreadId) : undefined);
+        checkRepairs(call);
       } catch (error) {
-        throw new Error("Cannot verify run " + runId + " for call " + call.id + " on workers " +
-          callWorkers.join(", ") + ": " + error);
+        throw new Error("Cannot verify run " + runId + " for call " + call.id + ": " + error);
       }
     }
     if (restartBlocker) throw new Error(restartBlocker);
@@ -1992,7 +1507,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       proof = await releaseProof(r);
     } catch (error) {
       if (!isUnknownRun(error)) throw error;
-      await releaseProof(r, undefined, r.workflowId, "partial");
+      await releaseProof(r, r.workflowId, "partial");
       records.close(r, owner, {
         reason: "A run in the handoff's resume chain expired from Workflows. Closed on the history-free settlement proof.",
         phase: null,
@@ -2014,12 +1529,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     });
     return report(records.get(r.id));
   }
-  async function checkExceptionHost(r: Handoff, recovery: MissingExitEvidence) {
-    const env = await bb.sdk.environments.get({ environmentId: r.environmentId });
-    if (env.id !== r.environmentId || env.hostId !== r.hostId || recovery.host !== r.hostId ||
-        recovery.owner !== r.owner || env.hostLifecycle !== "active")
-      throw new Error("Missing-exit exception requires the original owner, active BB host and environment.");
-  }
   // Why the exemption below is safe (checked against the packaged stock plugin and a disposable server):
   // stock deletes only terminal runs whose notification was sent, together with their calls, and keeps every
   // predecessor of a retained run. A held corrective send, retry or restart continuation lives on the worker
@@ -2031,23 +1540,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   // `scope` "partial" proves settlement for a handoff whose chain reaches a run Workflows no longer knows: runs
   // before the first unknown run keep every history-based check, and every worker the owner owns must be settled.
   // "deleted" is the same proof for a deleted owner, whose non-terminal runs BB ended, so no run is read.
-  async function releaseProof(r: Handoff, recovery: MissingExitEvidence | undefined = r.missingExitException, boundId = r.workflowId,
-    scope: "full" | "partial" | "deleted" = "full") {
+  async function releaseProof(r: Handoff, boundId = r.workflowId, scope: "full" | "partial" | "deleted" = "full") {
     if (!boundId && scope !== "deleted") throw new Error("Unbound " + (r.predecessor ? "resume" : "submission") + " for " + r.id);
-    if (scope !== "full") recovery = undefined;
-    if (recovery) await checkExceptionHost(r, recovery);
     const { chain, callRuns, childCalls } = scope === "deleted"
       ? { chain: [], callRuns: new Map<string, string>(), childCalls: new Map<string, string>() }
       : await settlementChain(r, boundId!, scope === "partial");
-    if (recovery) {
-      const historical = chain.find(({ history }) => history.run.id === recovery.run)?.history;
-      if (!historical) throw new Error("Missing-exit exception is outside this handoff's stock history.");
-      checkExceptionHistory(r, historical, recovery);
-    }
     const inventories = new Map(chain.map(({ history }) => [history.run.id, new Map<string, string>()]));
     const failedCalls = new Map(chain.flatMap(({ history }) => history.calls.filter(call => call.status === "failed").map(call => [call.id, call] as const)));
     const owned: string[] | undefined = scope === "full" ? undefined : [];
-    await workerInventory(r, inventories, callRuns, childCalls, failedCalls, recovery, owned).catch(error => {
+    await workerInventory(r, inventories, callRuns, childCalls, failedCalls, owned).catch(error => {
       throw new Error("Cannot verify workers for handoff " + r.id + ": " + error, { cause: error });
     });
     for (const writer of r.writerEvidence.grants) {
@@ -2066,7 +1567,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       } catch (error) {
         throw new Error("Cannot verify settlement history for run " + runId + ": " + error);
       }
-      await checkWorkers(r, history, inventory, recovery);
+      await checkWorkers(r, history, inventory);
     }
     await checkProcesses(r);
     for (const inventory of inventories.values())
@@ -2074,28 +1575,36 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     for (const threadId of owned ?? []) await checkTerminals(threadId);
     return chain;
   }
-  function reportedProcesses(r: Handoff) {
-    return [...new Set([...(r.clearance?.processes ?? []), ...r.writerEvidence.grants.flatMap(w => w.processes ?? [])])];
+  function reportedProcesses(r: Handoff): ProcessEntry[] {
+    const seen = new Map<string, ProcessEntry>();
+    for (const entry of [
+      ...(r.clearance?.processes ?? []),
+      ...r.writerEvidence.grants.flatMap(w => w.processes ?? []),
+    ]) seen.set(entry.pid + "\0" + (entry.label ?? ""), entry);
+    return [...seen.values()];
   }
   async function checkProcesses(r: Handoff) {
     if (r.intent && !r.nativePid)
       throw new Error("Native process identity missing for " + r.intent.destination);
-    const reports = [
+    const reports: ProcessEntry[] = [
       ...reportedProcesses(r),
-      ...(r.nativePid ? ["pid:" + r.nativePid + " native OpenSpec Archive"] : []),
+      ...(r.nativePid ? [{ pid: r.nativePid, label: "native OpenSpec Archive" }] : []),
     ];
-    const pids = reports.map((s) => Number(/^pid:(\d+)(?:\s|$)/.exec(s)?.[1]));
-    const describe = (ids: number[]) => reports.flatMap((report, index) => {
-      if (!ids.includes(pids[index])) return [];
-      const writers = r.writerEvidence.grants.filter(writer => writer.processes?.includes(report));
-      return writers.length ? writers.map(writer => report + " in run " + writer.run +
-        " for call " + writer.call + " on worker " + writer.child) : [report];
+    const pids = reports.map(entry => entry.pid);
+    const label = (entry: ProcessEntry) => "pid:" + entry.pid + (entry.label ? " " + entry.label : "");
+    const describe = (ids: number[]) => reports.flatMap((entry) => {
+      if (!ids.includes(entry.pid)) return [];
+      const text = label(entry);
+      const writers = r.writerEvidence.grants.filter(writer =>
+        (writer.processes ?? []).some(process => process.pid === entry.pid && (process.label ?? "") === (entry.label ?? "")));
+      return writers.length ? writers.map(writer => text + " in run " + writer.run +
+        " for call " + writer.call + " on worker " + writer.child) : [text];
     }).join(", ");
-    if (pids.some((p) => !Number.isSafeInteger(p) || p < 2))
+    if (pids.some((pid) => !Number.isSafeInteger(pid) || pid < 2))
       throw new Error("Unparseable process evidence on " + r.hostId + ": " +
-        describe(pids.filter(p => !Number.isSafeInteger(p) || p < 2)));
-    // The recorded native process also carries the identity it had at authorization.
-    const probes = pids.map(pid => pid === r.nativePid && r.nativeProcess ? { pid, ...r.nativeProcess } : pid);
+        describe(pids.filter(pid => !Number.isSafeInteger(pid) || pid < 2)));
+    const probes = reports.map(entry => entry.pid === r.nativePid && r.nativeProcess
+      ? { pid: entry.pid, ...r.nativeProcess } : entry.pid);
     for (let offset = 0; offset < pids.length; offset += maxProcessProbe) {
       const batch = pids.slice(offset, offset + maxProcessProbe);
       let live: number[];
@@ -2160,67 +1669,21 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           .find((a) => a.planRevision);
     return revision?.id !== r.reviewedDecision ? revision : undefined;
   }
-  // The run stopped at an accepted Apply or Repair block whose plan revision Loop recorded as automatic.
-  function reroutedStop(r: Handoff) {
-    const accepted = r.latest;
-    return !!pendingRevision(r)?.automatic && !awaitingOwner(r.decision) && accepted?.attempt === r.args.attempt &&
-      accepted.phase === "Apply" && (accepted.blocker?.kind === "revision" || asVerdict(accepted.result)?.kind === "blocked");
-  }
-  function pendingPhaseDecision(r: Handoff) {
-    // The owner can answer during a live call, but only resume delivers that answer.
-    const { decision } = r;
-    const answers = r.args.answers ?? [];
-    // An automatic revision is never among the attempt's answers. It is resolved once Review cleared it.
-    if (decision && !answers.some((answer) => answer.id === decision.id) &&
-        !(decision.automatic && decision.id === r.reviewedDecision)) return decision;
-    return pendingRevision(r);
-  }
-  // Record a plan-revision decision. With automatic revisions left Loop records it as automatic progress with no answer.
-  // Past the limit it stays an owner decision that lists the earlier automatic revisions.
-  function recordRevision(v: Handoff, found: Pick<OwnerDecision, "question" | "evidence" | "consequence">,
-    at?: { call: string; worker: string }, source?: DecisionSource) {
-    const id = randomUUID();
-    const { question, evidence, consequence } = found;
-    const sources = v.decisionSources ??= {};
-    sources[id] = source ?? { finding: { question, evidence, consequence } };
-    const used = v.autoRevisions ?? 0;
-    if (used >= autoRevisionLimit) {
-      const earlier = (v.automatic ?? []).filter((step): step is RunStep => step.kind === "plan-revision");
-      const review = v.evidence?.Review;
-      const verdictText = (review?.result as { evidence?: string } | undefined)?.evidence;
-      v.decision = { ...found, planRevision: true, id, evidence: found.evidence + (earlier.length
-        ? "\nEarlier automatic revisions: " + earlier.map(step => step.reason + (step.verdict ? " [Review verdict: " + step.verdict + "]" : "")).join(" | ") +
-          (verdictText ? "\nLatest Review verdict: " + verdictText : "") : "") };
-      if (earlier.length) {
-        sources[id].priorRevisions = earlier.flatMap(step => step.revisionId ? [step.revisionId] : []);
-        if (review && verdictText) sources[id].fromReview = acceptanceKey(review);
-      }
-      return false;
-    }
-    v.autoRevisions = used + 1;
-    v.decision = { ...found, planRevision: true, id, automatic: true };
-    (v.automatic ??= []).push(runStep({ kind: "plan-revision", revisionId: id, reason: found.question + " " + found.evidence, at: Date.now() },
-      { run: v.workflowId, call: at?.call, worker: at?.worker }));
-    return true;
-  }
-  // Clearance passes the live call. Resume passes none: an automatic revision records and resume carries on.
-  function requireScopeAnswer(r: Handoff, current: Evidence, revisionAllowed: boolean, at?: { call: string; worker: string }) {
+  // Clearance passes the live call. Resume passes none: an owner-answered plan revision continues through Revise and Review.
+  function requireScopeAnswer(r: Handoff, current: Evidence, revisionAllowed: boolean) {
     const revision = pendingRevision(r);
     if (revision) {
-      if (revisionAllowed && (revision.answer || revision.automatic)) return;
+      if (revisionAllowed && revision.answer) return;
       throw new Error("Owner decision and independent plan review required: " + revision.id);
     }
     const changed = scopeChange(r, current);
     if (changed) {
-      let automatic = false;
-      records.update(r, (v) => {
-        automatic = recordRevision(v, changed, at);
+      records.update(r, v => {
+        const id = randomUUID();
+        v.decision = { ...changed, id };
+        (v.decisionSources ??= {})[id] = { finding: changed };
       });
-      if (automatic && !at) return records.get(r.id);
-      const id = records.get(r.id).decision!.id;
-      throw new Error(automatic
-        ? "Plan revision " + id + " recorded automatically. Report a blocked result with reroute set to \"revise\" and this evidence: " + changed.evidence
-        : "Answer the pending owner decision " + id + ". " + changed.evidence);
+      throw new Error("Owner decision required: " + changed.question + " " + changed.evidence);
     }
   }
   async function checkPlanningRoot(r: Handoff) {
@@ -2254,47 +1717,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     verifyRetryInputs(r, await host.call("snapshot", r.workspace, options(r)), candidate.fingerprint);
     return candidate;
   }
-  async function missingExitEvidence(r: Handoff, run: string, requestedCommand?: string) {
-    const history = await stockFor(r).history(run, true);
-    const call = failedLiveCall(r, history);
-    if (call?.phase !== "Verify")
-      throw new Error("A missing-exit exception requires a bound failed live Verify call.");
-    const worker = await getStockWorker(r, call.childThreadId);
-    if (!worker.archivedAt || worker.status !== "error" || worker.runtime?.displayStatus !== "error")
-      throw new Error("The failed Verify worker must remain archived in error status.");
-    const events = await workerEvents(bb.sdk, worker.id);
-    const commands = requestedCommand !== undefined ? [requestedCommand] : [...new Set(events.flatMap(event => {
-      if (event.type !== "item/completed") return [];
-      const { item } = event.data;
-      return item.type === "commandExecution" && item.status === "interrupted" && item.exitCode === undefined ? [item.id] : [];
-    }))];
-    const failedTurnSequence = failedCallTurn(events, call)?.outcome.seq;
-    const candidates = commands.flatMap(command => {
-      const witness = missingExitWitness(events, command, r.workspace.checkout);
-      return witness && witness.observations.failedTurnSequence === failedTurnSequence ? [{ command, ...witness }] : [];
-    });
-    const [witness] = candidates;
-    if (candidates.length !== 1 || !r.applied?.full)
-      throw new Error(requestedCommand !== undefined
-        ? "The requested command has no exact interrupted local execution record in the pinned checkout."
-        : "Exactly one interrupted local command with a missing exit must be established in the pinned checkout.");
-    return {
-      run, ...witness, owner: r.owner, host: r.hostId, attempt: r.args.attempt,
-      call: call.id, worker: worker.id, archiveTime: worker.archivedAt, eventDigest: workerEventDigest(events),
-      recordedExitCode: null, materialEventDigest: evidenceDigest(lifecycleWitnesses(events, true)),
-      limits: "Applies only to this command's missing exit. The observations do not establish termination of the full process family or the end of write activity.",
-      sourceHash: history.run.sourceHash, applyFingerprint: r.applied.full,
-      runError: history.run.error ?? null, callError: call.error ?? null,
-    } satisfies MissingExitEvidence;
-  }
-  async function recordableMissingExit(r: Handoff,
-    approval: Pick<MissingExitException, "run" | "command" | "riskAcceptance">): Promise<MissingExitException> {
-    if (r.workflowId !== approval.run || r.closed || r.intent || r.outcome || !approval.riskAcceptance.trim() ||
-        approval.riskAcceptance.length > 4000)
-      throw new Error("The owner must name the current failed run and record a bounded risk acceptance.");
-    return { ...await missingExitEvidence(r, approval.run, approval.command),
-      riskAcceptance: approval.riskAcceptance, acceptedAt: Date.now() };
-  }
   // Inventory can stop before it reaches the live activity of a failed or previously authorized worker.
   async function verifyWriterDiagnostics(r: Handoff, run: string, failed: NonNullable<ReturnType<typeof failedLiveCall>>) {
     const diagnostics: string[] = [];
@@ -2319,27 +1741,13 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   async function assessVerifyRecovery(r: Handoff, history: History, failed: NonNullable<ReturnType<typeof failedLiveCall>>,
     chain: Awaited<ReturnType<typeof releaseProof>> | undefined, settlement: string | undefined) {
-    let evidence: Awaited<ReturnType<typeof missingExitEvidence>> | undefined;
     try {
       await qualifySubmission(r);
-      if (!chain) {
-        if (r.missingExitException) throw settlement;
-        evidence = await missingExitEvidence(r, history.run.id);
-        chain = await releaseProof(r, evidence);
-      }
+      if (!chain) throw new Error(settlement ?? "Settlement is not proven.");
       const checkpoint = await strictVerifyCheckpoint(r, chain, await resumeIdentity(r),
         outstandingRechecks(r, chain[0].history));
-      const command = "bb openspec-loop resume " + r.id + " --verify-only --json";
-      if (!evidence) return { kind: "verify-only" as const, command, apply: r.latest!, checkpoint };
-
-      const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
-      return {
-        kind: "missing-exit" as const,
-        command: command + " --failed-run " + evidence.run + " --accept-missing-exit " + quote(evidence.command) +
-          " --risk-acceptance ''",
-        witness: evidence,
-        instruction: "Supply your own explicit risk-acceptance rationale before running the command.",
-      };
+      return { kind: "verify-only" as const, command: "bb openspec-loop resume " + r.id + " --verify-only --json",
+        apply: r.latest!, checkpoint };
     } catch (error) {
       const diagnostics = !chain ? await verifyWriterDiagnostics(r, history.run.id, failed) : [];
       const blocker = [...new Set([!chain ? settlement : undefined, String(error), ...diagnostics].filter(Boolean))].join("\n");
@@ -2354,37 +1762,25 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     return other ? "delivery " + other.id : prep ? "preparation " + prep.id : undefined;
   }
   async function resume(owner: string, id: string, verifyOnly = false,
-    approval?: Pick<MissingExitException, "run" | "command" | "riskAcceptance">, recovering = false, advancing?: string) {
+    advancing?: string, nextPhase?: Submission["entry"]) {
     let r = await reconcileCancellation(records.owner(owner, id));
     if (r.quarantine && !r.closed) {
       if (!r.quarantine.restored) throw new Error("Cannot resume handoff " + r.id + ":" + quarantineNote(r) + heldClaims(r));
       const rival = competing(r);
       if (rival) throw new Error("Cannot resume handoff " + r.id + ": the parent has active " + rival + ". Close it first.");
     }
-    if (approval && !verifyOnly) throw new Error("A missing-exit exception requires Verify-only resume.");
-    if (approval && r.missingExitException) {
-      const recorded = r.missingExitException;
-      if (recorded.run !== approval.run || recorded.command !== approval.command ||
-          recorded.riskAcceptance !== approval.riskAcceptance)
-        throw new Error("A missing-exit exception already exists. Only the exact request may be replayed.");
-      return report(r);
-    }
-    if (!approval && !r.workflowId) {
-      const completed = await completeUnbound(r, verifyOnly);
+    if (!r.workflowId) {
+      const completed = await completeUnbound(r);
       if (completed) return completed;
-      // A refused recovery reservation restored the bound predecessor: ordinary routing continues from it.
       r = records.owner(owner, id);
     }
     if (!r.workflowId || r.closed || r.intent) {
-      if (approval) throw new Error("A missing-exit exception requires an open bound handoff before archive.");
       if (verifyOnly) throw new Error("Verify-only resume requires an open bound handoff without an archive intent.");
       return status(owner, id);
     }
     await host.call("openspec", {}, options(r));
-    r = await recordFailedRetry(r);
     await qualifySubmission(r);
-    const recovery = approval ? await recordableMissingExit(r, approval) : r.missingExitException;
-    const chain = await releaseProof(r, recovery).catch(async error => {
+    const chain = await releaseProof(r).catch(async error => {
       const history = await stockFor(r).history(r.workflowId!).catch(() => undefined);
       const call = history?.calls.at(-1);
       const diagnostic = String(error);
@@ -2403,21 +1799,21 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const identity = await resumeIdentity(r);
     const rechecks = outstandingRechecks(r, history);
     let checkpoint: VerifyCheckpoint | undefined;
-    if (verifyOnly || (history.run.status === "failed" && history.run.phase === "Verify" && r.latest?.phase === "Apply") ||
-        (recovering && history.calls.at(-1)?.phase === "Verify" && r.latest?.phase === "Apply")) {
+    const failedLiveVerify = history.run.status === "failed" && history.run.phase === "Verify" &&
+      r.latest?.phase === "Apply";
+    if (verifyOnly || (nextPhase === undefined && failedLiveVerify)) {
       try {
         checkpoint = await strictVerifyCheckpoint(r, chain, identity, rechecks);
       } catch (error) {
         if (verifyOnly) throw error;
       }
     }
-    if (!checkpoint && r.started)
-      r = requireScopeAnswer(r, await host.call("snapshot", r.workspace, options(r)), true) ?? r;
-    const answers = ownerAnswers(r);
     const revision = pendingRevision(r);
+    if (!checkpoint && !advancing && r.started)
+      r = requireScopeAnswer(r, await host.call("snapshot", r.workspace, options(r)), !!revision?.answer) ?? r;
+    const answers = ownerAnswers(r);
     // The bound run's last call ended without an accepted result: its partial work stays untrusted until a writer clears it.
     const lastCall = history.calls.at(-1);
-    // A read-only Review interrupted again must not replace an open writer interruption. The same call twice is one interruption.
     const open = r.interrupted;
     const fresh = !!lastCall && lastCall.id !== r.latest?.call && lastCall.id !== open?.call &&
       (lastCall.phase === "Revise" || lastCall.phase === "Apply" ||
@@ -2427,7 +1823,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const liveInputs = () => host.call("snapshot", r.workspace, options(r));
     if (fresh && lastCall) {
       const phase = lastCall.phase as Interrupted["phase"];
-      // Clearance is deleted below, so read the writer's own inputs from before its first write now.
       const own = r.clearance?.call === lastCall.id ? (r.clearance.original ?? r.clearance.before) : undefined;
       const revise = phase === "Revise";
       const trusted = open?.trusted ?? own ?? r.applied ?? r.reviewed;
@@ -2440,7 +1835,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         })(),
         ...(trusted && { trusted }), ...(before && { before }) };
       const where = "the interrupted " + phase + " call " + lastCall.id;
-      // A Review writes nothing, so only a writer without any trusted inputs is held.
       if (!trusted && phase !== "Review")
         hold = { question: "No trusted inputs exist for " + where + ". Should the change continue from the inputs as they stand?",
           evidence: "The writer failed before clearance and no Review or Apply was accepted earlier." };
@@ -2456,7 +1850,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }
       if (hold) interrupted = { ...interrupted!, hold: randomUUID() };
     } else if (open?.hold) {
-      // The owner answered the hold, so the inputs as they stand now are the accepted baseline, taken once.
       if (!ownerAnswers(r).some(a => a.id === open.hold)) throw new Error("Answer the pending decision " + open.hold);
       const live = await liveInputs();
       const { hold: _answered, ...rest } = open;
@@ -2464,22 +1857,20 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     if (hold) {
       const id = interrupted!.hold!;
-      // A pending plan revision stays pending: the answer to this hold carries it forward.
-      const revision = pendingRevision(r);
+      const pendingRevisionNow = pendingRevision(r);
       records.update(r, v => {
         v.interrupted = interrupted;
-        v.decision = { id, question: hold!.question, planRevision: !!revision,
-          evidence: hold!.evidence + (revision ? "\nPending plan revision: " + revision.question + " " + revision.evidence : ""),
+        v.decision = { id, question: hold!.question, planRevision: !!pendingRevisionNow,
+          evidence: hold!.evidence + (pendingRevisionNow ? "\nPending plan revision: " + pendingRevisionNow.question + " " + pendingRevisionNow.evidence : ""),
           consequence: "Answering continues from the inputs as they stand: the next resume records them as the accepted baseline " +
             "for this interruption. Revert the edits first to decline. Fresh independent Review and Verify stay mandatory." };
       });
       throw new Error("Answer the pending owner decision " + id + ". " + hold.question + " " + hold.evidence);
     }
-    const entry = checkpoint ? "verify" : revision && r.revisedDecision !== revision.id
-      ? "revise" : identity && identity === r.admitted.identity ? "review" : undefined;
+    const entry: Submission["entry"] | undefined = nextPhase ?? (checkpoint ? "verify" : revision && r.revisedDecision !== revision.id
+      ? "revise" : identity && identity === r.admitted.identity ? "review" : undefined);
     if (!entry) throw new Error("Cannot resume handoff " + r.id + ": The pinned change directory is missing or changed. " +
       "Close it with bb openspec-loop close " + r.id + " and start again once the change exists.");
-    // A direct Verify can send findings to repair, so it needs the Apply skill and model too.
     const applicable = entry === "verify" ? phases.slice(2) : phases;
     const phaseModels = await resolveWorkerPreferences(bb.sdk, stockFor(r), owner, r.projectId, r.environmentId,
       applicable, r.args.phaseModels, "frozen");
@@ -2487,7 +1878,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       applicable, r);
     let next: Handoff;
     const attempt = randomUUID(), completedRun = advancing ?? r.workflowId!;
-    const inputs = recovering ? await liveInputs() : undefined;
     try {
       next = records.update(r, (v) => {
         // An advance acts only on the completed run it was authorized for: a stop or successor that landed meanwhile wins.
@@ -2498,19 +1888,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         const rival = v.quarantine && competing(v);
         if (rival) throw new Error("Cannot resume handoff " + v.id + ": the parent has active " + rival + ". Close it first.");
         delete v.quarantine;
-        if (recovering) {
-          (v.recoveryBudget ??= { used: 0, slots: [] }).slots.push({ attempt, run: completedRun, reservedAt: Date.now() });
-        }
         // A consumed completion notice stays recognizable after binding a successor or reloading.
         if (advancing) (v.continuation ??= { version: 1, runs: [] }).runs.push(completedRun);
-        else if (recovering) v.continuation?.runs.push(completedRun);
-        if (recovery) v.missingExitException = recovery;
         v.reservedAt = Date.now();
         v.sourceHash = createHash("sha256").update(workflowSource).digest("hex");
         v.predecessor = v.workflowId!;
         delete v.workflowId;
-        // A background reason belongs to the attempt it was recorded for.
-        delete v.reconciliation;
         delete v.submissionDiagnostic;
         delete v.beginRefusal;
         delete v.clearance;
@@ -2529,19 +1912,21 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           decision: answers.at(-1),
           answers,
           revisionId: revision?.id,
-          revision: revision?.automatic
-            ? { id: revision.id, finding: { question: revision.question, evidence: revision.evidence, consequence: revision.consequence } }
-            : undefined,
           rechecks,
           interrupted,
           evidence: v.evidence,
           verifyCheckpoint: checkpoint,
         };
-        // Ordinary resume starts new rounds. Direct Verify and an advancing Revise successor continue each checker's progress.
-        if (entry !== "verify" && !advancing) delete v.progress;
-        delete v.verified;
-        delete v.assessed;
-        v.submission = recovering ? { ...reservation(v, "recovery", r), inputs } : reservation(v, verifyOnly ? "verify-only" : advancing ? "advance" : "resume", r);
+        // Ordinary owner resume starts new rounds. Direct Verify and Loop-owned successors continue checker progress.
+        if (!advancing && entry !== "verify") delete v.progress;
+        if (entry === "archive") {
+          // Archive needs the accepted clean Verify snapshot and its native assessment.
+        } else {
+          delete v.verified;
+          delete v.assessed;
+          delete v.checks;
+        }
+        v.submission = reservation(v, advancing ? "advance" : "resume", r);
         return v;
       });
     } catch (error) {
@@ -2556,9 +1941,11 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   const supersedes = (r: Handoff, runId: string) => !!r.continuation?.runs.includes(runId) || r.predecessor === runId;
   // A notice for a run earlier in the current attempt's resume chain. It can never advance a newer run.
   async function olderThanBinding(r: Handoff, runId: string) {
-    let next: string | null | undefined = r.predecessor;
-    for (let hops = 0; next && hops < 32; hops++) {
+    const seen = new Set<string>();
+    for (let next: string | null | undefined = r.predecessor; next;) {
       if (next === runId) return true;
+      if (seen.has(next)) return false;
+      seen.add(next);
       next = (await stockFor(r).history(next).catch(() => undefined))?.run.resumedFromRunId;
     }
     return false;
@@ -2609,30 +1996,39 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     }
     if (r.closed || r.ownerStopped || r.quarantine || history.run.status === "cancelled")
       return report(r);
-    // A deferred infrastructure failure may be due for an automatic successor. It needs no continuation or accepted result.
-    if (r.args.recovery && r.workflowId === runId) {
-      const recovered = await recover(owner, r, history);
-      if (recovered) return recovered;
-      r = records.get(r.id);
-    }
-    // Advance never takes the expired-history fallback, which only a status that names the handoff takes.
+    // Archive confirmation is a Loop-owned disk observation, not a model verdict.
     if (r.intent && r.workflowId) return reconcileIntent(r);
-    if (!reroutedStop(r) || r.workflowId !== runId) return (await status(owner, r.id))!;
-    const accepted = r.latest!;
-    const at = history.calls.findIndex(call => call.id === accepted.call);
-    const call = history.calls[at];
-    if (!call || call.phase !== "Apply" || call.source !== "live" || call.childThreadId !== accepted.child || !terminal(call.status) ||
-        history.calls.slice(at + 1).some(later => later.phase !== "Apply" || later.source !== "live") ||
-        (call.status === "succeeded" && acceptanceMismatch(r, r.args, runId, call, accepted)))
+    const acceptance = (r.acceptances ?? []).filter(entry => !entry.superseded &&
+      entry.run === runId && entry.attempt === submitted.attempt).at(-1);
+    if (!acceptance)
+      return { ...await report(r), submissionDiagnostic: "No saved phase outcome for completed stock run " + runId + "." };
+    const call = history.calls.find(entry => entry.id === acceptance.call);
+    if (!call || call.phase !== acceptance.phase || call.source !== "live" || call.childThreadId !== acceptance.child ||
+        !terminal(call.status))
       throw new Error("Saved phase acceptance conflicts with the completed stock run.");
+    if (r.latest?.call !== acceptance.call ||
+        (r.latest.acceptanceId ?? r.latest.call) !== (acceptance.acceptanceId ?? acceptance.call))
+      throw new Error("Saved phase acceptance is not current for " + acceptance.phase + " call " + acceptance.call + ".");
+    const parsed = verdict.safeParse(acceptance.result);
+    if (!parsed.success)
+      throw new Error("Saved phase outcome is invalid for " + acceptance.call + ": " + parsed.error.message);
+    checkVerdict(acceptance.phase as Input["phase"], parsed.data);
+    const revision = pendingRevision(r);
+    const revisionInProgress = !revision ||
+      (acceptance.phase === "Revise" && !!revision.answer && r.revisedDecision === revision.id);
+    if (acceptance.stop || acceptance.blocker || awaitingOwner(r.decision) || !revisionInProgress)
+      return report(r);
+    const target = transition(acceptance.phase as Input["phase"], parsed.data.destination);
+    if (target === "escalate" || target === "closeout") return report(r);
     // Nothing starts until every predecessor settled. An unsettled writer is reported, never launched over.
     try { await releaseProof(r); } catch (error) { return report(records.get(r.id), error); }
     const current = records.get(r.id);
-    if (current.ownerStopped || current.closed || supersedes(current, runId) || current.workflowId !== runId) return report(current);
-    // The saved revision request continues through Revise in one successor, exactly as an ordinary resume would.
-    if ((await host.call("snapshot", r.workspace, options(r))).full !== r.latest?.fingerprint)
+    if (current.ownerStopped || current.closed || supersedes(current, runId) || current.workflowId !== runId)
+      return report(current);
+    if ((await host.call("snapshot", r.workspace, options(r))).full !== acceptance.fingerprint)
       throw new Error("Inputs changed after the accepted phase. Use ordinary resume for a fresh independent check.");
-    try { return (await resume(owner, r.id, false, undefined, false, runId))!; } catch (error) {
+    const entry = target.toLowerCase() as Submission["entry"];
+    try { return (await resume(owner, r.id, false, runId, entry))!; } catch (error) {
       // An owner stop or another trigger's successor that landed while this one waited wins; report it, never launch.
       const latest = records.get(r.id);
       if (supersedes(latest, runId) || latest.ownerStopped || latest.closed) return report(latest);
@@ -2647,72 +2043,23 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const call = assertLive(r, h, thread, input.phase);
     bound.call = call.id;
     const index = h.calls.findIndex((c) => c.id === call.id);
-    if (r.args.entry === "verify" && !verifyEntryPhases(h.calls.slice(0, index + 1).map(c => c.phase)))
-      throw new Error("The stock call is outside the Verify-only phase sequence.");
-    const retry = retriedCall(h.calls, index, r);
-    // An Apply result supersedes the predecessor already checked at this call's clearance.
-    const retryingApply = input.phase === "Apply" && r.latest?.call === call.id;
-    // A full receipt run keeps its proof across a failed call: the retried step's own predecessor is checked, never the failed call.
-    let at = index - 1;
-    const failedRetry = retry?.status === "failed";
-    let acceptedBeforeLoss = false;
-    if (failedRetry)
-      while (at >= 0 && h.calls[at].phase === input.phase && h.calls[at].status === "failed") {
-        // A result Loop accepted before its return was lost was already checked at its own clearance.
-        if (h.calls[at].id === r.latest?.call && h.calls[at].childThreadId === r.latest?.child) { at = -1; acceptedBeforeLoss = true; break; }
-        at--;
-      }
-    // A shortened list cannot prove a first call. A result from this same call is not a predecessor.
-    const newClearance = !r.intent && (r.clearance?.call !== call.id || r.clearance.child !== thread);
-    if (input.action === "begin" && at < 0 && !acceptedBeforeLoss && r.latest?.attempt === r.args.attempt &&
-        (failedRetry || (newClearance && r.latest.call !== call.id)))
-      throw new Error("Stock history is missing the accepted predecessor of the " +
-        (failedRetry ? "retried " : "") + input.phase + " call (call " + r.latest.call + ").");
-    if (index > 0 && input.action === "begin" && !retryingApply && (!failedRetry || at >= 0)) {
-      const previous = h.calls[at];
-      // The predecessor's stock result must be exactly the receipt Loop issued for it.
-      const mismatch = previous.status === "succeeded" && previous.id === r.latest?.call
-        ? acceptanceMismatch(r, r.args, h.run.id, previous, r.latest!) : "result";
-      if (mismatch)
-        throw new Error("Stock result differs from the independently recorded phase evidence at " + mismatch +
-          " (call " + previous.id + ").");
-      if (r.latest?.stop && r.latest.blocker && !(r.latest.reroute && input.phase === "Revise"))
-        throw new Error("Phase gate: " + r.latest.blocker.evidence);
-      if (previous.phase === input.phase && !retry && asVerdict(r.latest?.result)?.kind === "blocked")
-        throw new Error("The earlier block did not authorize a retry.");
-    }
-    return { call, index, retry, calls: h.calls, run: h.run };
+    const earlierSamePhase = h.calls.slice(0, index).filter((c) => c.phase === input.phase);
+    return { call, index, calls: h.calls, run: h.run, replacement: earlierSamePhase.at(-1) };
   }
-  // No replacement can write until every worker of the accepted block is proven settled.
-  async function retryGate(r: Handoff, history: Pick<History, "run" | "calls">, earlier: StockCall) {
-    const anchor = r.latest?.at;
-    const inWindow = () => typeof anchor === "number" && Date.now() - anchor <= retryWindow;
-    try {
-      if (!earlier.childThreadId) throw new Error("Earlier call " + earlier.id + " has no recorded worker");
-      // A restart can replace the call's worker, so every worker stock attributes to the call must be settled.
-      const inventory = new Map([[earlier.childThreadId, earlier.id]]);
-      const listed = await listWorkers(r);
-      for (let offset = 0; offset < listed.length; offset += 200) {
-        const threadIds = listed.slice(offset, offset + 200).map(t => t.id);
-        const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "workflows", threadIds });
-        if (new Set(threads.map(t => t.threadId)).size !== threads.length)
-          throw new Error("Conflicting stock worker metadata for threads " + threadIds.join(", "));
-        for (const { threadId, metadata: m } of threads)
-          if (m?.callId === earlier.id) {
-            if (m.runId !== history.run.id || m.workflowWorker !== 1 || m.originThreadId !== r.owner)
-              throw new Error("Missing or conflicting stock identity for worker " + threadId + " in call " + earlier.id);
-            inventory.set(threadId, earlier.id);
-          }
-      }
-      await checkWorkers(r, { run: history.run, calls: [earlier] }, inventory);
-      await checkProcesses(r);
-      if (!inWindow()) throw new Error("The settlement deadline has passed.");
-      return undefined;
-    } catch (error) {
-      if (inWindow())
-        return { pending: true as const, reason: "Workers of earlier call " + earlier.id + " are not yet proven settled: " + error };
-      throw new Error("Retry clearance denied. Workers of run " + history.run.id + ", earlier call " + earlier.id +
-        " were not proven settled within 10 minutes of block acceptance: " + error);
+  // Stock can replace a failed worker or call on its own. Loop never grants write authority to that
+  // replacement: only an explicit owner resume starts a fresh delivery after settlement.
+  async function replacementGate(r: Handoff, call: StockCall, thread: string) {
+    const listed = await listWorkers(r);
+    const threadIds = listed.map(thread => thread.id);
+    for (let offset = 0; offset < threadIds.length; offset += 200) {
+      const batch = threadIds.slice(offset, offset + 200);
+      const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "workflows", threadIds: batch });
+      if (new Set(threads.map(entry => entry.threadId)).size !== threads.length)
+        throw new Error("Conflicting stock worker metadata for threads " + batch.join(", "));
+      for (const { threadId, metadata } of threads)
+        if (metadata?.callId === call.id && metadata?.runId === r.workflowId && threadId !== thread)
+          throw new Error("Stock attributed another worker (" + threadId + ") to call " + call.id +
+            ". Only an explicit owner resume after settlement can continue.");
     }
   }
   function clearanceEvidence(r: Handoff, current: Evidence, open?: Rechecks, revision?: OwnerDecision) {
@@ -2744,8 +2091,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         entries.set(key, entry);
       }
     }
-    const automatic = revision?.automatic && { id: revision.id, ...r.decisionSources?.[revision.id] };
-    if (automatic) includeDecisionAcceptances(automatic.id, automatic);
     const priorRevisions = new Map<string, DecisionSource>();
     const answers = open && ownerAnswers(r).map(answer => {
       const source = r.decisionSources?.[answer.id];
@@ -2784,7 +2129,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }),
       evidence: Object.fromEntries(latest.map(([phase, entry]) => [phase, acceptanceKey(entry)] as const)),
       ...(open && { rechecks, answers }),
-      ...(automatic && { revision: automatic }),
       ...(priorRevisions.size && { priorRevisions: Object.fromEntries(priorRevisions) }),
     };
   }
@@ -2826,35 +2170,27 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   async function phaseStep(thread: string, input: Input, bound: { call?: string }) {
     const { action, phase: stage } = input;
     const r = records.get(input.handoff);
-    const { call, index, retry, calls, run } = await live(r, thread, input, bound);
-    if (r.missingExitException &&
-        ((stage === "Verify" && action === "begin" && r.args.entry !== "verify") ||
-          (stage === "Archive" && (action === "begin" || action === "authorize")))) {
-      if (!r.predecessor) throw new Error("Missing bound predecessor for the recorded missing-exit exception.");
-      await releaseProof(r, r.missingExitException, r.predecessor);
-    }
+    const { call, calls, run, replacement } = await live(r, thread, input, bound);
     const opts = options(r);
     const source = r.skills[stage as SkillPhase];
     if (stage in phaseSkills && !source) throw new Error("Missing installed skill selection for " + stage);
-    const pending = stage === "Apply" || stage === "Verify" ? pendingPhaseDecision(r) : undefined;
-    if (pending && (action === "begin" || action === "opened"))
-      throw new Error("Owner decision or independent plan review pending: " + pending.id + ". " + pending.evidence);
+    if (awaitingOwner(r.decision) && (action === "begin" || action === "opened"))
+      throw new Error("Owner decision or independent plan review pending: " + r.decision!.id + ". " + r.decision!.evidence);
     if (action === "begin") {
-      const firstDirectVerify = stage === "Verify" && r.args.entry === "verify" && initialVerifyGrant(r, call.id);
+      if (replacement)
+        throw new Error("Stock created a replacement " + replacement.phase + " call " + replacement.id +
+          " without Loop authorization. Only an explicit owner resume after settlement can continue.");
+      await replacementGate(r, call, thread);
+      const directVerify = !!r.args.verifyCheckpoint;
+      const firstDirectVerify = stage === "Verify" && directVerify && initialVerifyGrant(r, call.id);
       if (firstDirectVerify) {
         if (!r.predecessor) throw new Error("Missing bound predecessor for Verify-only clearance.");
-        const chain = await releaseProof(r, r.missingExitException, r.predecessor);
+        const chain = await releaseProof(r, r.predecessor);
         const checkpoint = verifyRetryCheckpoint(r, chain);
         if (!isDeepStrictEqual(checkpoint, r.args.verifyCheckpoint))
           throw new Error("Stock predecessor history differs from the reserved Verify checkpoint.");
         if (pendingRevision(r) || r.args.rechecks?.Review || !r.admitted.identity)
           throw new Error("Verify-only clearance requires the pinned change directory and an independently cleared Review.");
-      }
-      if (retry?.status === "failed")
-        throw new Error("Failed call has no machine proof of an information-free repeat on unchanged inputs.");
-      if (retry && !(r.clearance?.call === call.id && r.clearance.child === thread)) {
-        const waiting = await retryGate(r, { run, calls }, retry);
-        if (waiting) return waiting;
       }
       await checkProcesses(r);
       const before = await host.call("snapshot", r.workspace, opts);
@@ -2868,38 +2204,28 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       )
         throw new Error("Existing plan changed since admission.");
       const revision = pendingRevision(r);
-      if (!r.intent)
-        requireScopeAnswer(
-          r,
-          before,
-          (revision?.automatic || r.args.revisionId === revision?.id) &&
-            (stage === "Revise" || (stage === "Review" && r.revisedDecision === revision?.id)),
-          { call: call.id, worker: thread },
-        );
+      if (!r.intent) {
+        const revisionAllowed = !!revision?.answer &&
+          (stage === "Revise" || (stage === "Review" && r.revisedDecision === revision.id));
+        requireScopeAnswer(r, before, revisionAllowed);
+      }
       const repairing =
         (stage === "Revise" && r.latest?.phase === "Review") ||
         (stage === "Apply" && r.latest?.phase === "Verify");
-      if (repairing && !retry && r.latest?.attempt === r.args.attempt && r.latest.fingerprint !== before.full) {
-        throw new Error(
-          "Inputs changed after the independent finding. Resume for a fresh independent check.",
-        );
-      }
+      if (repairing && r.latest && r.latest.fingerprint !== before.full)
+        throw new Error("Inputs changed after the independent finding. Resume for a fresh independent check.");
       if (
         stage === "Verify" &&
         (!r.applied || before.meaning !== r.reviewed?.meaning || before.mainSpecs !== r.reviewed.mainSpecs)
       ) {
         throw new Error("Reviewed plan or main specs changed before Verify. Resume for independent Review.");
       }
-      if (
-        !r.intent &&
-        (await host.call("identity", r.workspace, opts)) !== r.admitted.identity
-      ) {
+      if (!r.intent && (await host.call("identity", r.workspace, opts)) !== r.admitted.identity)
         throw new Error("The pinned change directory changed at " + r.workspace.changeDir);
-      }
       if (stage === "Apply") {
         if (
           !r.reviewed ||
-          (r.applied || retry
+          (r.applied
             ? before.meaning !== r.reviewed.meaning || before.mainSpecs !== r.reviewed.mainSpecs
             : before.full !== r.reviewed.full)
         )
@@ -2908,17 +2234,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (stage === "Archive" && !r.intent && (!r.assessed || before.full !== r.verified?.full))
         throw new Error("Fresh clean Verify is required.");
       if (stage !== "Review" && stage !== "Verify" && !(stage === "Archive" && r.intent)) {
-        await host.call(
-          "writable",
-          { workspace: r.workspace, roots: input.roots ?? [], unrestricted: input.unrestricted === true },
-          opts,
-        );
+        await host.call("writable", { workspace: r.workspace }, opts);
       }
       if (
         r.clearance &&
         r.clearance.call !== call.id &&
         r.latest?.call !== r.clearance.call &&
-        retry?.id !== r.clearance.call &&
         !(r.clearance.phase === stage && (stage === "Review" || stage === "Verify"))
       ) {
         throw new Error("Earlier worker has uncertain effects. Inspect the bound run before resuming.");
@@ -2939,7 +2260,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
               opts,
             )
           : undefined;
-      // The plan as first admitted. Review compares a revision with it, since the live plan may already be edited.
       const approved = stage === "Review" && !r.latest && !r.approved
         ? await host.call("approvedPlan", r.workspace, opts) : undefined;
       if (review && (await host.call("snapshot", r.workspace, opts)).full !== before.full)
@@ -2953,16 +2273,12 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         if (before.full !== r.clearance.before.full && !r.intent)
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
-        const step = automaticStep(r, final.calls, final.index, final.retry, call.id, thread);
         records.update(r, (v) => {
           const grants = v.writerEvidence.grants;
           if (!grants.some(w => w.run === v.workflowId && w.call === call.id && w.child === thread))
             grants.push({ run: v.workflowId!, attempt: v.args.attempt, call: call.id, child: thread, phase: stage });
-          const prior = v.clearance;
-          const original = retry && prior?.call === retry.id && prior.phase === stage ? prior.original ?? prior.before : undefined;
-          v.clearance = { child: thread, phase: stage, call: call.id, before, ...(original && { original }) };
+          v.clearance = { child: thread, phase: stage, call: call.id, before };
           delete v.beginRefusal;
-          if (step && !v.automatic?.some(item => item.call === step.call)) (v.automatic ??= []).push(step);
           if (approved) v.approved ??= approved;
         });
       }
@@ -2971,8 +2287,8 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         clearance: true,
         phase: stage,
         ...evidence,
-        instruction: "The accepted list contains the original verdicts. The evidence map identifies the latest verdict per phase. Resolve verdict references to acceptanceId when present, otherwise to call." +
-          (stage === "Archive" ? "" : " Rechecks identify outstanding checker findings and repairs. For decisions and revisions, fromRequest points to an accepted request, fromBlocker points to an observed blocker, and fromReview points to an accepted Review verdict. firstBlock and retryBlock identify the original or replacement accepted reports. A linked answer can carry an independent stock error directly. A finding records drift observed outside an accepted verdict. An answer's priorRevisions identifies entries in the priorRevisions map. A blocker's decisionId identifies the related owner decision, and revisionId identifies the revision that was already pending. Use the recorded owner answers in order."),
+        instruction: "The accepted list contains the original outcomes. The evidence map identifies the latest outcome per phase. Resolve outcome references to acceptanceId when present, otherwise to call." +
+          (stage === "Archive" ? "" : " Rechecks identify outstanding checker findings and repairs. For decisions and revisions, fromRequest points to an accepted request, fromBlocker points to an observed blocker, and fromReview points to an accepted Review outcome. A linked answer can carry an independent stock error directly. A finding records drift observed outside an accepted outcome. Use the recorded owner answers in order."),
         ...(stage !== "Archive" && {
           ...(current.approved && (stage === "Review" || stage === "Revise") && { approved: current.approved }),
         }),
@@ -2989,7 +2305,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       throw new Error("Begin this live call before continuing.");
     if (action === "opened") {
       if (!source) throw new Error("This phase has no selected skill.");
-      // A worker digest cannot prove reading. Loop checks the installed bytes against the pin and supplies them.
       const content = await checkedSkill(r, stage as SkillPhase, source, opts);
       if ((await host.call("snapshot", r.workspace, opts)).full !== c.before.full)
         throw new Error("Inputs changed before phase work. Repeat the independent check.");
@@ -3000,21 +2315,16 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       });
       return { accepted: true, skill: { path: source.path, content } };
     }
-    if (source && !c.opened && !(action === "result" && input.result?.kind === "blocked"))
+    if (source && !c.opened && !(action === "result" && input.result?.destination === "escalate"))
       throw new Error("Open the selected installed skill before phase work.");
     if (stage === "Archive") {
       if (action === "observe" && r.intent) {
         records.current(r);
-        return {
-          workflowResult: {
-            kind: "awaiting-writer-settlement" as const,
-            findings: [],
-            checks: [],
-            evidence: "Archive is pending full writer settlement. The owning parent can run bb openspec-loop status " + r.id + " --json.",
-          },
-        };
+        return { accepted: true, observed: true,
+          instruction: "Archive is pending full writer settlement. The owning parent runs bb openspec-loop status " + r.id + " --json." };
       }
-      if (r.intent) throw new Error("Recorded intent requires read-only observation.");
+      if (r.intent && !(action === "result" && input.result?.destination === "escalate"))
+        throw new Error("Recorded intent requires read-only observation or an escalation result.");
       if (!r.assessed || !r.verified) throw new Error("Missing verification evidence.");
       if (action === "observe") {
         if ((await host.call("snapshot", r.workspace, opts)).full !== r.verified.full)
@@ -3035,8 +2345,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         const generation = records.rootGeneration(r);
         let assessed = r.assessed;
         if (!(await host.call("gate", assessed, opts))) {
-          // The date moved while the call slept. Repeat the native assessment on the same verified inputs.
-          // Only the destination and assessment ID may differ, and no intent exists yet to retarget.
           const refreshed = await host.call("prepare", {
             workspace: r.workspace,
             change: r.request.change,
@@ -3051,34 +2359,34 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           assessed = refreshed;
         }
         await live(r, thread, input);
-        // Read the helper's identity before the reservation commits, so a restart cannot leave a bare ID.
         const identity = await host.call("processIdentity", input.pid, opts);
         records.reserve(r, assessed, input.pid, generation, identity);
         return { invocation: assessed.invocation };
       }
     }
     if (action !== "result" || !input.result) throw new Error("Unexpected phase operation.");
-    // A worker that reports while its own background work runs would record a verdict on unfinished checks.
-    // A failed listing is accepted here: writer settlement still fails closed on it before release.
     const running = await listBackgroundTasks(thread).catch(() => []);
     if (running.length) {
       records.current(r);
       return { accepted: false, correction: {
         action: "result" as const,
         tasks: running.map(({ itemId, description }) => ({ id: itemId, description })),
-        instruction: "Your background tasks are still running, so no result was recorded. Wait for them to exit inside this call, or stop them, then submit action result again in this same worker and call. If you stopped a task you could not wait for, report blocked and name it.",
+        instruction: "Your background tasks are still running, so no result was recorded. Wait for them to exit inside this call, or stop them, then submit action result again in this same worker and call. If you stopped a task you could not wait for, return escalate and name it.",
       } };
     }
     const result = input.result;
     checkVerdict(stage, result);
+    if (input.decision && result.destination !== "escalate")
+      throw new Error("Record a scope decision only with an escalate result.");
+    if (input.processes?.length && result.destination !== "escalate")
+      throw new Error("Record pending processes only with an escalate result.");
     const after = await host.call("snapshot", r.workspace, opts);
-    // A pending decision already fences continuation. Keep the verdict on the inputs checked at clearance.
-    if (stage === "Verify" && !pending && r.args.entry === "verify" && initialVerifyGrant(r, call.id))
+    if (stage === "Verify" && !awaitingOwner(r.decision) && !!r.args.verifyCheckpoint && initialVerifyGrant(r, call.id))
       verifyRetryInputs(r, after, r.args.verifyCheckpoint?.fingerprint);
     if ((stage === "Verify" || stage === "Review") && c.before.full !== after.full)
       throw new Error("The checked inputs changed during " + stage);
     let observation: Acceptance["blocker"];
-    if (stage === "Review" && result.kind !== "blocked") {
+    if (stage === "Review" && result.destination !== "escalate") {
       try {
         const { findings: issues } = await host.call(
           "review",
@@ -3091,70 +2399,28 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         observation = { kind: "native-review", evidence: "Native Review reassessment failed. " + String(error) };
       }
     }
-    // A clean Review of a revised plan classifies the revision. An automatic revision ruled beyond scope goes to the owner.
-    const revising = pendingRevision(r);
-    let beyond: Pick<OwnerDecision, "question" | "evidence" | "consequence" | "planRevision"> | undefined;
-    if (stage === "Review" && result.kind === "clean" && revising && r.revisedDecision === revising.id) {
-      if (!result.scope || !result.scopeReason)
-        throw new Error("Invalid Review verdict: a Review after a plan revision requires scope (within-scope or beyond-scope) and scopeReason.");
-      if (revising.automatic && result.scope === "beyond-scope") {
-        beyond = {
-          planRevision: true,
-          question: "Review ruled the automatic plan revision beyond the approved scope: " + result.scopeReason +
-            " Should the revision go ahead?",
-          evidence: "Proposed revision: " + revising.question + " " + revising.evidence + "\nReview reason: " + result.scopeReason,
-          consequence: "Revise receives the answer, then an independent Review judges the plan against the approved scope and your answer.",
-        };
+    const permission = await nativePermission(call, thread);
+    if (permission) observation = { kind: "permission", evidence: permission };
+    const drift = stage === "Apply" && !awaitingOwner(r.decision) ? scopeChange(r, after) : undefined;
+    let requestedDecision: Pick<OwnerDecision, "kind" | "question" | "evidence" | "consequence" | "planRevision"> | undefined;
+    if (!permission) {
+      if (drift) {
+        observation = { kind: "revision", evidence: drift.evidence };
+        requestedDecision = drift;
+      } else if (result.destination === "escalate" && input.decision) {
+        if (input.decision.kind === "permission") {
+          observation ??= { kind: "permission", evidence: input.decision.evidence };
+        } else requestedDecision = input.decision;
       }
     }
-    // After an interrupted writer, only a within-scope Review clears the partial work. An unclassified effect is uncertain, so it is held.
-    const interruptedWriter = r.interrupted?.phase === "Review" ? undefined : r.interrupted;
-    if (stage === "Review" && result.kind !== "blocked" && interruptedWriter && !beyond && result.scope !== "within-scope") {
-      const why = result.scopeReason ?? "Review did not classify the scope.";
-      beyond = {
-        planRevision: false,
-        question: "Review could not clear the work left by the interrupted " + interruptedWriter.phase + " writer: " + why +
-          " Should the change continue?",
-        evidence: "Interrupted " + interruptedWriter.phase + " call " + interruptedWriter.call + ". Review " +
-          (result.scope ? "ruled " + result.scope : "gave no scope") + ": " + why,
-        consequence: "Review runs again with your answer before any writer edits, and Apply then inspects the partial work first.",
-      };
-    }
-    if ((input.processes?.length || input.decision) && result.kind !== "blocked")
-      throw new Error("Record pending processes or a scope decision in a blocked result.");
-    const drift = stage === "Apply" && !pending ? scopeChange(r, after) : undefined;
-    const permission = result.kind === "blocked" ? await nativePermission(call, thread) : undefined;
-    let requestedDecision = pending || permission || input.decision?.kind === "permission" ? undefined : drift ?? input.decision;
-    const blocker = pending ?? drift ?? permission;
-    const retryable = result.kind === "blocked" && result.retryable === true &&
-      (stage === "Apply" || stage === "Verify") && !retry && !blocker &&
-      (!input.decision || input.decision.kind === "routine");
-    const first = retry?.status === "succeeded"
-      ? r.acceptances?.find(entry => entry.call === retry.id && !entry.superseded) : undefined;
-    if (retryable) requestedDecision = undefined;
-    else if (retry && result.kind === "blocked" && !blocker) {
-      const base = requestedDecision ?? (!input.decision ? first?.requested : undefined);
-      if (base) requestedDecision = { ...base, evidence: base.evidence + (first
-        ? "\nFirst blocked report: " + (first.result as { evidence: string }).evidence : "") + "\nRetry blocked report: " + result.evidence };
-    }
-    if (beyond || pending) observation ??= { kind: pending?.planRevision ? "revision" : "decision",
-      evidence: (beyond ?? pending)!.evidence };
-    if (requestedDecision?.planRevision && stage === "Apply")
-      observation = { kind: "revision", evidence: requestedDecision.evidence };
-    if (permission || input.decision?.kind === "permission")
-      observation = { kind: "permission", evidence: permission ?? input.decision!.evidence };
-    // Both observed drift and a validated request use the same revision budget.
-    const automatic = stage === "Apply" && !!requestedDecision?.planRevision &&
-      (r.autoRevisions ?? 0) < autoRevisionLimit;
-    // Under an open Revise interruption the retry's own clearance already contains the interrupted edits.
-    const guard = r.interrupted?.phase === "Revise" ? r.interrupted.before ?? r.interrupted.trusted ?? c.before : c.original ?? c.before;
+    const guard = r.interrupted?.phase === "Revise" ? r.interrupted.before ?? r.interrupted.trusted ?? c.before : c.before;
     if (
       stage === "Revise" &&
       (after.implementation !== guard.implementation || after.mainSpecs !== guard.mainSpecs)
     )
       throw new Error("Planning changed the implementation or canonical specs.");
     let assessed: Handoff["assessed"];
-    if (stage === "Verify" && result.kind === "clean" && !pending) {
+    if (stage === "Verify" && result.destination === "next" && !awaitingOwner(r.decision)) {
       try {
         assessed = await host.call(
           "prepare",
@@ -3172,62 +2438,33 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           evidence: "Native closeout assessment at " + r.workspace.changeDir + " failed. " + String(error) };
       }
     }
-    if (stage === "Archive" && result.kind !== "blocked")
+    if (stage === "Archive" && result.destination !== "escalate")
       throw new Error("Archive success requires confirmed disk evidence.");
     if ((await host.call("snapshot", r.workspace, opts)).full !== after.full)
       throw new Error("Inputs changed while recording phase evidence.");
     await live(r, thread, input);
-    // A direct Verify attempt has no Revise or Review calls, so it stops and resume carries the revision.
-    // A repeated result under the still-unreviewed automatic revision keeps the reroute.
-    const rerouting = !permission && r.args.entry !== "verify" && stage === "Apply" &&
-      (automatic || pending?.automatic === true);
-    // A checker that reports findings again on the workspace it checked last time, after a repair was accepted, made
-    // no progress however it words them. The existing round limit still applies.
     const checked = stage === "Review" || stage === "Verify" ? r.progress?.[stage] : undefined;
-    const stalled = result.kind === "findings" && (stage === "Review" || stage === "Verify") &&
+    const stalled = (stage === "Review" || stage === "Verify") && result.destination === "iterate" &&
       ((!!checked?.repaired && checked.fingerprint === after.full) || (checked?.rounds ?? 0) + 1 >= autoRounds);
     if (stalled) observation ??= { kind: "checker-progress", evidence: checked?.repaired && checked.fingerprint === after.full
       ? "The checker reported findings again on unchanged inputs after repair."
       : "The checker reached the limit of " + autoRounds + " rounds." };
-    const stopped = stalled || (observation && !rerouting &&
-      (observation.kind !== "native-review" || result.kind === "clean"));
+    if (requestedDecision) observation ??= { kind: requestedDecision.planRevision ? "revision" : "decision",
+      evidence: requestedDecision.evidence };
+    const stopped = stalled || result.destination === "escalate" ||
+      (!!observation && (observation.kind !== "native-review" || result.destination === "next"));
     records.update(r, (v) => {
       const previous = v.acceptances ?? [];
       const acceptanceId = previous.some(entry => entry.call === call.id) ? randomUUID() : undefined;
       const key = acceptanceId ?? call.id;
-      // Revise and Review resolve against the current automatic revision, whose ID the attempt's args never carry.
-      const pendingNow = pendingRevision(v);
-      const revisionId = pendingNow?.automatic ? pendingNow.id : v.args.revisionId;
-      let revision: Acceptance["revision"];
-      if (pending?.planRevision && observation?.kind === "revision") revision = { id: pending.id };
-      if (beyond) {
+      let revisionLink: Acceptance["revision"];
+      if (requestedDecision) {
         const id = randomUUID();
-        v.decision = { ...beyond, id };
-        (v.decisionSources ??= {})[id] = {
-          fromReview: key,
-          ...(beyond.planRevision
-            ? { priorRevisions: [revising!.id] }
-            : { interruptedWriter: { phase: interruptedWriter!.phase, call: interruptedWriter!.call } }),
-        };
-        revision = { id, source: "review" };
-      }
-      else if (requestedDecision) {
-        // Past the limit recordRevision keeps the decision with the owner and lists the earlier automatic revisions.
-        if (stage === "Apply" && requestedDecision.planRevision) {
-          const source = drift ? { fromBlocker: key, question: drift.question, consequence: drift.consequence }
-            : { fromRequest: key };
-          recordRevision(v, requestedDecision, { call: call.id, worker: thread }, source);
-          revision = { id: v.decision!.id, source: drift ? "blocker" : "requested",
-            ...(first && { firstBlock: acceptanceKey(first) }) };
-        } else {
-          const id = randomUUID();
-          v.decision = { ...requestedDecision, id };
-          (v.decisionSources ??= {})[id] = {
-            fromRequest: input.decision ? key : acceptanceKey(first!),
-            ...(first && { firstBlock: acceptanceKey(first) }),
-            ...(retry && { retryBlock: key }),
-          };
-        }
+        v.decision = { ...requestedDecision, id };
+        (v.decisionSources ??= {})[id] = drift
+          ? { fromBlocker: key, question: drift.question, consequence: drift.consequence }
+          : { fromRequest: key };
+        revisionLink = { id, source: drift ? "blocker" : "requested" };
       }
       const latest = {
         fingerprint: after.full,
@@ -3238,22 +2475,20 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         attempt: r.args.attempt,
         result,
         at: Date.now(),
-        ...(input.decision && { requested: input.decision }),
-        ...(retryable && { retryable: true as const }),
-        ...(rerouting && { reroute: "revise" as const }),
         ...(observation && { blocker: observation }),
         ...(stopped && { stop: true as const }),
       };
       v.latest = latest;
       const { at: _at, ...acceptance } = {
-        ...latest, run: v.workflowId!, meaning: after.meaning, ...(revision && { revision }),
-        ...(pending && observation?.kind === "decision" && { pendingDecisionId: pending.id }),
+        ...latest, run: v.workflowId!, meaning: after.meaning,
+        ...(revisionLink && { revision: revisionLink }),
+        ...(v.decision && !v.decision.answer && observation?.kind === "decision" && { pendingDecisionId: v.decision.id }),
       };
       if (stage === "Review" || stage === "Verify") {
-        if (result.kind === "clean") delete v.progress?.[stage];
-        else if (result.kind === "findings")
+        if (result.destination === "next") delete v.progress?.[stage];
+        else if (result.destination === "iterate")
           (v.progress ??= {})[stage] = { rounds: (checked?.rounds ?? 0) + 1, fingerprint: after.full, repaired: false };
-      } else if (result.kind === "done" && !observation && v.progress) {
+      } else if (result.destination === "next" && !observation && v.progress) {
         const open = v.progress[stage === "Revise" ? "Review" : "Verify"];
         if (open && (stage === "Revise" || stage === "Apply")) open.repaired = true;
       }
@@ -3262,39 +2497,34 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         [stage]: { attempt: r.args.attempt, call: call.id, ...(acceptanceId && { acceptanceId }),
           result, meaning: after.meaning, full: after.full },
       };
+      const dedupe = (entries: ProcessEntry[]) => {
+        const seen = new Map<string, ProcessEntry>();
+        for (const entry of entries) seen.set(entry.pid + "\0" + (entry.label ?? ""), entry);
+        return [...seen.values()];
+      };
       if (input.processes?.length) {
         const writer = v.writerEvidence.grants.find(w =>
           w.run === v.workflowId && w.call === c.call && w.child === c.child);
         if (!writer) throw new Error("Missing clearance witness for process report.");
-        writer.processes = [...new Set([...(writer.processes ?? []), ...(c.processes ?? []), ...input.processes])];
+        writer.processes = dedupe([...(writer.processes ?? []), ...(c.processes ?? []), ...input.processes]);
         v.clearance!.processes = writer.processes;
       }
-      // The writer that accounted for the partial work, or the Review of an interrupted Review, ends the interruption.
-      if ((stage === "Apply" && result.kind === "done" && !observation) ||
-          (stage === "Review" && result.kind !== "blocked" && !stopped && v.interrupted?.phase === "Review"))
+      if ((stage === "Apply" && result.destination === "next" && !observation) ||
+          (stage === "Review" && result.destination !== "escalate" && !stopped && v.interrupted?.phase === "Review"))
         delete v.interrupted;
-      if (stage === "Revise" && result.kind === "done" && revisionId)
-        v.revisedDecision = revisionId;
-      if (stage === "Review" && result.kind === "clean" && !observation) {
-        if (revisionId) v.reviewedDecision = revisionId;
-        // Keep this revision's own verdict: the evidence record holds only the latest Review.
-        if (revising?.automatic && result.scopeReason) {
-          const step = v.automatic?.find(s => s.kind === "plan-revision" && s.revisionId === revising.id);
-          if (step) {
-            step.verdict = result.scope + ": " + result.scopeReason + " (" + result.evidence + ")";
-            v.decisionSources![revising.id].fromReview = key;
-          }
-        }
+      if (stage === "Revise" && result.destination === "next" && v.args.revisionId)
+        v.revisedDecision = v.args.revisionId;
+      if (stage === "Review" && result.destination === "next" && !observation) {
+        if (v.args.revisionId) v.reviewedDecision = v.args.revisionId;
         v.reviewed = after;
         delete v.applied;
       }
-      if (stage === "Apply" && result.kind === "done" && !observation) v.applied = after;
+      if (stage === "Apply" && result.destination === "next" && !observation) v.applied = after;
       if (assessed) {
         v.verified = after;
         v.checks = result.checks;
         v.assessed = assessed;
       }
-      // A new submission replaces the current verdict for its call. Keep earlier verdicts that decisions still cite.
       const referenced = new Set(Object.values(v.decisionSources ?? {}).flatMap(decisionAcceptances));
       for (const entry of [...previous, acceptance]) {
         if (entry.revision?.firstBlock) referenced.add(entry.revision.firstBlock);
@@ -3306,90 +2536,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       v.acceptances = history.filter((entry, index) => index >= history.length - acceptanceKeep ||
         referenced.has(acceptanceKey(entry)) || latestKeys.has(acceptanceKey(entry)));
     });
-    const saved = records.get(r.id);
-    if (stage !== "Archive") return { workflowResult: phaseReceipt(saved, r.args, run.id, saved.latest!) };
-    return result;
-  }
-  function automaticStep(r: Handoff, calls: StockCall[], index: number, retry: StockCall | undefined,
-    call: string, worker: string): AutomaticStep | undefined {
-    const ids = { run: r.workflowId, call, worker };
-    if (retry) {
-      const failed = retry.status === "failed";
-      return runStep({ at: Date.now(), kind: failed ? "failed-call-retry" : "blocked-retry", reason: retryReason(r, retry) }, ids);
-    }
-    if (r.args.entry === "verify" && calls[index]?.phase === "Apply" && !calls.slice(0, index).some(c => c.phase === "Apply"))
-      return runStep({ at: Date.now(), kind: "verify-repair",
-        reason: "Direct Verify findings were routed to repair and an independent re-Verify" }, ids);
-    return undefined;
-  }
-  // Background coordinator: one single-flight pass over open handoffs with the recovery policy. It runs the same
-  // advance and status transitions the owning parent uses and never submits for a handoff those guards refuse.
-  const unsettled = new Map<string, Promise<unknown>>();
-  let pass: Promise<void> | undefined;
-  let rerun = false;
-  function reconcile(): Promise<void> {
-    if (pass) { rerun = true; return pass; }
-    pass = (async () => {
-      try { do { rerun = false; await reconcilePass(); } while (rerun); } finally { pass = undefined; }
-    })();
-    return pass;
-  }
-  const reconcileDue = (r: Handoff, now: number) => r.reconciliation?.nextCheckAt
-    ?? r.automatic?.find(s => s.kind === "deferral" && s.run === r.workflowId)?.dueAt ?? now;
-  // When each handoff was last attempted. Lost on reload, which only restarts the rotation.
-  const lastChecked = new Map<string, number>();
-  async function reconcilePass() {
-    const now = Date.now();
-    const open = records.open();
-    for (const id of lastChecked.keys()) if (!open.some(r => r.id === id)) lastChecked.delete(id);
-    // Handoffs not yet due are skipped, and the rest go least recently checked first, so more than a batch cannot starve.
-    const selected = open
-      .filter(r => r.args.recovery && !r.staleRelease && !unsettled.has(r.id) && reconcileDue(r, now) <= now &&
-        !(awaitingOwner(r.decision) && !r.ownerStopped))
-      .sort((a, b) => (lastChecked.get(a.id) ?? 0) - (lastChecked.get(b.id) ?? 0) || reconcileDue(a, now) - reconcileDue(b, now))
-      .slice(0, reconcileBatch);
-    for (const r of selected) { lastChecked.set(r.id, now); await reconcileOne(r); }
-  }
-  function noteReconciliation(r: Handoff, reason: string) {
-    try {
-      records.reconciliation(r.id, { at: Date.now(), reason: reason.slice(0, 300), nextCheckAt: Date.now() + reconcileRetry },
-        { attempt: r.args.attempt, run: r.workflowId });
-    } catch { /* the handoff is gone */ }
-  }
-  async function reconcileOne(r: Handoff) {
-    const operation = (async () => {
-      const owner = await ownerState(r.owner);
-      if (owner !== "live") return { reason: "The owning parent thread is " + owner + ". Nothing is submitted in the background." };
-      if (r.workflowId && !r.ownerStopped) {
-        const h = await stockFor(r).history(r.workflowId);
-        return terminal(h.run.status) ? { result: await advance(r.owner, r.workflowId) } : {};
-      }
-      return { result: await status(r.owner, r.id) };
-    })();
-    const settled = operation.finally(() => { unsettled.delete(r.id); });
-    unsettled.set(r.id, settled);
-    settled.catch(() => {});
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), reconcileTimeout); });
-    try {
-      const outcome = await Promise.race([settled, timeout]);
-      if (outcome === "timeout") return noteReconciliation(r, "The background operation exceeded " + reconcileTimeout / 1000 + " seconds.");
-      if (outcome.reason) return noteReconciliation(r, outcome.reason);
-      // A settlement blocker is neither error nor success: claims and any record stay, and status shows it live.
-      const result = outcome.result as { settlement?: unknown; settling?: unknown } | null | undefined;
-      if (result && (result.settlement || result.settling)) return;
-      if (records.get(r.id).reconciliation) records.reconciliation(r.id, undefined, { attempt: r.args.attempt, run: r.workflowId });
-    } catch (error) {
-      noteReconciliation(r, String(error instanceof Error ? error.message : error));
-    } finally { clearTimeout(timer); }
+    return { accepted: true };
   }
   return {
-    reconcile,
-    // True when a thread is the owning parent of an open recovery handoff, or a worker that parent owns.
-    involves: (...threads: (string | null | undefined)[]) =>
-      records.open().some(r => r.args.recovery && threads.includes(r.owner)),
     start,
-
     prepare,
     preparationStatus,
     release(owner: string, id: string) {
@@ -3408,17 +2558,15 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     async stop(owner: string, id: string) {
       const r = records.stop(owner, id);
       const runId = stoppedRun(r);
-      // A repeated stop rechecks the run in stock like status does; the first stop sends directly so its error is recorded.
       let reply: unknown;
       const onReply = (v: unknown) => { reply = v; };
       const settled = r.cancellation ? await reconcileCancellation(r, onReply) : runId ? await cancelRun(r.id, runId, r, onReply) : records.get(r.id);
-      // The stock reply of this invocation's own request comes first; Loop's report fields win any overlap.
       const stock = reply && typeof reply === "object" && !Array.isArray(reply) ? reply : {};
       return { ...stock, ...await report(settled) };
     },
     answer(owner: string, id: string, attempt: string, decisionId: string, answer: string) {
       const r = records.owner(owner, id);
-      if (r.closed || r.outcome || r.args.attempt !== attempt || r.decision?.id !== decisionId || r.decision.answer || r.decision.automatic)
+      if (r.closed || r.outcome || r.args.attempt !== attempt || r.decision?.id !== decisionId || r.decision.answer)
         throw new Error("Stale owner decision.");
       records.update(r, (v) => {
         v.decision!.answer = answer;
@@ -3427,7 +2575,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       return { accepted: true };
     },
     async resolve(owner: string, id: string, intentId: string, observation: string) {
-      // The row is read once any other settlement of this handoff has ended. Status runs after, since it settles too.
       const resolved = await exclusiveSettlement(id, async () => {
         const r = records.owner(owner, id);
         if (r.closed && r.decision?.id === intentId && r.decision.answer === observation && r.inspection?.observation === observation)
@@ -3438,7 +2585,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         const current = await host.call("observe", { intent: r.intent }, options(r));
         if (!isDeepStrictEqual(current, r.inspection))
           throw new Error("Observed disk changed since inspection.");
-        // A deleted owner or new activity after the re-observation must keep the holds.
         await intentProof(r, true);
         if (await ownerState(r.owner) !== "live") throw new Error("The owning parent is no longer live; the holds stay.");
         records.resolve(r, intentId, observation);

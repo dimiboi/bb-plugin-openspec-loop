@@ -1,6 +1,5 @@
 import { lstat, readFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
-import { parser } from "@lezer/markdown";
+import { basename, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import type { Workspace } from "./host-contract.ts";
 import { command, inside, scoped, type Command } from "./host-workspace.ts";
@@ -12,7 +11,15 @@ export function mainSpecDigest(entries: Awaited<ReturnType<typeof readTree>>) {
   return digest(JSON.stringify(entries.map(({ path, mode, content }) => ({ path, mode, content }))));
 }
 
-export async function snapshot(workspace: Workspace, archivePath?: string, signal?: AbortSignal) {
+type ApplyTask = { line: number; done: boolean; description: string; sourcePath: string };
+async function readApplyTasks(workspace: Workspace, signal?: AbortSignal, run: Command = command): Promise<ApplyTask[]> {
+  const change = basename(workspace.changeDir);
+  const apply = progressSchema.parse(JSON.parse(
+    await run("openspec", scoped(["instructions", "apply", "--change", change, "--json"], workspace.store), workspace.checkout, signal),
+  ));
+  return apply.tasks;
+}
+export async function snapshot(workspace: Workspace, archivePath?: string, signal?: AbortSignal, run: Command = command) {
   const [{ plan: { artifacts: plan, config }, evidence: delivery }, specs] = await Promise.all([
     reader.readDelivery(workspace, archivePath, signal),
     readTree(join(workspace.planningRoot, "openspec", "specs")),
@@ -28,12 +35,20 @@ export async function snapshot(workspace: Workspace, archivePath?: string, signa
     const bytes = captured.get(trackedTasks);
     const tasks = bytes?.toString("utf8");
     if (tasks !== undefined && bytes?.equals(Buffer.from(tasks))) {
-      const normalized = normalizeCheckboxes(tasks);
-      const lines = tasks.split("\n");
-      for (const [i, line] of normalized.split("\n").entries()) {
-        if (line !== lines[i] && /\[\s*[xX]\s*\]/.test(lines[i])) completedTasks.push(lines[i].trim());
+      if (archivePath) {
+        // Archived changes are no longer active; their raw bytes stay the deterministic plan evidence.
+      } else {
+        const typed = await readApplyTasks(workspace, signal, run);
+        const lines = tasks.split("\n");
+        const taskLines = typed;
+        for (const task of taskLines) {
+          const index = task.line - 1;
+          if (index < 0 || index >= lines.length) continue;
+          if (task.done) completedTasks.push(lines[index].trim());
+          lines[index] = lines[index].replace(/^(\s*(?:[-*+]|\d{1,9}[.)])\s*)\[[^\]]*\]/, "$1[ ]");
+        }
+        planMeaning[taskIndex] = { ...planMeaning[taskIndex], content: digest(lines.join("\n")) };
       }
-      planMeaning[taskIndex] = { ...planMeaning[taskIndex], content: digest(normalized) };
     }
   }
   const evidence = {
@@ -59,37 +74,6 @@ export async function approvedPlan(workspace: Workspace) {
   return [...captured].map(([path, bytes]) => ({ path, content: bytes.toString("utf8") }))
     .sort((a, b) => a.path.localeCompare(b.path));
 }
-
-export function normalizeCheckboxes(tasks: string) {
-  // Keep source offsets stable while letting Markdown recognize bare CR line
-  // breaks. OpenSpec itself matches checkbox markers one LF-delimited line at a time.
-  const tree = parser.parse(tasks.replace(/\r(?!\n)/g, "\n"));
-  const references = new Set<string>();
-  tree.iterate({ enter(entry) {
-    if (entry.name === "LinkLabel" && entry.node.parent?.name === "LinkReference") {
-      references.add(tasks.slice(entry.from, entry.to).toLowerCase());
-    }
-  } });
-  let offset = 0;
-  return tasks.split("\n").map((line) => {
-    const start = offset;
-    offset += line.length + 1;
-    return line.replace(
-      /^(\s*(?:[-*+]|\d{1,9}[.)])\s*)\[(?:\s*[^\]\s]?\s*\](?![([])|\s+\])/,
-      (marker: string, prefix: string) => {
-        const cursor = tree.cursorAt(start + prefix.length, 1);
-        do {
-          if (literalMarkdown.has(cursor.name) || (cursor.name === "Link" &&
-              references.has(tasks.slice(cursor.from, cursor.to).toLowerCase()))) return marker;
-        } while (cursor.parent());
-        return prefix + "[ ]";
-      },
-    );
-  }).join("\n");
-}
-
-const literalMarkdown = new Set(["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock", "HTMLTag", "Comment",
-  "CommentBlock", "ProcessingInstruction", "ProcessingInstructionBlock", "LinkReference"]);
 
 const statusSchema = z.object({
   schemaName: z.literal("spec-driven"),
