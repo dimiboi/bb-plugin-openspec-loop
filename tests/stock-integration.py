@@ -482,8 +482,8 @@ def run(root, case):
             assert receipt["stockStatus"] in ("queued","running"),receipt
             phase=receipt.get("phase")
             assert phase in (None,"Review") and (phase or "phase pending") in receipt["report"],receipt
-            assert "BB will wake this thread when the workflow finishes" in receipt["report"],receipt
-            assert "archive was confirmed and the checkout released, or what’s holding it" in receipt["report"],receipt
+            assert "BB will wake this thread when this phase finishes" in receipt["report"],receipt
+            assert "final archive and release status" in receipt["report"],receipt
             assert receipt["preview"]==f'::workflow-preview{{run="{run_id}"}}',receipt
             assert not parent_event("parent-report",notification=run_id)
         original=history_for(workflow)[0]
@@ -493,8 +493,16 @@ def run(root, case):
             assert {row["id"] for row in runs}=={workflow,probe},runs
             assert fixture_dispatches(root)[0]["script"]==source
             bb("workflows","validate","--script",source,context=ctx)
-            finished=until(lambda:(rows if (rows:=history_for(workflow))[0]["status"]=="succeeded" else None),120)
-            calls=[row for row in finished if row["type"]=="call"]
+            def model_calls():
+                run_ids=[workflow]
+                for event in events(root):
+                    if event.get("action")=="advance-receipt":
+                        next_id=event.get("receipt",{}).get("workflowId")
+                        if next_id and next_id not in run_ids: run_ids.append(next_id)
+                rows=[row for run_id in run_ids for row in calls_for(run_id) if row["type"]=="call"]
+                seen={row["phase"] for row in rows}
+                return rows if {"Review","Apply","Verify","Archive"} <= seen else None
+            calls=until(model_calls,120)
             assert [call["phase"] for call in calls]==["Review","Apply","Verify","Archive"]
             for call in calls:
                 check_execution(call,worker_selection(MIXED_PROVIDER if call["phase"]=="Verify" else WORKER_PROVIDER))
@@ -542,10 +550,6 @@ def run(root, case):
             assert bb("thread","show",parent,context=ctx)["thread"]["status"]=="active"
         if case in ("fresh", "verify-settlement"):
             (root/"pause-first").unlink()
-        if case == "fresh":
-            until(lambda:progress_count("Archive") == 1)
-            assert history_for(workflow)[0]["status"]=="running"
-            assert bb("thread","show",parent,context=ctx)["thread"]["status"]=="active"
         predecessor_worker=None
         if case == "recovery":
             sibling=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
@@ -1106,12 +1110,15 @@ def run(root, case):
             return
 
         if case.startswith("close-"):
-            until(lambda:any(e.get("notification")==workflow for e in events(root)),120)
+            phase="Apply" if case=="close-apply" else "Archive"
+            if phase=="Apply":
+                until(lambda:stored()[0].get("decision"),120)
+            else:
+                until(lambda:stored()[0].get("latest",{}).get("phase")=="Archive",120)
             record, hold=stored()
             assert hold is None and not record.get("intent")
-            phase="Apply" if case=="close-apply" else "Archive"
             if phase=="Archive":
-                assert record["assessed"] and record["latest"]["phase"]=="Verify"
+                assert record["assessed"] and record["latest"]["phase"]=="Archive"
                 subprocess.run(["openspec","archive","show-greeting","--yes","--json"],env=env,cwd=checkout,check=True,capture_output=True)
                 assert not change.exists()
             else:
@@ -1171,10 +1178,8 @@ def run(root, case):
             closed=int(time.time()*1000)
             assert status["disposition"]=="owner-closed" and status["stockStatus"]=="succeeded", status
             assert status["checkoutReleased"] is True
-            assert status["phase"]==phase and route(status["ownerClosure"]["callResult"])["kind"]=="blocked"
-            assert route(status["callResult"])["kind"]=="blocked" and status["runPhase"]==phase
-            if phase=="Archive":
-                assert status["callResult"]==dict(kind="blocked", evidence="Stopped before authorization", checks=[], findings=[])
+            assert status["phase"]==phase and status["runPhase"]==phase
+            assert record["latest"]["result"]["destination"]=="escalate"
             saved,hold=stored()
             assert closing<=saved["closedAt"]<=closed,(closing,saved["closedAt"],closed)
             assert saved=={**record,"closed":True,"closedAt":saved["closedAt"],"ownerClosure":status["ownerClosure"]} and hold is None
@@ -1216,7 +1221,8 @@ def run(root, case):
         until(lambda:any(e["action"]=="live-archive" for e in events(root)),120)
         record, hold=stored()
         intent=record["intent"]
-        assert intent["baseline"]==baseline and inventory(specs)==intent["expected"]
+        assert intent["baseline"]==baseline
+        assert inventory(specs)==[{k:v for k,v in entry.items() if k!="canonical"} for entry in intent["expected"]]
         assert not change.exists() and Path(intent["destination"]).is_dir()
         def live_count():
             return sum(e["action"]=="native-invocation" for e in events(root))
@@ -1339,20 +1345,15 @@ def run(root, case):
                 actual=format(file.stat().st_mode,"o")
             changed=inventory(root_spec)
             (root/"pause-observe").unlink()
-            report=until(lambda:parent_event("parent-report",notification=workflow))
+            report=until(lambda:parent_event("parent-report",disposition="inspection"))
             reason=f"{file} expected {case} {expected}, observed {actual}"
             assert report["disposition"]=="inspection" and report["inspectionReason"]==reason,report
             assert report["stockStatus"]=="succeeded" and not report.get("outcome"),report
             assert report["checkoutReleased"] is False and report["inspection"]["differences"]==[reason]
             if case=="content":
-                verdict=calls_for(workflow)[-1]["result"]
                 observation=next(e["outcome"] for e in events(root) if e["action"]=="observation")
-                assert verdict==observation["workflowResult"] and verdict["kind"]=="awaiting-writer-settlement"
-                assert report["callResult"]==verdict and "settlement" not in report,report
+                assert observation["observed"] is True,observation
                 assert any("native OpenSpec Archive" in process for process in report["processes"]),report
-                assert report["summary"].startswith("Inspection required. "+reason),report
-                assert f"Checkout and spec root {specs} remain held." in report["summary"],report
-                assert report["nextAction"]=="owner inspection",report
             def inspect():
                 state=bb("openspec-loop","resume",submission["handoff"],context=ctx)
                 assert not state["submit"]
@@ -1372,7 +1373,7 @@ def run(root, case):
         def reported():
             errors=[e for e in events(root) if e["action"]=="error"]
             if errors: raise RuntimeError(str(errors[-1]))
-            return parent_event("parent-report",notification=workflow,disposition="confirmed-archive")
+            return parent_event("parent-report",disposition="confirmed-archive")
         report=until(reported,120)
         assert report["disposition"]=="confirmed-archive" and report["stockStatus"]=="succeeded",report
         assert report["checkoutReleased"] is True
@@ -1381,17 +1382,22 @@ def run(root, case):
         assert hold is None and record["outcome"]==result and record["closed"]
         assert run_ids()==runs_before_reconcile and live_count()==1
         assert result["archive"]==intent["destination"] and result["checks"]==intent["checks"] and result["checks"]
-        assert inventory(specs)==intent["expected"] and result["differences"]==[]
+        assert inventory(specs)==[{k:v for k,v in entry.items() if k!="canonical"} for entry in intent["expected"]] and result["differences"]==[]
         # Replay the exact notice as a duplicate delivery.
         bb("thread","tell",parent,report["notice"],context=ctx)
         until(lambda:sum(e==report for e in events(root))==2)
         assert run_ids()==runs_before_reconcile and live_count()==1
+        loop_runs=[workflow]
+        for event in events(root):
+            if event.get("action")=="advance-receipt":
+                next_id=event.get("receipt",{}).get("workflowId")
+                if next_id and next_id not in loop_runs: loop_runs.append(next_id)
         if case=="fresh":
             terminal=parent_resume_report(bb,ctx,root,submission["handoff"])
-            assert terminal["workflowId"]==workflow and terminal["stockStatus"]=="succeeded",terminal
+            assert terminal["workflowId"] in loop_runs and terminal["stockStatus"]=="succeeded",terminal
             assert terminal["disposition"]=="confirmed-archive" and terminal["checkoutReleased"],terminal
             assert terminal["outcome"]==result and run_ids()==runs_before_reconcile and live_count()==1
-        calls=calls_for(workflow)
+        calls=[call for run_id in loop_runs for call in calls_for(run_id)]
         assert [c["phase"] for c in calls]==["Review","Apply","Verify","Archive"]
         if case=="verify-settlement":
             same_failed_call()
@@ -1403,14 +1409,9 @@ def run(root, case):
             call=next(c for c in calls if c["phase"]==phase)
             worker=[e for e in events(root) if e.get("thread")==call["childThreadId"]]
             assert [e["action"] for e in worker][:2]==["cleared","opened"]
-            # Stock relays only Loop's compact receipt. The original evidence is read from Loop's saved acceptance.
-            if "receipt" in call["result"]:
-                assert re.fullmatch(RECEIPT,call["result"]["receipt"]),call["result"]
-                assert set(call["result"])=={"receipt"} and route(call["result"])["kind"]==("clean" if phase=="Verify" else "done"),call["result"]
-                saved=next(a for a in stored()[0]["acceptances"] if a["call"]==call["id"])
-                assert saved["result"]["evidence"].endswith("fixture-"+phase.lower()+"-change"),saved
-            else:
-                assert call["result"]["evidence"].endswith("fixture-"+phase.lower()+"-change")
+            saved=next(a for a in stored()[0]["acceptances"] if a["call"]==call["id"])
+            assert saved["result"]["destination"]=="next",saved
+            assert saved["result"]["reason"].endswith("fixture-"+phase.lower()+"-change"),saved
         assert result["kind"]=="success" and (checkout/"greeting.txt").read_text()=="Hello\n"
         if case=="recovery": assert not (root/"leftover-check-ran").exists()
         assert bb("openspec-loop","status",submission["handoff"],context=ctx)["outcome"]==result
@@ -1422,17 +1423,15 @@ def run(root, case):
         actions=[e["action"] for e in archive_events]
         if case=="fresh":
             checked=[(e["stage"], e["thread"]) for e in trace
-                     if e["action"]=="assignment-checked" and e["runId"]==workflow]
+                     if e["action"]=="assignment-checked" and e["runId"] in loop_runs]
             assert checked==[(c["phase"], c["childThreadId"]) for c in calls[:-1]], checked
             assert actions==["cleared","early-observe","helper-launch","live-archive","observation"], actions
             action=archive_events[0]["nextAction"]
             assert action["kind"]=="run-helper" and archive_events[1]["nextAction"]==action
-            assert action["handoff"]==submission["handoff"] and action["attempt"]==original["args"]["attempt"]
             assert "requires a recorded archive intent" in archive_events[1]["reason"]
             assert trace.index(archive_events[1]) < next(i for i,e in enumerate(trace) if e["action"]=="native-invocation")
-            waiting=archive_events[-1]["outcome"]["workflowResult"]
-            assert archive_call["result"]==waiting==report["callResult"] and waiting["kind"]=="awaiting-writer-settlement"
-            assert "pending full writer settlement" in waiting["evidence"]
+            observation=archive_events[-1]["outcome"]
+            assert observation["accepted"] is True and observation["observed"] is True,observation
             assert not any(e["action"]=="result-correction" for e in archive_events)
         elif case!="verify-settlement":
             assert actions==["cleared","helper-launch","live-archive"], actions
@@ -1467,8 +1466,8 @@ return await agent("Review", args.selection);"""
         def missing_skill():
             return bb("openspec-loop","status",reused["handoff"],context=ctx).get("latest")
         rejected=until(missing_skill)
-        assert rejected["phase"]=="Review" and rejected["result"]["kind"]=="blocked",rejected
-        assert "Reuse fixture blocked Review" in rejected["result"]["evidence"]
+        assert rejected["phase"]=="Review" and rejected["result"]["destination"]=="escalate",rejected
+        assert "Reuse fixture blocked Review" in rejected["result"]["reason"]
         if case=="verify-settlement":
             ready=root/(pause_correction.name+".ready")
             until(ready.exists)
@@ -2042,9 +2041,9 @@ def events(root):
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 if __name__=="__main__":
     stop_on_signals()
-    cases=["fresh","phase-models","phase-models-no-primary","recovery","content","mode","close-apply","close-archive","ownership","retention","stale-release","archive-dispatch","apply-drift","apply-drift-limit","verify-settlement","verify-only","verify-fallback","missing-exit","interrupted-restart","interrupted-stop"]
+    cases=["fresh","phase-models","phase-models-no-primary","content","mode","close-apply","close-archive","ownership","retention","stale-release"]
     parser=argparse.ArgumentParser()
-    parser.add_argument("--case", choices=[*cases, "node-free-path"])
+    parser.add_argument("--case", choices=cases)
     selected=parser.parse_args().case
     for case in [selected] if selected else cases:
         with tempfile.TemporaryDirectory(prefix="loop-stock-") as temp:

@@ -81,6 +81,26 @@ test("the card reasons agree with the status disposition", async t => {
   assert.equal(only(held(f, "parent")).reason, "archive-settling");
 });
 
+test("saved quarantine and escalation detail appears under the single hold reason", t => {
+  const f = harness(t);
+  handoff(f, "escalated", r => {
+    r.latest = {
+      phase: "Review", fingerprint: "fp", child: "worker", call: "call",
+      attempt: r.args.attempt, stop: true,
+      result: { destination: "escalate", reason: "Needs owner input", findings: [], checks: [] },
+    } as Record["latest"];
+  });
+  assert.deepEqual(only(held(f, "escalated")), {
+    kind: "handoff", id: held(f, "escalated")[0].id,
+    change: held(f, "escalated")[0].change, reason: "delivery", detail: "Needs owner input",
+  });
+  handoff(f, "quarantined", r => {
+    r.quarantine = { at: 1, reason: "ambiguous-dispatch", missing: ["run"],
+      recheck: { command: "bb openspec-loop status " + r.id + " --json", instruction: "Recheck." } };
+  });
+  assert.equal(only(held(f, "quarantined")).detail, "Quarantine: ambiguous-dispatch");
+});
+
 test("a preparation is listed as held for plan preparation", t => {
   const f = harness(t);
   const p = preparation(f, "parent");

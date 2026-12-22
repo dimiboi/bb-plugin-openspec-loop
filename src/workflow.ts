@@ -67,12 +67,14 @@ function sourceInstruction(current) {
     " source against its pin and returns its content as skill.content. Do no phase work or edits until opened returns accepted: true; then follow that content for the named change. If opened is refused, return escalate naming the phase, selected skill and reason before editing." : "";
 }
 const selection = args.phaseModels[stage];
-await agent(prompt, {
+const options = {
   phase: stage,
   title: stage + ": " + args.change,
   provider: selection.provider,
   model: selection.model,
   reasoningLevel: selection.reasoningLevel
-});
+};
+phase(stage);
+await agent(prompt, options);
 return { phase: stage };
 `;

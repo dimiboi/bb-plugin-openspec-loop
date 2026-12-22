@@ -12,6 +12,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `checkoutReleased` | Whether this handoff released its checkout claim. | Always | No |
 | `settlement` | Current diagnostic from an incomplete writer-settlement check on an open handoff. | When available | No |
 | `settling` | `{ run, call, worker, since }` while a worker is still finishing the turn in which it reported. Shown in place of `settlement` for up to 10 minutes after the run ended. | When settling | No |
+| `automaticSteps` | Saved audit of automatic actions that remain, currently `stale-release` entries. Automatic retries, revisions and recovery are removed. | Always, possibly empty | No |
 | `inspectionReason` | First recorded difference, suppressed once archive is confirmed. | When available | No |
 | `stockStatus` | Stock run status or a Loop fallback. See below. | Always | No |
 | `handoff` | Stable Loop handoff ID. | Always | No |
@@ -37,7 +38,7 @@ The table describes a delivery handoff report. An omitted key is absent from ser
 | `callChild` | Last stock call worker ID, live or saved at owner closure. | When defined | Yes |
 | `callResult` | Last stock call result, live or saved at owner closure. | When defined | Yes |
 | `callError` | Last stock call error, live or saved at owner closure. | When defined | Yes |
-| `providerCause` | Provider failure cause attributed to the exact stock worker and provider turn, for display. | When attribution succeeds | No |
+| `providerCause` | Provider failure cause attributed to the exact stock worker and provider turn, for display, including its structured category, HTTP status and provider code when present. | When attribution succeeds | No |
 | `failureAttribution` | Diagnostic when worker metadata, events or conflicting turn evidence prevent attribution. The stock run and call errors remain available. | When a worker evidence check fails | No |
 | `failedDispatch` | `true` when complete history proves a failure entering a phase without its call. | When proven | No |
 | `ownerClosure` | Durable execution evidence saved on owner close, including any abandonment reason. | When recorded | No |

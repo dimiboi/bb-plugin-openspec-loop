@@ -16,7 +16,7 @@ type Turn = {
   errors: Map<string, number>;
   stockErrors: Map<string, number>;
   // Terminal provider errors with their structured metadata, in event order.
-  providerErrors: { cause: string; errorInfo?: { category?: unknown; httpStatusCode?: number | null; providerCode?: string | null; retryAfterMs?: unknown } | null; createdAt: number }[];
+  providerErrors: { cause: string; errorInfo?: { category?: unknown; httpStatusCode?: number | null; providerCode?: string | null } | null; createdAt: number }[];
 };
 // A started turn with no terminal outcome is still finishing, which differs from conflicting evidence.
 export class Settling extends Error {
@@ -302,6 +302,17 @@ export function failedCallTurn(events: Event[], call: History["calls"][number]) 
 
 export function failureCause(failed: ReturnType<typeof failedCallTurn>) {
   if (!failed) return undefined;
+  const provider = failed.providerErrors.filter(error => error.createdAt <= failed.finishedAt);
+  if (provider.length === 1) {
+    const { cause, errorInfo } = provider[0];
+    const facts = errorInfo ? [
+      errorInfo.category,
+      errorInfo.httpStatusCode === null || errorInfo.httpStatusCode === undefined
+        ? null : "HTTP " + errorInfo.httpStatusCode,
+      errorInfo.providerCode,
+    ].filter((fact, index, list) => fact !== null && fact !== undefined && list.indexOf(fact) === index) : [];
+    return cause + (facts.length ? " (" + facts.join(", ") + ")" : "");
+  }
   const { errors, finishedAt } = failed;
   const causes = [...errors].filter(([, createdAt]) => createdAt <= finishedAt);
   return causes.length === 1 ? causes[0][0] : undefined;

@@ -15,15 +15,24 @@ export const row = z.object({
 });
 export type CloseoutRow = z.infer<typeof row>;
 
+function escalationReason(r: Record): string | undefined {
+  if (r.latest?.attempt !== r.args.attempt) return undefined;
+  const result = r.latest?.result;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return undefined;
+  const value = result as { destination?: unknown; reason?: unknown };
+  return value.destination === "escalate" && typeof value.reason === "string" ? value.reason : undefined;
+}
+
 // The first reason that applies, in the order the spec fixes. Reads saved fields only.
 function reason(r: Record): Pick<CloseoutRow, "reason" | "detail"> {
   if (r.decision && !r.decision.answer) return { reason: "decision", detail: r.decision.question };
   if (r.outcome) return { reason: "archive-settling" };
   if (r.inspection) return { reason: "inspection", detail: r.inspection.differences[0] };
   if (r.intent) return { reason: "archive-hold" };
-  if (!r.workflowId) return { reason: "submission-unproven" };
-  if (r.ownerStopped) return { reason: "owner-stopped" };
-  return { reason: "delivery" };
+  const savedDetail = r.quarantine ? "Quarantine: " + r.quarantine.reason : escalationReason(r);
+  if (!r.workflowId) return { reason: "submission-unproven", ...(savedDetail && { detail: savedDetail }) };
+  if (r.ownerStopped) return { reason: "owner-stopped", ...(savedDetail && { detail: savedDetail }) };
+  return { reason: "delivery", ...(savedDetail && { detail: savedDetail }) };
 }
 
 export function closeoutRows(handoffs: Record[], preparations: Preparation[]): CloseoutRow[] {

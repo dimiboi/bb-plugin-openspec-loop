@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkVerdict, phaseInput, transition, verdict } from "../src/loop.ts";
+import { checkVerdict, phaseInput, supportedBbVersion, transition, verdict } from "../src/loop.ts";
 import { harness, lifecycleEvents, request } from "./fixtures/workflow-harness.ts";
 import { workflowSource } from "../src/workflow.ts";
-import { checkRepairs } from "../src/worker-settlement.ts";
+import { checkRepairs, failedCallTurn, failureCause } from "../src/worker-settlement.ts";
 
 const issue = { location: "feature.ts:3", expected: "Handle all inputs", evidence: "Empty input failed" };
 const nextOutcome = { destination: "next" as const, reason: "accepted", findings: [], checks: ["full suite"] };
@@ -219,6 +219,11 @@ test("pending owner decisions block clearance and advance; routine/scope decisio
   const before = f.dispatches.length;
   await f.api.advance("parent", saved.workflowId!);
   assert.equal(f.dispatches.length, before);
+  f.api.answer("parent", id, r.args.attempt, saved.decision!.id, "Use A");
+  const resumed = await f.api.resume("parent", id);
+  assert.ok(resumed?.workflowId);
+  assert.equal(current(f, id).args.entry, "review");
+  assert.ok(current(f, id).args.answers?.some(answer => answer.id === saved.decision!.id && answer.answer === "Use A"));
 });
 
 test("a permission escalation records a native blocker without creating an answerable Loop decision", async t => {
@@ -368,7 +373,7 @@ test("native permission evidence on a next result blocks continuation", async t 
 });
 
 test("the packaged workflow runs one schema-less phase call and forwards no receipt or Archive result", () => {
-  assert.match(workflowSource, /await agent\(prompt, \{/);
+  assert.match(workflowSource, /await agent\(prompt, options\);/);
   assert.doesNotMatch(workflowSource, /bb_workflow_result/);
   assert.doesNotMatch(workflowSource, /receiptSchema|receiptPattern|workflowResult/);
   assert.doesNotMatch(workflowSource, /\bschema\s*:/);
@@ -390,6 +395,9 @@ test("explicit Verify-only resume starts a fresh Verify from the saved Apply che
   h.run.status = "failed";
   h.calls[0].status = "failed";
   h.calls[0].result = null;
+  f.store.update(current(f, id), row => {
+    row.progress = { Verify: { rounds: 3, fingerprint: "input-hash", repaired: false } };
+  });
 
   const status = await f.api.status("parent", id);
   assert.equal((status?.recovery as { kind?: string } | undefined)?.kind, "verify-only");
@@ -398,7 +406,12 @@ test("explicit Verify-only resume starts a fresh Verify from the saved Apply che
   const saved = current(f, id);
   assert.equal(saved.args.entry, "verify");
   assert.ok(saved.args.verifyCheckpoint);
+  assert.equal(saved.progress, undefined);
 
+  await runPhase(f, id, iterateOutcome);
+  await advanceTo(f, id, "apply");
+  await runPhase(f, id, nextOutcome);
+  await advanceTo(f, id, "verify");
   await runPhase(f, id, nextOutcome);
   const archive = await advanceTo(f, id, "archive");
   assert.equal(archive.args.entry, "archive");
@@ -411,4 +424,110 @@ test("the structured correction invariant requires zero repair attempts", () => 
     childThreadId: "worker", result: null, repairAttempts: 0 } as Parameters<typeof checkRepairs>[0];
   assert.doesNotThrow(() => checkRepairs(call));
   assert.throws(() => checkRepairs({ ...call, repairAttempts: 1 }), /Unresolved corrective send coverage/);
+});
+
+test("owner stop blocks clearance and starts no successor", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const r = current(f, id);
+  const h = f.publish(id, "Review");
+  const thread = h.calls[0].childThreadId!;
+  await f.api.stop("parent", id);
+  assert.equal(current(f, id).ownerStopped, true);
+  const before = f.dispatches.length;
+  await assert.rejects(phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" }),
+    /Wait read-only/);
+  assert.equal(f.dispatches.length, before);
+});
+
+test("a result submitted while background tasks run is refused with a correction", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const r = current(f, id);
+  const h = f.publish(id, "Review");
+  const thread = h.calls[0].childThreadId!;
+  await phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" });
+  f.hooks.backgroundTasks = () => ({ backgroundTasks: [
+    { itemId: "task-1", description: "Run the test suite", taskType: "local_bash" },
+  ] });
+  const out = await phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt, phase: "Review", result: nextOutcome }) as
+    { accepted?: boolean; correction?: { tasks?: { id: string }[] } };
+  assert.equal(out.accepted, false);
+  assert.equal(out.correction?.tasks?.[0].id, "task-1");
+  assert.equal(current(f, id).latest, undefined);
+});
+
+test("a refused begin records its exact error and a successful clearance clears it", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const r = current(f, id);
+  const h = f.publish(id, "Review");
+  const thread = h.calls[0].childThreadId!;
+  f.store.update(current(f, id), row => {
+    row.decision = { id: "pending-decision", question: "Question?", evidence: "Evidence", consequence: "Consequence", planRevision: false };
+  });
+  await assert.rejects(phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" }),
+    /pending/);
+  assert.equal(current(f, id).beginRefusal?.worker, thread);
+  f.store.update(current(f, id), row => { delete row.decision; });
+  await phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" });
+  assert.equal(current(f, id).beginRefusal, undefined);
+});
+
+test("supported BB versions are gated to the declared minimum", () => {
+  assert.equal(supportedBbVersion("0.52.0"), true);
+  assert.equal(supportedBbVersion("0.53.1"), true);
+  assert.equal(supportedBbVersion("0.51.0"), false);
+  assert.equal(supportedBbVersion("0.52.0-beta.1"), false);
+  assert.equal(supportedBbVersion(undefined), false);
+});
+
+test("provider cause includes structured provider metadata and failed-call attribution stays fail-closed", () => {
+  const scope = { kind: "turn" as const, turnId: "t1" };
+  const events = [
+    { type: "client/turn/requested", scope: { kind: "thread" },
+      data: { requestId: "spawn", source: "spawn", originPluginId: "workflows", target: { kind: "thread-start" }, input: [] },
+      seq: 1, createdAt: 1, id: "1", threadId: "worker" },
+    { type: "turn/started", scope, data: { providerThreadId: "s" }, seq: 2, createdAt: 2, id: "2", threadId: "worker" },
+    { type: "turn/input/accepted", scope, data: { clientRequestId: "spawn", providerThreadId: "s" }, seq: 3, createdAt: 3, id: "3", threadId: "worker" },
+    { type: "provider/error", scope, data: { providerThreadId: "s", detail: "rate limited", message: "rate limited", willRetry: false,
+      errorInfo: { category: "rate_limit", httpStatusCode: 429, providerCode: "rate_limited" } }, seq: 4, createdAt: 4, id: "4", threadId: "worker" },
+    { type: "turn/completed", scope, data: { providerThreadId: "s", status: "failed", error: { message: "rate limited" } },
+      seq: 5, createdAt: 5, id: "5", threadId: "worker" },
+  ];
+  const call = { id: "call", phase: "Review", source: "live", status: "failed", childThreadId: "worker",
+    result: null, error: "rate limited", startedAt: 1, finishedAt: 5, lastActivityAt: 1,
+    repairAttempts: 0, providerRetryAttempts: 0 };
+  const turn = failedCallTurn(events as never, call as never);
+  assert.equal(failureCause(turn), "rate limited (rate_limit, HTTP 429, rate_limited)");
+  const unrecognized = failedCallTurn(events as never, { ...call, error: "Unrecognized upstream wording" } as never);
+  assert.equal(unrecognized, undefined);
+});
+
+test("a terminal run with an active reporting worker is shown as settling until its window expires", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const r = current(f, id);
+  const h = f.publish(id, "Review");
+  const thread = h.calls[0].childThreadId!;
+  await phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" });
+  h.run.status = "succeeded";
+  h.calls[0].status = "succeeded";
+  h.run.finishedAt = Date.now();
+  f.hooks.listed = (worker: string) => worker === thread ? { status: "running", runtime: { displayStatus: "running" } } : {};
+  const status = await f.api.status("parent", id);
+  assert.equal((status?.settling as { worker?: string } | undefined)?.worker, thread);
+  assert.equal(status?.settlement, undefined);
+});
+
+test("owner close reports owner-closed durably", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  await runPhase(f, id, nextOutcome);
+  const closed = await f.api.close("parent", id);
+  assert.equal(closed?.disposition, "owner-closed");
+  assert.equal(closed?.checkoutReleased, true);
+  const status = await f.api.status("parent", id);
+  assert.equal(status?.disposition, "owner-closed");
+  assert.equal(status?.checkoutReleased, true);
 });

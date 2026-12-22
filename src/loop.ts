@@ -160,7 +160,6 @@ function outstandingRechecks(r: Handoff, history: Pick<History, "calls">): Reche
   return open;
 }
 
-// An automatic revision is progress Loop records. It has no answer and never waits for the owner.
 const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision.answer;
 
 function ownerAnswers(r: Handoff): Answer[] {
@@ -1086,6 +1085,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       checkoutReleased: r.closed === true,
       settlement: r.closed ? undefined : settlement,
       ...(settling && !r.closed && { settling }),
+      automaticSteps: r.automatic ?? [],
       inspectionReason: r.outcome ? undefined : inspection?.differences[0],
       stockStatus,
       handoff: r.id,
@@ -1918,7 +1918,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
           verifyCheckpoint: checkpoint,
         };
         // Ordinary owner resume starts new rounds. Direct Verify and Loop-owned successors continue checker progress.
-        if (!advancing && entry !== "verify") delete v.progress;
+        if (!advancing) delete v.progress;
         if (entry === "archive") {
           // Archive needs the accepted clean Verify snapshot and its native assessment.
         } else {
@@ -1974,7 +1974,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     const candidate = known ?? records.latest(owner);
     if (!candidate) throw new Error("Unknown Loop completion " + runId);
     const history = await stockFor(candidate).history(runId, true);
-    const submitted = historicalArgs.parse(history.run.args);
+    const parsedSubmitted = historicalArgs.safeParse(history.run.args);
+    if (!parsedSubmitted.success)
+      throw new Error("Completed stock run does not match the current Loop reservation.");
+    const submitted = parsedSubmitted.data;
     let r = records.owner(owner, submitted.handoff);
     if (history.run.id !== runId || !matches(r, history.run)) {
       // Another trigger may already have reserved the successor, or this notice may be older than the current binding.
@@ -2062,7 +2065,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
             ". Only an explicit owner resume after settlement can continue.");
     }
   }
-  function clearanceEvidence(r: Handoff, current: Evidence, open?: Rechecks, revision?: OwnerDecision) {
+  function clearanceEvidence(r: Handoff, current: Evidence, open?: Rechecks) {
     const latest = Object.entries(r.evidence ?? {});
     const recent = open ? (r.acceptances ?? []).slice(-acceptanceWindow) : [];
     // Keep every referenced result even if it has aged out of the recent history.
@@ -2091,18 +2094,10 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
         entries.set(key, entry);
       }
     }
-    const priorRevisions = new Map<string, DecisionSource>();
     const answers = open && ownerAnswers(r).map(answer => {
       const source = r.decisionSources?.[answer.id];
       if (!source) return answer;
       includeDecisionAcceptances(answer.id, source);
-      for (const id of source.priorRevisions ?? []) {
-        if (priorRevisions.has(id)) continue;
-        const prior = r.decisionSources?.[id];
-        if (!prior) throw new Error("Missing automatic revision " + id + " for owner decision " + answer.id);
-        includeDecisionAcceptances(id, prior);
-        priorRevisions.set(id, prior);
-      }
       return { id: answer.id, answer: answer.answer, kind: answer.kind, planRevision: answer.planRevision, ...source };
     });
     for (const { revision: link } of entries.values()) {
@@ -2129,7 +2124,6 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       }),
       evidence: Object.fromEntries(latest.map(([phase, entry]) => [phase, acceptanceKey(entry)] as const)),
       ...(open && { rechecks, answers }),
-      ...(priorRevisions.size && { priorRevisions: Object.fromEntries(priorRevisions) }),
     };
   }
   async function checkedSkill(r: Handoff, stage: SkillPhase, source: NonNullable<Selections[SkillPhase]>,
@@ -2267,7 +2261,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       const final = await live(r, thread, input);
       // Everything that can fail is prepared from the final live read before the handoff changes.
       const evidence = stage === "Archive" ? clearanceEvidence(r, before)
-        : clearanceEvidence(r, before, outstandingRechecks(r, { calls: final.calls }), revision ?? r.decision);
+        : clearanceEvidence(r, before, outstandingRechecks(r, { calls: final.calls }));
       if (r.clearance?.call === call.id && r.clearance.child === thread) {
         records.current(r);
         if (before.full !== r.clearance.before.full && !r.intent)

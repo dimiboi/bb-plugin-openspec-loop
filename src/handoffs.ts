@@ -69,7 +69,6 @@ export interface DecisionSource {
   interruptedWriter?: Pick<Interrupted, "phase" | "call">;
   firstBlock?: string;
   retryBlock?: string;
-  priorRevisions?: string[];
   question?: string;
   consequence?: string;
   finding?: Pick<OwnerDecision, "question" | "evidence" | "consequence">;
@@ -123,8 +122,6 @@ export interface Submission {
   decision?: Answer;
   answers?: Answer[];
   revisionId?: string;
-  // The pending automatic revision's finding, apart from the owner answers.
-  revision?: { id: string; finding: Pick<OwnerDecision, "question" | "evidence" | "consequence"> };
   rechecks?: Rechecks;
   interrupted?: Interrupted;
   evidence?: EvidenceRecord;
@@ -352,8 +349,10 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       ON CONFLICT(host,root) DO UPDATE SET generation=generation+1`).run(r.hostId, r.workspace.planningRoot);
   const find = (id: string) => {
     const row = db
-      .prepare("SELECT body FROM workflow_handoffs WHERE id=? OR json_extract(body,'$.workflowId')=?")
-      .get(id, id) as { body: string } | undefined;
+      .prepare("SELECT body FROM workflow_handoffs WHERE id=? OR json_extract(body,'$.workflowId')=? OR " +
+        "(json_type(body,'$.continuation.runs')='array' AND EXISTS " +
+        "(SELECT 1 FROM json_each(body,'$.continuation.runs') WHERE value=?))")
+      .get(id, id, id) as { body: string } | undefined;
     return row && parse(row);
   };
   const get = (id: string) => {

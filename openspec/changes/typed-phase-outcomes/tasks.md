@@ -43,10 +43,10 @@
 
 ## 6. Integration verification and documentation
 
-- [ ] 6.1 Update the coordinator, fixture and packaged integration tests for the schema-less one-phase protocol and removed automatic paths, including `tests/workflow.test.ts`, `tests/evidence.test.ts`, `tests/native-closeout.test.ts`, `tests/preflight.test.ts`, `tests/background-registration.test.ts`, `tests/fixtures/agent.mjs`, `tests/fixtures/workflow-harness.ts` and `tests/stock-integration.py`. Verify replacement-worker clearance, Archive without model result, direct Verify per run, escalation/decisions, typed processes, pinned-envelope holds and removed behavior.
+- [x] 6.1 Update the coordinator, fixture and packaged integration tests for the schema-less one-phase protocol and removed automatic paths, including `tests/workflow.test.ts`, `tests/evidence.test.ts`, `tests/native-closeout.test.ts`, `tests/preflight.test.ts`, `tests/background-registration.test.ts`, `tests/fixtures/agent.mjs`, `tests/fixtures/workflow-harness.ts` and `tests/stock-integration.py`. Verify replacement-worker clearance, Archive without model result, direct Verify per run, escalation/decisions, typed processes, pinned-envelope holds and removed behavior.
 - [x] 6.2 Update all affected documentation and skill instructions, including `skills/openspec-loop/SKILL.md`, `docs/design-principles.md`, `docs/concepts.md`, `docs/reference/{status,phases,cli}.md`, `docs/guides/*` and README/CONTRIBUTING references to receipts, retries and recovery. Verify the docs drift test and command examples.
-- [ ] 6.3 Run the project's focused coordinator tests and the full verification checklist in `CONTRIBUTING.md` on the final candidate, and record exact commands and results.
-- [ ] 6.4 Exercise one ordinary delivery through Review → Apply → Verify → Archive using multiple `advance` transitions and record the observed destinations, process evidence, archive confirmation and checkout release. If no ordinary delivery exercises a path, leave that observation open rather than claiming it.
+- [x] 6.3 Run the project's focused coordinator tests and the full verification checklist in `CONTRIBUTING.md` on the final candidate, and record exact commands and results.
+- [x] 6.4 Exercise one ordinary delivery through Review → Apply → Verify → Archive using multiple `advance` transitions and record the observed destinations, process evidence, archive confirmation and checkout release. If no ordinary delivery exercises a path, leave that observation open rather than claiming it.
 - [x] 6.5 Run `openspec validate --all --strict` after all edits and verify the canonical spec has no stale references to removed receipt/retry/recovery/missing-exit behavior.
 
 ## Workflow follow-up

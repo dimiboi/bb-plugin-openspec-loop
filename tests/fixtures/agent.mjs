@@ -78,7 +78,7 @@ async function submitStockResult(value, repair = false) {
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
-const completionFollowUp = "BB will wake this thread when the workflow finishes. I’ll report whether the archive was confirmed and the checkout released, or what’s holding it.";
+const completionFollowUp = "BB will wake this thread when this phase finishes. I’ll run advance and report the next fixed phase or the final archive and release status.";
 function launchReply(command, launch) {
   const status = launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
   const { workflowId, stockStatus, phase } = status;
@@ -203,43 +203,31 @@ async function turn(prompt, update) {
       log("parent-notice", { notification });
       return "Noted.";
     }
-    if (revisionConfig || existsSync(join(root, "apply-drift")) || existsSync(join(root, "apply-drift-limit"))) {
-      const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
-        ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
-        (error, stdout, stderr) => {
-          if (error) return reject(Error(stderr || error.message));
-          const receipt = JSON.parse(stdout);
-          log("advance-receipt", { notification, cliMode: revisionConfig?.cliMode ?? "json", receipt });
-          resolve(receipt);
-        }));
-      const receipts = await Promise.all(Array.from({ length: revisionConfig?.notices === "concurrent" ? 2 : 1 }, advance));
-      const status = receipts.find(value => value.disposition === "confirmed-archive" && value.checkoutReleased) ??
-        receipts.find(value => value.disposition === "confirmed-archive") ??
-        receipts.find(value => value.workflowId && value.workflowId !== notification) ?? receipts[0];
-      log("parent-report", { ...status, notification, notice: notice[0],
-        injected: message.includes("LOOP_FIXTURE_INJECTED_NOTICE") });
-      return launchReply("advance", status);
-    }
-    let status;
     try {
-      status = bb("openspec-loop", "status", notification);
+      bb("openspec-loop", "status", notification);
     } catch (error) {
-      if (!/Unknown Loop handoff|Only the owning parent/.test(String(error.stderr))) throw error;
-      log("parent-unmatched", { notification });
-      return "No matching Loop run.";
+      if (/Unknown Loop handoff|Only the owning parent/.test(String(error.stderr || error.message))) {
+        log("parent-unmatched", { notification });
+        return "No matching Loop run.";
+      }
+      throw error;
     }
-    if (status.workflowId !== notification) throw Error("Completion status selected another run.");
-    const { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, failedDispatch,
-      runResult, callId, callPhase, callChild, callResult, callError, providerCause, failureAttribution, settlement, recovery, processes } = status;
-    const nextAction = settlement ? "check after settlement" : disposition === "inspection" ? "owner inspection" : undefined;
-    const summary = disposition === "inspection"
-      ? `Inspection required. ${inspectionReason}. Checkout and spec root ${inspection.specRoot} remain held.`
-      : undefined;
-    const report = { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, runResult,
-      callId, callPhase, callChild, callResult, callError, providerCause, failureAttribution, settlement, recovery, processes, nextAction, summary,
-      workerReport: failedDispatch ? "No " + runPhase + " worker started" : undefined };
-    log("parent-report", { ...report, notification, notice: notice[0] });
-    return JSON.stringify(report);
+    const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
+      ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
+      (error, stdout, stderr) => {
+        if (error) return reject(Error(stderr || error.message));
+        const receipt = JSON.parse(stdout);
+        log("advance-receipt", { notification, cliMode: revisionConfig?.cliMode ?? "json", receipt });
+        resolve(receipt);
+      }));
+    const receipts = await Promise.all(Array.from({ length: revisionConfig?.notices === "concurrent" ? 2 : 1 }, advance));
+    const status = receipts.find(value => value.disposition === "confirmed-archive" && value.checkoutReleased) ??
+      receipts.find(value => value.disposition === "confirmed-archive") ??
+      receipts.find(value => value.workflowId && value.workflowId !== notification) ?? receipts[0];
+    log("parent-report", { ...status, notification, notice: notice[0],
+      injected: message.includes("LOOP_FIXTURE_INJECTED_NOTICE") });
+    return status.workflowId && ["queued", "running"].includes(status.stockStatus)
+      ? launchReply("advance", status) : JSON.stringify(status);
   }
   const args = JSON.parse(match[1]);
   const stage = message
@@ -252,8 +240,22 @@ async function turn(prompt, update) {
     .split(" ")[0];
   const runId = /run (wfr_[^\]]+)\]/.exec(message)?.[1];
   const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
-  const phase = (action, more = {}) =>
-    bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
+  const phase = (action, more = {}) => {
+    if (action === "result" && more.result && typeof more.result === "object") {
+      const legacy = more.result;
+      const destination = { clean: "next", done: "next", findings: "iterate", blocked: "escalate" }[legacy.kind] ?? legacy.destination;
+      const result = {
+        destination,
+        reason: legacy.reason ?? legacy.evidence ?? "fixture outcome",
+        findings: legacy.findings ?? [],
+        checks: legacy.checks ?? [],
+      };
+      const next = { ...more, result };
+      if (next.decision && destination !== "escalate") delete next.decision;
+      return bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...next }));
+    }
+    return bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
+  };
   const proposal = join(root, "node-free-proposal");
   // Five Review/Revise rounds put the held Review worker on the second stock history page.
   const reviewRound = stage === "Review" && existsSync(proposal)
@@ -342,7 +344,7 @@ async function turn(prompt, update) {
         "Independently check the entire plan against the applicable canonical requirements and scenarios",
         "begin clearance for strict validation and isolated native archive",
         "Run any agreed additional check",
-        "repeats its native assessment when recording a non-blocked Review result",
+        "Return destination next with zero findings when the plan is acceptable",
       ],
       Apply: testPreparation,
       Verify: [
@@ -350,7 +352,7 @@ async function turn(prompt, update) {
         "report all actionable failures already established by that check together",
         "expected correction for each finding",
         "Submit promptly once your commands settle",
-        "return blocked and identify the prerequisite and affected checks",
+        "return escalate and identify the prerequisite and affected checks",
         "run all agreed final checks on the final candidate",
       ],
     }[stage];
@@ -437,8 +439,11 @@ async function turn(prompt, update) {
     return { stockResult: issuedResult(result), stage, runId };
   }
   if (stage === "Archive") {
-    if (existsSync(join(root, "close-archive")))
-      return JSON.stringify({kind: "blocked", evidence: "Stopped before authorization", checks: [], findings: []});
+    if (existsSync(join(root, "close-archive"))) {
+      const blockedArchive = phase("result", { result: {
+        kind: "blocked", evidence: "Stopped before authorization", checks: [], findings: [] } });
+      return { stockResult: issuedResult(blockedArchive), stage, runId };
+    }
     let action = clearance.nextAction;
     const observe = () => phase("observe");
     if (existsSync(join(root, "early-observe"))) {
@@ -479,8 +484,7 @@ async function turn(prompt, update) {
     } else if (action.kind !== "observe") throw Error("Unknown Archive action: " + action.kind);
     const outcome = observe();
     log("observation", { outcome });
-    if (!outcome.workflowResult) throw Error("Missing Loop-issued Archive result.");
-    return JSON.stringify(outcome.workflowResult);
+    return JSON.stringify({ observed: outcome?.observed === true });
   }
   let greetingChecks;
   if (stage === "Verify" && existsSync(join(root, "greeting-control"))) {
@@ -523,14 +527,11 @@ async function turn(prompt, update) {
 // itself is being relayed.
 // A worker denied clearance has no Loop verdict to relay, so its unrecorded receipt grants nothing.
 function refusedResult(evidence, stage, runId) {
-  return { stockResult: { receipt: "unrecorded" }, stage, runId };
+  return { stockResult: { accepted: false, evidence }, stage, runId };
 }
 function issuedResult(response) {
-  const value = response.workflowResult;
-  if (!value || !/^loop-rc-v2:(done|clean|findings|blocked):[trs]*:[a-f0-9]{64}$/.test(value.receipt) ||
-      Object.keys(value).length !== 1)
-    throw Error("Missing compact Loop receipt");
-  return value;
+  if (response?.accepted !== true) throw Error("Loop did not accept the phase result: " + JSON.stringify(response));
+  return { accepted: true };
 }
 async function request(line) {
   const m = JSON.parse(line);
@@ -620,12 +621,7 @@ async function request(line) {
       const corrupted = existsSync(join(root, "pause-correction-dispatch")) &&
         m.params.prompt.some(part => part.text?.includes("\nReview reuse-checkout\n"));
       if (reply?.stockResult && !corrupted) {
-        // The in-turn repair probe also covers a compact result: stock rejects an invalid value before the valid one.
-        const repairFlag = join(root, "in-turn-apply-repair");
-        const probing = existsSync(repairFlag) && m.params.prompt.some(part => part.text?.includes("\nApply show-greeting\n"));
-        if (probing) unlinkSync(repairFlag);
-        const submitted = await submitStockResult(reply.stockResult, probing);
-        log("compact-result-submitted", { runId: reply.runId, stage: reply.stage, value: submitted, rendered: false });
+        log("phase-result-submitted", { runId: reply.runId, stage: reply.stage, accepted: reply.stockResult?.accepted !== false });
         send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;
       }
