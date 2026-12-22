@@ -167,7 +167,7 @@ test("an owner answer, a phase-tool write and an owner close each invalidate exa
   assert.ok(f.invalidated.every(tags => tags.length === 1 && tags[0] === "loop-closeout:parent"));
   await f.api.phase("child", { ...scope, action: "result",
     result: { kind: "blocked", findings: [], checks: ["c"], evidence: "input-hash" },
-    decision: { question: question.question, evidence: "e", consequence: "c", planRevision: true } });
+    decision: { kind: "scope", question: question.question, evidence: "e", consequence: "c", planRevision: true } });
   h.run.status = h.calls[0].status = "succeeded";
   const decision = f.store.get(r.id).decision!;
   assert.equal(held(f, "parent")[0].reason, "decision");

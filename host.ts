@@ -36,7 +36,8 @@ export default experimental_defineHostEntry({
     nativeSkill: ({ checkout, provider, name }) => nativeSkill(checkout, provider, name),
     skillContent: ({ checkout, provider, name }) => nativeSkillContent(checkout, provider, name),
     identity: directoryIdentity,
-    review: ({ workspace, change, unstarted }) => reviewPlan(workspace, change, unstarted),
+    review: ({ workspace, change, unstarted, includeRequirements }) =>
+      reviewPlan(workspace, change, unstarted, includeRequirements),
     prepare: ({ workspace, change, id, checks, verified }) => prepareIntent(workspace, change, id, checks, verified),
     gate: (intent) => checkGate(intent),
     observe: ({ intent }) => reconcile(intent),

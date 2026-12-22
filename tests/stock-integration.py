@@ -77,7 +77,7 @@ def fixture_package(root, launch_control=False, case=None):
     if case == "archive-dispatch":
         workflow = package / "src/workflow.ts"
         source = workflow.read_text()
-        anchor = "  if (!retried[stage]) return await ask(prompt(), options);"
+        anchor = "  const first = await ask(prompt(), options);"
         assert source.count(anchor) == 1
         workflow.write_text(source.replace(anchor,
             '  if (stage === "Archive") options.model = "unavailable-fixture-model";\n' + anchor))
@@ -432,11 +432,11 @@ def run(root, case):
         elif case == "content":
             (root/"pause-observe").touch()
         elif case == "verify-settlement":
-            # Loop retries a failed Verify call once, so the failed Verify disposition is two refused calls.
-            (root/"fail-verify").write_text("2")
+            # One failed Verify leaves a terminal call for the settlement controls.
+            (root/"fail-verify").write_text("1")
             (root/"in-turn-apply-repair").touch()
         elif verify_recovery:
-            (root/"fail-verify").write_text("2")
+            (root/"fail-verify").write_text("1")
         elif interrupted:
             # Every Verify prompt is refused with a transport failure until the trial clears the flag. The parent
             # misses the completion notice, so only background recovery can continue.
@@ -584,14 +584,6 @@ def run(root, case):
             until(lambda:parent_event("parent-unmatched",notification=previous))
             (root/"pause-first").unlink()
 
-        def settle_earlier_failure(run_id):
-            # The retry's refusal is the failed Verify the cases inspect. Settle the first refused worker so
-            # the retry's worker is the only unsettled one. Its recorded terminal failure settles it with no extra turn.
-            earlier=calls_for(run_id)[-2]
-            assert earlier["phase"]=="Verify" and earlier["status"]=="failed", earlier
-            first=earlier["childThreadId"]
-            until(lambda:bb("thread","show",first,context=ctx)["thread"]["archivedAt"])
-
         def stored():
             database=root/"instance/plugins/openspec-loop/data.db"
             with contextlib.closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True)) as db:
@@ -628,14 +620,14 @@ def run(root, case):
 
         if case in ("verify-only", "verify-fallback"):
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
-            settle_earlier_failure(workflow)
             failed=calls_for(workflow)[-1]
             worker=failed["childThreadId"]
+            assert [call["phase"] for call in calls_for(workflow)]==["Review","Apply","Verify"]
             original_failure=history_for(workflow)[0]
             assert failed["phase"]=="Verify" and failed["status"]=="failed" and report["checkoutReleased"] is False
             assert report["providerCause"]=="Fixture Verify provider refused the prompt"
             accepted=stored()[0]["latest"]
-            assert accepted["phase"]=="Apply" and accepted["result"]==saved_result(calls_for(workflow)[-3])
+            assert accepted["phase"]=="Apply" and accepted["result"]==saved_result(calls_for(workflow)[-2])
             until(lambda:bb("thread","show",worker,context=ctx)["thread"]["archivedAt"])
             args=("openspec-loop","resume",submission["handoff"])
             saved=stored()
@@ -716,7 +708,6 @@ def run(root, case):
 
         if case=="missing-exit":
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
-            settle_earlier_failure(workflow)
             failed=calls_for(workflow)[-1]
             worker=failed["childThreadId"]
             assert failed["phase"]=="Verify" and failed["status"]=="failed" and report["checkoutReleased"] is False
@@ -844,7 +835,6 @@ def run(root, case):
 
         if case=="verify-settlement":
             report=until(lambda:parent_event("parent-report",notification=workflow,stockStatus="failed"),120)
-            settle_earlier_failure(workflow)
             run_row=history_for(workflow)[0]
             failed=calls_for(workflow)[-1]
             worker=failed["childThreadId"]
@@ -1089,9 +1079,9 @@ def run(root, case):
             record,_=stored()
             drift_events=[event for event in events(root) if event["action"] in ("apply-drift","apply-restored")]
             assert len(drift_events)==(6 if limit else 2),drift_events
-            # The full run relays Loop's compact receipt, whose typed fields carry the block and its reroute.
+            # The receipt preserves done and carries the independent revision route.
             first=[route(event["verdict"].get("workflowResult",event["verdict"])) for event in drift_events if event["runId"]==workflow][:2]
-            assert len(first)==2 and all(v["kind"]=="blocked" and v.get("reroute")=="revise" for v in first),first
+            assert len(first)==2 and all(v["kind"]=="done" and v.get("reroute")=="revise" for v in first),first
             decision=record["decision"]
             if limit:
                 # Past two automatic revisions the plan change is an owner decision that lists the earlier ones.
@@ -1099,8 +1089,9 @@ def run(root, case):
                 assert record["autoRevisions"]==2 and decision["planRevision"] is True,record
                 assert "answer" not in decision and "automatic" not in decision,decision
                 assert "Earlier automatic revisions" in decision["evidence"],decision
-                blocked=record["latest"]["result"]
-                assert blocked["kind"]=="blocked" and "reroute" not in blocked,blocked
+                latest=record["latest"]
+                assert latest["result"]["kind"]=="done" and "reroute" not in latest and latest["stop"],latest
+                assert latest["blocker"]["kind"]=="revision",latest
                 assert report["runResult"]["applied"]=={**calls[-1][-1]["result"],**route(calls[-1][-1]["result"])},report
                 assert (change/"tasks.md").read_bytes()==b"- [ ] Create greeting.txt\n"
             else:
@@ -1208,6 +1199,9 @@ def run(root, case):
             assert route(verify["result"])["kind"]=="clean"
             status=bb("openspec-loop","status",workflow,context=ctx)
             assert status["failedDispatch"] is True and status["runResult"] is None
+            assert status["phaseModels"]==original["args"]["phaseModels"]
+            assert status["latest"]["phase"]=="Verify" and status["latest"]["call"]==verify["id"]
+            assert status["latest"]["child"]==verify["childThreadId"] and status["latest"]["result"]==saved_result(verify)
             assert report["workerReport"]=="No Archive worker started"
             for value in (status,report):
                 assert value["disposition"]=="pending" and value["stockStatus"]=="failed"
@@ -1615,7 +1609,7 @@ def interrupted_trial(case, bb, root, ctx, parent, submission, workflow, checkou
     def failed_verify():
         rows=history_for(workflow)
         calls=[row for row in rows if row["type"]=="call"]
-        if rows[0]["status"]=="succeeded" and calls and calls[-1]["phase"]=="Verify" and calls[-1]["status"]=="failed":
+        if rows[0]["status"]=="failed" and calls and calls[-1]["phase"]=="Verify" and calls[-1]["status"]=="failed":
             return calls[-1]
     failed=until(failed_verify,240)
     original={key:failed[key] for key in fields}

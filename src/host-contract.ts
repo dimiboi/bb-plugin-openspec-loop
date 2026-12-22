@@ -113,8 +113,14 @@ export const hostContract = defineRpcContract({
   approvedPlan: { input: workspace, output: z.array(z.object({ path: z.string(), content: z.string() })) },
   identity: { input: workspace, output: z.string().nullable() },
   review: {
-    input: args.extend({ unstarted: z.boolean() }),
-    output: z.array(z.object({ location: z.string(), evidence: z.string(), expected: z.string() })),
+    input: args.extend({ unstarted: z.boolean(), includeRequirements: z.boolean().optional() }),
+    output: z.object({
+      findings: z.array(z.object({ location: z.string(), evidence: z.string(), expected: z.string() })),
+      requirements: z.array(z.object({
+        proposed: z.object({ path: z.string(), content: z.string() }),
+        canonical: z.object({ path: z.string(), content: z.string() }).nullable(),
+      })),
+    }),
   },
   prepare: {
     input: args.extend({

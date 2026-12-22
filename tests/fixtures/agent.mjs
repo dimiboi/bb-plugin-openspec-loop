@@ -230,13 +230,13 @@ async function turn(prompt, update) {
     }
     if (status.workflowId !== notification) throw Error("Completion status selected another run.");
     const { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, failedDispatch,
-      runResult, callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery, processes } = status;
+      runResult, callId, callPhase, callChild, callResult, callError, providerCause, failureAttribution, settlement, recovery, processes } = status;
     const nextAction = settlement ? "check after settlement" : disposition === "inspection" ? "owner inspection" : undefined;
     const summary = disposition === "inspection"
       ? `Inspection required. ${inspectionReason}. Checkout and spec root ${inspection.specRoot} remain held.`
       : undefined;
     const report = { disposition, checkoutReleased, inspectionReason, inspection, stockStatus, outcome, runPhase, stockError, runResult,
-      callId, callPhase, callChild, callResult, callError, providerCause, settlement, recovery, processes, nextAction, summary,
+      callId, callPhase, callChild, callResult, callError, providerCause, failureAttribution, settlement, recovery, processes, nextAction, summary,
       workerReport: failedDispatch ? "No " + runPhase + " worker started" : undefined };
     log("parent-report", { ...report, notification, notice: notice[0] });
     return JSON.stringify(report);
@@ -300,6 +300,7 @@ async function turn(prompt, update) {
     await delay(250);
   }
   log("cleared", { stage, runId, nextAction: clearance.nextAction });
+  const { workspace } = clearance;
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
     while (existsSync(join(root, "pause-first"))) await delay(250);
   }
@@ -324,6 +325,13 @@ async function turn(prompt, update) {
     evidence = instruction[1];
   }
   if (existsSync(join(root, "check-assignment-delivery"))) {
+    const accepted = new Map(clearance.accepted.map(entry => [entry.acceptanceId ?? entry.call, entry]));
+    if (accepted.size !== clearance.accepted.length)
+      throw Error("Begin returned duplicate acceptance references.");
+    for (const [phase, reference] of Object.entries(clearance.evidence)) {
+      if (accepted.get(reference)?.phase !== phase)
+        throw Error("Begin did not include the accepted verdict for " + phase + ".");
+    }
     const testPreparation = [
       "select and verify the repository-declared runtime",
       "required dependencies are usable in the actual test environment",
@@ -358,7 +366,7 @@ async function turn(prompt, update) {
         "Reuse the existing greeting formatter.", findings: [], checks: [] },
       decision: { question: beyond ? "May JSON replace plain-text output?" : "Reuse the existing formatter?",
         evidence: beyond ? "This changes the approved plain greeting criterion." : "Both output contracts remain unchanged.",
-        consequence: "Revise the plan and independently review its scope.", planRevision: true },
+        consequence: "Revise the plan and independently review its scope.", kind: "scope", planRevision: true },
     }));
     writeFileSync(join(root, "accepted-revision.json"), JSON.stringify(report));
     const [, kind, flags] = report.receipt.split(":");
@@ -369,10 +377,10 @@ async function turn(prompt, update) {
   }
   if (revisionConfig && stage === "Revise") {
     while (existsSync(join(root, "hold-first-revise"))) await delay(50);
-    const file = join(args.workspace.changeDir, "tasks.md");
+    const file = join(workspace.changeDir, "tasks.md");
     appendFileSync(file, "\nReuse the existing greeting formatter for both output modes.\n");
     if (revisionConfig.scope === "beyond") {
-      const delta = join(args.workspace.changeDir, "specs/greeting/spec.md");
+      const delta = join(workspace.changeDir, "specs/greeting/spec.md");
       const backup = join(root, "approved-greeting-delta");
       if (!existsSync(backup)) {
         writeFileSync(backup, readFileSync(delta));
@@ -386,11 +394,11 @@ async function turn(prompt, update) {
       writeFileSync(join(checkout, "partial.txt"), "Partial authentication edits\n");
       const blockedResponse = phase("result", {
         result: {kind: "blocked", evidence: "Authentication design pending", checks: [], findings: []},
-        decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", planRevision: false},
+        decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", kind: "scope", planRevision: false},
       });
       return { stockResult: issuedResult(blockedResponse), stage, runId };
     }
-    const file = join(args.workspace.changeDir, "tasks.md");
+    const file = join(workspace.changeDir, "tasks.md");
     // apply-drift drifts the plan once and then implements normally. apply-drift-limit drifts on every Apply.
     const drifted = readFileSync(join(root, "events.jsonl"), "utf8").split("\n")
       .filter(line => line && JSON.parse(line).action === "apply-drift").length;
@@ -417,7 +425,7 @@ async function turn(prompt, update) {
   }
   // Each pagination round's revision changes the plan, so the checker's next findings are on new inputs.
   if (stage === "Revise" && existsSync(proposal))
-    appendFileSync(join(args.workspace.changeDir, "tasks.md"), "\nFixture revision " + Date.now() + "\n");
+    appendFileSync(join(workspace.changeDir, "tasks.md"), "\nFixture revision " + Date.now() + "\n");
   if (reviewRound > 0) {
     const result = phase("result", { result: {
       kind: "findings", evidence: "Pagination fixture review " + reviewRound, checks: [],
@@ -479,11 +487,11 @@ async function turn(prompt, update) {
       throw Error("Greeting acceptance failed");
     execFileSync(process.execPath, ["--test", "greet.test.mjs"], { cwd: checkout });
     if (revisionConfig) {
-      if (readFileSync(join(args.workspace.changeDir, "tasks.md"), "utf8").includes("- [ ]"))
+      if (readFileSync(join(workspace.changeDir, "tasks.md"), "utf8").includes("- [ ]"))
         throw Error("Incomplete greeting task");
       if (!readFileSync(join(checkout, "openspec/specs/greeting/spec.md"), "utf8").includes("### Requirement: Plain greeting"))
         throw Error("Plain greeting contract missing");
-      const delta = readFileSync(join(args.workspace.changeDir, "specs/greeting/spec.md"), "utf8");
+      const delta = readFileSync(join(workspace.changeDir, "specs/greeting/spec.md"), "utf8");
       if (!["--json", "message"].every(part => delta.includes(part)) || delta.includes("## REMOVED"))
         throw Error("Reviewed JSON addition changed the plain greeting contract");
       let rejected = false;
@@ -500,7 +508,7 @@ async function turn(prompt, update) {
     evidence,
     // A Review of a revised plan must classify the revision. A first Review accepts the fields too.
     ...(stage === "Review" && { scope: revisionConfig &&
-      readFileSync(join(args.workspace.changeDir, "specs/greeting/spec.md"), "utf8").includes("## REMOVED")
+      readFileSync(join(workspace.changeDir, "specs/greeting/spec.md"), "utf8").includes("## REMOVED")
       ? "beyond-scope" : "within-scope", scopeReason: revisionConfig
       ? "Compared the revised delta against the approved JSON flag and canonical plain greeting criteria"
       : "The fixture revision keeps the approved proposal" }),

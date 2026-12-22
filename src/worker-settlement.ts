@@ -334,12 +334,11 @@ export function failedCallTurn(events: Event[], call: History["calls"][number]) 
   return { outcome, errors: turn.errors, providerErrors: turn.providerErrors, finishedAt: call.finishedAt };
 }
 
-export function failureCause(events: Event[], call: History["calls"][number]) {
-  const failed = failedCallTurn(events, call);
+export function failureCause(failed: ReturnType<typeof failedCallTurn>) {
   if (!failed) return undefined;
-  const { outcome, errors, finishedAt } = failed;
+  const { errors, finishedAt } = failed;
   const causes = [...errors].filter(([, createdAt]) => createdAt <= finishedAt);
-  return causes.length === 1 ? causes[0][0] : outcome.data.error?.message;
+  return causes.length === 1 ? causes[0][0] : undefined;
 }
 
 // Temporary infrastructure signals. ETIMEDOUT and other ambiguous timeouts are deliberately absent.

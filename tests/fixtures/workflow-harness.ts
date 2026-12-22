@@ -128,6 +128,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
         experimental_listPluginMetadata: async ({ pluginId, threadIds }: {pluginId: string; threadIds: string[]}) => {
           assert.equal(pluginId, "workflows");
           assert.ok(threadIds.length <= 200);
+          await hooks.workerMetadata?.(threadIds);
           return { threads: threadIds.map(threadId => ({
             threadId, metadata: { workflowWorker: 1, originThreadId: "parent", ...workers.get(threadId) }
           })) };
@@ -200,6 +201,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
             case "identity":
               return "admitted";
             case "review":
+              return { findings: [], requirements: [] };
             case "processes":
             case "detached":
               return [];

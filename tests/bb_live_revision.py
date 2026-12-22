@@ -92,16 +92,13 @@ def canonical_digest(value):
                                     separators=(",", ":")).encode()).hexdigest()
 
 
-def route_of(result, stop=None):
-    return {"kind": result.get("kind"), **({"retryable": True} if result.get("retryable") is True else {}),
-            **({"reroute": result["reroute"]} if result.get("reroute") else {}), **({"stop": True} if stop else {})}
-
-
 def phase_receipt(context):
     """The compact receipt Loop issues: a digest of the saved acceptance plus its typed routing fields."""
-    route = route_of(context["result"], context.get("stop"))
+    keys = ("retryable", "reroute", "stop")
+    route = {"kind": context["result"]["kind"], **{key: context[key] for key in keys if context.get(key)}}
+    payload = {key: value for key, value in context.items() if key not in keys}
     flags = ("t" if route.get("retryable") else "") + ("r" if route.get("reroute") else "") + ("s" if route.get("stop") else "")
-    return {"receipt": "loop-rc-v2:" + route["kind"] + ":" + flags + ":" + canonical_digest({**context, "route": route})}
+    return {"receipt": "loop-rc-v2:" + route["kind"] + ":" + flags + ":" + canonical_digest({**payload, "route": route})}
 
 
 def capture_acceptances(instance, evidence):
@@ -114,10 +111,10 @@ def capture_acceptances(instance, evidence):
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
         records = [json.loads(row[0]) for row in db.execute("SELECT body FROM workflow_handoffs")]
     for record in records:
-        entries = [(phase, entry, None) for phase, entry in record.get("evidence", {}).items()]
+        entries = [(entry["phase"], entry, None) for entry in record.get("acceptances", [])]
         latest = record.get("latest", {})
         if latest:
-            entries.append((latest.get("phase"), {**latest, "full": latest.get("fingerprint")}, latest.get("at")))
+            entries.append((latest.get("phase"), latest, latest.get("at")))
         for phase, entry, accepted_at in entries:
             call = next((call for call in evidence.get("calls", []) if call.get("id") == entry.get("call") and call.get("phase") == phase), None)
             run = by_run.get(call.get("runId")) if call else None
@@ -125,8 +122,8 @@ def capture_acceptances(instance, evidence):
                 continue
             context = {"version": 3, "handoff": record["id"], "attempt": entry["attempt"], "run": run["id"],
                        "call": call["id"], "worker": call.get("childThreadId"), "phase": phase,
-                       "fingerprint": entry.get("full"), "result": entry.get("result"),
-                       **({"stop": True} if entry.get("stop") else {})}
+                       "fingerprint": entry.get("fingerprint"), "result": entry.get("result"),
+                       **{key: entry[key] for key in ("retryable", "reroute", "stop", "blocker", "requested") if key in entry}}
             previous = captured.get(call["id"], {})
             captured[call["id"]] = {"context": context, "acceptedAt": accepted_at if accepted_at is not None else previous.get("acceptedAt")}
     return captured
@@ -437,9 +434,7 @@ def assess(evidence):
     check("noPendingInteractions", interventions["pendingCount"] == 0)
     check("boundedRuns", len(runs) == MAX_RUNS)
     actual_phases = [c.get("phase") for c in calls]
-    retry = actual_phases == ["Review", "Apply", "Apply", *PHASES[2:]]
-    retry_seen = actual_phases[:3] == ["Review", "Apply", "Apply"]
-    check("phaseSequence", actual_phases == PHASES or retry)
+    check("phaseSequence", actual_phases == PHASES)
     check("oneReviseSuccessor", sum(c.get("phase") == "Revise" for c in calls) == 1)
     check("distinctWorkers", len({c.get("childThreadId") for c in calls}) == len(calls))
     check("boundedParentTurns", 2 <= len(_turns(parent_events, "started")) <= evidence.get("parentTurnLimit", 8))
@@ -457,10 +452,6 @@ def assess(evidence):
     check("acceptedApplyNotWrittenTwice", len(accepted) == 1 and sum(
         e.get("action") == "cleared" and e.get("stage") == "Apply" and e.get("runId") == accepted[0].get("runId")
         for e in fault) == 1)
-    check("stockRetryDeniedWriteClearance", not retry_seen or bool(runs) and
-          calls[1].get("runId") == calls[2].get("runId") == runs[0].get("id") and any(
-              e.get("action") == "revision-retry-denied" and e.get("runId") == runs[0].get("id")
-              for e in fault))
     check("stockObservedLostResponse", bool(runs) and any(
         c.get("runId") == runs[0].get("id") and c.get("phase") == "Apply" and c.get("status") == "failed"
         and c.get("result") is None for c in calls))

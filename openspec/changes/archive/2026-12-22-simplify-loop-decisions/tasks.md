@@ -1,0 +1,58 @@
+# Tasks
+
+## 1. Preserve judgments and deliver clearance context once
+
+- [x] 1.1 Reproduce contradictory clean findings and a clean Verify with a failed native prerequisite in the shared workflow and native closeout tests. Validate contradictions in the same worker call, keep accepted judgments and evidence verbatim, and gate on recorded observations separately. Verify a missing tool leaves the clean result visible, requires no plan revision and prevents Archive, while the normal path still archives.
+
+  Exercise a valid Apply or Repair `done` with observed planning-content drift and with relevant main-spec drift. Check that the accepted verdict stays unchanged and the observed difference routes separately to Revise and fresh Review, with no owner decision while a revision is available and no block retry or Verify against the stale plan. Keep the existing owner gate at the revision limit.
+- [x] 1.2 Replace retained-scenario heading decisions with canonical and proposed requirements for independent Review. Check that the actual clearance includes both for a lost criterion and an authorized removal, and that strict validation, freshness and isolated native archive assessment still gate Apply.
+
+  Exercise a clean Review whose recording-time native reassessment fails. Verify the clean verdict and evidence are retained, the native blocker is visible, Apply stays ineligible, and no reviewer finding routes the run to Revise. Also exercise a clean beyond-scope Review that requires new authority. Verify the scope and reason are retained with the clean verdict and the existing owner decision prevents Apply. Report both outcomes in the phase result.
+- [x] 1.3 Remove duplicate assignment data from phase prompts and unused source or digest inputs after checking all producers, consumers and fixtures. Assert actual values appear once at begin and are absent from the bootstrap prompt. Keep checked skill bytes, writable scope, full saved evidence, genuine answers, the single bound receipt and independent settlement. Exercise lost reply, altered or copied receipt, missing predecessor, unavailable or changed skill, inaccessible store and interrupted helper. Update affected worker guidance and operator references in this group.
+
+## 2. Bound retries
+
+- [x] 2.1 Give a worker's explicit eligible block one settled fresh retry. Cover successful retry, ordinary and ineligible blocks, scope and permission decisions, outstanding decisions and a failed replacement. Exercise distinct rounds, preservation of the first request and no Archive retry.
+
+  Validate the retry flag and typed decision kind at submission, and update worker guidance for routine questions, scope and native permissions. Check an eligible retry with a routine question, successful resolution without opening a decision, and suppression of retries for simultaneous scope or permission blockers, including attributable BB permission evidence that overrides a routine classification. Exercise retry identity from stock history and matching saved evidence, a replacement asking for another retry, promotion of the first routine question after a failed or questionless replacement when no native permission blocker controls the action, and the no-question controls.
+
+  Exercise pending clearance for an eligible accepted block with a settled current worker and an unsettled archived or hidden worker replaced by stock. Check that the replacement has no write authority while settlement is pending and clears once all workers settle within 10 minutes of acceptance. In the expiry control, keep proof missing after that deadline while a window measured from later stock completion would still be open. Check that clearance is denied, the terminal blocker is visible, the accepted block and holds remain, and the replacement cannot write.
+
+  Pair those promotion controls with a first routine question followed by an attributable native denial or unresolved required permission on the replacement. Exercise a replacement block without its own request and a stock failure with no accepted result. Check that the first report and question and the replacement report or error stay in evidence, owner status points to the original BB interaction or policy, and no Loop decision promotes the routine question.
+
+  Check that an ordinary block without a retry request or revision route stops, while an eligible plan-revision request from a replacement preserves the accepted block and routes to Revise and fresh Review without another retry, an owner decision, promotion of the first routine question or Verify on the stale plan. Keep the settled successor control for a direct Verify repair and the owner gate at the revision limit.
+
+  Check that an Apply or Repair block retry keeps the original trusted inputs and uses fresh inputs for its own clearance. In a fixture, leave partial implementation work when that retry is interrupted, settle and resume through required Revise, interrupt Revise after clearance, then settle and resume again. Assert that the original inputs remain trusted for later Review and Apply, and that the separate pre-Revise scope boundary includes the earlier partial work. Accept an otherwise valid continuation that changes only authorized plan files relative to that boundary, with the earlier work still present and untrusted. Exercise refusal of implementation and canonical-spec edits introduced by each Revise call under existing authority. Report the settlement and Revise control outcomes in the Apply phase result.
+- [x] 2.2 Remove immediate repeats inferred from thrown errors and transport matching in workflow code. Check machine evidence for unchanged assignment and inputs before allowing an information-free repeat. Cover absent or changed proof, typed stops, exact provider attribution in settlement, structured metadata and the narrow terminal signature exception, denial precedence, dispatch recheck, shared recovery budget, owner stop and duplicate notices. Run the affected packaged retry and revision limit cases. Update phase, recovery and known-gap guidance with the tested contracts.
+
+  Use the same exactly attributable transient provider outage on two settled Apply paths under the pinned policy with budget available. On the eligible initial call, assert the scheduled status and due time with `bb openspec-loop advance <run> --json`, then the same command when due. Assert that the stock error and attributed provider cause stay visible, no same-step repeat starts, and the successor count is zero before the deadline and one after it, including on replay. On the replacement for an accepted retryable block with no outstanding question or other blocker, assert owner-action status with `bb openspec-loop resume <handoff> --json`, the accepted block, replacement stock error and attributed cause, and no new owner decision or deferral. Assert exactly one same-step replacement, zero automatic successors and no recovery slot spent, including after the equivalent delay and replay. Report both outcomes and counts in the phase result.
+
+## 3. Preserve holds through faults and races
+
+- [x] 3.1 Trace claim, dispatch, cancellation, reconciliation and archive paths from their callers and exercise ordinary success and specific failure. Inspect dispatch and deferral synchronization, quarantine, stale release, process identity, result closeout, cancellation reconciliation, native discrepancy observation, host intake and server reconciliation. Narrow catches only for faults the tests demonstrate. Check that the expected machine conflict is handled, an unrelated failure surfaces, and unresolved writer or process evidence retains the relevant hold.
+- [x] 3.2 Race a discrepancy and saved success in both orders. Verify the stale observer preserves winning evidence and releases neither hold. Check identical observations of an unchanged intent, a changed record and an unrelated persistence fault. Keep native archive proof, owner stop, lost replies, duplicate notices and inspection protections. Update applicable operator guidance and known gaps.
+
+## 4. Explain stops from owner status
+
+- [x] 4.1 Derive phase selections and accepted rounds from existing data. Verify owning-parent status, start and resume output, frozen choices across settings changes, new handoff choices, and selection versus execution evidence. Verify Verify → Repair → Verify covers changed and unchanged comparable inputs, reported locations and stop reasons. Verify Archive dispatch failure with a null run result remains visible alongside the last clean Verify, with the original call and worker attributed to Verify. Update the status reference, installed skill source and known gaps. Run the affected status and docs tests.
+
+  Exercise routing with reworded findings on unchanged inputs and a repeated location on changed inputs. Check that typed verdicts and Loop observations determine progress and that the owner can still read the worker's original evidence.
+
+## 5. Finish evidence review and prepare independent acceptance
+
+- [x] 5.1 Recheck each candidate in the design against final code and scenario or test evidence. Record its purpose, the consequence of removal and its disposition in concise delivery evidence for the owner. Preserve distinct guarantees, including checkbox completion versus drift, provider request lineage, complete worker history, quarantine, missing-exit approval and native archive proof. Remove only duplication covered by this change with equivalent success and refusal tests. Refresh the known gaps and leave ordinary-use hypotheses open where unobserved.
+- [x] 5.2 Before handing off, check every changed contract against its fixture consumers. Apply and Repair run affected focused regressions and normal success checks, including relevant packaged cases for the receipt shape, worker dispatch and revision limits. Confirm that the plan, delta, operator guidance and tests describe the same behavior.
+
+## Verification allocation
+
+Independent Review checks scope, including the canonical requirements and the preserved scenarios. Apply and Repair reproduce the relevant defects, run focused regression and normal success checks as described above, and report exact outcomes.
+
+Independent Verify starts with affected failures and fixture contracts, then collects related defects together for a single repair round where possible. After focused checks pass on the final candidate, Verify runs the full checklist in CONTRIBUTING.md once, with the build in scratch. Any candidate changed after verification needs independent verification. Record the checks, failures, durations and verification milestones required there.
+
+Use the project's pinned Node first on PATH and check the Node resolved by children. Test commands need enough time to finish and remain attached until exit. The stock harness needs process inspection. If the sandbox denies its process inspection, request command-scoped escalation through the native flow. Stop only specifically identified owned test processes. Keep builds, disposable services and temporary outputs scoped to the test or scratch copy, and verify teardown before reporting.
+
+## Workflow follow-up
+
+- Confirm one native archive and the release of both the checkout and spec-root holds. Review the final files, diff, test process state and public-repository privacy rules before committing the verified change in the worktree.
+- Report the acceptance evidence, remaining gaps and readiness for local integration. Settings, merge, rebuild, reload and tracker updates are handled separately.
+- Evaluate the status and verdict hypothesis in ordinary use when the relevant paths occur.

@@ -50,9 +50,11 @@ export class ClaimConflict extends Error {
     this.id = id;
   }
 }
+export class EvidenceConflict extends Error {}
 export type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
+  kind?: "routine" | "scope" | "permission";
   question: string;
   evidence: string;
   consequence: string;
@@ -62,7 +64,20 @@ export interface OwnerDecision {
   automatic?: boolean;
 }
 export type Answer = OwnerDecision & { answer: string };
-export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: unknown; repairs: unknown[] } };
+export interface DecisionSource {
+  fromRequest?: string;
+  fromBlocker?: string;
+  fromReview?: string;
+  interruptedWriter?: Pick<Interrupted, "phase" | "call">;
+  firstBlock?: string;
+  retryBlock?: string;
+  priorRevisions?: string[];
+  question?: string;
+  consequence?: string;
+  finding?: Pick<OwnerDecision, "question" | "evidence" | "consequence">;
+  evidence?: string;
+}
+export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: Acceptance; repairs: Acceptance[] } };
 export interface VerifyCheckpoint {
   fingerprint: string;
   historyDigest: string;
@@ -70,6 +85,7 @@ export interface VerifyCheckpoint {
 export interface EvidenceEntry {
   attempt: string;
   call: string;
+  acceptanceId?: string;
   result: unknown;
   meaning?: string;
   full: string;
@@ -107,10 +123,13 @@ export interface RunStep {
   at: number;
   // The clean Review verdict that cleared a plan revision.
   verdict?: string;
+  revisionId?: string;
   // A deferral's classified signal, whether the coordinator reconfirmed it, and why not when it could not.
   signal?: string;
   confirmed?: boolean;
   unconfirmed?: string;
+  // The terminal event and timing inputs that supported the deferral.
+  deferredFailure?: { eventId: string; finishedAt: number; providerDelayMs: number };
   // A deferral's absolute due time for its recovery successor.
   dueAt?: number;
 }
@@ -249,10 +268,22 @@ export interface Acceptance {
   run: string;
   attempt: string;
   call: string;
+  // The first acceptance uses the call ID. A later submission needs its own reference.
+  acceptanceId?: string;
+  // Retained as decision evidence after a later result became current for this call.
+  superseded?: true;
   child: string;
   phase: string;
   fingerprint: string;
+  meaning?: string;
   result: unknown;
+  retryable?: true;
+  reroute?: "revise";
+  blocker?: { kind: "native-review" | "native-archive" | "decision" | "revision" | "permission" | "checker-progress"; evidence: string };
+  // Provenance for the worker view of a revision or Review decision blocker. A pending revision has no new source.
+  revision?: { id: string; source?: "requested" | "blocker" | "review"; firstBlock?: string };
+  pendingDecisionId?: string;
+  requested?: Omit<OwnerDecision, "id" | "answer">;
   stop?: true;
 }
 export interface Record {
@@ -309,20 +340,11 @@ export interface Record {
   applied?: Evidence;
   writerEvidence: { grants: Writer[] };
   missingExitException?: MissingExitException;
-  latest?: {
-    fingerprint: string;
-    phase: string;
-    result: unknown;
-    child: string;
-    call: string;
-    attempt: string;
-    // When Loop accepted the verdict, and the first block's requested decision for a retryable block.
+  latest?: Omit<Acceptance, "run"> & {
+    // The acceptance time starts the settlement window for a retryable block.
     at?: number;
-    requested?: Omit<OwnerDecision, "id" | "answer">;
-    // Loop's typed decision that this checker made no progress: the same checked workspace after a repair, or the round limit.
-    stop?: true;
   };
-  // Every call's accepted verdict, newest last, so later calls get the original evidence from Loop and not from stock.
+  // Latest accepted verdicts and earlier verdicts referenced by decisions, newest last.
   acceptances?: Acceptance[];
   // Each checker's last findings round. `repaired` is set once a writer accepted a repair after those findings.
   progress?: { [stage in "Review" | "Verify"]?: { rounds: number; fingerprint: string; repaired: boolean } };
@@ -358,6 +380,7 @@ export interface Record {
     processes?: string[];
   };
   decision?: OwnerDecision;
+  decisionSources?: { [id: string]: DecisionSource };
   answers?: Answer[];
   inspection?: Outcome;
 }
@@ -427,12 +450,16 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   const advance = (r: Pick<Record, "hostId" | "workspace">) =>
     db.prepare(`INSERT INTO workflow_root_generations VALUES (?,?,1)
       ON CONFLICT(host,root) DO UPDATE SET generation=generation+1`).run(r.hostId, r.workspace.planningRoot);
-  const get = (id: string) => {
+  const find = (id: string) => {
     const row = db
       .prepare("SELECT body FROM workflow_handoffs WHERE id=? OR json_extract(body,'$.workflowId')=?")
       .get(id, id) as { body: string } | undefined;
-    if (!row) throw new Error("Unknown Loop handoff " + id);
-    return JSON.parse(row.body) as Record;
+    return row && parse(row);
+  };
+  const get = (id: string) => {
+    const record = find(id);
+    if (!record) throw new Error("Unknown Loop handoff " + id);
+    return record;
   };
   const save = (record: Record) => write("workflow_handoffs", record.id, record.owner, JSON.stringify(record));
   const archiveHold = (host: string, root: string) =>
@@ -567,7 +594,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   }
   function current(expected: Record, r = get(expected.id)) {
     if (!sameRow(r, expected))
-      throw new Error("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
+      throw new EvidenceConflict("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
     return r;
   }
   // A row that differs from the expected record only in the owner-stop fields.
@@ -603,6 +630,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   }
   return {
     get,
+    find,
     preparation,
     preparations,
     activePreparation: (owner: string) => activePreparations().find(p => p.owner === owner),
@@ -648,10 +676,9 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     }).immediate,
     // Closes another parent's handoff after a history-free proof. No closeout happened, so the root generation stays.
     staleRelease: db.transaction((expected: Record, by: string, reason: string) => {
-      const row = get(expected.id);
-      current(expected, row);
-      if (row.closed || row.intent || row.quarantine || archiveHold(row.hostId, row.workspace.planningRoot)?.handoff === row.id)
-        throw new Error("Handoff is no longer eligible for stale release: " + row.id);
+      const row = find(expected.id);
+      if (!row || row.closed || row.intent || row.quarantine || !sameRow(row, expected) ||
+          archiveHold(row.hostId, row.workspace.planningRoot)?.handoff === row.id) return;
       row.closed = true;
       row.closedAt = Date.now();
       row.staleRelease = { reason, by, at: row.closedAt, phase: row.latest?.phase ?? null };
@@ -661,8 +688,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // Only a preparation whose owner was deleted. Plan files stay in place.
     staleReleasePreparation: db.transaction((expected: Preparation, by: string, reason: string) => {
       const p = preparation(expected.id);
-      if (!p || p.promoted || p.released || !isDeepStrictEqual(p, expected))
-        throw new Error("Preparation is no longer eligible for stale release: " + expected.id);
+      if (!p || p.promoted || p.released || !isDeepStrictEqual(p, expected)) return;
       p.released = true;
       p.releasedAt = Date.now();
       p.staleRelease = { reason, by, at: p.releasedAt };

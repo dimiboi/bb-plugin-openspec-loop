@@ -886,7 +886,7 @@ test("registered native command remains pinned after registry remap and requires
   assert.equal((await reconcile(f.intent)).kind, "success");
 });
 
-test("independent Review locates omitted scenarios and repeats the complete native assessment", async (t) => {
+test("independent Review gets both spec inputs and can judge a changed scenario", async (t) => {
   const f = await fixture(t);
   const delta = join(f.workspace.changeDir, "specs", "greeting", "spec.md");
   const main = join(f.specs, "greeting", "spec.md");
@@ -898,11 +898,23 @@ test("independent Review locates omitted scenarios and repeats the complete nati
   );
   const modified = "## MODIFIED Requirements\n\n" + requirement("greeting");
   await writeFile(delta, modified.replace("Read greeting", "Other action"));
-  const findings = await reviewPlan(f.workspace, f.change, false);
-  assert.ok(findings.some((f) => f.location === delta && f.evidence.includes("Read greeting")));
+  const assessment = await reviewPlan(f.workspace, f.change, false, true);
+  assert.ok(assessment.findings.every(finding => finding.location === f.workspace.changeDir));
+  assert.deepEqual(assessment.requirements.find(entry => entry.proposed.path === delta), {
+    canonical: {path: main, content: await readFile(main, "utf8")},
+    proposed: {path: delta, content: await readFile(delta, "utf8")},
+  });
+  await writeFile(join(f.workspace.changeDir, ".openspec.yaml"), "schema: spec-driven\nretire_capabilities: true\n");
+  await writeFile(delta, "## REMOVED Requirements\n\n### Requirement: greeting\n**Reason**: The capability is retired.\n**Migration**: Remove calls to the greeting.\n");
+  const removal = await reviewPlan(f.workspace, f.change, false, true);
+  assert.deepEqual(removal.findings, []);
+  assert.deepEqual(removal.requirements.find(entry => entry.proposed.path === delta), {
+    canonical: {path: main, content: await readFile(main, "utf8")},
+    proposed: {path: delta, content: await readFile(delta, "utf8")},
+  });
   await writeFile(delta, modified);
   const before = await readTree(f.workspace.planningRoot);
-  assert.deepEqual(await reviewPlan(f.workspace, f.change, false), []);
+  assert.deepEqual((await reviewPlan(f.workspace, f.change, false)).findings, []);
   assert.deepEqual(await readTree(f.workspace.planningRoot), before);
 });
 
@@ -1104,7 +1116,7 @@ test("reconcile distinguishes absent proof, recorded baseline mismatch and disk 
   ]);
 });
 
-test("nested MODIFIED capability identifies the exact delta, requirement and missing scenario", async (t) => {
+test("Review receives canonical and proposed requirements for a nested capability", async (t) => {
   const f = await fixture(t);
   const delta = join(f.workspace.changeDir, "specs", "identity", "auth", "spec.md");
   const main = join(f.specs, "identity", "auth", "spec.md");
@@ -1115,15 +1127,11 @@ test("nested MODIFIED capability identifies the exact delta, requirement and mis
     delta,
     "## MODIFIED Requirements\n\n" + requirement("Authentication").replace("Read greeting", "Other scenario"),
   );
-  const findings = await reviewPlan(f.workspace, f.change, false);
-  assert.ok(
-    findings.some(
-      (item) =>
-        item.location === delta &&
-        item.evidence.includes("Authentication") &&
-        item.evidence.includes("Read greeting"),
-    ),
-  );
+  const assessment = await reviewPlan(f.workspace, f.change, false, true);
+  assert.deepEqual(assessment.requirements.find(entry => entry.proposed.path === delta), {
+    canonical: {path: main, content: await readFile(main, "utf8")},
+    proposed: {path: delta, content: await readFile(delta, "utf8")},
+  });
 });
 
 test("standalone archive remains fenced across launcher interruption", {

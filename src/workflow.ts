@@ -12,19 +12,13 @@ const findings = { type: "array", items: {
   type: "object", additionalProperties: false, required: ["location", "evidence", "expected"],
   properties: { location: text, evidence: text, expected: text }
 } };
-const schema = {
+const archiveSchema = {
   type: "object", additionalProperties: false,
   required: ["kind", "findings", "checks", "evidence"],
   properties: {
-    kind: { enum: ["done", "clean", "findings", "blocked"] },
-    findings, checks: { type: "array", items: text }, evidence: text,
-    retryable: { type: "boolean" }, reroute: { enum: ["revise"] },
-    scope: { enum: ["within-scope", "beyond-scope"] }, scopeReason: text
+    kind: { enum: ["awaiting-writer-settlement", "blocked"] },
+    findings, checks: { type: "array", items: text }, evidence: text
   }
-};
-const archiveSchema = {
-  ...schema,
-  properties: { ...schema.properties, kind: { enum: ["awaiting-writer-settlement", "blocked"] } }
 };
 // A run gets back one opaque Loop receipt from each call. Loop keeps the verdict; the route encoded in the receipt
 // is the only routing input and decoding it grants nothing. A worker denied clearance submits "unrecorded".
@@ -83,20 +77,12 @@ const interruptedReview = "An earlier writer was interrupted before it returned 
 const interruptedWriter = "An earlier writer was interrupted. Before editing, inspect the existing diff and checked tasks against tasks.md and the findings. " +
   "Verify or redo any partial work. Do not rely on a checkbox you did not verify.";
 // Owner answers and the automatic revision reach a worker only through begin clearance; the prompt keeps identifiers.
-const { rechecks: savedRechecks, prior: previousResult, phaseModels, evidence: _evidence, answers: _answers, decision: _decision, revision: _revision, ...assignment } = args;
+const { handoff, attempt, change, rechecks: savedRechecks, prior: previousResult, phaseModels } = args;
+const assignment = { handoff, attempt, change };
 const revisit = !!(args.decision || args.revision || args.revisionId);
 let interrupted = args.interrupted;
 const rechecks = { ...savedRechecks };
 let revised = false;
-const retried = { Review: true, Revise: true, Apply: true, Verify: true };
-const reason = error => String((error && error.message) || error);
-// A pinned recovery policy defers a failed call whose stock error names exactly one transport token.
-// ETIMEDOUT and unexplained timeouts never qualify. Loop reconfirms the attribution from the worker's events.
-function transportSignal(message) {
-  if (!args.recovery || /^(Structured output failed|Could not handle worker result)/.test(message)) return undefined;
-  const found = ["ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED"].filter(token => new RegExp("(?<![A-Za-z0-9_])" + token + "(?![A-Za-z0-9_])").test(message));
-  return found.length === 1 ? found[0] : undefined;
-}
 async function call(stage, prior) {
   phase(stage);
   if (stage === "Revise") revised = true;
@@ -115,7 +101,7 @@ async function call(stage, prior) {
     carried && stage === "Apply" ? interruptedWriter : "",
     "Assignment " + JSON.stringify(assignment),
     note || "",
-    "Call openspec_loop_phase begin with handoff, attempt and phase, your working folder, which is the pinned checkout, and every additional writable folder you were given, such as a registered store's folder, as roots. Pass unrestricted: true only when your permission policy has no folder limit. Obtain clearance before accessing the change. Wait read-only for binding if pending. Successful begin delivers this call's assignment evidence once: the accepted evidence record, outstanding rechecks, prior findings, the recorded owner answers in order (a newer answer governs) and any automatic plan revision.",
+    "Call openspec_loop_phase begin with handoff, attempt and phase, your working folder, which is the pinned checkout, and every additional writable folder you were given, such as a registered store's folder, as roots. Pass unrestricted: true only when your permission policy has no folder limit. Obtain clearance before accessing the change. Wait read-only if pending. Successful begin supplies the pinned workspace, selected skill, original accepted verdicts, owner answers in order and any automatic revision. Resolve verdict references to acceptanceId when present, otherwise to call in accepted.",
     stage === "Archive"
       ? "If openspec_loop_phase begin clearance is refused, stop without editing any file and return blocked. Loop records the refusal itself; do not copy it."
       : 'If openspec_loop_phase begin clearance is refused, stop without editing any file and submit {receipt:"unrecorded"} via bb_workflow_result. Loop records the refusal itself; do not copy it.',
@@ -124,7 +110,7 @@ async function call(stage, prior) {
     stage === "Archive" ? "" : "Never end a turn before submitting the workflow result. Split a command that cannot finish within the foreground limit into smaller foreground commands, or wait for it inside this same call. Stop a command you cannot wait for, then report blocked and name it. If the phase result returns a correction, follow it and submit again in this same call.",
     stage === "Archive"
       ? "For run-helper, resolve the installed openspec-loop skill's archive.mjs (read the packaged sibling resource if needed) and run it in the foreground with nextAction.handoff and nextAction.attempt. If the helper fails, submit a blocked bb_workflow_result with its exact available diagnostic and exit code or signal in evidence, or return the exact stock execution error. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe. If an early observe returns a corrective nextAction, follow it in this same call. Forward the returned workflowResult verbatim as the bb_workflow_result value without calling Loop phase result. The owning parent checks Loop status for closeout after writer settlement."
-      : "Submit your complete findings, checks, evidence and any scope classification with openspec_loop_phase result. On owner scope decisions include the question, evidence, consequence and planRevision. Loop saves the full verdict and returns one opaque workflowResult receipt. Pass only that returned workflowResult object, unchanged, to bb_workflow_result; never copy, shorten or restate the verdict."
+      : "Submit your complete findings, checks, evidence and any scope classification with openspec_loop_phase result. Use retryable: true on an Apply, Repair or Verify block only if a fresh worker can try this same assignment under existing authority. For a decision include kind, question, evidence, consequence and planRevision. Use routine for a question within existing authority, scope for new authority or a plan revision, and permission for a required native BB permission. Only scope can set planRevision: true. Loop returns one opaque workflowResult receipt. Pass only that returned object, unchanged, to bb_workflow_result."
   ].filter(Boolean).join("\n");
   const selection = phaseModels[stage];
   const ask = async (text, opts) => stage === "Archive" ? await agent(text, opts) : decode(await agent(text, opts));
@@ -132,25 +118,9 @@ async function call(stage, prior) {
     phase: stage, title: action + ": " + args.change, schema: stage === "Archive" ? archiveSchema : receiptSchema,
     provider: selection.provider, model: selection.model, reasoningLevel: selection.reasoningLevel
   };
-  if (!retried[stage]) return await ask(prompt(), options);
-  let first;
-  try {
-    first = await ask(prompt(), options);
-  } catch (error) {
-    const earlier = reason(error);
-    const signal = transportSignal(earlier);
-    if (signal) return { kind: "blocked", findings: [], checks: [], infrastructure: { signal, stage: action },
-      evidence: "Infrastructure failure deferred under the recovery policy: the " + action + " call failed in stock with " + signal + ". No retry worker started. Stock error: " + earlier };
-    try {
-      return await ask(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which failed in stock with: " + earlier +
-        ". Redo the call with a fresh start. Check the workspace for partial changes from the failed worker before you rely on it."), options);
-    } catch (second) {
-      throw new Error("Retry of the " + action + " call failed. First stock error: " + earlier + ". Retry stock error: " + reason(second));
-    }
-  }
-  if (first && first.kind === "blocked" && first.retryable === true)
-    return await ask(prompt("This is the one automatic retry of the earlier " + action + " call for this step, which reported blocked. Its report: " + JSON.stringify(first) +
-      ". Begin clearance includes Loop's accepted evidence for that report. Redo the call with a fresh start; report blocked again only if you cannot work around the block."), options);
+  const first = await ask(prompt(), options);
+  if ((stage === "Apply" || stage === "Verify") && first?.kind === "blocked" && first.retryable === true)
+    return await ask(prompt("This is the one fresh replacement for the earlier blocked call. Begin clearance supplies the accepted report and grants authority only after settlement."), options);
   return first;
 }
 // A receipt run routes only on Loop's typed fields; an unrecorded receipt grants nothing.
@@ -161,9 +131,9 @@ function valid(result, checker) {
 // Loop's typed reroute sends a validated plan revision through Revise and a fresh independent Review in this run, whether
 // Apply or Repair asked. Loop alone counts revisions: past its limit the receipt carries no reroute and the run stops.
 async function rerouted(applied) {
-  while (valid(applied, false) && applied.kind === "blocked" && applied.reroute === "revise") {
+  while (valid(applied, false) && applied.reroute === "revise") {
     const revision = await call("Revise", applied);
-    if (!valid(revision, false) || revision.kind === "blocked") return { stop: { kind: "blocked", revision } };
+    if (!valid(revision, false) || revision.kind === "blocked" || revision.stop) return { stop: { kind: "blocked", revision } };
     const rereview = await assess("Review", "Revise", revision);
     if (rereview.kind !== "clean") return { stop: rereview };
     applied = await call("Apply", rereview);
@@ -175,17 +145,19 @@ async function assess(stage, writer, prior) {
   for (let round = 1; round <= 8; round++) {
     const verdict = await call(stage, checkerInput);
     if (!valid(verdict, true)) return { kind: "blocked", reason: "Loop recorded no " + stage + " result for this call", verdict };
+    if (verdict.stop) return { kind: "blocked", verdict,
+      ...(verdict.kind === "findings" && { reason: "Review or repair made insufficient progress, or a phase prerequisite failed" }) };
     if (verdict.kind !== "blocked") delete rechecks[stage];
     if (verdict.kind !== "findings") return verdict;
     // Loop's typed stop decision is the only progress check.
-    if (round === 8 || verdict.stop === true) return { kind: "blocked", reason: "Review or repair made insufficient progress", verdict };
+    if (round === 8) return { kind: "blocked", reason: "Review or repair made insufficient progress", verdict };
     let repair = await call(writer, verdict);
     if (writer === "Apply") {
       const next = await rerouted(repair);
       if (next.stop) return next.stop;
       repair = next.applied;
     }
-    if (!valid(repair, false) || repair.kind === "blocked") return { kind: "blocked", repair };
+    if (!valid(repair, false) || repair.kind === "blocked" || repair.stop) return { kind: "blocked", repair };
     prior = { verdict, repair };
     checkerInput = prior;
   }
@@ -207,7 +179,7 @@ if (review.kind !== "clean") return review;
 const first = await rerouted(await call("Apply", review));
 if (first.stop) return first.stop;
 const applied = first.applied;
-if (!valid(applied, false) || applied.kind === "blocked") return { kind: "blocked", applied };
+if (!valid(applied, false) || applied.kind === "blocked" || applied.stop) return { kind: "blocked", applied };
 const verified = await assess("Verify", "Apply", applied);
 if (verified.kind !== "clean") return verified;
 return await call("Archive", verified);

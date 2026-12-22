@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parser } from "@lezer/markdown";
 import { workspaceEvidence } from "./evidence-reader.ts";
-import { missingScenarios } from "./retained-scenarios.ts";
 import { parse } from "yaml";
 import {
   evidence,
@@ -281,18 +280,19 @@ export async function checkGate(intent: ArchiveIntent, run: Command = command, n
   return (await checkDestination(workspace, change, now, intent.timeZone)) === intent.destination;
 }
 
-export async function reviewPlan(workspace: Workspace, change: string, unstarted: boolean) {
+export async function reviewPlan(workspace: Workspace, change: string, unstarted: boolean, includeRequirements = false) {
   const inputs = await capturePlanningInputs(workspace);
   const findings = [];
-  for (const [path, bytes] of inputs.capture.artifacts) {
+  const requirements = includeRequirements ? [...inputs.capture.artifacts].flatMap(([path, bytes]) => {
     const relative = path.split(/[\\/]/);
-    if (relative.length < 3 || relative[0] !== "specs" || relative.at(-1) !== "spec.md") continue;
-    const main = inputs.capture.specs.get(join(...relative.slice(1)));
-    if (main)
-      findings.push(
-        ...missingScenarios(join(workspace.changeDir, path), main.toString("utf8"), bytes.toString("utf8")),
-      );
-  }
+    if (relative.length < 3 || relative[0] !== "specs" || relative.at(-1) !== "spec.md") return [];
+    const canonicalPath = join(...relative.slice(1));
+    const canonical = inputs.capture.specs.get(canonicalPath);
+    return [{
+      proposed: { path: join(workspace.changeDir, path), content: bytes.toString("utf8") },
+      canonical: canonical ? { path: join(inputs.specs, canonicalPath), content: canonical.toString("utf8") } : null,
+    }];
+  }) : [];
   try {
     await assessNative(workspace, change, unstarted ? "unstarted" : false);
   } catch (error) {
@@ -302,7 +302,7 @@ export async function reviewPlan(workspace: Workspace, change: string, unstarted
       expected: "Make the complete plan pass strict validation and native archive on the isolated copy.",
     });
   }
-  return findings;
+  return { findings, requirements };
 }
 
 type Proof = Pick<ArchiveIntent, "verified" | "checks" | "expected" | "baseline">;

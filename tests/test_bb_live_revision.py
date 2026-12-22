@@ -143,8 +143,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(set(receipt),{'receipt'})
         self.assertTrue(receipt['receipt'].startswith('loop-rc-v2:clean:'))
         context['result']['kind']='blocked'
-        context['result']['retryable']=True
-        context['result']['reroute']='revise'
+        context['retryable']=True
+        context['reroute']='revise'
         routed=phase_receipt(context)
         self.assertTrue(routed['receipt'].startswith('loop-rc-v2:blocked:tr:'))
         observed['calls'][5]['result']=routed
@@ -201,7 +201,7 @@ class EvidenceTests(unittest.TestCase):
         # The deleted per-phase step lineage is refused.
         self.reject(lambda e: e["runs"][1]["args"].update(step="Revise"))
 
-    def test_exactly_one_attributable_denied_stock_retry_is_counted(self):
+    def test_lost_reply_does_not_authorize_a_stock_retry(self):
         observed = valid_evidence()
         retry = copy.deepcopy(observed["calls"][1])
         retry.update(id="fixture-retry", childThreadId="thr_fixture_retry", createdAt=10.2)
@@ -210,11 +210,7 @@ class EvidenceTests(unittest.TestCase):
         observed["threadCount"] += 1
         self.assertNotEqual(assess(observed)["status"], "passed")
         observed["fault"].append({"action": "revision-retry-denied", "runId": observed["runs"][0]["id"]})
-        result = assess(observed)
-        self.assertEqual(result["status"], "passed", result)
-        self.assertEqual(result["childDispatches"], 8)
-        self.assertEqual(result["stockCallsByRun"], [3, 5])
-        self.assertEqual(result["deniedStockApplyRetries"], 1)
+        self.assertNotEqual(assess(observed)["status"], "passed")
         observed["fault"].append({"action": "cleared", "stage": "Apply", "runId": observed["runs"][0]["id"]})
         self.assertNotEqual(assess(observed)["status"], "passed")
 

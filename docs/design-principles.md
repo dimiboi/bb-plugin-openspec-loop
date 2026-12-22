@@ -38,7 +38,7 @@ Code never interprets model-written text or makes a judgement call. It may match
 ## Results
 
 - **Structured, once.** A worker records its result once, through Loop's tool, whose schema uses fixed enums where a choice is involved. Loop validates it, saves it and routes on the typed fields. The saved result is authoritative.
-- **No copies.** No worker repeats, restates or copies an earlier result to prove anything. The one exception is the receipt a worker passes to BB unchanged after Loop records its result. BB requires it today, and it stays until BB can carry results itself.
+- **No copies.** Workers never restate a verdict to prove it. BB still requires two kinds of forwarding. After Loop records a phase result, the worker relays its opaque receipt unchanged. When Archive observation returns a `workflowResult`, the worker forwards that entire machine-generated object verbatim. Loop checks call identity and exact agreement with the expected value. Independent agents judge the work.
 - **Don't ask for facts the plugin has.** If Loop already knows a value, such as the pinned checkout, a file's digest or a previous result, it uses it instead of asking a worker to report it and then checking the report.
 
 ### When a result is invalid
@@ -51,7 +51,7 @@ Code never interprets model-written text or makes a judgement call. It may match
 
 Inside a run, code follows the designed path: a typed field of a validated result chooses each step. Review findings go to Revise, Verify findings go to Repair, and a worker's `retryable` block gets a fresh worker, all within the round limit. Don't write recovery branches.
 
-- **Identical repeat.** Code may repeat a call once, with the same assignment and inputs, after a failure that carries no information, such as a stock transport error or a worker that ended without a result. That isn't a judgement.
+- **Identical repeat.** Code may repeat a call once, with the same assignment and inputs, after positive machine evidence establishes that a failure carried no information and inputs are unchanged. The current stock contract supplies no such proof.
 - **Anything else ends the run.** A choice between different actions ends the run with a typed reason. Between runs, the owning parent picks one value from a fixed enum, and code carries it out and records it. If the parent isn't live, nothing advances.
 - **Rails are code.** The parent can stop before a limit, never after it. It can't release a held checkout, skip a clean Verify or bypass archive safety.
 - **The human decides by rule.** Beyond-scope and irreversible decisions go to the human because of what they are, not because a model feels unsure. Self-assessed uncertainty is not a safety rail.
@@ -102,11 +102,18 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 ## Known gaps
 
-Current behaviour that doesn't follow this page yet. Each needs its own OpenSpec change.
+Two dependencies can still interrupt a valid delivery. Watch for these symptoms in ordinary runs.
 
-- Workers report their writable roots, because the BB SDK and stock CLI expose no inventory of a worker's effective write roots. Workers also relay Loop's opaque receipt, which stays until BB can carry results directly. An Archive helper's exit and diagnostics are visible only to the worker that ran it.
-- Loop folds its own facts into the checker's verdict, and parses the headings of model-written spec deltas.
-- Several catch blocks in claim, handoff and archive code catch every error.
+**Infrastructure error wording.** In [worker settlement](../src/worker-settlement.ts), `checkRepairs` uses BB error wording to recognise when the correction limit prevented another send. `failedCallTurn` relies on wording to link a failed call to a worker turn. For the matched terminal provider error, `classifyFailure` uses structured metadata. Refusal wording can veto recovery even when codes are present. Only when both HTTP status and provider code are absent can a transport token in the message qualify the failure for recovery. These checks read BB and provider diagnostics, never model prose or tool output.
+
+After an upstream wording change, look for unexplained settlement holds, misattributed failures, missed retries or retries after a refusal. Stable BB events identifying corrective sends and failed requests, plus structured provider refusal and transport codes, would remove this dependence on wording.
+
+**Worker forwarding.** A model can alter or omit a receipt or Archive result even when the work is valid. If a handoff stalls, compare what [Loop](../src/loop.ts) returned with what [Workflows](../src/workflow.ts) recorded for the same call. Look for a missing result or an identity, receipt or result mismatch reported by `acceptanceMismatch`. BB could remove both forwarding steps by passing Loop's tool result directly to the bound workflow call.
+
+Other known gaps and exceptions remain.
+
+- Workers report their writable roots, because the BB SDK and stock CLI expose no inventory of a worker's effective write roots. An Archive helper's exit and diagnostics are visible only to the worker that ran it.
+- Some infrastructure and hold checks still convert lower-level errors into a settlement report. Keep unexpected persistence failures visible and preserve the holds.
 - Automatic infrastructure recovery chooses between different actions in the background. It is a deliberate exception. Revisit it when ordinary deliveries show how it handled an infrastructure failure.
 
 ## Before you add code, check

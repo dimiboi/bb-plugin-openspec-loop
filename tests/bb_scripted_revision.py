@@ -38,11 +38,11 @@ def compact_verify_artifact(record, run, call, outcome):
     latest = record.get("latest", {})
     result = latest.get("result", {})
     expected_checks = json.loads((REPO / "tests/fixtures/greeting-verify-checks.json").read_text())
-    route = dict(kind=result.get("kind"), **({"retryable": True} if result.get("retryable") is True else {}),
-        **({"reroute": result["reroute"]} if result.get("reroute") else {}), **({"stop": True} if latest.get("stop") else {}))
+    route = dict(kind=result.get("kind"), **{key: latest[key] for key in ("retryable", "reroute", "stop") if latest.get(key)})
     payload = dict(version=3, handoff=record.get("id"), attempt=latest.get("attempt"), run=run.get("id"),
         call=latest.get("call"), worker=latest.get("child"), phase=latest.get("phase"),
-        fingerprint=latest.get("fingerprint"), result=result, route=route)
+        fingerprint=latest.get("fingerprint"), result=result, route=route,
+        **{key: latest[key] for key in ("blocker", "requested") if key in latest})
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
     flags = ("t" if route.get("retryable") else "") + ("r" if route.get("reroute") else "") + ("s" if route.get("stop") else "")
     expected_receipt = dict(receipt="loop-rc-v2:" + route["kind"] + ":" + flags + ":" + digest)
@@ -162,10 +162,9 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             if verify_call:
                 verify_artifact = (rows[0], verify_call)
             summary["stockCallsByRun"].append([[row["phase"], row["status"]] for row in rows if row.get("type") == "call"])
-        # The refused retry of the lost call has no write grant. An owner answer starts an ordinary resume.
+        # A lost reply leaves the accepted revision for a settled successor, without repeating Apply.
         expected = [["Review", "Apply"]]
         if delivery == "lost":
-            expected[0].append("Apply")
             expected.append([])
         expected[-1].extend(["Revise", "Review"])
         if scope == "beyond":
@@ -191,8 +190,8 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
                 and not any(render["action"] == "text-rendered" and render["thread"] == event["thread"] for render in events)
                 for event, call in zip(compact, submitted)))
         if delivery == "lost":
-            check("lostReplyAndRefusedRetry", calls[1]["status"] == "failed" and calls[1].get("result") is None
-                and calls[2]["result"] == {"receipt": "unrecorded"})
+            check("lostReplyStopsWithoutRetry", calls[1]["status"] == "failed" and calls[1].get("result") is None
+                and calls[2]["phase"] == "Revise")
         else:
             check("deliveredRevisionReceipt", bool(re.fullmatch(r"loop-rc-v2:blocked:r:[0-9a-f]{64}", calls[1]["result"]["receipt"])))
         summary["verifyReceipt"] = verify_call["result"]
@@ -203,8 +202,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         check("acceptedRevisionOnce", len(accepted) == 1 and accepted[0].get("reroute") == "revise")
         check("responseLossAfterAcceptance", len(dropped) == (1 if delivery == "lost" else 0)
             and (not dropped or events.index(accepted[0]) < events.index(dropped[0])))
-        check("retryHasNoWriteClearance", sum(e["action"] == "revision-retry-denied" for e in events) == (1 if delivery == "lost" else 0)
-            and sum(e["action"] == "cleared" and e["stage"] == "Apply" for e in events) == 2)
+        check("exactlyTwoApplyWriteGrants", sum(e["action"] == "cleared" and e["stage"] == "Apply" for e in events) == 2)
         successors = {}
         for run in runs:
             if run.get("resumedFromRunId"):
