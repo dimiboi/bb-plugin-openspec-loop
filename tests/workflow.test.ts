@@ -370,6 +370,7 @@ test("the initial Apply assignment protects the reviewed plan", async () => {
   const apply = calls.find(({ stage }) => stage === "Apply");
   assert.ok(apply);
   assert.equal(apply.title, "Apply: return-after-workflow-handoff");
+  assert.doesNotMatch(apply.prompt, /Reproduce the reported failure/);
   assertReviewedPlanDirections(apply.prompt);
   assertTestPreparation(apply.prompt);
   assertToolGuidance(apply.prompt);
@@ -398,6 +399,9 @@ test("Repair assignments protect the reviewed plan and carry outstanding Verify 
     assert.equal(stage, "Apply");
     assertNoDuplicatedContext(prompt);
     assert.match(prompt, /repair outstanding findings even if all tasks are checked/);
+    assert.match(prompt, /Reproduce the reported failure.*direct callers.*same rule/);
+    assert.match(prompt, /Fix demonstrated related defects together.*normal success paths/);
+    assert.match(prompt, /approved scope.*speculative fixes/);
     assertReviewedPlanDirections(prompt);
     assertTestPreparation(prompt);
     assertToolGuidance(prompt);
@@ -499,7 +503,9 @@ test("independent rechecks follow partial repairs with all boxes checked", async
   assert.equal(calls[6].title, "Verify: return-after-workflow-handoff");
   for (const { prompt } of calls.filter(({ stage }) => stage === "Verify")) {
     assertTestPreparation(prompt);
-    assert.match(prompt, /submit findings with the location, reproduction evidence, and expected correction once your commands settle.*Skip the remaining expensive checks/);
+    assert.match(prompt, /report all actionable failures already established by that check together/);
+    assert.match(prompt, /location, reproduction evidence, and expected correction.*Submit promptly once your commands settle/);
+    assert.match(prompt, /Do not expand the investigation.*Skip the remaining expensive checks/);
     assert.match(prompt, /unmet test prerequisite.*return blocked and identify the prerequisite and affected checks/);
     assert.match(prompt, /Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them/);
   }

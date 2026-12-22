@@ -42,6 +42,10 @@ A beyond-scope verdict on an automatic revision does not record the revision as 
 
 ## Planning and live-check rules
 
+When a check exposes a defect that prevents acceptance, Verify reports all actionable failures that check already exposed. It submits findings as soon as its commands settle, without searching for more defects or starting the remaining expensive checks. A clean verdict still requires all agreed final checks.
+
+Repair reproduces the failure, traces the decision and checks direct callers that rely on the same rule. It fixes demonstrated related defects together within the approved scope and checks both the failing and normal success paths. This guidance also applies when a resumed run picks up outstanding findings.
+
 Review reports as findings any tracked task that requires Apply to edit planning artifacts beyond marking its checkbox, and any tracked task whose acceptance needs the change archived first. Revise plans within the same rules. Apply, Repair and Verify do not install into or change the owner's running applications, installed plugins or user configuration. They run live checks on an isolated instance they start and stop themselves, or report blocked naming the check.
 
 ## Results

@@ -64,11 +64,16 @@ const directions = {
     testPreparation,
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks. " +
     testPreparation + " " +
-    "If you reproduce a defect that prevents acceptance, promptly submit findings with the location, reproduction evidence, and expected correction once your commands settle. Skip the remaining expensive checks on that candidate. " +
+    "If a check exposes a defect that prevents acceptance, report all actionable failures already established by that check together. " +
+    "Give the location, reproduction evidence, and expected correction for each finding. Submit promptly once your commands settle. " +
+    "Do not expand the investigation merely to collect more findings. Skip the remaining expensive checks on that candidate. " +
     "If an unmet test prerequisite prevents you from verifying the candidate or establishing a candidate defect, return blocked and identify the prerequisite and affected checks. " +
     "Before returning clean, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
   Archive: "Follow the single nextAction returned by Archive begin clearance."
 };
+const repairGuidance = "Reproduce the reported failure and trace it to the code that owns the decision. Check its direct callers for the same failure under the same rule. " +
+  "Fix demonstrated related defects together and verify both the failing and normal success paths. " +
+  "Stay within the approved scope. Avoid speculative fixes, unrelated refactoring and exhaustive edge-case exploration.";
 // A Review, Revise or Apply call ended without an accepted result: its edits and checked boxes stay untrusted until a writer accounts for them.
 const interruptedReview = "An earlier writer was interrupted before it returned a result; the assignment names its phase, call, worker and last write grant. " +
   "Its edits and checked tasks are untrusted. Compare the live plan, task checkboxes and implementation diff with the last trusted inputs, the snapshot named interrupted.trusted in the assignment, and the write grant history. " +
@@ -96,6 +101,7 @@ async function call(stage, prior) {
   const prompt = note => [
     stage + " " + args.change,
     directions[stage],
+    action === "Repair" ? repairGuidance : "",
     stage === "Apply" && (revisit || revised) ? "Revisit affected completed tasks under the independently reviewed plan. Apply the scoped owner answer or the reviewed plan revision and its consequences even when the tracker is fully checked." : "",
     carried && stage === "Review" ? interruptedReview : "",
     carried && stage === "Apply" ? interruptedWriter : "",

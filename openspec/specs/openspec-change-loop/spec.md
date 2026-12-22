@@ -221,7 +221,8 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 
 #### Scenario: Verify reproduces a defect before final checks finish
 - **WHEN** Verify reproduces a defect in the current candidate that prevents acceptance
-- **THEN** the verifier promptly submits located evidence and the expected correction as findings once its commands settle, without starting remaining expensive checks on that candidate
+- **THEN** the assignment directs Verify to report all actionable failures already established by that check together, without extending the investigation to collect more findings
+- **AND** the verifier promptly submits located evidence and the expected correction for each finding once its commands settle, without starting remaining expensive checks on that candidate
 - **AND** the result takes the existing repair route and a fresh independent Verify checks the repaired candidate
 
 #### Scenario: A test prerequisite prevents verification
@@ -491,6 +492,12 @@ The loop SHALL carry each round’s actionable findings to the implementation re
 - **WHEN** Verify reports in-scope defects with every tracked task checked
 - **THEN** Apply receives the findings as outstanding repair work, fixes them under the reviewed plan and reports the changes and checks in its result
 - **AND** the reviewed planning text is preserved and the independent verifier receives the findings to recheck
+
+#### Scenario: A repair involves a rule shared by several callers
+
+- **WHEN** Loop issues a Repair assignment during a run or after resume
+- **THEN** the prompt directs the worker to reproduce the failure, trace the decision and check direct callers subject to the same rule
+- **AND** it directs the worker to fix demonstrated related defects together within the approved scope and verify both failing and normal success paths
 
 #### Scenario: A repair resolves only some findings
 

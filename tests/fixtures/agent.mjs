@@ -347,7 +347,9 @@ async function turn(prompt, update) {
       Apply: testPreparation,
       Verify: [
         ...testPreparation,
-        "expected correction once your commands settle",
+        "report all actionable failures already established by that check together",
+        "expected correction for each finding",
+        "Submit promptly once your commands settle",
         "return blocked and identify the prerequisite and affected checks",
         "run all agreed final checks on the final candidate",
       ],
