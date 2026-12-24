@@ -3,7 +3,7 @@ import type { TestContext } from "node:test";
 import Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { openHandoffs, type Submission } from "../../src/handoffs.ts";
-import { loop } from "../../src/loop.ts";
+import { loop, phaseInput } from "../../src/loop.ts";
 import { stockRun, type History } from "../../src/stock.ts";
 import { phases } from "../../src/phases.ts";
 import { phasePreferences, preferences } from "../../src/phase-preferences.ts";
@@ -321,4 +321,42 @@ export function lifecycleEvents(threadId: string, requestId = "spawn", status = 
     { type: "turn/completed", scope, data: { providerThreadId, status } },
   ].map((event, index) => ({ ...event, threadId, seq: index + 1 + offset,
     createdAt: index + 1 + offset, id: requestId + "-" + index }));
+}
+
+const stages = { review: "Review", revise: "Revise", apply: "Apply", verify: "Verify", archive: "Archive" } as const;
+
+type Fixture = ReturnType<typeof harness>;
+
+export async function phaseCall(f: Fixture, thread: string, input: unknown) {
+  return f.api.phase(thread, phaseInput.parse(input));
+}
+
+export function current(f: Fixture, id: string) {
+  return f.store.get(id);
+}
+
+export async function runPhase(f: Fixture, id: string, result?: unknown) {
+  const r = current(f, id);
+  const stage = stages[r.args.entry as keyof typeof stages];
+  const h = f.publish(id, stage);
+  const thread = h.calls[0].childThreadId!;
+  await phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: stage });
+  if (r.skills[stage as keyof typeof r.skills])
+    await phaseCall(f, thread, { action: "opened", handoff: id, attempt: r.args.attempt, phase: stage });
+  const response = result === undefined ? undefined
+    : await phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt, phase: stage, result });
+  h.run.status = "succeeded";
+  h.calls[0].status = "succeeded";
+  return { h, r, stage, thread, response };
+}
+
+export async function advanceTo(f: Fixture, id: string, expected: string) {
+  const before = current(f, id);
+  const dispatched = f.dispatches.length;
+  await f.api.advance("parent", before.workflowId!);
+  const after = current(f, id);
+  assert.equal(after.args.entry, expected);
+  assert.notEqual(after.args.attempt, before.args.attempt);
+  assert.equal(f.dispatches.length, dispatched + 1);
+  return after;
 }

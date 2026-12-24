@@ -1,11 +1,13 @@
 """Unpaid controls for brief fixtures, provenance and native failure evidence."""
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -13,7 +15,7 @@ from unittest.mock import patch
 from bb_brief_delivery import BRIEF, GUIDANCE_MARKER, NativeBriefDelivery, native_activation_witness, plan_scope, run_native_brief, seed_brief
 from bb_live_revision import PERMISSION_MODE, ROLE_PROVIDERS, PARENT, assess, run_live_revision
 from bb_test_instance import NODE
-from bb_trial import FIXTURE, canonical_greeting_contract, fingerprint
+from bb_trial import FIXTURE, canonical_greeting_contract, fingerprint, run_scripted
 from test_bb_live_probe import event
 from test_bb_live_revision import command, valid_evidence
 
@@ -33,7 +35,7 @@ def native_evidence():
     prep["data"]["item"]["aggregatedOutput"] = json.dumps({
         "preparation": True, "owner": parent, "change": "show-greeting", "id": "fixture-preparation"})
     write = command("python3 -c 'Path(\"openspec/changes/show-greeting/proposal.md\").write_text(plan)'", 8, "turn-fixture-1")
-    message = event("item/completed", 610, "turn-fixture-7",
+    message = event("item/completed", 365, "turn-fixture-5",
                     item={"type": "agentMessage", "text": "Archived successfully; verification passed."})
     observed["events"][parent].extend([prep, write, message])
     observed["events"][parent].sort(key=lambda row: row["createdAt"])
@@ -73,6 +75,53 @@ class BriefDeliveryTests(unittest.TestCase):
             self.assertTrue(canonical_greeting_contract(baseline + delta.read_text()))
             (change / "design.md").write_text("Use a new dependency.\n")
             self.assertFalse(plan_scope(change)["noNewDependencies"])
+
+    def test_scripted_brief_artifacts_pass_the_ordinary_saved_outcome_driver(self):
+        observed = valid_evidence()
+        runs, calls = observed["runs"], observed["calls"]
+        parent = observed["parent"]
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            checkout = root / "checkout"
+            seed_brief(checkout)
+            archive = checkout / "openspec/changes/archive/fixture-show-greeting"
+            shutil.copytree(FIXTURE / "openspec/changes/show-greeting", archive)
+            delta = (archive / "specs/greeting/spec.md").read_text().replace("JSON greeting", "Structured greeting output")
+            canonical = checkout / "openspec/specs/greeting/spec.md"
+            canonical.write_text(canonical.read_text() + "\n" + delta)
+            handoff = runs[0]["args"]["handoff"]
+            (root / "submission.json").write_text(json.dumps({"workflowId": runs[0]["id"], "handoff": handoff}))
+            source = b"fixture workflow source"
+            for run in runs:
+                run["sourceHash"] = hashlib.sha256(source).hexdigest()
+            database = root / "instance/plugins/openspec-loop/data.db"
+            database.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("CREATE TABLE workflow_handoffs(id TEXT, body TEXT)")
+                db.execute("INSERT INTO workflow_handoffs VALUES (?, ?)", (
+                    handoff, json.dumps({"acceptances": list(observed["acceptances"].values())})))
+            closeout = {**observed["final"], "workflowId": runs[-1]["id"], "action": "parent-report"}
+            closeout["outcome"]["archive"] = str(archive)
+            events = [{"action": "advance-receipt", "notification": prior["id"], "receipt": {"workflowId": run["id"]}}
+                      for prior, run in zip(runs, runs[1:])]
+            events.extend([{"action": "native-invocation"}, closeout])
+
+            def history(run_id, context):
+                index = next(i for i, run in enumerate(runs) if run["id"] == run_id)
+                return [dict(type="run", **runs[index]), dict(type="call", **calls[index], result="stock transport")]
+
+            for call in calls:
+                call.update(resolvedProvider="acp-loop-fixture", resolvedModel="fixture")
+            instance = SimpleNamespace(root=root, checkout=checkout, package=checkout, project_id="fixture-project",
+                machine={"id": "fixture-machine"}, bb=lambda *args, **kwargs: {"id": parent},
+                history=history, thread_events=lambda _: observed["events"][parent])
+            report = {}
+            with patch("bb_trial.fixture_events", return_value=events), patch("bb_trial.subprocess.check_output",
+                    return_value=source), patch("bb_trial.greeting_outputs", return_value={"text": "Hello, Ada!\n"}):
+                run_scripted(instance, report)
+            self.assertEqual(report["status"], "passed", report)
+            self.assertTrue(report["assertions"]["savedOutcomes"])
+            self.assertTrue(report["scripted"]["assertions"]["ordinaryChecksPreserved"])
 
     def test_parent_provenance_and_meaningful_receipt_without_product_wording(self):
         evidence = native_evidence()
@@ -279,14 +328,17 @@ class BriefDeliveryTests(unittest.TestCase):
                     "bb_live_revision.effective_selections", return_value=[PARENT.copy()]), patch(
                     "bb_live_revision.capture_acceptances", return_value={}), patch(
                     "bb_brief_delivery.native_activation_witness", return_value={}), patch(
-                    "bb_live_revision.time.sleep", side_effect=AssertionError("Unexpected repeat observation")):
+                    "bb_live_revision.time", wraps=time) as clock:
+                clock.sleep.side_effect = AssertionError("Unexpected repeat observation")
                 report = {}
                 run_live_revision(instance, report, timeout=1, delivery=NativeBriefDelivery())
             self.assertEqual(report["status"], "failed", report)
             self.assertEqual(report["live"]["stopReason"], "direct-implementation-without-loop")
             self.assertEqual(sum(call[:2] == ("workflows", "list") for call in calls), 1)
             self.assertFalse(any(call[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run")) for call in calls))
-            self.assertTrue(report["live"]["terminalEvidence"]["greetingChecks"]["plain"]["passed"])
+            terminal = report["live"]["terminalEvidence"]
+            self.assertIn("greetingChecks", terminal, terminal)
+            self.assertTrue(terminal["greetingChecks"]["plain"]["passed"])
 
 
 if __name__ == "__main__":

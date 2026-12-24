@@ -17,6 +17,7 @@ import { assertDelivery, digest, mainSpecDigest, planStatus, readPlan, readTree,
 import { archiveName } from "./worker-helpers.ts";
 import {
   command,
+  PlanIssue,
   directoryIdentity,
   resolveWorkspace,
   exists,
@@ -302,6 +303,7 @@ export async function reviewPlan(workspace: Workspace, change: string, unstarted
   try {
     await assessNative(workspace, change, unstarted ? "unstarted" : false);
   } catch (error) {
+    if (!(error instanceof PlanIssue)) throw error;
     findings.push({
       location: workspace.changeDir,
       evidence: String(error),

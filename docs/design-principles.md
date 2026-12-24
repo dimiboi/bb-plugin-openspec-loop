@@ -44,7 +44,7 @@ Code never interprets model-written text or makes a judgement call. It may match
 ### When a result is invalid
 
 1. **The same worker fixes it.** Loop's tool returns its validation errors to the worker in the same call. The worker still has its context and resubmits. This covers missing fields, wrong enum values and contradictions such as a clean verdict that lists findings.
-2. **Otherwise the run ends.** If the call ends without a valid result, including a stock schema failure, the run ends with a typed reason and the parent decides. The only exception is the identical repeat described under [Runs and the parent](#runs-and-the-parent).
+2. **Otherwise the run ends.** If the call ends without a valid result, including a stock schema failure, the run ends with a typed reason and the parent decides.
 3. **Never in code.** No normalising values, guessing intent or falling back to defaults. Nobody but the worker edits its result: if the parent or a separate step rewrote a Review or Verify verdict, the check would no longer be independent.
 
 ## Runs and the parent

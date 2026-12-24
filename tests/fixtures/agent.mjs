@@ -17,8 +17,6 @@ const configOptions = [{
 }];
 const trace = (entry) => appendFileSync(join(root, "events.jsonl"), JSON.stringify(entry) + "\n");
 const send = (v) => {
-  if (revisionConfig && v.method === "session/update" && v.params?.update?.sessionUpdate === "agent_message_chunk")
-    trace({ thread: process.env.BB_THREAD_ID, action: "text-rendered", length: v.params.update.content?.text?.length ?? 0 });
   process.stdout.write(JSON.stringify(v) + "\n");
 };
 const text = (v) => ({ type: "text", text: v });
@@ -33,7 +31,7 @@ const guidanceControl = () => {
   const path = join(root, "brief-guidance-control.json");
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 };
-async function submitStockResult(value, repair = false) {
+async function submitStockResult(value) {
   const bridge = mcpServers.find(server => server.name === "bb-bridge");
   if (!bridge) throw Error("Stock ACP tool bridge missing");
   const child = spawn(bridge.command, bridge.args, {
@@ -58,15 +56,9 @@ async function submitStockResult(value, repair = false) {
   };
   try {
     await delay(50);
-    if (repair) {
-      const invalid = await call("bb_workflow_result", { value: {} });
-      if (!invalid.isError || !JSON.stringify(invalid).includes("2 corrective retries remain"))
-        throw Error("Expected stock in-turn invalid-result rejection: " + JSON.stringify(invalid));
-    }
     const valid = await call("bb_workflow_result", { value });
     const accepted = !valid.isError && JSON.stringify(valid).includes("accepted");
     if (!accepted) throw Error("Expected stock accepted structured result: " + JSON.stringify(valid));
-    if (repair) log("in-turn-repair-rejected");
     await delay(50);
     return value;
   } finally {
@@ -166,10 +158,19 @@ async function turn(prompt, update) {
     if (revisionConfig && message.includes("LOOP_FIXTURE_SCOPE_REPLY")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
       const status = bb("openspec-loop", "status", handoff);
-      if (!status.decision || status.decision.answer) throw Error("No unanswered scope decision");
-      bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id,
-        "--answer", "Preserve plain-text output and implement the additional JSON flag.");
-      log("owner-decision-answered");
+      if (status.decision?.kind !== "scope" || !status.decision.planRevision || status.decision.answer)
+        throw Error("No unanswered plan revision decision");
+      const answer = status.latest?.phase === "Review"
+        ? "Restore the plain-text acceptance criterion and retain the JSON addition."
+        : revisionConfig.scope === "beyond"
+          ? "Draft the JSON-only proposal for independent scope review. Do not authorize implementation."
+          : "Reuse the existing formatter and preserve both greeting modes.";
+      bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id, "--answer", answer);
+      const answered = bb("openspec-loop", "status", handoff);
+      if (answered.workflowId !== status.workflowId || answered.decision?.id !== status.decision.id ||
+          answered.decision.answer !== answer)
+        throw Error("Expected an answered decision on the same stock run before resume");
+      log("owner-decision-answered", { decision: status.decision.id, runId: status.workflowId });
       return launchReply("resume", bb("openspec-loop", "resume", handoff));
     }
     if (message.includes("LOOP_FIXTURE_RESUME")) {
@@ -198,29 +199,25 @@ async function turn(prompt, update) {
     const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
     if (!notice) return "ready";
     const [, notification] = notice;
-    // A parent that misses the notice: it records it and makes no status or advance call.
-    if (existsSync(join(root, "ignore-notice"))) {
-      log("parent-notice", { notification });
-      return "Noted.";
-    }
+    // Only advance resolves historical completion IDs after their successor has been bound.
+    const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
+      ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
+      (error, stdout, stderr) => {
+        if (error) return reject(Error(stdout || stderr || error.message));
+        const receipt = JSON.parse(stdout);
+        log("advance-receipt", { notification, cliMode: revisionConfig?.cliMode ?? "json", receipt });
+        resolve(receipt);
+      }));
+    let receipts;
     try {
-      bb("openspec-loop", "status", notification);
+      receipts = await Promise.all(Array.from({ length: revisionConfig?.notices === "concurrent" ? 2 : 1 }, advance));
     } catch (error) {
-      if (/Unknown Loop handoff|Only the owning parent/.test(String(error.stderr || error.message))) {
+      if (/Unknown Loop completion|Only the owning parent|Completed stock run does not match the current Loop reservation/.test(String(error))) {
         log("parent-unmatched", { notification });
         return "No matching Loop run.";
       }
       throw error;
     }
-    const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
-      ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
-      (error, stdout, stderr) => {
-        if (error) return reject(Error(stderr || error.message));
-        const receipt = JSON.parse(stdout);
-        log("advance-receipt", { notification, cliMode: revisionConfig?.cliMode ?? "json", receipt });
-        resolve(receipt);
-      }));
-    const receipts = await Promise.all(Array.from({ length: revisionConfig?.notices === "concurrent" ? 2 : 1 }, advance));
     const status = receipts.find(value => value.disposition === "confirmed-archive" && value.checkoutReleased) ??
       receipts.find(value => value.disposition === "confirmed-archive") ??
       receipts.find(value => value.workflowId && value.workflowId !== notification) ?? receipts[0];
@@ -240,32 +237,8 @@ async function turn(prompt, update) {
     .split(" ")[0];
   const runId = /run (wfr_[^\]]+)\]/.exec(message)?.[1];
   const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
-  const phase = (action, more = {}) => {
-    if (action === "result" && more.result && typeof more.result === "object") {
-      const legacy = more.result;
-      const destination = { clean: "next", done: "next", findings: "iterate", blocked: "escalate" }[legacy.kind] ?? legacy.destination;
-      const result = {
-        destination,
-        reason: legacy.reason ?? legacy.evidence ?? "fixture outcome",
-        findings: legacy.findings ?? [],
-        checks: legacy.checks ?? [],
-      };
-      const next = { ...more, result };
-      if (next.decision && destination !== "escalate") delete next.decision;
-      return bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...next }));
-    }
-    return bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
-  };
-  const proposal = join(root, "node-free-proposal");
-  // Five Review/Revise rounds put the held Review worker on the second stock history page.
-  const reviewRound = stage === "Review" && existsSync(proposal)
-    ? (existsSync(join(root, "events.jsonl")) ? readFileSync(join(root, "events.jsonl"), "utf8") : "").split("\n")
-        .filter(line => line && JSON.parse(line).action === "pagination-finding").length + 1
-    : 0;
-  if (reviewRound === 6) {
-    log("pagination-worker-active", { runId });
-    while (existsSync(proposal)) await delay(50);
-  }
+  const phase = (action, more = {}) =>
+    bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
   let clearance;
   let waitingOn;
   const waiting = (kind, reason) => {
@@ -278,18 +251,12 @@ async function turn(prompt, update) {
       clearance = phase("begin");
     } catch (e) {
       waiting("gate-error", (String(e.stderr ?? "").trim() || String(e.message)).slice(0, 600));
-      if (revisionConfig && stage === "Apply" && existsSync(join(root, "accepted-revision.json")) &&
-          /Owner decision or independent plan review pending/.test(String(e.stderr))) {
+      const acceptedRevision = join(root, "accepted-revision");
+      if (revisionConfig && stage === "Apply" && existsSync(acceptedRevision) &&
+          readFileSync(acceptedRevision, "utf8") === args.attempt &&
+          /Owner decision or independent plan review pending|No clearance|Only an explicit owner resume after settlement/.test(String(e.stderr))) {
         log("revision-retry-denied", { runId, stage });
-        return refusedResult("Accepted Apply revision awaits parent advancement.", stage, runId);
-      }
-      if (
-        existsSync(join(root, "direct-resume")) &&
-        readFileSync(join(root, "direct-resume"), "utf8") === args.attempt &&
-        /No clearance/.test(String(e.stderr))
-      ) {
-        log("separate-denied", { stage, runId });
-        return refusedResult("Separate stock resume denied Loop clearance", stage, runId);
+        return "Apply clearance refused by Loop.";
       }
       if (i === 44) throw e;
       await delay(250);
@@ -308,14 +275,16 @@ async function turn(prompt, update) {
   }
   if (stage === "Review" && args.change === "reuse-checkout" && existsSync(join(root, "block-reuse")))
     { const reuse = phase("result", { result: {
-      kind: "blocked", evidence: "Reuse fixture blocked Review", checks: [], findings: [] } });
+      destination: "escalate", reason: "Reuse fixture blocked Review", checks: [], findings: [] } });
       return { stockResult: issuedResult(reuse), stage, runId }; }
   let evidence = stage + " complete";
   if (clearance.skill) {
     const expected = clearance.skill;
-    const read = readInstalledSkill(stage, expected, phase);
+    const read = readInstalledSkill(stage, expected, (action, input) =>
+      action === "opened" ? phase(action, input) : phase("result", {
+        result: { destination: "escalate", reason: input.result.evidence, checks: [], findings: [] },
+      }));
     if (read.blocked) {
-      if (existsSync(proposal)) log("error", { message: read.blocked.evidence });
       return { stockResult: issuedResult(read.blocked), stage, runId };
     }
     const content = read.bytes;
@@ -363,26 +332,27 @@ async function turn(prompt, update) {
       log("assignment-checked", { stage, runId });
     }
   }
-  if (revisionConfig && stage === "Apply" && !existsSync(join(root, "accepted-revision.json"))) {
+  if (revisionConfig && stage === "Apply" && !existsSync(join(root, "accepted-revision"))) {
     const beyond = revisionConfig.scope === "beyond";
-    const report = issuedResult(phase("result", {
-      result: { kind: "blocked", evidence: beyond ? "Propose removing plain-text compatibility." :
+    issuedResult(phase("result", {
+      result: { destination: "escalate", reason: beyond ? "Propose removing plain-text compatibility." :
         "Reuse the existing greeting formatter.", findings: [], checks: [] },
-      decision: { question: beyond ? "May JSON replace plain-text output?" : "Reuse the existing formatter?",
+      decision: { question: beyond ? "May we draft a JSON-only proposal for independent review?" : "Reuse the existing formatter?",
         evidence: beyond ? "This changes the approved plain greeting criterion." : "Both output contracts remain unchanged.",
         consequence: "Revise the plan and independently review its scope.", kind: "scope", planRevision: true },
     }));
-    writeFileSync(join(root, "accepted-revision.json"), JSON.stringify(report));
-    const [, kind, flags] = report.receipt.split(":");
-    log("accepted-revision", { runId, kind, reroute: flags.includes("r") ? "revise" : undefined });
-    // The driver can deliver an early duplicate while stock is provably still waiting on this response.
+    writeFileSync(join(root, "accepted-revision"), args.attempt);
+    log("accepted-revision", { runId, destination: "escalate", planRevision: true });
+    // The driver can deliver an early duplicate while stock is still waiting for the worker to finish.
     while (existsSync(join(root, "hold-revision-response"))) await delay(50);
-    return revisionConfig.delivery === "lost" ? lostRevisionResponse : { stockResult: report, stage, runId };
+    return revisionConfig.delivery === "lost" ? lostRevisionResponse : "Plan revision requested.";
   }
   if (revisionConfig && stage === "Revise") {
     while (existsSync(join(root, "hold-first-revise"))) await delay(50);
     const file = join(workspace.changeDir, "tasks.md");
-    appendFileSync(file, "\nReuse the existing greeting formatter for both output modes.\n");
+    const task = "- [ ] Reuse the existing greeting formatter for both output modes";
+    const tasks = readFileSync(file, "utf8");
+    if (!tasks.includes(task)) appendFileSync(file, "\n" + task + "\n");
     if (revisionConfig.scope === "beyond") {
       const delta = join(workspace.changeDir, "specs/greeting/spec.md");
       const backup = join(root, "approved-greeting-delta");
@@ -391,35 +361,31 @@ async function turn(prompt, update) {
         appendFileSync(delta, "\n## REMOVED Requirements\n\n### Requirement: Plain greeting\n**Reason**: Switch to JSON only.\n**Migration**: Use JSON output.\n");
       } else writeFileSync(delta, readFileSync(backup));
     }
+    issuedResult(phase("result", { result: { destination: "next", reason: "Revised the greeting plan.", checks: [], findings: [] } }));
     log("plan-revised", { runId });
+    return "Greeting plan revised.";
   }
   if (stage === "Apply") {
     if (existsSync(join(root, "close-apply"))) {
       writeFileSync(join(checkout, "partial.txt"), "Partial authentication edits\n");
       const blockedResponse = phase("result", {
-        result: {kind: "blocked", evidence: "Authentication design pending", checks: [], findings: []},
+        result: {destination: "escalate", reason: "Authentication design pending", checks: [], findings: []},
         decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", kind: "scope", planRevision: false},
       });
       return { stockResult: issuedResult(blockedResponse), stage, runId };
     }
     const file = join(workspace.changeDir, "tasks.md");
-    // apply-drift drifts the plan once and then implements normally. apply-drift-limit drifts on every Apply.
-    const drifted = readFileSync(join(root, "events.jsonl"), "utf8").split("\n")
-      .filter(line => line && JSON.parse(line).action === "apply-drift").length;
-    if (existsSync(join(root, "apply-drift-limit")) || (existsSync(join(root, "apply-drift")) && !drifted)) {
+    const driftFlag = join(root, "apply-drift");
+    if (existsSync(driftFlag)) {
+      unlinkSync(driftFlag);
       const reviewed = readFileSync(file);
-      const result = { kind: "done", evidence, checks: [], findings: [] };
       writeFileSync(file, "- [ ] Implement a different greeting\n");
       try {
-        const drift = phase("result", { result });
-        if (!drift.workflowResult && drift.kind !== "blocked") throw Error("Apply drift did not record a block.");
-        log("apply-drift", { runId, verdict: drift });
+        const response = phase("result", { result: { destination: "next", reason: evidence, checks: [], findings: [] } });
+        return { stockResult: issuedResult(response), stage, runId };
       } finally {
         writeFileSync(file, reviewed);
       }
-      const retry = phase("result", { result });
-      log("apply-restored", { runId, verdict: retry });
-      return { stockResult: issuedResult(retry), stage, runId };
     }
     writeFileSync(file, readFileSync(file, "utf8").replaceAll("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
@@ -427,21 +393,12 @@ async function turn(prompt, update) {
       writeFileSync(join(checkout, "greet.mjs"), readFileSync(new URL("./greeting-applied.mjs", import.meta.url)));
     }
   }
-  // Each pagination round's revision changes the plan, so the checker's next findings are on new inputs.
-  if (stage === "Revise" && existsSync(proposal))
-    appendFileSync(join(workspace.changeDir, "tasks.md"), "\nFixture revision " + Date.now() + "\n");
-  if (reviewRound > 0) {
-    const result = phase("result", { result: {
-      kind: "findings", evidence: "Pagination fixture review " + reviewRound, checks: [],
-      findings: [{ location: "design.md", evidence: "Fixture round " + reviewRound, expected: "Run the next fixture revision" }],
-    } });
-    log("pagination-finding", { runId });
-    return { stockResult: issuedResult(result), stage, runId };
-  }
+  if (stage === "Revise" && existsSync(join(root, "revise-drift-plan")))
+    appendFileSync(join(workspace.changeDir, "design.md"), "\nUse the approved Hello greeting as the fixture output.\n");
   if (stage === "Archive") {
     if (existsSync(join(root, "close-archive"))) {
       const blockedArchive = phase("result", { result: {
-        kind: "blocked", evidence: "Stopped before authorization", checks: [], findings: [] } });
+        destination: "escalate", reason: "Stopped before authorization", checks: [], findings: [] } });
       return { stockResult: issuedResult(blockedArchive), stage, runId };
     }
     let action = clearance.nextAction;
@@ -466,8 +423,9 @@ async function turn(prompt, update) {
         const status = error.signal ? "Archive helper signal " + error.signal
           : error.status == null ? "Archive helper failed to start" : "Archive helper exit code " + error.status;
         const evidence = [status, error.stdout, error.stderr].filter(Boolean).join("\n");
-        return JSON.stringify({ kind: "blocked", evidence: error.stdout || error.stderr ? evidence : evidence + "\n" + error.message,
-          checks: [], findings: [] });
+        const reason = error.stdout || error.stderr ? evidence : evidence + "\n" + error.message;
+        const response = phase("result", { result: { destination: "escalate", reason, checks: [], findings: [] } });
+        return { stockResult: issuedResult(response), stage, runId };
       }
       const drop = existsSync(join(root, "drop-response"));
       log("live-archive", { stage });
@@ -508,24 +466,33 @@ async function turn(prompt, update) {
     log("greeting-verified", { checks: greetingChecks });
   }
   const result = {
-    kind: ["Review", "Verify"].includes(stage) ? "clean" : "done",
+    destination: "next",
     checks: stage === "Verify" ? greetingChecks ?? ["Read greeting.txt and checked the completed tracker"] : [],
     findings: [],
-    evidence,
-    // A Review of a revised plan must classify the revision. A first Review accepts the fields too.
-    ...(stage === "Review" && { scope: revisionConfig &&
-      readFileSync(join(workspace.changeDir, "specs/greeting/spec.md"), "utf8").includes("## REMOVED")
-      ? "beyond-scope" : "within-scope", scopeReason: revisionConfig
-      ? "Compared the revised delta against the approved JSON flag and canonical plain greeting criteria"
-      : "The fixture revision keeps the approved proposal" }),
+    reason: evidence,
   };
-  if (revisionConfig && stage === "Review") log("scope-reviewed", { runId, scope: result.scope, reason: result.scopeReason });
+  if (revisionConfig && stage === "Review") {
+    const delta = readFileSync(join(workspace.changeDir, "specs/greeting/spec.md"), "utf8");
+    const beyond = delta.includes("## REMOVED");
+    const reason = beyond ? "Removing the plain greeting changes an approved acceptance criterion."
+      : "Compared the delta against the approved JSON flag and canonical plain greeting criteria.";
+    issuedResult(phase("result", beyond ? {
+      result: { destination: "escalate", reason, findings: [], checks: [] },
+      decision: { kind: "scope", planRevision: true, question: "Should the plan restore plain-text compatibility?",
+        evidence: reason, consequence: "Revise the delta and have a fresh Review check both greeting modes." },
+    } : { result: { ...result, reason } }));
+    log("scope-reviewed", { runId, scope: beyond ? "beyond-scope" : "within-scope",
+      destination: beyond ? "escalate" : "next" });
+    return beyond ? "Scope decision requested." : "Greeting plan reviewed.";
+  }
+  if (revisionConfig && stage === "Verify") {
+    issuedResult(phase("result", { result }));
+    return "Greeting verification complete.";
+  }
   const response = phase("result", { result });
   return { stockResult: issuedResult(response), stage, runId };
 }
-// What Loop issues for stock: a compact receipt with typed routing fields. Anything else would mean the verdict
-// itself is being relayed.
-// A worker denied clearance has no Loop verdict to relay, so its unrecorded receipt grants nothing.
+// Local test signals. The worker ends the stock turn without forwarding a verdict.
 function refusedResult(evidence, stage, runId) {
   return { stockResult: { accepted: false, evidence }, stage, runId };
 }
@@ -576,33 +543,17 @@ async function request(line) {
       send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
       return;
     }
-    if (m.params.prompt.some(part => part.text?.includes("LOOP_FIXTURE_RETRYABLE_ERROR"))) {
-      send({ jsonrpc: "2.0", id: m.id, error: {
-        code: -32603, message: "Fixture retryable provider failure",
-      } });
-      return;
-    }
     if (probeText.includes("LOOP_FIXTURE_HOLD")) {
       // Hold a worker turn open so a stock run stays non-terminal until the flag is removed.
       while (existsSync(join(root, "hold-worker"))) await delay(50);
       send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
       return;
     }
-    if (existsSync(join(root, "fail-verify")) &&
-        m.params.prompt.some(part => part.text?.includes("\nVerify show-greeting\n"))) {
-      // The flag holds the number of refusals left: Loop retries a failed Verify call once, so a failed Verify
-      // disposition is two refused calls.
-      // "always" refuses every Verify prompt without decrementing, until the flag is removed. An optional
-      // fail-verify-message file replaces the fixed refusal text.
-      const flag = readFileSync(join(root, "fail-verify"), "utf8").trim() || "1";
-      if (flag !== "always") {
-        const refusals = Number(flag);
-        if (refusals > 1) writeFileSync(join(root, "fail-verify"), String(refusals - 1));
-        else unlinkSync(join(root, "fail-verify"));
-      }
-      const custom = join(root, "fail-verify-message");
+    const failVerify = join(root, "fail-verify");
+    if (existsSync(failVerify) && probeText.includes("\nVerify show-greeting\n")) {
+      unlinkSync(failVerify);
       send({ jsonrpc: "2.0", id: m.id, error: {
-        code: -32603, message: existsSync(custom) ? readFileSync(custom, "utf8").trim() : "Fixture Verify provider refused the prompt",
+        code: -32603, message: "Fixture Verify provider refused the prompt",
       } });
       return;
     }
@@ -617,10 +568,7 @@ async function request(line) {
     let reply;
     try {
       reply = await turn(m.params.prompt, update);
-      // The correction probe replaces the structured result with unstructured output so stock must correct it.
-      const corrupted = existsSync(join(root, "pause-correction-dispatch")) &&
-        m.params.prompt.some(part => part.text?.includes("\nReview reuse-checkout\n"));
-      if (reply?.stockResult && !corrupted) {
+      if (reply?.stockResult) {
         log("phase-result-submitted", { runId: reply.runId, stage: reply.stage, accepted: reply.stockResult?.accepted !== false });
         send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;
@@ -629,16 +577,6 @@ async function request(line) {
         log("response-dropped-before-stock");
         send({ jsonrpc: "2.0", id: m.id, error: { code: -32603,
           message: "Controlled response loss after Loop acceptance" } });
-        return;
-      }
-      if (existsSync(join(root, "pause-correction-dispatch")) &&
-          m.params.prompt.some(part => part.text?.includes("\nReview reuse-checkout\n")))
-        reply = "Unstructured fixture output";
-      const repairFlag = join(root, "in-turn-apply-repair");
-      if (existsSync(repairFlag) && m.params.prompt.some(part => part.text?.includes("\nApply show-greeting\n"))) {
-        unlinkSync(repairFlag);
-        await submitStockResult(JSON.parse(reply), true);
-        send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;
       }
     } catch (e) {

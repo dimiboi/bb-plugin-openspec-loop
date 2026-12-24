@@ -89,7 +89,7 @@ failure. The report retains compact partial evidence without provider transcript
 credentials or local filesystem paths. A failure returns exit code 1; blocked or
 inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
 
-The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The guidance control inspects the actual ACP input for a fresh parent and a stock child, and checks that only the parent receives the delivery instruction. The optional local Codex trial gives the agreed brief to the parent, observes the artifacts at first Review, then injects the accepted Apply revision fault and follows the same parent to closeout.
+The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The guidance control inspects the actual ACP input for a fresh parent and a stock child, and checks that only the parent receives the delivery instruction. The optional local Codex trial gives the agreed brief to the parent, observes the artifacts at first Review, then follows the ordinary delivery through independent Codex Verify and archive.
 
 ```sh
 npm run test:trial -- --brief-guidance-control --source . --report /tmp/brief-guidance.json
@@ -105,7 +105,7 @@ npm run test:trial -- --revision beyond --source . --report /tmp/revision-beyond
 npm run test:trial -- --revision delivered --source . --report /tmp/revision-delivered.json
 ```
 
-The delivered case follows Loop's one-phase-per-run transitions. The lost-response cases drop Apply's reply after Loop accepts an outcome and check one settled successor at the fixed next phase. The beyond-scope case records one owner answer and uses ordinary resume. Inspect the report for the destination and phase sequence, plain and JSON outputs, one archive and checkout release. Injected notices are identified separately from owner inputs and BB notifications.
+Each case checks a separate stock run per phase. The lost-response cases drop Apply's reply after Loop saves its escalation. A duplicate notice cannot authorize Revise. The scripted owner answers the plan decision and resumes after settlement. In the beyond-scope case, independent Review escalates the changed acceptance criterion for a second owner answer and a fresh Revise and Review. Inspect the report for the destination and phase sequence, plain and JSON outputs, one archive and checkout release. Injected notices are identified separately from owner inputs and BB notifications.
 
 To exercise the installed parent skill on the same fault, run the native revision trial with local Codex login:
 
@@ -113,9 +113,9 @@ To exercise the installed parent skill on the same fault, run the native revisio
 npm run test:trial -- --live-revision --source . --report /tmp/revision-native.json --timeout 300
 ```
 
-The parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response and exercise the revision. The parent and independent Verify worker use native Codex with the Luna selections described below. Stock workers inherit the parent's permission mode. This mixed-provider trial uses `accept-edits`, the shared workspace-write mode supported by Codex and the ACP fixture. The driver checks stock completion notices, parent commands, phase history, effective selections, intervention counts and verified archive. The scripted scope trial covers the owner decision.
+The native Codex parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response after Apply requests a plan revision. The trial reports `blocked` at the unanswered owner decision. It checks stock completion notices, parent commands, phase history, effective selections and interventions. Stock workers inherit the parent's `accept-edits` permission mode. Use the scripted cases to exercise owner answers and resumed delivery.
 
-To diagnose writer settlement without sending any model prompts, use `--revision-retry-control enabled` or `--revision-retry-control disabled` with the same source and a separate report path. Both check local native login and model availability, then use deterministic ACP for every role. The enabled control requires a decline for the exact failed request and verified archive. Verify decodes the Loop tool’s MCP text response and checks that the saved outcome advances the next phase without a model-copied receipt. The disabled control requires a held checkout and zero successors.
+To diagnose writer settlement without sending any model prompts, use `--revision-retry-control enabled` or `--revision-retry-control disabled` with the same source and a separate report path. Both check local native login and model availability, then use deterministic ACP for every role. Compare whether explicit resume can proceed with and without a recorded decline for the exact failed request.
 
 To see how stock BB requests a missing structured result, run the deterministic ACP probe. The worker ends its first turn without a result and submits one when Workflows asks again. The report records the stock call's repair count, the origin of the new input and whether the same worker received it.
 

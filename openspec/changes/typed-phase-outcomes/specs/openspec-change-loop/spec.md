@@ -441,6 +441,11 @@ After an uncertain closeout Loop SHALL inspect recorded evidence and disk before
 
 #### Scenario: Parent and background settle one archive intent together
 
+- **WHEN** an owner asks for archive settlement while the plugin is idle or reloading
+- **THEN** only the explicit request runs settlement and no background observer joins it
+
+#### Scenario: Concurrent owner requests settle one archive intent
+
 - **GIVEN** the owning parent's advance or status, or an owner resolution, settles a handoff's archive intent
 - **WHEN** another of them starts settling the same handoff in the same Loop process before the first ends
 - **THEN** Loop SHALL settle one at a time, and the caller that waited SHALL re-read the handoff and report a record the other closed or settled as it is, without a spurious settlement error or another observation
@@ -850,6 +855,11 @@ Loop SHALL refresh an owner's closeout card whenever it saves a handoff or prepa
 
 #### Scenario: A background step changes a record
 
+- **WHEN** there is no worker tool call or explicit parent or owner command
+- **THEN** no background step saves a record or triggers a card refresh
+
+#### Scenario: A worker or archive settlement changes a record
+
 - **WHEN** a phase worker's tool call or an explicit archive settlement saves a record the owner holds
 - **THEN** the owner's card refreshes without any action from the owner or the parent agent
 
@@ -857,6 +867,47 @@ Loop SHALL refresh an owner's closeout card whenever it saves a handoff or prepa
 
 - **WHEN** Loop closes the owner's last open handoff or releases the owner's last active preparation
 - **THEN** the card refreshes and is hidden
+
+### Requirement: Stock dispatch coverage for settlement
+
+For the bound run and its predecessors, the shared proof SHALL use independent stock evidence to account for every dispatch, including repairs, retries, and replacements. It SHALL link each dispatch to the exact run, call, worker, request, and settled turn or prove the worker received no executable work. It SHALL require positive stock proof of no work when no dispatch is recorded. Unqualified coverage gaps or conflicting evidence SHALL block ordinary resume and checkout release.
+
+#### Scenario: An idle worker lacks the original dispatch lifecycle
+
+- **GIVEN** stock identifies the worker for a failed call and retains a complete lifecycle for a later no-op on that idle worker
+- **AND** the original dispatch's request, start, and outcome are absent from retained worker history, with no positive stock evidence that the worker never received executable work
+- **WHEN** the owner requests ordinary resume
+- **THEN** Loop identifies the implicated run, call, and worker and reports the missing dispatch or lifecycle evidence
+- **AND** Loop preserves the handoff, claims, and saved evidence, records no scope decision or attempt reservation, and submits zero stock runs
+
+#### Scenario: A same-worker corrective or retry lifecycle is entirely absent
+
+- **GIVEN** stock identifies the run, call, and idle worker and retains the original spawn and the later no-op lifecycles
+- **WHEN** evidence leaves a possible same-worker corrective or retry dispatch unaccounted for
+- **THEN** Loop identifies the implicated run, call, and worker and reports the missing coverage
+- **AND** ordinary resume preserves the handoff, claims, and saved evidence, records no scope decision or attempt reservation, and submits zero stock runs
+- **AND** the same gap keeps the checkout claim held during release checks
+
+#### Scenario: An invalid result is rejected during the current turn
+
+- **GIVEN** Loop rejects an invalid result in the current turn
+- **WHEN** the worker corrects it in that call and all other settlement checks pass
+- **THEN** the stock repair count remains zero and settlement is eligible
+- **WHEN** stock reports a nonzero repair count, even without a visible additional request
+- **THEN** the shared proof reports the run, call, worker and unexpected repair count, keeps the claims held and permits zero resume mutations or submissions
+
+#### Scenario: Stock prunes resolved-item events while retaining settlement evidence
+
+- **GIVEN** supported BB pruning leaves a sequence gap and the pinned retention contract and independent stock evidence account for all dispatches, request acceptances or rejections, turn lifecycles, and operations
+- **WHEN** Loop checks settlement and the other settlement checks pass
+- **THEN** the sparse history satisfies dispatch and turn coverage for ordinary resume and checkout release
+
+#### Scenario: Sparse worker history lacks a request acceptance
+
+- **GIVEN** a sparse history retains a dispatched request, the turn start and terminal outcome, and operation evidence, but lacks the exact request acceptance or an exact rejection
+- **WHEN** Loop checks settlement
+- **THEN** Loop identifies the implicated run, call, and worker and reports the missing acceptance evidence
+- **AND** Loop preserves the handoff, claims, and accepted evidence, records no scope decision or attempt reservation, submits zero stock runs, and withholds checkout release
 
 ## ADDED Requirements
 
@@ -957,8 +1008,13 @@ Loop SHALL run one phase assignment per stock Workflows run and SHALL choose the
 - **AND** the owner sees the failure rather than a duplicate dispatch of the earlier destination
 
 #### Scenario: A saved stop or contradictory result cannot advance
-- **WHEN** the saved acceptance has a stop, blocker, pending decision, unreviewed plan revision, checker-progress stop or invalid destination/findings combination
+- **WHEN** the saved acceptance has a stop, blocker for the proposed destination, pending decision, unchecked revision before Apply, checker-progress stop or invalid destination/findings combination
 - **THEN** `advance` reports the blocker and reserves no successor
+
+#### Scenario: A Review finding requires further plan repair
+- **WHEN** independent Review returns `iterate` on an owner-authorized revision or a plan with defects reported by native reassessment
+- **THEN** after the normal clearance and progress checks Loop routes the finding to Revise and requires independent Review again before Apply
+- **AND** an unavailable native reassessment stops the run even on `iterate`
 
 #### Scenario: Archive intent is reconciled before a transition
 - **WHEN** the completed run is an Archive run with an existing intent
@@ -1235,7 +1291,7 @@ After start or owner-authorized resume returns a bound active run, the originati
 #### Scenario: An active run is bound
 - **WHEN** start or owner-authorized resume returns an exactly bound stock run that is queued or running
 - **THEN** the parent promptly reports the workflow run ID, stock status and observed phase, or says that the phase is pending when no phase is recorded
-- **AND** the receipt says that BB will wake the originating thread when the workflow finishes and that the parent will report archive confirmation and checkout release or the blocker shown by Loop
+- **AND** the parent explains that BB will wake the originating thread when this phase finishes and that the parent will report final archive and release status or the blocker shown by Loop
 - **AND** the parent surfaces the stock preview for that run when available
 - **AND** by default the parent ends its turn without waiting for a phase or routinely polling while Workflows continues independently
 

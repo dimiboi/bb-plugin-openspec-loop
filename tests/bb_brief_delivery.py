@@ -229,7 +229,7 @@ def run_scripted_brief(instance, report, timeout=180):
 
 
 class NativeBriefDelivery:
-    """Observation hooks for the existing response-loss/native-Verify experiment."""
+    """Observe ordinary brief delivery with an independent native Verify worker."""
     parent_turn_limit = 10
     timeout_limit = 480
 
@@ -376,13 +376,13 @@ class NativeBriefDelivery:
             for receipt, _ in receipts)
         runs = sorted(evidence.get("runs", []), key=lambda row: row.get("createdAt", 0))
         receipt_times = []
-        if runs and parent_archive_receipt(rows, runs[-1]["id"]):
+        archive_report = parent_archive_receipt(rows, runs[-1]["id"], evidence.get("strictNoticeBindings", False)) if runs else None
+        if archive_report:
             for event in rows:
                 item = event.get("data", {}).get("item", {})
                 output = item.get("aggregatedOutput", item.get("result", {}))
                 if event.get("type") == "item/completed" and item.get("type") in ("commandExecution", "toolCall"):
-                    if any(value.get("workflowId") == runs[-1]["id"] and value.get("disposition") == "confirmed-archive"
-                           and value.get("checkoutReleased") is True for value in _objects(output)):
+                    if any(value == archive_report for value in _objects(output)):
                         receipt_times.append(_time(event))
         meaningful = any(isinstance(_time(event), (int, float)) and isinstance(when, (int, float))
             and _time(event) >= when and re.search(r"archiv", text, re.I)

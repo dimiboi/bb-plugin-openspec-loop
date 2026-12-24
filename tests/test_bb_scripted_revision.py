@@ -1,61 +1,81 @@
 """Focused checks for portable revision fixture setup and explicit trial modes."""
 import copy
-import hashlib
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-from bb_scripted_revision import compact_verify_artifact, configure_revision_fixture
+from bb_scripted_revision import configure_revision_fixture, saved_acceptance, saved_verify_checks
 from bb_test_instance import REPO
 
 
 class RevisionFixtureTests(unittest.TestCase):
     def verify_artifact(self):
         checks = json.loads((REPO / "tests/fixtures/greeting-verify-checks.json").read_text())
-        result = dict(kind="clean", evidence="Verified the greeting contract", checks=checks, findings=[])
-        latest = dict(phase="Verify", attempt="attempt-fixture", call="call-fixture", child="thr_fixture_worker",
-            fingerprint="fixture-fingerprint", result=result)
-        record = dict(id="handoff-fixture", latest=latest, checks=checks, evidence={"Verify": {"result": result}})
-        run = dict(id="run-fixture", args=dict(handoff=record["id"], attempt=latest["attempt"]))
-        route = dict(kind="clean")
-        payload = dict(version=3, handoff=record["id"], attempt=latest["attempt"], run=run["id"], call=latest["call"],
-            worker=latest["child"], phase="Verify", fingerprint=latest["fingerprint"], result=result, route=route)
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        call = dict(id=latest["call"], childThreadId=latest["child"], phase="Verify", source="live",
-            result=dict(receipt="loop-rc-v2:clean::" + digest))
+        result = dict(destination="next", reason="Verified the greeting contract", checks=checks, findings=[])
+        acceptance = dict(phase="Verify", run="wfr_fixture_verify", attempt="attempt-fixture",
+            call="call-fixture", child="thr_fixture_worker", fingerprint="fixture-fingerprint", result=result)
+        record = dict(id="handoff-fixture", acceptances=[acceptance], checks=checks,
+            evidence={"Verify": dict(call=acceptance["call"], attempt=acceptance["attempt"], result=result)})
+        run = dict(id=acceptance["run"], args=dict(handoff=record["id"], attempt=acceptance["attempt"]))
+        call = dict(id=acceptance["call"], runId=run["id"], childThreadId=acceptance["child"], phase="Verify", source="live")
         return record, run, call, dict(checks=checks)
 
-    def test_compact_receipt_binds_all_seven_accepted_checks(self):
-        self.assertTrue(all(compact_verify_artifact(*self.verify_artifact()).values()))
-
-    def test_final_outcome_cannot_drop_the_seventh_check(self):
-        record, run, call, outcome = copy.deepcopy(self.verify_artifact())
-        outcome["checks"] = outcome["checks"][:6]
-        observed = compact_verify_artifact(record, run, call, outcome)
-        self.assertTrue(observed["compactVerifyReceipt"])
-        self.assertFalse(observed["allAcceptedVerifyChecksPreserved"])
-
-    def test_edited_check_invalidates_compact_receipt(self):
-        record, run, call, outcome = copy.deepcopy(self.verify_artifact())
-        record["latest"]["result"]["checks"][6] = "Changed seventh accepted check"
-        self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
-
-    def test_full_verdict_and_wrong_worker_are_not_compact_proof(self):
+    def test_saved_verify_uses_loop_acceptance_without_stock_payload(self):
         record, run, call, outcome = self.verify_artifact()
-        call["result"] = record["latest"]["result"]
-        self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
-        record, run, call, outcome = self.verify_artifact()
-        call["childThreadId"] = "thr_fixture_other"
-        self.assertFalse(compact_verify_artifact(record, run, call, outcome)["verifyReceiptIdentity"])
+        for transport in (None, "Unrelated worker text"):
+            with self.subTest(transport=transport):
+                call["result"] = transport
+                saved = saved_acceptance(record, run, call)
+                self.assertEqual(saved, record["acceptances"][0])
+                self.assertTrue(saved_verify_checks(record, saved, outcome))
 
-    def test_old_acknowledgement_prefix_is_not_a_receipt(self):
+    def test_wrong_stock_identity_cannot_select_an_acceptance(self):
+        for field, wrong in (("id", "other-call"), ("runId", "wfr_fixture_other"),
+                ("childThreadId", "thr_fixture_other"), ("phase", "Review"), ("source", "replay")):
+            with self.subTest(field=field):
+                record, run, call, _ = self.verify_artifact()
+                call[field] = wrong
+                self.assertIsNone(saved_acceptance(record, run, call))
+        for field in ("handoff", "attempt"):
+            with self.subTest(field=field):
+                record, run, call, _ = self.verify_artifact()
+                run["args"][field] = "fixture-other"
+                self.assertIsNone(saved_acceptance(record, run, call))
+
+    def test_only_one_current_acceptance_can_match(self):
+        record, run, call, _ = self.verify_artifact()
+        saved = record["acceptances"][0]
+        record["acceptances"].append({**saved, "superseded": True})
+        self.assertEqual(saved_acceptance(record, run, call), saved)
+        record["acceptances"][1].pop("superseded")
+        self.assertIsNone(saved_acceptance(record, run, call))
+        saved["superseded"] = True
+        record["acceptances"][1]["superseded"] = True
+        self.assertIsNone(saved_acceptance(record, run, call))
+
+    def test_verify_checks_survive_evidence_and_closeout(self):
+        for storage in ("saved", "evidence", "record", "outcome"):
+            with self.subTest(storage=storage):
+                record, run, call, outcome = self.verify_artifact()
+                saved = saved_acceptance(record, run, call)
+                locations = dict(saved=saved["result"], evidence=record["evidence"]["Verify"]["result"],
+                    record=record, outcome=outcome)
+                # Change this copy in isolation; all four start with the same checks.
+                if storage == "evidence":
+                    record["evidence"]["Verify"]["result"] = copy.deepcopy(locations["evidence"])
+                    locations["evidence"] = record["evidence"]["Verify"]["result"]
+                locations[storage]["checks"] = locations[storage]["checks"][:-1]
+                self.assertFalse(saved_verify_checks(record, saved, outcome))
+
+    def test_verify_evidence_must_reference_the_saved_acceptance(self):
         record, run, call, outcome = self.verify_artifact()
-        call["result"] = dict(receipt=call["result"]["receipt"].replace("loop-rc-v2:", "loop-ack-v1:"))
-        self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
-        call["result"] = dict(kind="loop-ack", version=1, digest="0" * 64, retryable=False)
-        self.assertFalse(compact_verify_artifact(record, run, call, outcome)["compactVerifyReceipt"])
+        saved = saved_acceptance(record, run, call)
+        saved["acceptanceId"] = "acceptance-fixture"
+        self.assertFalse(saved_verify_checks(record, saved, outcome))
+        record["evidence"]["Verify"]["acceptanceId"] = saved["acceptanceId"]
+        self.assertTrue(saved_verify_checks(record, saved, outcome))
 
     def test_worker_configuration_does_not_launch_or_inject(self):
         class Instance:

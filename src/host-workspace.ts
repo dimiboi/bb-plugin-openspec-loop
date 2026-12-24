@@ -14,6 +14,9 @@ import { phaseSkills } from "./phase-skills.ts";
 
 const exec = promisify(execFile);
 
+// Only structured OpenSpec validation issues are evidence of a defect in the plan.
+export class PlanIssue extends Error {}
+
 export type Command = (file: "git" | "openspec", args: string[], cwd: string, signal?: AbortSignal, env?: NodeJS.ProcessEnv) => Promise<string>;
 
 export const command: Command = async (file, args, cwd, signal, env = process.env) => {
@@ -41,7 +44,12 @@ export const command: Command = async (file, args, cwd, signal, env = process.en
           ...(parsed.data.status ?? []).flatMap(({ message, fix }) => [message, fix]),
           ...(parsed.data.items ?? []).flatMap(({ id, issues }) => issues.map(({ message }) => id ? `${id}: ${message}` : message)),
         ].filter(Boolean);
-        if (issues.length) throw new Error(issues.join(" ").slice(0, 1700));
+        if (issues.length) {
+          const message = issues.join(" ").slice(0, 1700);
+          if (file === "openspec" && args[0] === "validate" && parsed.data.items?.some(item => item.issues.length))
+            throw new PlanIssue(message);
+          throw new Error(message);
+        }
       }
     } catch (parseError) {
       if (!(parseError instanceof SyntaxError)) throw parseError;

@@ -46,11 +46,11 @@ Loop keeps these checks independent of the model's destination:
 - the live worker must be the caller for the exact bound run, call and phase;
 - Review and Verify snapshots must stay unchanged during the check;
 - reviewed, applied and verified input fingerprints must still match;
-- native OpenSpec strict validation and isolated native archive assessment must pass;
+- native OpenSpec strict validation and isolated archive assessment must pass before Apply. A Review `iterate` can still send findings to Revise when the assessment reports defects. An unavailable assessment stops the run;
 - pending owner decisions block clearance and `advance`;
 - a checker that repeats findings on the same fingerprint after repair, or reaches eight rounds, is stopped with its findings preserved;
 - pending or denied native BB permission blocks continuation on every result;
-- stock-created replacement calls or workers receive no clearance without the shared settlement proof;
+- stock-created replacement calls, workers and provider retries receive no clearance. Explicit owner resume requires settlement;
 - claims, archive holds and settlement are always enforced before release.
 
 Observed plan or main-spec drift is a veto: Loop records a parent/owner decision and does not automatically run Revise, Verify or Archive.

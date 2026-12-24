@@ -2,15 +2,16 @@
 
 Every actual thread uses deterministic ACP, including the parent and Verify.
 The native driver limits, permission mode, controlled failure and phase setup
-are retained. No synthetic completion notice or owner message is sent.
+are retained. A labeled fixture owner input answers the revision and requests
+resume after the gate is observed. Completion notices come from BB.
 """
 import json
-import sqlite3
 import time
 
 from bb_live_probe import classify_interventions, preflight
 from bb_live_revision import (FIXTURE_SELECTION, PERMISSION_MODE, _rpc, prepare,
-                              capture_acceptances, receipt_audit, canonical_digest)
+                              capture_acceptances, outcome_audit, canonical_digest)
+from bb_scripted_revision import _handoff_record, saved_acceptance, saved_verify_checks
 from bb_trial import fixture_events, greeting_outputs
 
 
@@ -38,7 +39,7 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
     parent = parent.get('thread',parent)['id']
     ctx = {'BB_THREAD_ID': parent}
     deadline = time.monotonic() + min(timeout,120)
-    final = None
+    final, gate, refusal = None, None, None
     known_runs, children = set(), set()
     try:
         while time.monotonic() < deadline:
@@ -48,19 +49,36 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
                 barrier.unlink()
             rows = fixture_events(instance.root)
             reports = [r for r in rows if r.get('action')=='parent-report']
-            final = (next((r for r in reversed(reports) if
-                r.get('disposition')=='confirmed-archive' and r.get('checkoutReleased') is True),None) if retry_enabled else
-                next((r for r in reversed(reports) if r.get('settlement') and not r.get('settling')),None))
+            if not gate:
+                gate = next((r for r in reports if not r.get('injected')
+                    and r.get('decision', {}).get('planRevision') is True), None)
+                if gate:
+                    decision = gate['decision']
+                    observed_runs = instance.bb('workflows','list','--limit','20',context=ctx)
+                    known_runs.update(r['id'] for r in observed_runs)
+                    check('unansweredOwnerDecisionHoldsCheckout', decision.get('kind') == 'scope'
+                          and not decision.get('answer') and gate.get('checkoutReleased') is False
+                          and len(observed_runs) == 2 and gate['workflowId'] == gate['notification']
+                          and not any(r.get('action') == 'native-invocation' or
+                              (r.get('action') == 'cleared' and r.get('stage') in ('Revise','Verify','Archive')) for r in rows))
+                    instance.bb('thread','tell',parent,'LOOP_FIXTURE_SCOPE_REPLY',context=ctx)
+            final = next((r for r in reports if r.get('disposition')=='confirmed-archive'
+                          and r.get('checkoutReleased') is True), None)
+            failures = [r for r in rows if r.get('action')=='error']
+            if failures:
+                refusal = next((r for r in failures if r.get('thread') == parent and
+                    'Unresolved automatic retry' in ((r.get('stderr') or '') + (r.get('message') or ''))), None)
+                if not retry_enabled and refusal and len(failures) == 1:
+                    break
+                raise AssertionError('fixture-worker-error')
             if final:
                 break
-            if any(r.get('action')=='error' for r in rows):
-                raise AssertionError('fixture-worker-error')
             time.sleep(.2)
-        check('observedExpectedTerminalParentReport', final is not None)
+        check('observedExpectedTerminalParentReport', bool(gate and (final if retry_enabled else refusal and not final)))
         instance.bb('thread','wait',parent,'--status','idle','--timeout','15s',context=ctx)
         runs = instance.bb('workflows','list','--limit','20',context=ctx)
         history = []
-        for run in sorted(runs,key=lambda r:r.get('createdAt',0)):
+        for run in sorted(runs,key=lambda r:r['createdAt']):
             known_runs.add(run['id'])
             history.extend(instance.history(run['id'],ctx))
         calls = [r for r in history if r.get('type')=='call']
@@ -72,15 +90,24 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
             for rows in events.values() for e in rows if e.get('type')=='client/turn/requested'))
         check('allAppliedModesMatch', all(e.get('data',{}).get('execution',{}).get('permissionMode')==PERMISSION_MODE
             for rows in events.values() for e in rows if e.get('type')=='client/turn/requested'))
-        check('zeroInterventions', classify_interventions(events)['count']==0)
+        inputs = [e for e in events[parent] if e.get('type') == 'client/turn/requested'
+                  and any(part.get('text') == 'LOOP_FIXTURE_SCOPE_REPLY' for part in e.get('data', {}).get('input', []))]
+        check('oneExplicitOwnerInput', len(inputs) == 1)
+        check('zeroUnplannedInterventions', classify_interventions(
+            {**events, parent: [e for e in events[parent] if e not in inputs]})['count'] == 0)
+        control['scriptedOwnerAnswerInputs'] = len(inputs)
         observations = fixture_events(instance.root)
         accepted = [r for r in observations if r.get('action')=='accepted-revision']
         dropped = [r for r in observations if r.get('action')=='response-dropped-before-stock']
         check('oneAcceptedLostResponse', len(accepted)==len(dropped)==1 and accepted[0]['thread']==dropped[0]['thread'])
-        check('oneDeniedStockRetry', sum(r.get('action')=='revision-retry-denied' for r in observations)==1)
+        answers = [r for r in observations if r.get('action') == 'owner-decision-answered']
+        check('ownerAnsweredBeforeResume', len(answers) == 1 and answers[0]['decision'] == gate['decision']['id']
+              and answers[0]['runId'] == gate['workflowId'])
+        control['deniedStockApplyRetries'] = sum(r.get('action') == 'revision-retry-denied' for r in observations)
         failed = next(c for c in calls if c.get('phase')=='Apply' and c.get('status')=='failed')
         failed_events = events[failed['childThreadId']]
         request_ids = {e['data']['requestId'] for e in failed_events if e.get('type')=='client/turn/requested'}
+        check('exactlyOneFailedWorkerRequest', len(request_ids) == 1)
         path = instance.root/'retry-decision-input.json'
         path.write_text(json.dumps({'threadId':failed['childThreadId']}))
         try:
@@ -98,33 +125,56 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
         control['retryPlugin'] = {k:plugin.get(k) for k in ('enabled','status','version')}
         queues = [instance.bb('thread','queue','list',child) for child in children]
         check('allWorkerQueuesEmpty', all(not q if isinstance(q,list) else not q.get('messages',q.get('items',[])) for q in queues))
-        control.update(stockRuns=len(runs), stockCalls=len(calls), phaseOrder=[c.get('phase') for c in calls],
-            stockCallsByRun=[sum(c.get('runId')==r['id'] for c in calls) for r in sorted(runs,key=lambda r:r.get('createdAt',0))],
-            disposition=final.get('disposition'), checkoutReleased=final.get('checkoutReleased'),
+        ordered_runs = [row for row in history if row.get('type') == 'run']
+        phase_order = ['Review','Apply','Revise','Review','Apply','Verify','Archive'] if retry_enabled else ['Review','Apply']
+        call_counts = [sum(c.get('runId') == r['id'] for c in calls) for r in ordered_runs]
+        check('oneLiveCallPerPhaseRun', len(runs) == len(call_counts) == len(phase_order)
+              and call_counts == [1] * len(phase_order)
+              and [c.get('phase') for c in calls] == phase_order
+              and all(c.get('source') == 'live' and run.get('args', {}).get('entry') == stage.lower()
+                      and run.get('resumedFromRunId') == (ordered_runs[i-1]['id'] if i else None)
+                      for i, (run, c, stage) in enumerate(zip(ordered_runs, calls, phase_order))))
+        record = _handoff_record(instance, ordered_runs[0]['args']['handoff'])
+        witnessed = {'calls': calls, 'runs': ordered_runs}
+        witnessed['acceptances'] = capture_acceptances(instance, witnessed)
+        outcomes = outcome_audit(witnessed)
+        control.update(stockRuns=len(runs), stockCalls=len(calls), phaseOrder=phase_order,
+            stockCallsByRun=call_counts, disposition=(final or gate).get('disposition'),
+            checkoutReleased=(final or gate).get('checkoutReleased'), savedOutcomes=outcomes,
             nativeArchiveInvocations=sum(r.get('action')=='native-invocation' for r in observations))
+        check('savedOutcomesMatchLiveCalls', [row['destination'] for row in outcomes] ==
+              (['next', 'escalate', 'next', 'next', 'next', 'next'] if retry_enabled else ['next', 'escalate'])
+              and all(row['identityCorrelated'] for row in outcomes))
+        saved_apply = witnessed['acceptances'][failed['id']]
+        check('savedApplyDecisionMatchesOwnerAnswer', saved_apply['revision']['id'] == answers[0]['decision']
+              and saved_apply['requested']['planRevision'] is True and failed.get('result') is None
+              and accepted[0]['runId'] == failed['runId'] and accepted[0]['thread'] == failed['childThreadId']
+              and observations.index(accepted[0]) < observations.index(dropped[0]))
         if retry_enabled:
             check('exactPositiveDecline', decision_available and decision.get('requestId') in request_ids
                   and decision.get('decision',{}).get('kind')=='decline')
-            check('originalRunAndReviseSuccessorEightCalls', len(runs)==2 and len(calls)==8)
-            check('archiveConfirmedReleased', final['disposition']=='confirmed-archive' and final['checkoutReleased'] is True)
+            revise = ordered_runs[2]
+            check('resumeCarriesOwnerAnswer', revise['args'].get('revisionId') == answers[0]['decision']
+                  and [a['id'] for a in revise['args'].get('answers', [])] == [answers[0]['decision']])
+            revised = next(r for r in observations if r.get('action') == 'plan-revised')
+            review = next(r for r in observations if r.get('action') == 'scope-reviewed' and r.get('runId') == ordered_runs[3]['id'])
+            check('freshIndependentReviewAfterRevision', observations.index(answers[0]) < observations.index(revised)
+                  < observations.index(review) and revised['thread'] != review['thread'] and review['destination'] == 'next')
+            check('archiveConfirmedReleased', final['workflowId'] == final['notification'] == ordered_runs[-1]['id']
+                  and final['disposition']=='confirmed-archive' and final['checkoutReleased'] is True)
             check('oneNativeArchive', control['nativeArchiveInvocations']==1)
-            witnessed={'calls':calls,'runs':[row for row in history if row.get('type')=='run']}
-            witnessed['acceptances']=capture_acceptances(instance,witnessed)
-            receipts=receipt_audit(witnessed)
-            control['receipts']=receipts
-            check('fiveExactSavedAcceptanceReceipts',len(receipts)==5 and all(row['identityCorrelated'] and row['stockReceiptMatchesFullAcceptance'] for row in receipts))
-            verify=next(row for row in receipts if row['phase']=='Verify')
-            check('sevenAcceptedVerifyChecks',verify['acceptedCheckCount']==7)
-            accepted_verify=next(value['context']['result'] for value in witnessed['acceptances'].values() if value['context']['phase']=='Verify')
-            check('finalArtifactPreservesAllVerifyChecks',final.get('outcome',{}).get('checks')==accepted_verify.get('checks'))
+            verify = saved_acceptance(record, ordered_runs[-2], calls[-2])
+            check('allAcceptedVerifyChecksPreserved', saved_verify_checks(record, verify, final['outcome']))
             control['finalVerifyChecksSha256']=canonical_digest(final['outcome']['checks'])
             greeting_outputs(instance.checkout)
             check('bothGreetingModes',True)
-            verify_calls=[call for call in calls if call.get('phase')=='Verify']
-            check('oneVerifyStockCall',len(verify_calls)==1)
         else:
-            check('sameMissingDeclineBlocker', not decision_available and 'Unresolved automatic retry' in str(final.get('settlement')))
-            check('noSuccessorAndClaimHeld', len(runs)==1 and len(calls)==3 and final['checkoutReleased'] is False)
+            diagnostic = (refusal.get('message') or '') + (refusal.get('stderr') or '')
+            check('explicitResumeBlockedByMissingDecline', not decision_available
+                  and 'Cannot resume handoff' in diagnostic
+                  and any('Unresolved automatic retry for failed request ' + request in diagnostic for request in request_ids))
+            check('noRevisionSuccessorAndClaimHeld', len(runs) == 2 and record.get('workflowId') == gate['workflowId']
+                  and not record.get('closed') and gate['checkoutReleased'] is False)
             check('noArchive',control['nativeArchiveInvocations']==0)
         report['status']='passed'
     finally:

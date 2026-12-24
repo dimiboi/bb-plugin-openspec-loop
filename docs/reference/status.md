@@ -103,7 +103,11 @@ After a failed live Verify, status may report a `recovery` object with `kind: "v
 
 ## Transition precedence
 
-`advance` uses this precedence: existing Archive intent is reconciled from disk observation and settlement first; then a pending owner decision, unreviewed plan revision, saved stop/blocker, invalid or missing acceptance, or `escalate` destination reserves nothing; otherwise the fixed transition table applies. `advance` selects only the current non-superseded acceptance for the exact run, attempt, phase, call and child.
+A stopped or cancelled Archive run can still have an existing intent. Reconciliation checks disk and settlement without dispatching another worker or invoking archive again.
+
+After stale release, the last Loop outcome remains Loop evidence. When stock history is unavailable, `stockResult`, `runResult` and `callResult` are absent.
+
+`advance` first reconciles an existing Archive intent from disk observation and settlement. Otherwise it selects only the current non-superseded acceptance for the exact run, attempt, phase, call and child. A pending owner decision, saved stop, blocker for the proposed destination, invalid or missing acceptance, or `escalate` reserves nothing. An answered material revision permits Revise and independent Review until accepted. Native plan defects block Apply while allowing a Review finding to go to Revise. An unavailable assessment stops the run. Successor clearance rechecks the predecessor's identity, settlement and input fingerprint.
 
 ## Stock and Loop state values
 

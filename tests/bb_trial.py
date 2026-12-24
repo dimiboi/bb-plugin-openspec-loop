@@ -92,6 +92,18 @@ def configure_greeting_fixture(instance):
     bb("plugin", "config", "provider-acp", "set", "customAgents", json.dumps([agent]))
 
 
+def delivery_history(instance, submission, ctx):
+    """Include every acknowledged successor, even for an interrupted trial."""
+    ids = [submission["workflowId"]]
+    for event in fixture_events(instance.root):
+        if event["action"] != "advance-receipt" or event["notification"] not in ids:
+            continue
+        successor = event["receipt"].get("workflowId")
+        if successor and successor not in ids:
+            ids.append(successor)
+    return [instance.history(run, ctx) for run in ids]
+
+
 def run_scripted(instance, report, timeout=180):
     root, bb = instance.root, instance.bb
     report["scripted"] = dict(parentTurns="unavailable", childDispatches=0, usage="unavailable",
@@ -115,29 +127,31 @@ def run_scripted(instance, report, timeout=180):
     report["milestone"] = "confirmed-archive-observed"
     bb("thread", "wait", parent_id, "--status", "idle", "--timeout", "30s", context=ctx)
     submission = json.loads((root / "submission.json").read_text())
-    rows = instance.history(submission["workflowId"], ctx)
-    calls = [r for r in rows if r["type"] == "call"]
+    histories = delivery_history(instance, submission, ctx)
+    runs = [rows[0] for rows in histories]
+    calls = [r for rows in histories for r in rows if r["type"] == "call"]
     observed = [dict(provider=r.get("resolvedProvider"), model=r.get("resolvedModel"),
                      reasoningLevel=r.get("resolvedReasoningLevel")) for r in calls]
     report["scripted"].update(parentTurns=sum(e["type"] == "turn/started" for e in instance.thread_events(parent_id)),
         childDispatches=len(calls), observedSelections=observed, usage="unavailable", paidModelCalls=0,
-        workflowSourceSha256=rows[0]["sourceHash"], assertions={}, controls=["initial assignment"])
+        workflowSourceSha256=runs[0]["sourceHash"], assertions={}, controls=["initial assignment"])
     report["milestone"] = "workflow-history-read"
     assertions = report["scripted"]["assertions"]
     assertions["phaseOrder"] = [r.get("phase") for r in calls] == ["Review", "Apply", "Verify", "Archive"]
     assertions["scriptedSelections"] = all(r["provider"] == "acp-loop-fixture" and r["model"] == "fixture" for r in observed)
-    # Stock relays only Loop's compact receipt. The original verdicts, with their checks and evidence, are Loop's record.
-    def saved_acceptances():
-        with contextlib.closing(sqlite3.connect((root / "instance/plugins/openspec-loop/data.db").as_uri() + "?mode=ro", uri=True)) as db:
-            body = json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (submission["handoff"],)).fetchone()[0])
-        return {a["call"]: a["result"] for a in body["acceptances"]}
-    accepted = saved_acceptances()
-    assertions["compactReceipts"] = rows[0]["args"].get("step") is None and all(
-        isinstance(call.get("result"), dict) and set(call["result"]) == {"receipt"}
-        and call["result"]["receipt"].startswith("loop-rc-v2:") and call["id"] in accepted
-        and "checks" in accepted[call["id"]] and "evidence" in accepted[call["id"]]
-        for call in calls if call.get("phase") != "Archive")
-    verified = next(accepted[call["id"]] for call in calls if call.get("phase") == "Verify")
+    require(report, "phaseOrder", assertions["phaseOrder"])
+    require(report, "phaseRuns", len(runs) == len(calls) and runs[-1]["id"] == result["workflowId"]
+        and all(run.get("resumedFromRunId") == (runs[i - 1]["id"] if i else None)
+                and run["id"] == call["runId"] and run["args"]["handoff"] == submission["handoff"]
+                for i, (run, call) in enumerate(zip(runs, calls))))
+    with contextlib.closing(sqlite3.connect((root / "instance/plugins/openspec-loop/data.db").as_uri() + "?mode=ro", uri=True)) as db:
+        body = json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (submission["handoff"],)).fetchone()[0])
+    accepted = {(a["run"], a["attempt"], a["phase"], a["call"], a["child"]): a["result"]
+                for a in body["acceptances"] if not a.get("superseded")}
+    outcomes = [accepted.get((run["id"], run["args"]["attempt"], call["phase"], call["id"], call["childThreadId"]), {})
+                for run, call in zip(runs, calls[:-1])]
+    require(report, "savedOutcomes", all(outcome.get("destination") == "next" for outcome in outcomes))
+    verified = outcomes[-1]
     assertions["ordinaryChecksPreserved"] = result["outcome"]["checks"] == verified["checks"]
     report["scripted"]["outputs"] = verify_greeting(instance.checkout, report)
     report["milestone"] = "greeting-outputs-verified"
@@ -152,7 +166,7 @@ def run_scripted(instance, report, timeout=180):
     # Confirm the workflow source came from the selected installed copy, not this driver's checkout.
     source = subprocess.check_output([NODE, "--input-type=module", "-e",
         'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'], cwd=instance.package)
-    assertions["selectedWorkflowSource"] = rows[0]["sourceHash"] == hashlib.sha256(source).hexdigest()
+    assertions["selectedWorkflowSource"] = all(run["sourceHash"] == hashlib.sha256(source).hexdigest() for run in runs)
     for name, passed in assertions.items():
         require(report, name, passed)
     report["milestone"] = "scripted-assertions-complete"
@@ -168,8 +182,8 @@ def collect_scripted(instance, report):
         submission_path = instance.root / "submission.json"
         if submission_path.exists():
             submission = json.loads(submission_path.read_text())
-            rows = instance.history(submission["workflowId"], {"BB_THREAD_ID": parent})
-            calls = [r for r in rows if r.get("type") == "call"]
+            histories = delivery_history(instance, submission, {"BB_THREAD_ID": parent})
+            calls = [r for rows in histories for r in rows if r.get("type") == "call"]
             summary["childDispatches"] = len(calls)
             for index, call in enumerate(calls, 1):
                 if call.get("childThreadId"):

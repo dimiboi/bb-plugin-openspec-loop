@@ -104,7 +104,7 @@ bb openspec-loop advance <completed-run-id> --json
 `advanceRun()` uses this precedence:
 
 1. If the completed run is an Archive run with an existing archive intent: `reconcileIntent()` first, while still reporting any saved escalation payload.
-2. If the handoff has a pending owner decision, unreviewed plan revision, saved stop/blocker (native-review, native-archive, revision, checker-progress) or another code-owned stop: report it and reserve nothing.
+2. Report pending decisions, saved stops and blockers for the proposed destination without dispatch. An answered material revision permits Revise and independent Review until accepted. Native Review defects veto Apply but allow Review `iterate` to request repair. Failure to run the assessment stops both routes.
 3. Find the current non-superseded saved acceptance in `r.acceptances` by exact `run === runId`, `attempt`, `phase`, `call` and `child` (matching the current `r.latest.acceptanceId ?? r.latest.call`). Never use `r.latest` alone and never select an older superseded entry. If missing, mismatched or invalid on re-validation: report and reserve nothing.
 4. If the saved destination is `escalate`: record/report the terminal outcome and reserve nothing.
 5. Otherwise apply the transition table, run the existing settlement and input-fingerprint gates, and reserve one successor for that fixed phase. Repeated or overlapping `advance` calls are idempotent through the continuation/predecessor checks.

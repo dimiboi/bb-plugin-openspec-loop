@@ -1245,3 +1245,20 @@ test("a gate 36 hours later reports the moved date and a refreshed assessment di
   ])
     assert.equal(sameAssessment(f.intent, { ...refreshed, ...changed }), false);
 });
+
+test("Review distinguishes an unavailable scratch directory from invalid plan content", async t => {
+  const { workspace, change } = await fixture(t);
+  const old = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = join(workspace.changeDir, "tasks.md");
+    await assert.rejects(reviewPlan(workspace, change, false), { code: "ENOTDIR" });
+  } finally {
+    if (old === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = old;
+  }
+  await writeFile(join(workspace.changeDir, "specs", "greeting", "spec.md"),
+    "## ADDED Requirements\n\n### Requirement: Greeting\nMissing scenario and obligation.\n");
+  const { findings } = await reviewPlan(workspace, change, false);
+  assert.equal(findings.length, 1);
+  assert.match(findings[0].evidence, /scenario|SHALL/);
+});

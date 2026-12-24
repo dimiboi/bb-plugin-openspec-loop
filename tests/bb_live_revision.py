@@ -1,9 +1,10 @@
-"""Opt-in native coordinator trial for accepted Apply revision recovery.
+"""Opt-in native coordinator observations for revision and brief delivery.
 
 The driver observes; the native parent alone starts and advances Loop. Controlled
 fault workers are deterministic. Verify uses the exact economical native child.
 Imports, assessment, and unit tests launch no paid agents.
 """
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -19,9 +20,8 @@ from bb_test_instance import NODE
 from bb_stock_corrections import classify_trial_interventions, may_resample_stock_proof
 
 FIXTURE_SELECTION = {"provider": "acp-loop-fixture", "model": "fixture", "reasoningLevel": "medium"}
-PHASES = ["Review", "Apply", "Revise", "Review", "Apply", "Verify", "Archive"]
-# An accepted revision whose reply is lost leaves the original run and one successor that enters at Revise.
-MAX_RUNS = 2
+PHASES = ("Review", "Apply", "Verify", "Archive")
+REVISION_PHASES = PHASES[:2]
 PERMISSION_MODE = "accept-edits"
 ROLE_PROVIDERS = {"parent": "codex", "Review": "acp-loop-fixture", "Apply": "acp-loop-fixture",
                   "Revise": "acp-loop-fixture", "Verify": "codex", "Archive": "acp-loop-fixture"}
@@ -47,11 +47,15 @@ def _rpc(instance, method, value):
                        "--input-file", str(path))
 
 
-def prepare(instance):
+def prepare(instance, *, revision=True):
     # Shared fault setup owns ACP registration and accepted-result loss. It must
     # neither create a parent nor inject a completion notice.
     from bb_scripted_revision import configure_revision_fixture
-    configure_revision_fixture(instance, scope="within", delivery="lost", notices="single")
+    from bb_trial import configure_greeting_fixture
+    if revision:
+        configure_revision_fixture(instance, scope="within", delivery="lost", notices="single")
+    else:
+        configure_greeting_fixture(instance)
     (instance.root / "pause-first").touch()
     # Native skill discovery uses the provider's project roots, independent of
     # deterministic ACP fixture roots. Only Verify gets the native provider.
@@ -65,15 +69,8 @@ def prepare(instance):
         "the implementation satisfies them. These checks do not read canonical specs. "
         "Do not edit files. Record exactly seven check entries: pinned Node version; child Node version; "
         "focused test; plain greeting; JSON greeting; reviewed plan and completed tracker; read-only verification. "
-        "Record commands and results in a clean Loop phase result only after success. "
-        "The result response contains workflowResult, a compact receipt with its typed routing fields. "
-        "The tool returns MCP text content, which the provider may render as JSON text; do not assume the raw "
-        "JavaScript tool return is the parsed phase response. First inspect the actual result, for example: "
-        "const toolReply = await tools.openspec_loop_phase(finalResultArguments); text(toolReply); "
-        "Decode the returned JSON text to obtain workflowResult, or read the rendered workflowResult object. "
-        "Then call bb_workflow_result separately with that exact issued object as value and end the turn. "
-        "Preserve the complete receipt string and do not rebuild protocol metadata. "
-        "Do not reconstruct, summarize or render the saved full verdict, checks or evidence as the stock result.\n")
+        "Record commands and results in a Loop phase outcome with destination next only after success. "
+        "After Loop accepts the result, end the turn.\n")
     for phase in ("Review", "Apply", "Revise", "Verify", "Archive"):
         _rpc(instance, "savePreferences", {"projectId": instance.project_id, "phases": [phase],
              "selection": CHILD if phase == "Verify" else FIXTURE_SELECTION})
@@ -92,74 +89,65 @@ def canonical_digest(value):
                                     separators=(",", ":")).encode()).hexdigest()
 
 
-def phase_receipt(context):
-    """The compact receipt Loop issues: a digest of the saved acceptance plus its typed routing fields."""
-    keys = ("retryable", "reroute", "stop")
-    route = {"kind": context["result"]["kind"], **{key: context[key] for key in keys if context.get(key)}}
-    payload = {key: value for key, value in context.items() if key not in keys}
-    flags = ("t" if route.get("retryable") else "") + ("r" if route.get("reroute") else "") + ("s" if route.get("stop") else "")
-    return {"receipt": "loop-rc-v2:" + route["kind"] + ":" + flags + ":" + canonical_digest({**payload, "route": route})}
-
-
 def capture_acceptances(instance, evidence):
-    """Read durable full evidence without reconciling Loop or retaining raw text."""
+    """Read durable outcomes passively and bind them to live stock call identities."""
+    from bb_scripted_revision import saved_acceptance
     path = instance.root / "instance/plugins/openspec-loop/data.db"
-    captured = dict(evidence.get("acceptances", {}))
     if not path.is_file():
-        return captured
+        return {}
     by_run = {run["id"]: run for run in evidence.get("runs", [])}
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-        records = [json.loads(row[0]) for row in db.execute("SELECT body FROM workflow_handoffs")]
-    for record in records:
-        entries = [(entry["phase"], entry, None) for entry in record.get("acceptances", [])]
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        records = {record["id"]: record for (body,) in db.execute("SELECT body FROM workflow_handoffs")
+                   for record in [json.loads(body)]}
+    captured = {}
+    for call in evidence.get("calls", []):
+        run = by_run.get(call.get("runId"))
+        if not run:
+            continue
+        record = records.get(run.get("args", {}).get("handoff"))
+        if not record:
+            continue
+        entry = saved_acceptance(record, run, call)
+        if not entry:
+            continue
+        key = entry.get("acceptanceId", entry["call"])
         latest = record.get("latest", {})
-        if latest:
-            entries.append((latest.get("phase"), latest, latest.get("at")))
-        for phase, entry, accepted_at in entries:
-            call = next((call for call in evidence.get("calls", []) if call.get("id") == entry.get("call") and call.get("phase") == phase), None)
-            run = by_run.get(call.get("runId")) if call else None
-            if not call or not run or record.get("id") != run.get("args", {}).get("handoff") or entry.get("attempt") != run.get("args", {}).get("attempt"):
-                continue
-            context = {"version": 3, "handoff": record["id"], "attempt": entry["attempt"], "run": run["id"],
-                       "call": call["id"], "worker": call.get("childThreadId"), "phase": phase,
-                       "fingerprint": entry.get("fingerprint"), "result": entry.get("result"),
-                       **{key: entry[key] for key in ("retryable", "reroute", "stop", "blocker", "requested") if key in entry}}
-            previous = captured.get(call["id"], {})
-            captured[call["id"]] = {"context": context, "acceptedAt": accepted_at if accepted_at is not None else previous.get("acceptedAt")}
+        at = (latest.get("at") if latest.get("acceptanceId", latest.get("call")) == key
+              else evidence.get("acceptances", {}).get(call["id"], {}).get("acceptedAt"))
+        saved = record.get("evidence", {}).get(entry["phase"], {})
+        current = (saved.get("acceptanceId", saved.get("call")) == key
+                   and saved.get("attempt") == entry["attempt"] and saved.get("result") == entry["result"])
+        decision = record.get("decision") or {}
+        pending = (record.get("workflowId") == run["id"] and not record.get("closed")
+                   and bool(decision.get("id")) and decision["id"] == entry.get("revision", {}).get("id")
+                   and not decision.get("answer"))
+        captured[call["id"]] = {**entry, "handoff": record["id"], "acceptedAt": at,
+                                "matchesPhaseEvidence": current, "ownerDecisionPending": pending,
+                                "matchesSavedChecks": current and record.get("checks") == entry["result"].get("checks")}
     return captured
 
 
-def receipt_audit(evidence):
+def outcome_audit(evidence):
     by_run = {run["id"]: run for run in evidence.get("runs", [])}
     audits = []
     for call in evidence.get("calls", []):
-        run = by_run.get(call.get("runId"), {})
-        # Archive forwards Loop's result unchanged and a lost reply has no result to relay.
-        # A denied retry relays the unrecorded receipt, which grants nothing and has no acceptance.
-        if (call.get("phase") == "Archive" or call.get("status") != "succeeded"
-                or (isinstance(call.get("result"), dict) and call["result"].get("receipt") == "unrecorded")):
+        if call.get("phase") == "Archive":
             continue
+        run = by_run.get(call.get("runId"), {})
         saved = evidence.get("acceptances", {}).get(call.get("id"), {})
-        context = saved.get("context")
-        available = (isinstance(context, dict) and isinstance(context.get("result"), dict)
-                     and isinstance(context.get("fingerprint"), str))
-        expected = phase_receipt(context) if available else None
-        actual = call.get("result")
-        result = context.get("result", {}) if available else {}
-        evidence_text = result.get("evidence")
-        audits.append({"phase": call.get("phase"), "available": available,
-            "stockReceipt": actual.get("receipt") if isinstance(actual, dict) and isinstance(actual.get("receipt"), str)
-                and len(actual["receipt"]) <= 100 else None,
-            "identityCorrelated": bool(available and context.get("handoff") == run.get("args", {}).get("handoff")
-                and context.get("attempt") == run.get("args", {}).get("attempt") and context.get("run") == run.get("id")
-                and context.get("call") == call.get("id") and context.get("worker") == call.get("childThreadId")
-                and context.get("phase") == call.get("phase")),
-            "stockReceiptMatchesFullAcceptance": bool(available and actual == expected),
-            "acceptedKind": result.get("kind") if result.get("kind") in ("done", "clean", "findings", "blocked") else None,
+        result = saved.get("result", {})
+        reason = result.get("reason")
+        destination = result.get("destination")
+        audits.append({"phase": call.get("phase"), "available": bool(saved),
+            "identityCorrelated": bool(saved and call.get("source") == "live"
+                and saved.get("handoff") == run.get("args", {}).get("handoff")
+                and saved.get("attempt") == run.get("args", {}).get("attempt") and saved.get("run") == run.get("id")
+                and saved.get("call") == call.get("id") and saved.get("child") == call.get("childThreadId")
+                and saved.get("phase") == call.get("phase")),
+            "destination": destination if destination in ("next", "iterate", "escalate") else None,
             "acceptedCheckCount": len(result.get("checks", [])),
-            "acceptedResultSha256": canonical_digest(result) if available else None,
-            "acceptedEvidenceSha256": hashlib.sha256(evidence_text.encode()).hexdigest() if isinstance(evidence_text, str) else None,
-            "expectedReceipt": expected["receipt"] if expected else None})
+            "acceptedResultSha256": canonical_digest(result) if saved else None,
+            "acceptedReasonSha256": hashlib.sha256(reason.encode()).hexdigest() if isinstance(reason, str) else None})
     return audits
 
 
@@ -196,59 +184,32 @@ def redact_diagnostic(value):
     return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
 
 
-def _wire_shape(value):
-    if not isinstance(value, dict):
-        return {"type": type(value).__name__}
-    receipt = value.get("receipt")
-    shape = {"type": "object", "fields": sorted(key if key in ("receipt",)
-             else "unrecognized" for key in value), "receiptType": type(receipt).__name__}
-    if isinstance(receipt, str):
-        if receipt == "unrecorded" or re.fullmatch(r"loop-rc-v2:(done|clean|findings|blocked):[trs]*:[0-9a-f]{64}", receipt):
-            shape["receipt"] = receipt
-        else:
-            shape["receiptSha256"] = hashlib.sha256(receipt.encode()).hexdigest()
-    if isinstance(value.get("reason"), str):
-        shape["reason"] = redact_diagnostic(value["reason"])
-    return shape
-
-
-def public_wire_evidence(evidence):
-    """Preserve bounded public tool proof before disposable storage disappears."""
+def public_outcome_evidence(evidence):
+    """Summarize optional tool observations without retaining provider text."""
     proof = []
     for call in evidence.get("calls", []):
         if call.get("phase") != "Verify":
             continue
         rows = evidence.get("events", {}).get(call.get("childThreadId"), [])
-        issued, submitted, opened, errors = [], [], [], []
-        issued_value = submitted_value = None
+        opened, submissions, errors = [], [], []
         for event in rows:
             item = event.get("data", {}).get("item", {})
             if event.get("type") != "item/completed" or item.get("type") != "toolCall":
                 continue
-            tool, args = item.get("tool", ""), item.get("arguments", {})
-            if "openspec_loop_phase" in tool:
-                if args.get("action") == "opened":
-                    attempt = {"seq": event.get("seq"), "accepted": None}
-                    for response in _objects(item.get("result")):
-                        if type(response.get("accepted")) is bool:
-                            attempt["accepted"] = response["accepted"]
-                    opened.append(attempt)
-                for response in _objects(item.get("result")):
-                    value = response.get("workflowResult")
-                    if isinstance(value, dict):
-                        issued_value = value
-                        issued.append({"seq": event.get("seq"), "wire": _wire_shape(value)})
-                if isinstance(item.get("error"), str):
-                    errors.append(redact_diagnostic(item["error"]))
-            if "bb_workflow_result" in tool:
-                submitted_value = args.get("value")
-                submitted.append({"seq": event.get("seq"), "wire": _wire_shape(args.get("value"))})
-        final_messages = [redact_diagnostic(event.get("data", {}).get("item", {}).get("text", ""))
-            for event in rows if event.get("type") == "item/completed" and
-            event.get("data", {}).get("item", {}).get("type") == "agentMessage"]
-        proof.append({"phase": "Verify", "opened": opened, "issued": issued, "submitted": submitted,
-            "submittedMatchesIssued": bool(issued and submitted and issued_value == submitted_value),
-            "publicToolErrors": list(dict.fromkeys(errors)), "finalWorkerMessage": final_messages[-1] if final_messages else None})
+            if "openspec_loop_phase" not in item.get("tool", ""):
+                continue
+            args = item.get("arguments", {})
+            observed = any(response.get("accepted") is True for response in _objects(item.get("result")))
+            if args.get("action") == "opened":
+                opened.append(observed)
+            if args.get("action") == "result":
+                destination = args.get("result", {}).get("destination")
+                submissions.append({"accepted": observed,
+                    "destination": destination if destination in ("next", "iterate", "escalate") else None})
+            if isinstance(item.get("error"), str):
+                errors.append(redact_diagnostic(item["error"]))
+        proof.append({"phase": "Verify", "opened": opened, "submissions": submissions,
+                      "publicToolErrors": list(dict.fromkeys(errors))})
     parent_refusals = []
     for event in evidence.get("events", {}).get(evidence.get("parent"), []):
         item = event.get("data", {}).get("item", {})
@@ -308,8 +269,13 @@ def handling_turn(events, run_id, strict=False):
     return None
 
 
-def parent_wake_receipts(events, run_id):
-    handling = handling_turn(events, run_id)
+def advances_run(command, run_id):
+    return bool(re.search(r"""\bbb\s+openspec-loop\s+advance\s+["'\\]*""" + re.escape(run_id)
+                          + r"""(?=[\s"'\\]|$)""", command))
+
+
+def parent_wake_receipts(events, run_id, strict=False):
+    handling = handling_turn(events, run_id, strict)
     if not handling:
         return []
     wake, ended = handling["start"], handling["end"]
@@ -320,17 +286,44 @@ def parent_wake_receipts(events, run_id):
                 or not _event_before(handling["accepted"], event) or not _event_before(event, ended)):
             continue
         item = event.get("data", {}).get("item", {})
-        output = item.get("aggregatedOutput") if item.get("type") == "commandExecution" else (
-            item.get("result") if item.get("type") == "toolCall" else None)
+        command = item.get("command", "") if item.get("type") == "commandExecution" else json.dumps(item.get("arguments", {}))
+        if not advances_run(command, run_id) or item.get("exitCode", 0) != 0 or item.get("error"):
+            continue
+        output = item.get("aggregatedOutput", item.get("result"))
         for receipt in _objects(output):
             if receipt.get("workflowId") == run_id and "disposition" in receipt:
                 receipts.append(receipt)
     return receipts
 
 
-def parent_archive_receipt(events, run_id):
-    return next((receipt for receipt in parent_wake_receipts(events, run_id)
+def parent_archive_receipt(events, run_id, strict=False):
+    return next((receipt for receipt in parent_wake_receipts(events, run_id, strict)
                  if receipt.get("disposition") == "confirmed-archive" and receipt.get("checkoutReleased") is True), None)
+
+
+def owner_decision_report(evidence):
+    runs = evidence.get("runs", [])
+    if len(runs) != len(REVISION_PHASES):
+        return None
+    latest = max(runs, key=lambda row: row.get("createdAt", 0))
+    if latest.get("status") != "failed":
+        return None
+    apply = next((call for call in evidence.get("calls", []) if call.get("runId") == latest["id"]
+                  and call.get("phase") == "Apply"), {})
+    saved = evidence.get("acceptances", {}).get(apply.get("id"), {})
+    revision = saved.get("revision", {})
+    if not (saved.get("ownerDecisionPending") is True
+            and revision.get("id") and revision.get("source") == "requested"
+            and saved.get("requested", {}).get("planRevision") is True
+            and saved.get("result", {}).get("destination") == "escalate"):
+        return None
+    events = evidence.get("events", {}).get(evidence.get("parent"), [])
+    for report in parent_wake_receipts(events, latest["id"], evidence.get("strictNoticeBindings", False)):
+        decision = report.get("decision", {})
+        if (report.get("checkoutReleased") is False and decision.get("id") == revision["id"]
+                and decision.get("kind") == "scope" and decision.get("planRevision") is True and not decision.get("answer")):
+            return report
+    return None
 
 
 def terminal_settlement_blocker(evidence, threads, parent_queue_empty):
@@ -348,7 +341,8 @@ def terminal_settlement_blocker(evidence, threads, parent_queue_empty):
                 or any(thread.get("activity", {}).get(key, 1) != 0 for key in (
                     "activeBackgroundAgentCount", "activeBackgroundCommandCount", "activeWorkflowCount"))):
             return False
-    receipts = parent_wake_receipts(evidence.get("events", {}).get(evidence.get("parent"), []), latest["id"])
+    receipts = parent_wake_receipts(evidence.get("events", {}).get(evidence.get("parent"), []), latest["id"],
+                                    evidence.get("strictNoticeBindings", False))
     if receipts and receipts[-1].get("disposition") == "pending" and receipts[-1].get("settlement") and not receipts[-1].get("settling"):
         return True
     # A nonzero advance is also an observed refusal. Downstream artifacts cannot
@@ -384,21 +378,10 @@ def verification_timing(evidence):
     call_ids = {call.get("id") for call in calls}
     accepted = []
     for saved in evidence.get("acceptances", {}).values():
-        context = saved.get("context", {})
-        if context.get("phase") == "Verify" and context.get("call") in call_ids:
-            accepted.append({"result": context.get("result", {}), "at": saved.get("acceptedAt")})
-    for event in evidence.get("events", {}).get(evidence.get("parent"), []):
-        if event.get("type") != "item/completed":
-            continue
-        item = event.get("data", {}).get("item", {})
-        output = item.get("aggregatedOutput") if item.get("type") == "commandExecution" else (
-            item.get("result") if item.get("type") == "toolCall" else None)
-        for value in _objects(output):
-            latest = value.get("latest", {})
-            if isinstance(latest, dict) and latest.get("phase") == "Verify" and latest.get("call") in call_ids:
-                accepted.append(latest)
-    findings = [row for row in accepted if row.get("result", {}).get("kind") == "findings" and row.get("result", {}).get("findings")]
-    clean = [row for row in accepted if row.get("result", {}).get("kind") == "clean"]
+        if saved.get("phase") == "Verify" and saved.get("call") in call_ids:
+            accepted.append({"result": saved.get("result", {}), "at": saved.get("acceptedAt")})
+    findings = [row for row in accepted if row.get("result", {}).get("destination") == "iterate" and row.get("result", {}).get("findings")]
+    clean = [row for row in accepted if row.get("result", {}).get("destination") == "next"]
     def interval(rows, last=False):
         times = [row["at"] for row in rows if isinstance(row.get("at"), (int, float))]
         endpoint = (max(times) if last else min(times)) if times else None
@@ -428,81 +411,70 @@ def assess(evidence):
         if not available:
             missing.append(name)
 
+    revision = evidence.get("revisionProbe") is True
+    expected = REVISION_PHASES if revision else PHASES
     complete = evidence.get("eventsComplete") is True
+    strict = evidence.get("strictNoticeBindings", False)
     check("completeEventHistory", complete, evidence.get("eventsComplete") is not None)
     check("noInterventions", interventions["count"] == 0, interventions["count"] != "unknown")
     check("noPendingInteractions", interventions["pendingCount"] == 0)
-    check("boundedRuns", len(runs) == MAX_RUNS)
-    actual_phases = [c.get("phase") for c in calls]
-    check("phaseSequence", actual_phases == PHASES)
-    check("oneReviseSuccessor", sum(c.get("phase") == "Revise" for c in calls) == 1)
-    check("distinctWorkers", len({c.get("childThreadId") for c in calls}) == len(calls))
+    check("boundedRuns", len(runs) == len(expected))
+    check("phaseSequence", tuple(c.get("phase") for c in calls) == expected)
+    check("oneLiveCallPerRun", len(calls) == len(runs) and all(
+        run["id"] == call.get("runId") and call.get("source") == "live"
+        and run.get("args", {}).get("entry") == phase.lower()
+        and run.get("status") == call.get("status") == ("failed" if revision and phase == "Apply" else "succeeded")
+        for run, call, phase in zip(runs, calls, expected)))
+    check("distinctWorkers", all(c.get("childThreadId") for c in calls)
+          and len({c.get("childThreadId") for c in calls}) == len(calls))
     check("boundedParentTurns", 2 <= len(_turns(parent_events, "started")) <= evidence.get("parentTurnLimit", 8))
     check("noUnexpectedThreads", evidence.get("threadCount") == len(calls) + 1,
           evidence.get("threadCount") is not None)
-    accepted = [e for e in fault if e.get("action") == "accepted-revision"]
-    dropped = [e for e in fault if e.get("action") == "response-dropped-before-stock"]
-    check("acceptedRevisionOnce", len(accepted) == 1 and accepted[0].get("reroute") == "revise")
-    check("acceptedApplyResponseLost", len(dropped) == 1 and len(accepted) == 1
-          and dropped[0].get("thread") == accepted[0].get("thread")
-          and accepted[0].get("thread") is not None
-          and ("runId" not in dropped[0] or dropped[0]["runId"] == accepted[0].get("runId"))
-          and any(c.get("childThreadId") == accepted[0]["thread"] and c.get("runId") == accepted[0].get("runId")
-                  and c.get("phase") == "Apply" and c.get("status") == "failed" for c in calls))
-    check("acceptedApplyNotWrittenTwice", len(accepted) == 1 and sum(
-        e.get("action") == "cleared" and e.get("stage") == "Apply" and e.get("runId") == accepted[0].get("runId")
-        for e in fault) == 1)
-    check("stockObservedLostResponse", bool(runs) and any(
-        c.get("runId") == runs[0].get("id") and c.get("phase") == "Apply" and c.get("status") == "failed"
-        and c.get("result") is None for c in calls))
-    check("exactlyTwoApplyWriteGrants", sum(e.get("action") == "cleared" and e.get("stage") == "Apply"
-                                           for e in fault) == 2)
-    check("nativeArchiveOnce", sum(e.get("action") == "native-invocation" for e in fault) == 1)
-    revisions = [e for e in fault if e.get("action") == "plan-revised"]
-    reviews = [e for e in fault if e.get("action") == "scope-reviewed"]
-    check("independentWithinScopeReview", len(revisions) == 1 and any(
-        fault.index(review) > fault.index(revisions[0]) and review.get("thread") != revisions[0].get("thread")
-        and review.get("scope") == "within-scope" for review in reviews))
-    check("noOwnerAnswer", not any(e.get("action") == "owner-decision-answered" for e in fault))
-    check("fixtureOutputs", evidence.get("fixtureResult") is True, evidence.get("fixtureResult") is not None)
-    final = evidence.get("final", {})
-    check("confirmedArchive", final.get("disposition") == "confirmed-archive")
-    check("checkoutReleased", final.get("checkoutReleased") is True)
-    check("parentConfirmedBeforeObserver", bool(runs) and
-          parent_archive_receipt(parent_events, runs[-1]["id"]) is not None, complete)
-    check("archiveArtifactsAndCanonicalSpec", evidence.get("archiveArtifacts") is True,
-          evidence.get("archiveArtifacts") is not None)
-    check("selectedWorkflowSource", bool(runs) and all(r.get("sourceHash") == evidence.get("sourceHash") for r in runs))
+    check("selectedWorkflowSource", bool(runs) and bool(evidence.get("sourceHash"))
+          and all(r.get("sourceHash") == evidence["sourceHash"] for r in runs))
     check("sameOwner", bool(runs) and all(r.get("originThreadId") == parent for r in runs))
-    # The successor is one full attempt that enters at Revise. No run is a single-phase step.
-    check("successorEntersAtRevise", len(runs) == MAX_RUNS and runs[1].get("args", {}).get("entry") == "revise"
-          and not any("step" in run.get("args", {}) for run in runs))
-    receipts = receipt_audit(evidence)
-    check("receiptBoundToFullAcceptance", bool(receipts) and all(
-        row["identityCorrelated"] and row["stockReceiptMatchesFullAcceptance"] for row in receipts),
-        all(row["available"] for row in receipts) and (len(receipts) == 5 or len(runs) < MAX_RUNS))
-    verify_ack = next((row for row in receipts if row["phase"] == "Verify"), {})
-    wire_proof = public_wire_evidence(evidence)
-    if evidence.get("requirePublicWireProof"):
-        wire = next(iter(wire_proof["workers"]), {})
-        available = bool(wire.get("issued") and wire.get("submitted"))
-        check("nativePublicWireCaptured", available and wire.get("submittedMatchesIssued") is True, available)
-    check("sevenAcceptedVerifyChecksPreserved", verify_ack.get("acceptedKind") == "clean" and
-          verify_ack.get("acceptedCheckCount") == 7 and verify_ack.get("stockReceiptMatchesFullAcceptance") is True,
-          bool(verify_ack) if len(runs) == MAX_RUNS else True)
-    full_verify = next((saved.get("context", {}).get("result", {}) for saved in evidence.get("acceptances", {}).values()
-                        if saved.get("context", {}).get("phase") == "Verify"), {})
-    final_checks = final.get("outcome", {}).get("checks")
-    check("finalArtifactPreservesAcceptedVerifyChecks", bool(full_verify.get("checks")) and
-          final_checks == full_verify["checks"], bool(final) if len(runs) == MAX_RUNS else True)
     handoff = runs[0].get("args", {}).get("handoff") if runs else None
-    revision = runs[1].get("args", {}).get("revisionId") if len(runs) > 1 else None
-    check("sameHandoffAndAcceptedRevision", bool(handoff and revision) and all(
-        r.get("args", {}).get("handoff") == handoff and
-        (index == 0 or r.get("args", {}).get("revisionId") == revision) for index, r in enumerate(runs)))
+    check("sameHandoff", bool(handoff) and all(r.get("args", {}).get("handoff") == handoff for r in runs))
+    audits = outcome_audit({**evidence, "calls": calls})
+    destinations = ["next", "escalate"] if revision else ["next", "next", "next"]
+    check("savedPhaseOutcomes", [row["destination"] for row in audits] == destinations
+          and all(row["identityCorrelated"] for row in audits),
+          len(audits) == len(destinations) and all(row["available"] for row in audits))
+    final = evidence.get("final", {})
+    final_checks = final.get("outcome", {}).get("checks")
+    if revision:
+        accepted = [e for e in fault if e.get("action") == "accepted-revision"]
+        dropped = [e for e in fault if e.get("action") == "response-dropped-before-stock"]
+        apply = next((call for call in calls if call.get("phase") == "Apply"), {})
+        check("acceptedApplyResponseLost", len(accepted) == len(dropped) == 1
+              and accepted[0].get("destination") == "escalate" and accepted[0].get("planRevision") is True
+              and accepted[0].get("runId") == apply.get("runId") and bool(apply.get("childThreadId"))
+              and accepted[0].get("thread") == dropped[0].get("thread") == apply["childThreadId"]
+              and fault.index(accepted[0]) < fault.index(dropped[0])
+              and apply.get("status") == "failed" and apply.get("result") is None)
+        held = owner_decision_report(evidence)
+        check("unansweredOwnerDecisionHeld", bool(held)
+              and [e.get("stage") for e in fault if e.get("action") == "cleared"] == list(expected)
+              and not any(e.get("action") in ("owner-decision-answered", "native-invocation") for e in fault))
+    else:
+        check("fixtureOutputs", evidence.get("fixtureResult") is True, evidence.get("fixtureResult") is not None)
+        check("confirmedArchive", final.get("disposition") == "confirmed-archive")
+        check("checkoutReleased", final.get("checkoutReleased") is True)
+        check("parentConfirmedBeforeObserver", bool(runs) and
+              parent_archive_receipt(parent_events, runs[-1]["id"], strict) is not None, complete)
+        check("archiveArtifactsAndCanonicalSpec", evidence.get("archiveArtifacts") is True,
+              evidence.get("archiveArtifacts") is not None)
+        check("nativeArchiveOnce", sum(e.get("action") == "native-invocation" for e in fault) == 1)
+        verify = next((saved for saved in evidence.get("acceptances", {}).values() if saved.get("phase") == "Verify"), {})
+        checks = verify.get("result", {}).get("checks", [])
+        check("sevenAcceptedVerifyChecksPreserved", len(checks) == 7 and verify.get("matchesSavedChecks") is True
+              and final_checks == checks, bool(verify and final))
     check("noFallback", not any(e.get("type") == "provider/modelFallback" for rows in events_by_thread.values() for e in rows))
     check("noDriverNudge", not evidence.get("driverNudges"))
-    check("noProviderRetries", all(not c.get("providerRetryAttempts") for c in calls))
+    check("noProviderRetries", all(not c.get("providerRetryAttempts") for c in calls)
+          and not any(event.get("data", {}).get("retryOfRequestId") is not None
+                      for rows in events_by_thread.values() for event in rows
+                      if event.get("type") == "client/turn/requested"))
     permission_rows = []
     for index, (thread, rows) in enumerate(events_by_thread.items()):
         requests = [row for row in rows if row.get("type") == "client/turn/requested"]
@@ -515,7 +487,7 @@ def assess(evidence):
     for run in runs:
         if run.get("resumedFromRunId"):
             successors.setdefault(run["resumedFromRunId"], []).append(run["id"])
-    check("oneSuccessorPerCompletedRun", len(successors) == MAX_RUNS - 1 and all(
+    check("oneSuccessorPerCompletedRun", len(successors) == len(expected) - 1 and all(
         successors.get(run["id"]) == [runs[index + 1]["id"]] for index, run in enumerate(runs[:-1])))
     commands = []
     for event in parent_events:
@@ -528,8 +500,8 @@ def assess(evidence):
             commands.append((event, json.dumps(item.get("arguments", {}))))
     check("parentUsesExternalStart", any(re.search(r"\bbb\s+openspec-loop\s+start\b", cmd)
                                            for _, cmd in commands))
-    check("noParentResumeOrDirectDispatch", not any(re.search(
-        r"\bbb\s+(?:openspec-loop\s+resume|workflows\s+run)\b|bb_workflow_run", cmd) for _, cmd in commands))
+    check("noParentAnswerResumeOrDirectDispatch", not any(re.search(
+        r"\bbb\s+(?:openspec-loop\s+(?:answer|resume)|workflows\s+run)\b|bb_workflow_run", cmd) for _, cmd in commands))
     chains, advances, completion_proof, handling_turns = [], [], [], set()
     for index, run in enumerate(runs):
         handling = handling_turn(parent_events, run["id"], evidence.get("strictNoticeBindings", False))
@@ -543,9 +515,11 @@ def assess(evidence):
             created = runs[index + 1].get("createdAt")
             chain = chain and isinstance(created, (int, float)) and _time(handling["accepted"]) <= created < _time(ended)
         chains.append(bool(chain))
-        advances.append(any(re.search(r"\bbb\s+openspec-loop\s+advance\s+[\"'\\]*" + re.escape(run["id"]) + r"\b", cmd)
+        advances.append(any(advances_run(cmd, run["id"])
                             and handling and ended and event.get("scope", {}).get("turnId") == wake.get("scope", {}).get("turnId")
                             and _event_before(handling["accepted"], event) and _event_before(event, ended)
+                            and event.get("data", {}).get("item", {}).get("exitCode", 0) == 0
+                            and not event.get("data", {}).get("item", {}).get("error")
                             for event, cmd in commands))
         completion_proof.append({"ordinal": index + 1, "inputAccepted": bool(handling and handling["explicit"]),
             "delivery": "steer" if handling and handling["steered"] else "wake" if handling else "unavailable",
@@ -560,38 +534,31 @@ def assess(evidence):
         event.get("scope", {}).get("turnId") in handling_turns and any(
             end.get("scope", {}).get("turnId") == starts[index - 1].get("scope", {}).get("turnId") and _event_before(end, event)
             for end in _turns(parent_events, "completed")) for index, event in enumerate(starts) if index), complete)
-    check("completionDrivenSuccessors", len(chains) == MAX_RUNS and all(chains), complete)
-    check("parentAdvancesEachExactCompletedRun", len(advances) == MAX_RUNS and all(advances), complete)
+    check("completionDrivenSuccessors", len(chains) == len(expected) and all(chains), complete)
+    check("parentAdvancesEachExactCompletedRun", len(advances) == len(expected) and all(advances), complete)
     selections = []
     native_threads = [parent, *[c.get("childThreadId") for c in calls if c.get("phase") == "Verify"]]
     for index, thread in enumerate(native_threads):
-        expected = PARENT if index == 0 else CHILD
+        selected = PARENT if index == 0 else CHILD
         values = evidence.get("effective", {}).get(thread, [])
         observed_turns = len(_turns(events_by_thread.get(thread, []), "started"))
         available = bool(values) and len(values) >= observed_turns
-        check("nativeSelection-" + str(index), available and all(v == expected for v in values), available)
+        check("nativeSelection-" + str(index), available and all(v == selected for v in values), available)
         selections.append({"role": "parent" if index == 0 else "Verify", "available": available,
-                           "observed": [{key: value if value == expected.get(key) else "unexpected"
-                                         for key, value in v.items() if key in expected} for v in values]})
-    check("oneRealVerify", len(native_threads) == 2)
-    check("frozenWorkerSelections", len(calls) in (len(PHASES), len(PHASES) + 1) and all(
+                           "observed": [{key: value if value == selected.get(key) else "unselected"
+                                         for key, value in v.items() if key in selected} for v in values]})
+    check("expectedNativeVerifyCount", len(native_threads) == (1 if revision else 2))
+    check("frozenWorkerSelections", len(calls) == len(expected) and all(
         {"provider": c.get("resolvedProvider"), "model": c.get("resolvedModel"),
          "reasoningLevel": c.get("resolvedReasoningLevel")} ==
         (CHILD if c.get("phase") == "Verify" else FIXTURE_SELECTION) for c in calls))
     if _access_problem(events_by_thread):
         missing.append("providerAccess")
     status = ("blocked" if "providerAccess" in missing or evidence.get("terminalBlocker") else "inconclusive" if missing else
-              "failed" if any(value is False for value in assertions.values()) else "passed")
-    outcomes = []
-    for call in calls:
-        value = call.get("result")
-        if isinstance(value, dict) and isinstance(value.get("receipt"), str) and value["receipt"].startswith("loop-rc-v2:"):
-            value = evidence.get("acceptances", {}).get(call.get("id"), {}).get("context", {}).get("result")
-        kind = value.get("kind") if isinstance(value, dict) else None
-        outcomes.append({"phase": call.get("phase") if call.get("phase") in PHASES else "unexpected",
-                         "status": call.get("status") if call.get("status") in
-                         ("queued", "running", "succeeded", "failed", "cancelled") else "unavailable",
-                         "verdict": kind if kind in ("done", "clean", "findings", "blocked", "awaiting-writer-settlement") else None})
+              "failed" if any(value is False for value in assertions.values()) else "blocked" if revision else "passed")
+    outcomes = [{"phase": call.get("phase") if call.get("phase") in PHASES else "unexpected",
+                 "status": call.get("status") if call.get("status") in
+                 ("queued", "running", "succeeded", "failed", "cancelled") else "unavailable"} for call in calls]
     if status == "passed":
         cause = "completed"
     elif evidence.get("terminalBlocker"):
@@ -600,22 +567,18 @@ def assess(evidence):
         cause = "native-provider-access"
     elif interventions["count"] != 0:
         cause = "intervention-observed-or-unattributed"
-    elif outcomes and outcomes[-1]["status"] == "failed":
-        cause = "last-stock-call-failed"
-    elif outcomes and outcomes[-1]["verdict"] == "blocked":
-        cause = "last-worker-returned-blocked"
-    elif len(runs) != MAX_RUNS:
+    elif status == "blocked" and revision:
+        cause = "owner-decision-required"
+    elif len(runs) != len(expected):
         cause = "completion-chain-incomplete"
-    elif assertions["parentConfirmedBeforeObserver"] is not True:
-        cause = "parent-did-not-prove-archive-and-release"
     elif missing:
         cause = "required-evidence-unavailable"
     else:
         cause = "evidence-assertion-failed"
     return {"status": status, "assertions": assertions, "missingEvidence": missing,
             "observedCause": cause, "callOutcomes": outcomes,
-            "receipts": receipts,
-            "publicWireEvidence": wire_proof,
+            "savedOutcomes": audits,
+            "publicOutcomeEvidence": public_outcome_evidence(evidence),
             "finalVerifyChecksSha256": canonical_digest(final_checks) if isinstance(final_checks, list) else None,
             "completionProof": completion_proof,
             "verificationTiming": verification_timing(evidence),
@@ -635,7 +598,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
     live = report.setdefault("live", {})
     live.update(selected={"parent": PARENT.copy(), "Verify": CHILD.copy(), "serviceTier": "default", "permissionMode": PERMISSION_MODE},
                 roles={"parent": "native coordinator", "Review": "deterministic fixture",
-                       "Apply": "deterministic response-loss fixture", "Revise": "deterministic fixture",
+                       "Apply": "deterministic greeting fixture" if delivery else "deterministic response-loss fixture",
                        "Verify": "native independent worker", "Archive": "deterministic native helper worker"},
                 controls=["initial assignment", "release first Review after parent yields"],
                 authentication={}, usage={"available": False}, paidLaunches=0)
@@ -645,7 +608,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
         live.update(status="blocked", blockedReason=blocked, parentTurns=0, childDispatches=0)
         return
     evidence = {"events": {}, "runs": [], "calls": [], "effective": {}, "fault": [], "strictNoticeBindings": True,
-                "requirePublicWireProof": True,
+                "revisionProbe": delivery is None,
                 "eventsComplete": None, "fixtureResult": None, "final": {}}
     if delivery:
         evidence["parentTurnLimit"] = delivery.parent_turn_limit
@@ -656,7 +619,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
     stock_proof_attempts, stock_proof_since = 0, None
     operation = "prepare"
     try:
-        evidence["sourceHash"] = prepare(instance)
+        evidence["sourceHash"] = prepare(instance, revision=delivery is None)
         if delivery:
             delivery.prepared(instance, evidence, live)
         live["permissionPreflight"] = permission_compatibility(instance)
@@ -721,8 +684,10 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             evidence["eventsComplete"] = True
             try:
                 evidence["acceptances"] = capture_acceptances(instance, evidence)
+                live.pop("acceptanceReadError", None)
             except (OSError, sqlite3.Error, ValueError) as error:
-                evidence["acceptanceReadError"] = type(error).__name__
+                evidence["acceptances"] = {}
+                live["acceptanceReadError"] = type(error).__name__
             for thread in [parent, *[c.get("childThreadId") for c in evidence["calls"] if c.get("phase") == "Verify"]]:
                 evidence["effective"][thread] = effective_selections(instance, thread, evidence["events"].get(thread, []))
             barrier = instance.root / "pause-first"
@@ -748,20 +713,23 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
                 live.update(assessment())
                 live["stopReason"] = "direct-implementation-without-loop"
                 break
-            terminal_runs = (len(evidence["runs"]) == MAX_RUNS and all(
+            if not delivery and parent_settled and owner_decision_report(evidence):
+                live["stopReason"] = "owner-decision-required"
+                break
+            terminal_runs = (delivery is not None and len(evidence["runs"]) == len(PHASES) and all(
                 r.get("status") in ("succeeded", "failed", "cancelled") for r in evidence["runs"]))
             if terminal_runs and parent_settled:
                 latest = max(evidence["runs"], key=lambda r: r.get("createdAt", 0))
-                # Status can reconcile native closeout. It is permitted here only
-                # after the actual parent already received confirmation and release.
-                receipt = parent_archive_receipt(evidence["events"][parent], latest["id"])
-                if receipt and not evidence["final"]:
-                    evidence["final"] = instance.bb("openspec-loop", "status", latest["id"], context=context)
-                archive = Path(evidence["final"].get("outcome", {}).get("archive", ""))
+                # The completed advance provides closeout evidence without a driver status call.
+                receipt = parent_archive_receipt(evidence["events"][parent], latest["id"], strict=True)
+                if receipt:
+                    evidence["final"] = receipt
+                destination = evidence["final"].get("outcome", {}).get("archive")
                 canonical = instance.checkout / "openspec/specs/greeting/spec.md"
                 evidence["archiveArtifacts"] = (
-                    not (instance.checkout / "openspec/changes/show-greeting").exists()
-                    and all((archive / name).is_file() for name in (
+                    isinstance(destination, str) and bool(destination)
+                    and not (instance.checkout / "openspec/changes/show-greeting").exists()
+                    and all((Path(destination) / name).is_file() for name in (
                         ".openspec.yaml", "proposal.md", "design.md", "tasks.md", "specs/greeting/spec.md"))
                     and canonical.is_file()
                     and canonical_greeting_contract(canonical.read_text()))
@@ -782,8 +750,9 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
                     evidence["terminalBlocker"] = True
                     live["stopReason"] = "terminal-advance-blocker"
                     break
-            excessive = (len(listed) > MAX_RUNS or len(evidence["calls"]) > len(PHASES) + 1
-                         or len(threads) > len(PHASES) + 2
+            phase_limit = len(PHASES if delivery else REVISION_PHASES)
+            excessive = (len(listed) > phase_limit or len(evidence["calls"]) > phase_limit
+                         or len(threads) > phase_limit + 1
                          or len(_turns(evidence["events"][parent], "started")) > evidence.get("parentTurnLimit", 8))
             attribution = live["interventions"]
             if attribution.get("pendingStockCorrectionProofCount", 0):

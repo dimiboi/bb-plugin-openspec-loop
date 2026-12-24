@@ -49,6 +49,14 @@
 - [x] 6.4 Exercise one ordinary delivery through Review → Apply → Verify → Archive using multiple `advance` transitions and record the observed destinations, process evidence, archive confirmation and checkout release. If no ordinary delivery exercises a path, leave that observation open rather than claiming it.
 - [x] 6.5 Run `openspec validate --all --strict` after all edits and verify the canonical spec has no stale references to removed receipt/retry/recovery/missing-exit behavior.
 
+## 7. Repair and retained safeguards
+
+- [x] 7.1 Preserve the original decision and submitted evidence without granting progress on repeated results or answers before settlement. Require explicit resume and independent review for material revisions.
+- [x] 7.2 Deliver repair instructions from outstanding Verify findings and restore interrupted Review and writer guidance. Check generated prompts against ordinary assignments.
+- [x] 7.3 Exercise exact acceptance, competing advances, drift, settlement, claims, quarantine, stopped archive reconciliation, conflicting observations and stale release evidence. Fix demonstrated discrepancies.
+- [x] 7.4 Restore packaged owner recovery, dispatch and drift coverage. Verify the default contributor trial across separate runs and check revision and brief controls against the new protocol.
+- [x] 7.5 Align operator instructions, status evidence and scenario wording with explicit phase advancement. Verify the archived documentation.
+
 ## Workflow follow-up
 
 - Archive this change only after independent verification and release of the checkout.
