@@ -1,18 +1,145 @@
 """Focused lifecycle, seed, report and source-selection checks; never paid models."""
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
+from bb_scripted_revision import wait_for_apply
 from bb_test_instance import DisposableBB, NODE, REPO, copy_package
-from bb_trial import collect_scripted, execute, fingerprint, greeting_outputs, seed
+from bb_trial import (collect_scripted, execute, failure_summary, fingerprint, fixture_events,
+                      greeting_outputs, main, run_scripted, seed)
+
+
+class FixtureTeardownFailure:
+    """Local replacement for the disposable instance, with no services."""
+    def __init__(self, root, source, extra_env):
+        self.root, self.package = root, source
+        self.checkout = root / "checkout"
+        self.checkout.mkdir()
+        self.cleanup = {"portsClosed": True, "servicesStopped": True}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        self.cleanup["servicesStopped"] = False
+        self.cleanup["errors"] = ["fixture@example.invalid"]
+        raise OSError("private-cleanup-sentinel")
+
+    def install(self):
+        pass
+
+
+def fail_revision(instance, report, timeout, **options):
+    class FixtureDeliveryFailure(RuntimeError):
+        operation = "bb workflows list"
+
+    report["milestone"] = "waiting-for-apply"
+    report["delivery"] = dict(wait="apply-acceptance", phase="Review", stockStatus="succeeded",
+        category="settlement", notice="observed", accepted="observed", fixtureReport="observed",
+        reply="unavailable", successor="absent", injected="absent", checkoutReleased=False)
+    instance.trial_parent = "thr_fixture_private"
+    (instance.root / "events.jsonl").write_text(
+        '{"action":"cleared","stage":"Review"}\n{"message":"private-trace-sentinel')
+    raise FixtureDeliveryFailure("settlement window expired: secret-fixture-credential")
 
 
 class TrialTests(unittest.TestCase):
+    def test_partial_trace_exposes_review_blocker_during_apply_wait_and_freeze(self):
+        run = "wfr_fixture_review"
+        parent = "thr_fixture_parent"
+        handoff = "fixture-handoff"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = SimpleNamespace(root=root, bb=Mock(return_value=[dict(id=run, status="succeeded")]),
+                                       thread_events=Mock(return_value=[]))
+            report = {}
+            delivery = ScriptedDelivery(instance, report, 1, fixture_events)
+            delivery.parent = parent
+            (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+            records = [dict(action="cleared", stage="Review", runId=run),
+                       dict(action="parent-report", thread=parent, handoff=handoff, notification=run,
+                            workflowId=run, settlement="blocked", checkoutReleased=False)]
+            (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records) + '{"action":')
+            with patch("bb_scripted_delivery.time.sleep", side_effect=DeliveryFailure("timeout")) as sleep:
+                with self.assertRaises(DeliveryFailure) as raised:
+                    wait_for_apply(delivery, run)
+            delivery.freeze(raised.exception)
+
+        self.assertEqual(raised.exception.category, "settlement")
+        sleep.assert_not_called()
+        data = report["delivery"]
+        self.assertEqual(data["wait"], "apply-acceptance")
+        self.assertEqual(data["phase"], "Review")
+        self.assertEqual(data["fixtureReport"], "observed")
+        self.assertEqual(data["injected"], "unavailable")
+        self.assertIs(data["checkoutReleased"], False)
+
+    def test_parent_startup_failure_before_submission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = SimpleNamespace(root=root, checkout=root, project_id="fixture", machine={"id": "fixture"},
+                                       bb=Mock(return_value={"id": "thr_fixture_parent"}))
+            (root / "events.jsonl").write_text('{"action":"error"}\n')
+            report = {}
+            with patch("bb_trial.configure_greeting_fixture"):
+                with self.assertRaises(DeliveryFailure) as raised:
+                    run_scripted(instance, report, timeout=1)
+            self.assertFalse((root / "submission.json").exists())
+
+        self.assertEqual(raised.exception.category, "fixture")
+        self.assertEqual(report["delivery"]["wait"], "submission")
+
+    def test_parent_spawn_timeout_before_submission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = SimpleNamespace(root=root, checkout=root, project_id="fixture", machine={"id": "fixture"},
+                                       bb=Mock(side_effect=subprocess.TimeoutExpired("bb", 1)))
+            report = {}
+            with patch("bb_trial.configure_greeting_fixture"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    run_scripted(instance, report, timeout=1)
+
+            instance.bb.assert_called_once()
+            self.assertEqual(instance.bb.call_args.args[:2], ("thread", "spawn"))
+            data = report["delivery"]
+            self.assertEqual((data["wait"], data["category"]), ("submission", "timeout"))
+
+    def test_completed_submission_transitions_before_processing_same_poll_failure(self):
+        run = "wfr_fixture_review"
+        parent = "thr_fixture_parent"
+        handoff = "fixture-handoff"
+        blocker = dict(action="parent-report", thread=parent, handoff=handoff, notification=run,
+                       workflowId=run, settlement="blocked", checkoutReleased=False)
+        for event, category in ((blocker, "settlement"), (dict(action="error"), "fixture")):
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                stock = [dict(id=run, status="succeeded", phase="Review")]
+                bb = Mock(side_effect=[{"id": parent}, stock, stock])
+                instance = SimpleNamespace(root=root, checkout=root, project_id="fixture",
+                                           machine={"id": "fixture"}, bb=bb, thread_events=Mock(return_value=[]))
+                (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+                trace = [dict(action="cleared", stage="Review", runId=run), event]
+                (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trace))
+                report = {}
+                with patch("bb_trial.configure_greeting_fixture"):
+                    with self.assertRaises(DeliveryFailure) as raised:
+                        run_scripted(instance, report, timeout=1)
+
+                self.assertEqual(raised.exception.category, category)
+                self.assertEqual(report["delivery"]["wait"], "archive-release")
+                self.assertEqual(report["delivery"]["phase"], "Review")
+                self.assertEqual([call.args[:2] for call in bb.call_args_list],
+                                 [("thread", "spawn")] + [("workflows", "list")] *
+                                 (2 if category == "settlement" else 1))
+
     def test_seed_repeatable_and_json_requires_apply(self):
         with tempfile.TemporaryDirectory() as temp:
             a, b = Path(temp) / "a", Path(temp) / "b"
@@ -82,6 +209,109 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(failed["failure"]["stage"], "setup")
             self.assertTrue(failed["cleanup"]["portsClosed"])
             self.assertNotIn("secret-credential", report_path.read_text())
+
+    def test_summary_allows_only_defined_values(self):
+        report = {"status": "failed", "scenario": "scripted-apply-revision", "variant": "delivered",
+                  "failure": {"stage": "execution", "operation": "bb workflows list"},
+                  "delivery": {"wait": "owner-resume", "phase": "Apply", "stockStatus": "failed",
+                               "category": "resume-refused", "fixtureReport": "observed", "accepted": "absent",
+                               "reply": {"payload": "private-value"}, "successor": ["private-value"],
+                               "injected": "private-value", "checkoutReleased": 1, "answerRecorded": True,
+                               "notice": "observed", "settlement": "settlement window expired"},
+                  "cleanup": {"portsClosed": False, "servicesStopped": "private-value", "temporaryRootRemoved": True},
+                  "secondaryFailures": ["service-teardown", "private-value"]}
+        summary = failure_summary(report)
+        self.assertEqual(summary, {"status": "failed", "scenario": "scripted-apply-revision", "variant": "delivered",
+            "failureStage": "execution", "delivery": {"wait": "owner-resume", "phase": "Apply",
+                "stockStatus": "failed", "category": "resume-refused", "notice": "observed", "accepted": "absent",
+                "fixtureReport": "observed", "reply": "unavailable", "successor": "unavailable",
+                "successorPhase": "unavailable", "successorStatus": "unavailable", "successorClearance": "unavailable",
+                "injected": "unavailable", "checkoutReleased": "unavailable", "answerRecorded": True},
+            "cleanup": {"portsClosed": False, "servicesStopped": "unavailable", "temporaryRootRemoved": True},
+            "secondaryFailures": ["service-teardown"]})
+        report["delivery"].update(wait="private-value", phase="private-value", stockStatus="private-value",
+                                  successorPhase="private-value", successorStatus="private-value", successorClearance="private-value",
+                                  category="settlement")
+        delivery = failure_summary(report)["delivery"]
+        self.assertEqual(delivery["category"], "settlement")
+        for key in ("wait", "phase", "stockStatus", "successorPhase", "successorStatus", "successorClearance"):
+            self.assertEqual(delivery[key], "unavailable")
+
+    def test_secondary_failure_after_success_has_a_summary(self):
+        def finish(instance, report, timeout):
+            report["status"] = "passed"
+
+        with tempfile.TemporaryDirectory() as temp:
+            report = execute(REPO, Path(temp) / "report.json",
+                             instance_factory=FixtureTeardownFailure, scenario=finish)
+        summary = failure_summary(report)
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["scenario"], "scripted-greeting")
+        self.assertEqual(summary["variant"], "default")
+        self.assertEqual(summary["failureStage"], "teardown")
+        self.assertEqual(summary["secondaryFailures"], ["service-teardown"])
+        self.assertIs(summary["cleanup"]["temporaryRootRemoved"], True)
+
+    def test_trial_command_scopes_the_failure_summary(self):
+        for mode, name in (([], "scripted-greeting"), (["--brief-delivery"], "scripted-brief-delivery"),
+                           (["--brief-guidance-control"], None)):
+            with self.subTest(mode=mode), patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                    patch("sys.argv", ["bb_trial.py", "--report", "local-report.json", *mode]), \
+                    patch("bb_trial.execute") as run:
+                run.side_effect = lambda *args, **kwargs: {
+                    "status": "failed", "scenario": kwargs["scenario_name"] or "scripted-greeting",
+                    "variant": kwargs["variant"], "cleanup": {}}
+                self.assertEqual(main(), 1)
+                printed = json.loads(stdout.getvalue())
+                if name:
+                    self.assertEqual(printed["scenario"], name)
+                    self.assertEqual(printed["variant"], "default")
+                    self.assertNotIn("report", printed)
+                else:
+                    self.assertEqual(printed, {"status": "failed", "report": "local-report.json"})
+
+    def test_scoped_delivery_failure_does_not_repeat_history_collection(self):
+        with tempfile.TemporaryDirectory() as temp, patch("bb_trial.collect_scripted") as collect:
+            report = execute(REPO, Path(temp) / "report.json",
+                             instance_factory=FixtureTeardownFailure, scenario=fail_revision)
+        collect.assert_not_called()
+        self.assertEqual(report["failure"]["type"], "FixtureDeliveryFailure")
+
+    def test_ci_trial_failure_after_teardown(self):
+        with tempfile.TemporaryDirectory(prefix="private-report-sentinel-") as temp:
+            root = Path(temp)
+            (root / "sitecustomize.py").write_text(
+                "import os\n"
+                "try:\n"
+                "    import bb_test_instance, bb_scripted_revision\n"
+                "    from test_bb_trial import FixtureTeardownFailure, fail_revision\n"
+                "    bb_test_instance.DisposableBB = FixtureTeardownFailure\n"
+                "    bb_scripted_revision.run_scripted_revision = fail_revision\n"
+                "except BaseException:\n"
+                "    os._exit(95)\n"
+            )
+            result = subprocess.run(["bash", ".github/verify.sh", "trial-revision-within"], cwd=REPO,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join((temp, str(REPO / "tests"))), "RUNNER_TEMP": temp},
+                text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            summary = json.loads(result.stdout.splitlines()[-1])
+            report_path = root / "report.json"
+            local = json.loads(report_path.read_text())
+            for sentinel in (str(report_path), "private-report-sentinel", "private-trace-sentinel",
+                             "private-cleanup-sentinel", "secret-fixture-credential", "thr_fixture_private",
+                             "fixture@example.invalid"):
+                self.assertNotIn(sentinel, result.stdout + result.stderr)
+                self.assertNotIn(sentinel, report_path.read_text())
+        self.assertEqual(summary, failure_summary(local))
+        self.assertEqual(summary["scenario"], "scripted-apply-revision")
+        self.assertEqual(summary["variant"], "within")
+        self.assertEqual(summary["delivery"]["wait"], "apply-acceptance")
+        self.assertEqual(summary["delivery"]["category"], "settlement")
+        self.assertEqual(summary["secondaryFailures"], ["service-teardown", "fixture-trace"])
+        self.assertEqual(summary["cleanup"], {"portsClosed": True, "servicesStopped": False, "temporaryRootRemoved": True})
+        self.assertEqual(local["failure"], {"type": "FixtureDeliveryFailure", "stage": "execution",
+                                           "lastMilestone": "waiting-for-apply", "operation": "bb workflows list"})
+        self.assertEqual(local["partialEvidence"]["fixtureEventCount"], "unavailable")
 
     def test_private_environment_filters_operator_provider_state(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {

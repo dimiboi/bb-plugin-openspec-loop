@@ -29,6 +29,25 @@ failure. The report retains compact partial evidence without provider transcript
 credentials or local filesystem paths. A failure returns exit code 1. Blocked or
 inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
 
+### Diagnose a stalled delivery
+
+The greeting, scripted brief delivery and revision trials use `--timeout` (180 seconds by default) for each stretch of work between driver actions. The clock starts before spawning the parent, releasing a worker hold or sending an owner instruction. Consecutive observations share the remaining time. For example, waiting for submission and then for Apply to accept a revision uses one budget. An injected duplicate has its own acknowledgement deadline and cannot extend delivery.
+
+When a trial fails and reaches reporting, the command prints a sanitized JSON summary after teardown. The local report stays at the requested `--report` path. Start with the scenario, variant and `delivery.wait`. Check the phase and stock status separately from the failure category. A blocked Review can explain a timeout waiting for Apply. The `timeout` category also covers a driver operation that timed out while spawning the parent, sending a replay or reading thread events.
+
+| Observation | Interpretation |
+| --- | --- |
+| `notice` and `accepted` | BB requested a genuine completion turn and the parent accepted its input. An injected replay is counted separately under `injected`. |
+| `fixtureReport` and `reply` | The fixture recorded its decision and BB recorded a parent reply. A trace alone cannot establish reply delivery. |
+| `successor` | Stock history links a new run to this exact completion and handoff, even if a command reply was lost. Look at that next run before diagnosing a dispatch stall. |
+| `successorPhase`, `successorStatus` and `successorClearance` | These describe the linked worker separately from the completed run. The last observed clearance was pending, the command failed (`gate-error`), or the worker cleared. A command error alone cannot identify its cause. |
+| `category` and `checkoutReleased` | A `settlement` blocker ends the trial with the checkout held. Only `settling` progress permits a brief same-ID recheck within the remaining budget and Loop's ten-minute window. Successful closeout requires both `confirmed-archive` and release. |
+| `cleanup` and `secondaryFailures` | Check service shutdown, closed ports and temporary directory removal separately from the original failure. |
+
+Evidence fields use `observed` for a witnessed event, `absent` for a complete read with no match, and `unavailable` if the trial cannot tell. A partial final trace record leaves earlier complete reports usable. The driver captures the failed wait before releasing worker holds. A subsequent event during teardown cannot turn that wait into a success. The summary omits transcripts, diagnostics, private IDs, credentials and local paths. A terminated runner may leave no summary.
+
+If the wait is `submission`, check whether the parent acknowledged a stock run. After an owner resume, a linked run can fail before its worker receives clearance. A stock lookup timeout leaves the relationship unverified. Keep the completed run's phase and status separate from the new binding when reading that notice.
+
 ### Brief preparation and delivery
 
 The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The guidance control inspects the actual ACP input for a fresh parent and a stock child, and checks that only the parent receives the delivery instruction.
@@ -49,6 +68,8 @@ npm run test:trial -- --revision delivered --source . --report /tmp/revision-del
 ```
 
 Each case checks a separate stock run per phase. The lost-response cases drop Apply's reply after Loop saves its escalation. A duplicate notice cannot authorize Revise. The scripted owner answers the plan decision and resumes after settlement. In the beyond-scope case, independent Review escalates the changed acceptance criterion for a second owner answer and a fresh Revise and Review. Inspect the report for the destination and phase sequence, plain and JSON outputs, one archive and checkout release. Injected notices are identified separately from owner inputs and BB notifications.
+
+The driver requires a genuine BB completion and matching parent report before sending a scripted answer. The parent checks the current handoff, run, attempt and unanswered decision. If resume is refused, check `delivery.answerRecorded`. An acknowledged answer stays `true` even if resume fails. A lost acknowledgement can leave the answer `unavailable` because Loop may already have saved it. The control stops without repeating the answer or resume. An injected replay gets one batch of calls and never polls a worker whose reply the driver is holding.
 
 ### Stock correction
 

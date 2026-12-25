@@ -100,11 +100,13 @@ class BriefDeliveryTests(unittest.TestCase):
                 db.execute("CREATE TABLE workflow_handoffs(id TEXT, body TEXT)")
                 db.execute("INSERT INTO workflow_handoffs VALUES (?, ?)", (
                     handoff, json.dumps({"acceptances": list(observed["acceptances"].values())})))
-            closeout = {**observed["final"], "workflowId": runs[-1]["id"], "action": "parent-report"}
+            closeout = dict(observed["final"], workflowId=runs[-1]["id"], action="parent-report", thread=parent,
+                            handoff=handoff, notification=runs[-1]["id"], injected=False)
             closeout["outcome"]["archive"] = str(archive)
             events = [{"action": "advance-receipt", "notification": prior["id"], "receipt": {"workflowId": run["id"]}}
                       for prior, run in zip(runs, runs[1:])]
-            events.extend([{"action": "native-invocation"}, closeout])
+            events.extend([dict(action="cleared", stage="Archive", runId=runs[-1]["id"]),
+                           {"action": "native-invocation"}, closeout])
 
             def history(run_id, context):
                 index = next(i for i, run in enumerate(runs) if run["id"] == run_id)
@@ -114,7 +116,7 @@ class BriefDeliveryTests(unittest.TestCase):
                 call.update(resolvedProvider="acp-loop-fixture", resolvedModel="fixture")
             instance = SimpleNamespace(root=root, checkout=checkout, package=checkout, project_id="fixture-project",
                 machine={"id": "fixture-machine"}, bb=lambda *args, **kwargs: {"id": parent},
-                history=history, thread_events=lambda _: observed["events"][parent])
+                history=history, thread_events=lambda _, **kwargs: observed["events"][parent])
             report = {}
             with patch("bb_trial.fixture_events", return_value=events), patch("bb_trial.subprocess.check_output",
                     return_value=source), patch("bb_trial.greeting_outputs", return_value={"text": "Hello, Ada!\n"}):

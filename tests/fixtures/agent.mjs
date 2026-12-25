@@ -1,5 +1,6 @@
 // Deterministic ACP fixture. It runs only in the disposable BB project created
 // by stock-integration.py and uses the same bb commands as the packaged skill.
+import { scriptedParent } from "./scripted-parent.mjs";
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
 import { appendFileSync, cpSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -72,10 +73,10 @@ function log(message, extra = {}) {
 }
 const completionFollowUp = "BB will wake this thread when this phase finishes. I’ll run advance and report the next fixed phase or the final archive and release status.";
 function launchReply(command, launch) {
-  const status = launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
+  const status = delivery || launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
   const { workflowId, stockStatus, phase } = status;
   if (!workflowId || !["queued", "running"].includes(stockStatus)) {
-    const report = command === "advance" ? status : workflowId ? bb("openspec-loop", "status", workflowId) : status;
+    const report = delivery || command === "advance" || !workflowId ? status : bb("openspec-loop", "status", workflowId);
     log("parent-launch-outcome", { command, handoff: report.handoff, workflowId, stockStatus: report.stockStatus });
     return JSON.stringify(report);
   }
@@ -84,6 +85,9 @@ function launchReply(command, launch) {
   log("parent-receipt", { command, workflowId, stockStatus, phase, preview, report });
   return report + "\n\n" + preview;
 }
+const delivery = existsSync(join(root, "scripted-delivery")) && scriptedParent({
+  root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, revision: revisionConfig, log, launchReply,
+});
 async function turn(prompt, update) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
   const guidance = guidanceControl();
@@ -100,8 +104,9 @@ async function turn(prompt, update) {
   const match = /^Assignment (\{[^\n]+\})$/m.exec(message);
   if (!match) {
     if (message.includes("LOOP_FIXTURE_START")) {
-      const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
-      const skill = bb("skill", "show", own.id).content;
+      const invoke = delivery ? delivery.startup() : bb;
+      const own = (await invoke("skill", "list")).skills.find((s) => s.name === "openspec-loop");
+      const skill = (await invoke("skill", "show", own.id)).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
       if (![completionFollowUp, "End the turn after the receipt by default", "follow it through",
@@ -119,7 +124,7 @@ async function turn(prompt, update) {
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
       if (existsSync(join(root, "brief-control.json"))) {
         const brief = JSON.parse(readFileSync(join(root, "brief-control.json"), "utf8")).brief;
-        const preparation = bb("openspec-loop", "prepare", "show-greeting", "--brief", brief);
+        const preparation = await invoke("openspec-loop", "prepare", "show-greeting", "--brief", brief);
         if (!preparation.preparation || preparation.owner !== process.env.BB_THREAD_ID)
           throw Error("Missing parent preparation claim");
         log("scripted-parent-prepared", { id: preparation.id });
@@ -133,7 +138,7 @@ async function turn(prompt, update) {
         log("scripted-parent-planned");
       }
       // One named and one bare start: the bare form resolves the only active change and must replay the named one.
-      const prepare = (...name) =>
+      const prepare = delivery ? (...name) => invoke("openspec-loop", "start", ...name) : (...name) =>
         new Promise((resolve, reject) =>
           execFile(
             process.env.BB_CLI || "bb",
@@ -141,8 +146,12 @@ async function turn(prompt, update) {
             (e, stdout, stderr) => (e ? reject(Error(stderr || e.message)) : resolve(JSON.parse(stdout))),
           ),
         );
-      const submissions = await Promise.all([prepare("show-greeting"),
-        existsSync(join(root, "brief-control.json")) ? prepare("show-greeting") : prepare()]);
+      const starts = [prepare("show-greeting"),
+        existsSync(join(root, "brief-control.json")) ? prepare("show-greeting") : prepare()];
+      const submissions = delivery ? (await Promise.allSettled(starts)).map(result => {
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      }) : await Promise.all(starts);
       if (submissions[0].handoff !== submissions[1].handoff || submissions.some(v => v.submit))
         throw Error("Concurrent submissions lost exclusivity.");
       const out = submissions.find(v => v.workflowId);
@@ -156,6 +165,7 @@ async function turn(prompt, update) {
     )
       return "ready";
     if (revisionConfig && message.includes("LOOP_FIXTURE_SCOPE_REPLY")) {
+      if (delivery) return delivery.owner(message);
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
       const status = bb("openspec-loop", "status", handoff);
       if (status.decision?.kind !== "scope" || !status.decision.planRevision || status.decision.answer)
@@ -198,6 +208,7 @@ async function turn(prompt, update) {
     }
     const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
     if (!notice) return "ready";
+    if (delivery) return delivery.notice(message, notice);
     const [, notification] = notice;
     // Only advance resolves historical completion IDs after their successor has been bound.
     const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",

@@ -1,0 +1,120 @@
+# Scripted delivery and failure evidence
+
+## MODIFIED Requirements
+
+### Requirement: Repeatable scripted delivery
+The default trial SHALL exercise a prepared OpenSpec change using scripted BB workers without paid model calls. The existing stock case selections and default matrix SHALL continue to use their scripted provider. The scripted greeting, brief delivery and revision trials SHALL follow Loop's completion and settlement rules for the exact completed run and distinguish genuine notifications from injected controls.
+
+#### Scenario: Deliver JSON greetings
+- **WHEN** the default trial runs on the greeting fixture
+- **THEN** the driver invokes the resulting CLI and checks both the original text output and the requested JSON output
+- **AND** it checks that native archive ran once, the change reached its archive destination, the canonical greeting specification includes the change, and Loop released the checkout
+
+#### Scenario: A worker is finishing when the parent receives completion
+- **WHEN** a genuine notice yields only matching `settling` progress for the current completed run
+- **THEN** the scripted parent waits briefly and rechecks `advance` serially with that exact completion ID within both the remaining settlement window and the driver budget
+- **AND** once the worker settles and all gates pass, an eligible transition starts exactly one successor, including when a previous owner answer was carried into the current attempt
+
+#### Scenario: A completion arrives between observations
+- **WHEN** BB can complete work before the driver enters its next named wait
+- **THEN** a bounded deadline is already in effect and consecutive observations until the next driver action share it
+- **AND** neither a recheck nor an injected replay extends the deadline
+
+#### Scenario: A deadline expires or a call hangs
+- **WHEN** a sleep or CLI call reaches the applicable deadline
+- **THEN** the parent stops rechecking, cleans up outstanding calls and reports the supported timeout category without resending an uncertain command
+- **AND** a `settlement` diagnostic alone cannot establish that Loop's window expired
+
+#### Scenario: A predecessor blocks a later wait
+- **WHEN** the driver awaits Apply acceptance and Review reports an unresolved `settlement` blocker, such as conflicting worker inventories or an unavailable process scan
+- **THEN** the trial promptly identifies the blocked transition and held checkout without automatic advance, resume or release
+- **AND** a stale blocker already superseded by a proven Apply successor cannot fail that wait
+
+#### Scenario: Concurrent advances disagree
+- **WHEN** the scripted parent receives concurrent outcomes for the same completed run
+- **THEN** it accounts for both outcomes regardless of order, retains command failures and emits one final report for that notice
+- **AND** a proven direct successor or released archive ends handling even if a sibling reports stale progress or a command error
+- **AND** without proven progress a blocker or command error stops rechecks and surfaces to the driver
+
+#### Scenario: A binding is pending or points to another run
+- **WHEN** one response reports `settling` and another shows a pending or changed binding
+- **THEN** the parent neither resubmits nor advances a newer run from this notice
+- **AND** only evidence linking the same handoff and direct predecessor can establish the successor
+
+#### Scenario: An injected duplicate arrives while a response is held
+- **WHEN** the revision driver waits for an injected replay before releasing a worker reply
+- **THEN** the parent reports the initial bounded batch without a settlement recheck, even if it observes `settling`
+- **AND** that report cannot satisfy the genuine completion wait, authorize an owner answer or establish closeout
+
+#### Scenario: An injected replay arrives after closeout
+- **WHEN** the delivery deadline has passed and the driver replays an old notice
+- **THEN** the driver and parent use the replay's own acknowledgement deadline for its single batch without extending the delivery deadline
+- **AND** a missing or expired replay deadline produces a control timing failure without any new call
+
+#### Scenario: A genuine completion requires an owner decision
+- **WHEN** a Workflows-origin completion and matching parent report identify an unanswered plan decision, including after a lost Apply reply with failed stock status
+- **THEN** the scripted owner control may answer once only if the handoff, run, attempt and decision still match
+- **AND** a stale control cannot answer a later decision or trigger resume
+- **AND** if the authorized resume is refused, the driver reports the refusal and the recorded answer without repeating either action
+
+#### Scenario: Archive is confirmed before release
+- **WHEN** Loop confirms the archive while the checkout remains held
+- **THEN** the trial rechecks only matching `settling` progress and ends on a `settlement` blocker with the checkout held
+- **AND** the trial never invokes native archive a second time
+- **AND** success requires a genuine report for the expected Archive run with both `confirmed-archive` and `checkoutReleased: true`
+
+#### Scenario: An owner resume fails before worker clearance
+- **WHEN** a parent reports a failed run after resume and stock history links it directly to the answered run, handoff and owning parent
+- **THEN** the driver surfaces the failure without waiting for worker clearance
+- **AND** an unrelated run cannot satisfy or interrupt the wait
+
+### Requirement: Local trial evidence
+The runner SHALL retain a compact local report outside the disposable instance on success, failure and blocked execution. The report SHALL distinguish BB notifications, parent actions and driver or human interventions, and identify unavailable evidence explicitly. For failed scripted deliveries reaching reporting, the runner SHALL identify the last observed progress and expose a sanitized summary in the CI log.
+
+#### Scenario: Interpret a completed or interrupted trial
+- **WHEN** the contributor reads the report after teardown
+- **THEN** it identifies the scenario, fixture baseline, package under test, BB version, observed parent turns and wake-ups, child dispatches, selected and observed models, elapsed time, assertions, intervention count and cleanup result
+- **AND** provider usage is included when available and marked unavailable otherwise
+- **AND** the report omits credentials and raw provider transcripts
+
+#### Scenario: Identify where a scripted delivery stopped
+- **WHEN** a scripted delivery wait expires or the trial encounters a blocker
+- **THEN** the report and CI summary identify the scenario and variant, named wait, last observed phase, stock status, failure category and cleanup outcome
+- **AND** they distinguish a genuine request, accepted input, fixture report, reply delivery and direct successor binding for the relevant run, separately from injected controls
+- **AND** they mark evidence as observed, absent only after a complete read, or unavailable when inconclusive
+
+#### Scenario: Observations disagree
+- **WHEN** only an injected report exists, a genuine request lacks an accepted input, or an accepted input lacks a matching report
+- **THEN** the trial identifies each missing observation independently without inferring delivery from fixture output
+- **AND** a successor established by stock history remains observable even when its advance receipt is missing
+
+#### Scenario: Preserve the failure without exposing private data
+- **WHEN** a scripted trial fails on a disposable CI runner and reaches reporting
+- **THEN** it preserves the failure and evidence boundary before releasing fixture holds, collects evidence passively and distinguishes any later progress
+- **AND** partial traces, unavailable history or cleanup failures cannot replace the original failure
+- **AND** the command exits nonzero and leaves a readable summary after teardown without raw diagnostics, transcripts, credentials, local paths or private identifiers
+
+#### Scenario: A stock lookup fails during a transition
+- **WHEN** a receipt names a new binding but a stock lookup times out or fails
+- **THEN** the driver distinguishes lookup failure from conflicting lineage and keeps the new run's phase and status separate from the predecessor's notice
+
+#### Scenario: A driver operation times out
+- **WHEN** spawning the parent, sending a replay or reading thread events times out
+- **THEN** the local report and CI summary retain the named wait and classify the failure as `timeout`
+
+#### Scenario: The answer acknowledgement is lost
+- **WHEN** an answer may have been saved and the parent cannot establish the outcome
+- **THEN** the report marks `answerRecorded` unavailable and the parent never resends the answer
+- **AND** an acknowledged answer remains recorded if a later resume fails
+
+#### Scenario: A partial trace follows a complete blocker
+- **WHEN** the trace ends with a partial record after a complete unresolved blocker
+- **THEN** the driver processes the blocker promptly and keeps inconclusive evidence unavailable
+
+#### Scenario: Startup fails before submission
+- **WHEN** the scripted greeting or brief delivery parent fails before acknowledging submission
+- **THEN** the report identifies the submission wait and subsequent observations share the existing deadline
+
+#### Scenario: A signal interrupts a revision
+- **WHEN** a revision receives a termination or interrupt signal before final evidence collection
+- **THEN** cleanup drops both worker holds and preserves the signal exit status

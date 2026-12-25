@@ -1,13 +1,376 @@
 """Focused checks for portable revision fixture setup and explicit trial modes."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.error import URLError
 
-from bb_scripted_revision import configure_revision_fixture, saved_acceptance, saved_verify_checks
-from bb_test_instance import REPO
+from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
+from test_bb_live_probe import event, notice
+
+from bb_scripted_revision import configure_revision_fixture, run_scripted_revision, wait_for_apply, saved_acceptance, saved_verify_checks
+from bb_test_instance import NODE, REPO
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.run_id = "wfr_fixture_review"
+        self.parent = "thr_fixture_parent"
+        self.handoff = "fixture-handoff"
+        (root / "submission.json").write_text(json.dumps(dict(handoff=self.handoff, workflowId=self.run_id)))
+        self.events = []
+        self.rows = []
+        self.stock = [dict(id=self.run_id, phase="Review", status="succeeded", finishedAt=2)]
+        self.instance = SimpleNamespace(root=root, bb=Mock(return_value=self.stock),
+            history=Mock(), thread_events=Mock(return_value=self.rows))
+        self.report = {}
+        self.driver = ScriptedDelivery(self.instance, self.report, 1, lambda _: self.events.copy())
+        self.driver.parent = self.parent
+        self.receipt = dict(thread=self.parent, action="parent-report", notification=self.run_id,
+            workflowId=self.run_id, handoff=self.handoff, injected=False, checkoutReleased=False)
+
+    def bind(self):
+        child = dict(id="wfr_fixture_apply", resumedFromRunId=self.run_id, originThreadId=self.parent,
+                     createdAt=10, args={"handoff": self.handoff})
+        self.stock.append(child)
+        self.instance.history.return_value = [child]
+        return child
+
+    def snapshot(self):
+        self.driver.wait("apply-completion", lambda _: True, self.run_id)
+        self.driver.freeze(DeliveryFailure("timeout"))
+        self.assertTrue(all(call.args[:2] == ("workflows", "list") for call in self.instance.bb.call_args_list))
+        return self.report["delivery"]
+
+    def test_notice_accepted_report_reply_and_binding_are_separate(self):
+        self.events.append(dict(self.receipt, injected=True))
+        data = self.snapshot()
+        self.assertEqual((data["injected"], data["notice"], data["fixtureReport"]), ("observed", "absent", "absent"))
+        incoming = notice(self.run_id, 3)
+        incoming["data"]["requestId"] = "request"
+        self.rows.append(incoming)
+        self.assertEqual(self.snapshot()["accepted"], "absent")
+        self.rows.extend([event("turn/started", 4), event("turn/input/accepted", 5, clientRequestId="request")])
+        data = self.snapshot()
+        self.assertEqual((data["notice"], data["accepted"], data["fixtureReport"]), ("observed", "observed", "absent"))
+        self.events.append(dict(self.receipt, replyDigest=hashlib.sha256(b"our reply").hexdigest()))
+        self.bind()
+        data = self.snapshot()
+        self.assertEqual((data["fixtureReport"], data["reply"], data["successor"]), ("observed", "absent", "observed"))
+        self.rows.append(event("item/completed", 6, item={"type": "agentMessage", "text": "other input"}))
+        self.assertEqual(self.snapshot()["reply"], "unavailable")
+        self.rows.append(event("item/completed", 7, item={"type": "agentMessage", "text": "our reply"}))
+        self.assertEqual(self.snapshot()["reply"], "observed")
+        self.rows.insert(-1, event("turn/input/accepted", 6, clientRequestId="another"))
+        self.assertEqual(self.snapshot()["reply"], "unavailable")
+
+    def test_clearance_failure_keeps_owner_and_successor_evidence_separate(self):
+        from bb_trial import delivery_details
+        self.stock[0].update(phase="Apply", status="failed")
+        child = self.bind()
+        child.update(status="running", finishedAt=None)
+        self.events.extend([dict(self.receipt, decision={"id": "expected"}),
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(action="waiting", stage="Revise", runId=child["id"], kind="gate-error", reason="private"),
+            dict(action="cleared", stage="Verify", runId="wfr_fixture_unrelated"),
+            dict(action="error", message="private")])
+        with self.assertRaises(DeliveryFailure) as failure:
+            self.driver.wait("revise-clearance", lambda _: False, self.run_id)
+        self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["phase"], data["stockStatus"], data["answerRecorded"]), ("Apply", "failed", True))
+        self.assertEqual((data["successorPhase"], data["successorStatus"], data["successorClearance"]),
+                         ("Revise", "running", "gate-error"))
+        self.assertNotIn("private", json.dumps(data))
+        child.update(startedAt=101, phase="Revise")
+        with patch("bb_scripted_delivery.time.time", return_value=.1):
+            self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual(data["successor"], "observed")
+        for key in ("successorPhase", "successorStatus", "successorClearance"):
+            self.assertEqual(data[key], "unavailable")
+        self.events[1]["decision"] = "different"
+        child["originThreadId"] = "thr_fixture_other"
+        self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        for key in ("answerRecorded", "successorPhase", "successorStatus", "successorClearance"):
+            self.assertEqual(data[key], "unavailable")
+
+    def test_snapshot_keeps_new_valid_records_and_running_stock_status(self):
+        self.driver.wait("apply-completion", lambda _: True, self.run_id)
+        self.stock[0].update(status="running", finishedAt=None)
+        self.events.append(dict(self.receipt, injected=True))
+        self.driver.freeze(DeliveryFailure("timeout"))
+        data = self.report["delivery"]
+        self.assertEqual((data["injected"], data["stockStatus"], data["phase"]), ("observed", "running", "Review"))
+        trace = self.instance.root / "events.jsonl"
+        trace.write_text(json.dumps(self.events[0]) + '\n{"action":')
+        self.driver.events = []
+        from bb_trial import fixture_events
+        self.driver.read_events = fixture_events
+        self.driver.freeze(DeliveryFailure("timeout"))
+        data = self.report["delivery"]
+        self.assertEqual((data["injected"], data["fixtureReport"]), ("observed", "unavailable"))
+
+    def test_failed_wait_is_frozen_before_worker_release(self):
+        root = self.instance.root
+        self.instance.checkout = root
+        self.instance.machine = {"id": "fixture"}
+        self.instance.project_id = "fixture"
+        def bb(*args, **kwargs):
+            if args[:2] == ("thread", "spawn"):
+                self.assertTrue((root / "delivery-deadline").exists())
+                return {"id": self.parent}
+            if args[:2] == ("workflows", "list"):
+                return self.stock
+            self.assertEqual(args[0], "plugin")
+
+        def history(*args, **kwargs):
+            self.assertTrue((root / "hold-revision-response").exists())
+            self.assertTrue((root / "hold-first-revise").exists())
+            return [notice(self.run_id)]
+
+        self.instance.bb = bb
+        self.instance.thread_events = history
+        self.events.append(dict(self.receipt, failure="settlement", settlement="private diagnostic"))
+        with patch("bb_scripted_revision.fixture_events", return_value=self.events):
+            with self.assertRaisesRegex(DeliveryFailure, "settlement"):
+                run_scripted_revision(self.instance, self.report, timeout=1)
+        self.assertFalse((root / "hold-revision-response").exists())
+        self.assertFalse((root / "hold-first-revise").exists())
+        self.assertEqual(self.report["delivery"]["notice"], "observed")
+        self.assertNotIn("private diagnostic", json.dumps(self.report))
+
+    def test_refused_resume_records_the_answer_and_stops_before_revise(self):
+        self.events.append(dict(self.receipt, action="owner-failure", failure="resume-refused", answerRecorded=True))
+        with self.assertRaisesRegex(DeliveryFailure, "resume-refused") as failure:
+            self.driver.wait("revise-clearance", lambda _: True)
+        self.driver.freeze(failure.exception)
+        self.assertTrue(self.report["delivery"]["answerRecorded"])
+        self.assertEqual(self.report["delivery"]["wait"], "owner-resume")
+
+    def test_owner_resumed_run_failure_stops_before_clearance(self):
+        from bb_trial import delivery_details
+        self.stock[0].update(phase="Apply", status="failed")
+        child = self.bind()
+        child.update(id="wfr_fixture_revise", phase="Revise", status="failed", startedAt=12, finishedAt=20)
+        self.instance.history.return_value = [{key: value for key, value in child.items() if key != "createdAt"}]
+        self.events.extend([
+            dict(self.receipt, decision={"id": "expected"}),
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(self.receipt, notification="wfr_fixture_unrelated", workflowId="wfr_fixture_unrelated",
+                 failure="inspection"),
+        ])
+        self.assertTrue(self.driver.wait("revise-clearance", lambda _: True, self.run_id))
+        self.instance.bb.assert_called_once()
+        self.instance.history.assert_not_called()
+        self.assertTrue(self.driver.wait("revise-clearance", lambda _: True, self.run_id))
+        self.instance.bb.assert_called_once()
+        self.events.append(dict(self.receipt, notification=child["id"], workflowId=child["id"], failure="blocked"))
+        with self.assertRaisesRegex(DeliveryFailure, "^blocked$") as failure:
+            self.driver.wait("revise-clearance", lambda _: True, self.run_id)
+        self.assertIn(child["id"], self.driver.runs)
+        self.assertNotIn("wfr_fixture_unrelated", self.driver.runs)
+        self.instance.bb.side_effect = subprocess.TimeoutExpired("bb", 1)
+        self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["phase"], data["stockStatus"], data["answerRecorded"]), ("Apply", "failed", True))
+        self.assertEqual(data["successor"], "observed")
+        self.assertEqual((data["successorPhase"], data["successorStatus"], data["successorClearance"]),
+                         ("Revise", "failed", "unavailable"))
+        with patch("bb_scripted_delivery.time.time", return_value=.015):
+            self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["successor"], data["successorPhase"], data["successorStatus"]),
+                         ("observed", "Revise", "unavailable"))
+        with patch("bb_scripted_delivery.time.time", return_value=.009):
+            self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["successor"], data["successorPhase"]), ("absent", "unavailable"))
+        self.events.insert(-1, dict(action="waiting", stage="Revise", runId=child["id"], kind="pending"))
+        self.driver.freeze(failure.exception)
+        self.assertEqual(delivery_details(self.report["delivery"])["successorClearance"], "pending")
+        self.assertEqual(self.instance.bb.call_count, 2)
+        self.instance.history.assert_called_once()
+        self.assertTrue(all(call.args[:2] == ("workflows", "list") for call in self.instance.bb.call_args_list))
+
+    def test_owner_resumed_failure_requires_direct_stock_identity(self):
+        child = self.bind()
+        self.events.extend([
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(self.receipt, notification=child["id"], workflowId=child["id"], failure="blocked"),
+        ])
+        for field, value in (("originThreadId", "thr_fixture_other"), ("args", {"handoff": "other"}),
+                             ("resumedFromRunId", "wfr_fixture_other")):
+            with self.subTest(field=field):
+                self.instance.history.return_value = [dict(child, **{field: value})]
+                with self.assertRaisesRegex(DeliveryFailure, "^lineage$"):
+                    self.driver.wait("revise-clearance", lambda _: True, self.run_id)
+                self.assertNotIn(child["id"], self.driver.runs)
+
+    def test_stock_read_failure_preserves_category_and_predecessor_evidence(self):
+        self.events.extend([
+            dict(action="cleared", stage="Review", runId=self.run_id),
+            dict(self.receipt, workflowId="wfr_fixture_apply", phase="Apply", stockStatus="running"),
+            dict(action="cleared", stage="Apply", runId="wfr_fixture_apply"),
+        ])
+        for error, category in ((subprocess.TimeoutExpired("bb", 1), "timeout"),
+                                (RuntimeError("stock command failed"), "command")):
+            with self.subTest(category=category):
+                self.instance.bb.reset_mock()
+                self.instance.bb.side_effect = error
+                with self.assertRaisesRegex(DeliveryFailure, "^" + category + "$") as failure:
+                    self.driver.wait("apply-acceptance", lambda _: True)
+                self.instance.bb.assert_called_once()
+                self.driver.freeze(failure.exception)
+                data = self.report["delivery"]
+                self.assertEqual((data["phase"], data["stockStatus"], data["successor"], data["category"]),
+                                 ("Review", "unavailable", "unavailable", category))
+
+    def test_failed_replay_tracks_the_original_run_not_the_latest_worker(self):
+        self.events.extend([self.receipt, dict(self.receipt, injected=True),
+                            dict(action="cleared", stage="Revise", runId="wfr_fixture_revise")])
+        self.driver.wait("revise-clearance", lambda _: True)
+        replay = "[BB workflow finished · " + self.run_id + "]"
+
+        def bb(*args, **kwargs):
+            if args[:2] == ("workflows", "list"):
+                return self.stock
+            self.assertEqual(args[:2], ("thread", "tell"))
+            self.events.append(dict(self.receipt, injected=True, notice=replay, failure="command"))
+
+        self.instance.bb = bb
+        with self.assertRaisesRegex(DeliveryFailure, "command") as failure:
+            self.driver.replay("active-replay", replay, self.run_id)
+        self.driver.freeze(failure.exception)
+        data = self.report["delivery"]
+        self.assertEqual((data["wait"], data["phase"], data["injected"]), ("active-replay", "Review", "observed"))
+        for error, category in ((RuntimeError("timed out"), "fixture"),
+                                (subprocess.TimeoutExpired("bb", 1), "timeout")):
+            with self.subTest(error=type(error)):
+                self.instance.bb = Mock(side_effect=error)
+                with self.assertRaises(type(error)) as failed_send:
+                    self.driver.replay("active-replay", replay, self.run_id)
+                self.driver.freeze(failed_send.exception)
+                data = self.report["delivery"]
+                self.assertEqual((data["category"], data["injected"]), (category, "absent"))
+
+    def test_completion_history_failure_preserves_category(self):
+        self.events.append(self.receipt)
+        for error, category in ((TimeoutError(), "timeout"),
+                                (URLError(TimeoutError()), "timeout"),
+                                (URLError(ConnectionRefusedError("timed out")), "fixture"),
+                                (DeliveryFailure("settlement"), "settlement"),
+                                (AssertionError(), "assertion")):
+            with self.subTest(error=repr(error)):
+                self.instance.thread_events.side_effect = error
+                with self.assertRaises(type(error)) as failure:
+                    self.driver.completion("review-completion", self.run_id)
+                self.driver.freeze(failure.exception)
+                data = self.report["delivery"]
+                self.assertEqual((data["wait"], data["category"], data["notice"]),
+                                 ("review-completion", category, "unavailable"))
+
+    def test_partial_sources_and_late_events_cannot_rewrite_failure(self):
+        self.instance.thread_events.side_effect = TimeoutError()
+        self.instance.bb.side_effect = RuntimeError()
+        data = self.snapshot()
+        self.assertEqual((data["notice"], data["successor"]), ("unavailable", "unavailable"))
+        self.instance.thread_events.side_effect = self.instance.bb.side_effect = None
+        self.rows.append(notice(self.run_id, 500))
+        self.bind()["createdAt"] = 500
+        with patch("bb_scripted_delivery.time.time", return_value=.4):
+            data = self.snapshot()
+        self.events.append(self.receipt)
+        self.assertEqual((data["notice"], data["successor"], data["fixtureReport"]), ("absent", "absent", "absent"))
+        self.assertEqual(data["wait"], "apply-completion")
+
+    def test_coordinator_through_scripted_parent_and_revision_wait(self):
+        root = self.instance.root
+        samples = json.loads(subprocess.check_output([NODE, "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
+            str(REPO / "tests/fixtures/replay-review.mjs"), str(root)], timeout=25))
+        for state, sample in samples.items():
+            with self.subTest(state=state):
+                (root / "submission.json").write_text(json.dumps(sample["start"]))
+                self.instance.bb.return_value = sample["runs"]
+                self.instance.history.return_value = sample["runs"][-1:]
+                driver = ScriptedDelivery(self.instance, {}, 1, lambda _: sample["events"])
+                driver.parent = "parent"
+                receipts = [e["receipt"] for e in sample["events"] if e["action"] == "advance-receipt"]
+                first = sample["start"]["workflowId"]
+                if state in ("scan-error", "overlap"):
+                    self.assertEqual(len(receipts), 2)
+                    self.assertTrue(all(r["settlement"] and not r["checkoutReleased"] for r in receipts))
+                    with self.assertRaisesRegex(DeliveryFailure, "settlement"):
+                        wait_for_apply(driver, first)
+                else:
+                    if state == "finishing":
+                        self.assertEqual(len(receipts), 3)
+                        self.assertTrue(all(r["settling"]["run"] == first for r in receipts[:2]))
+                    self.assertEqual(len(sample["runs"]), 2)
+                    self.assertEqual(wait_for_apply(driver, first)["runId"], sample["runs"][1]["id"])
+
+    def test_upstream_blocker_preempts_later_success_until_a_proven_successor(self):
+        self.events.append(dict(self.receipt, settlement="opaque"))
+        with self.assertRaisesRegex(DeliveryFailure, "settlement"):
+            self.driver.wait("apply-acceptance", lambda _: True)
+        child = self.bind()
+        child["args"]["handoff"] = "another"
+        with self.assertRaisesRegex(DeliveryFailure, "settlement"):
+            self.driver.wait("apply-acceptance", lambda _: True)
+        child["args"]["handoff"] = self.handoff
+        self.assertTrue(self.driver.wait("apply-acceptance", lambda _: True))
+
+    def test_changed_binding_requires_direct_lineage(self):
+        self.events.append(dict(self.receipt, workflowId="wfr_fixture_other"))
+        self.bind()
+        with self.assertRaisesRegex(DeliveryFailure, "lineage"):
+            self.driver.wait("apply-acceptance", lambda _: True)
+
+    def test_held_archive_is_not_success(self):
+        self.events.append(dict(self.receipt, disposition="confirmed-archive", settlement="process scan failed"))
+        with self.assertRaisesRegex(DeliveryFailure, "settlement"):
+            self.driver.completion("archive-release")
+        self.assertEqual(self.instance.bb.call_count, 1)
+        self.assertEqual(self.instance.bb.call_args.args[:2], ("workflows", "list"))
+
+    def test_only_a_genuine_matching_notice_can_complete_the_wait(self):
+        self.events.extend([dict(self.receipt, injected=True), dict(self.receipt, thread="thr_fixture_unrelated"),
+                            dict(self.receipt, notification="wfr_fixture_old")])
+        self.rows.append(notice(self.run_id))
+        self.driver.timeout = .02
+        self.driver.arm()
+        with self.assertRaisesRegex(DeliveryFailure, "timeout"):
+            self.driver.completion("apply-completion", self.run_id)
+        self.driver.arm()
+        self.events.append(self.receipt)
+        self.rows.clear()
+        with self.assertRaisesRegex(DeliveryFailure, "timeout"):
+            self.driver.completion("apply-completion", self.run_id)
+
+    def test_shared_budget_is_armed_before_observations(self):
+        with patch("bb_scripted_delivery.time.monotonic") as clock:
+            clock.return_value = 10
+            self.driver.arm()
+            path = self.instance.root / "delivery-deadline"
+            original = path.read_text()
+            self.events.append(self.receipt)
+            self.rows.append(notice(self.run_id))
+            self.driver.wait("submission", lambda _: True)
+            clock.return_value = 10.99
+            self.assertEqual(self.driver.completion("apply-completion", self.run_id), self.receipt)
+            clock.return_value = 11
+            with self.assertRaisesRegex(DeliveryFailure, "timeout"):
+                self.driver.wait("archive-release", lambda _: True)
+            self.assertEqual(original, path.read_text())
 
 
 class RevisionFixtureTests(unittest.TestCase):
@@ -109,6 +472,63 @@ class RevisionFixtureTests(unittest.TestCase):
             "--live-revision", "--revision", "within"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("not allowed with argument", result.stderr)
+
+
+class RevisionFailureTests(unittest.TestCase):
+    def test_owner_failure_preserves_answer_evidence(self):
+        run = "wfr_fixture_apply"
+        parent = "thr_fixture_parent"
+        handoff = "fixture-handoff"
+        failure = dict(action="owner-failure", thread=parent, workflowId=run, handoff=handoff)
+        with tempfile.TemporaryDirectory() as temp:
+            instance = SimpleNamespace(root=Path(temp), thread_events=Mock(return_value=[]),
+                bb=Mock(return_value=[dict(id=run, status="failed")]))
+            for states, expected in (([False], False), (["unavailable", False], "unavailable"),
+                    (["unavailable", True, False], True)):
+                with self.subTest(states=states):
+                    report = {}
+                    driver = ScriptedDelivery(instance, report, 1,
+                        lambda _: [dict(failure, answerRecorded=state) for state in states])
+                    driver.parent, driver.run, driver.handoff = parent, run, handoff
+                    driver.freeze(DeliveryFailure("deadline"))
+                    self.assertEqual(report["delivery"]["answerRecorded"], expected)
+
+    def test_initialization_interruption_preserves_signal_exit_and_removes_holds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def interrupt():
+                self.assertTrue((root / "hold-revision-response").exists())
+                self.assertTrue((root / "hold-first-revise").exists())
+                raise SystemExit(143)
+
+            instance = SimpleNamespace(root=root, bb=Mock())
+            with patch("bb_scripted_revision.configure_revision_fixture"), patch.object(ScriptedDelivery, "arm", side_effect=interrupt):
+                with self.assertRaises(SystemExit) as stopped:
+                    run_scripted_revision(instance, {})
+            self.assertEqual(stopped.exception.code, 143)
+            self.assertFalse((root / "hold-revision-response").exists())
+            self.assertFalse((root / "hold-first-revise").exists())
+            instance.bb.assert_not_called()
+
+    def test_spawn_interruption_preserves_signal_exit_and_removes_holds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def spawn(*args, **kwargs):
+                self.assertEqual(args[:2], ("thread", "spawn"))
+                self.assertTrue((root / "hold-revision-response").exists())
+                self.assertTrue((root / "hold-first-revise").exists())
+                raise SystemExit(143)
+
+            instance = SimpleNamespace(root=root, checkout=root, project_id="fixture-project",
+                machine={"id": "fixture-machine"}, bb=spawn)
+            with patch("bb_scripted_revision.configure_revision_fixture"):
+                with self.assertRaises(SystemExit) as stopped:
+                    run_scripted_revision(instance, {})
+            self.assertEqual(stopped.exception.code, 143)
+            self.assertFalse((root / "hold-revision-response").exists())
+            self.assertFalse((root / "hold-first-revise").exists())
 
 
 if __name__ == "__main__":

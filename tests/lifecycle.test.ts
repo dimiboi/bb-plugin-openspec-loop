@@ -70,6 +70,38 @@ test("advance refuses an acceptance superseded while proving settlement", async 
   assert.equal(current(f, id).workflowId, review.h.run.id);
 });
 
+test("overlapping advances hold the checkout when a worker retires between inventory reads", async t => {
+  const { f, id, review } = await reviewed(t);
+  const run = review.h.run.id;
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  let captured = 0;
+  f.hooks.page = async ({ listed, offset, limit }) => {
+    if (!offset && listed[0]?.archivedAt === null) {
+      assert.equal(listed[0].id, review.thread);
+      if (++captured === 2) {
+        f.workers.get(review.thread)!.archived = true;
+        release();
+      }
+      await barrier;
+    }
+    return listed.slice(offset, offset + limit);
+  };
+  const pair = await Promise.all([f.api.advance("parent", run), f.reload().advance("parent", run)]);
+  assert.equal(captured, 2);
+  for (const result of pair) {
+    assert.match(result.settlement!, /both live and archived/);
+    assert.equal(result.checkoutReleased, false);
+    assert.equal(result.workflowId, run);
+  }
+  delete f.hooks.page;
+  assert.equal((await f.api.status("parent", id))?.settlement, undefined);
+  assert.equal(f.dispatches.length, 1);
+  await f.api.advance("parent", run);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(current(f, id).args.entry, "apply");
+});
+
 test("competing advances across coordinator instances dispatch one successor", async t => {
   const { f, id, review } = await reviewed(t);
   const { id: runId } = review.h.run;
