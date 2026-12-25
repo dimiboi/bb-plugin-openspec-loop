@@ -1,5 +1,6 @@
 """Focused checks for portable revision fixture setup and explicit trial modes."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -11,8 +12,8 @@ from unittest.mock import Mock, patch
 from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
 from test_bb_live_probe import event, notice
 
-from bb_scripted_revision import configure_revision_fixture, run_scripted_revision, saved_acceptance, saved_verify_checks
-from bb_test_instance import REPO
+from bb_scripted_revision import configure_revision_fixture, run_scripted_revision, wait_for_apply, saved_acceptance, saved_verify_checks
+from bb_test_instance import NODE, REPO
 
 
 class DeliveryTests(unittest.TestCase):
@@ -59,12 +60,32 @@ class DeliveryTests(unittest.TestCase):
         self.rows.extend([event("turn/started", 4), event("turn/input/accepted", 5, clientRequestId="request")])
         data = self.snapshot()
         self.assertEqual((data["notice"], data["accepted"], data["fixtureReport"]), ("observed", "observed", "absent"))
-        self.events.append(self.receipt)
+        self.events.append(dict(self.receipt, replyDigest=hashlib.sha256(b"our reply").hexdigest()))
         self.bind()
         data = self.snapshot()
         self.assertEqual((data["fixtureReport"], data["reply"], data["successor"]), ("observed", "absent", "observed"))
-        self.rows.append(event("item/completed", 6, item={"type": "agentMessage"}))
+        self.rows.append(event("item/completed", 6, item={"type": "agentMessage", "text": "other input"}))
+        self.assertEqual(self.snapshot()["reply"], "unavailable")
+        self.rows.append(event("item/completed", 7, item={"type": "agentMessage", "text": "our reply"}))
         self.assertEqual(self.snapshot()["reply"], "observed")
+        self.rows.insert(-1, event("turn/input/accepted", 6, clientRequestId="another"))
+        self.assertEqual(self.snapshot()["reply"], "unavailable")
+
+    def test_snapshot_keeps_new_valid_records_and_running_stock_status(self):
+        self.driver.wait("apply-completion", lambda _: True, self.run_id)
+        self.stock[0].update(status="running", finishedAt=None)
+        self.events.append(dict(self.receipt, injected=True))
+        self.driver.freeze(DeliveryFailure("timeout"))
+        data = self.report["delivery"]
+        self.assertEqual((data["injected"], data["stockStatus"], data["phase"]), ("observed", "running", "Review"))
+        trace = self.instance.root / "events.jsonl"
+        trace.write_text(json.dumps(self.events[0]) + '\n{"action":')
+        self.driver.events = []
+        from bb_trial import fixture_events
+        self.driver.read_events = fixture_events
+        self.driver.freeze(DeliveryFailure("timeout"))
+        data = self.report["delivery"]
+        self.assertEqual((data["injected"], data["fixtureReport"]), ("observed", "unavailable"))
 
     def test_failed_wait_is_frozen_before_worker_release(self):
         root = self.instance.root
@@ -103,6 +124,30 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.report["delivery"]["answerRecorded"])
         self.assertEqual(self.report["delivery"]["wait"], "owner-resume")
 
+    def test_failed_replay_tracks_the_original_run_not_the_latest_worker(self):
+        self.events.extend([self.receipt, dict(self.receipt, injected=True),
+                            dict(action="cleared", stage="Revise", runId="wfr_fixture_revise")])
+        self.driver.wait("revise-clearance", lambda _: True)
+        replay = "[BB workflow finished · " + self.run_id + "]"
+
+        def bb(*args, **kwargs):
+            if args[:2] == ("workflows", "list"):
+                return self.stock
+            self.assertEqual(args[:2], ("thread", "tell"))
+            self.events.append(dict(self.receipt, injected=True, notice=replay, failure="command"))
+
+        self.instance.bb = bb
+        with self.assertRaisesRegex(DeliveryFailure, "command") as failure:
+            self.driver.replay("active-replay", replay, self.run_id)
+        self.driver.freeze(failure.exception)
+        data = self.report["delivery"]
+        self.assertEqual((data["wait"], data["phase"], data["injected"]), ("active-replay", "Review", "observed"))
+        self.instance.bb = Mock(side_effect=RuntimeError())
+        with self.assertRaises(RuntimeError) as failed_send:
+            self.driver.replay("active-replay", replay, self.run_id)
+        self.driver.freeze(failed_send.exception)
+        self.assertEqual(self.report["delivery"]["injected"], "absent")
+
     def test_partial_sources_and_late_events_cannot_rewrite_failure(self):
         self.instance.thread_events.side_effect = TimeoutError()
         self.instance.bb.side_effect = RuntimeError()
@@ -116,6 +161,31 @@ class DeliveryTests(unittest.TestCase):
         self.events.append(self.receipt)
         self.assertEqual((data["notice"], data["successor"], data["fixtureReport"]), ("absent", "absent", "absent"))
         self.assertEqual(data["wait"], "apply-completion")
+
+    def test_coordinator_through_scripted_parent_and_revision_wait(self):
+        root = self.instance.root
+        samples = json.loads(subprocess.check_output([NODE, "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
+            str(REPO / "tests/fixtures/replay-review.mjs"), str(root)], timeout=25))
+        for state, sample in samples.items():
+            with self.subTest(state=state):
+                (root / "submission.json").write_text(json.dumps(sample["start"]))
+                self.instance.bb.return_value = sample["runs"]
+                self.instance.history.return_value = sample["runs"][-1:]
+                driver = ScriptedDelivery(self.instance, {}, 1, lambda _: sample["events"])
+                driver.parent = "parent"
+                receipts = [e["receipt"] for e in sample["events"] if e["action"] == "advance-receipt"]
+                first = sample["start"]["workflowId"]
+                if state in ("scan-error", "overlap"):
+                    self.assertEqual(len(receipts), 2)
+                    self.assertTrue(all(r["settlement"] and not r["checkoutReleased"] for r in receipts))
+                    with self.assertRaisesRegex(DeliveryFailure, "settlement"):
+                        wait_for_apply(driver, first)
+                else:
+                    if state == "finishing":
+                        self.assertEqual(len(receipts), 3)
+                        self.assertTrue(all(r["settling"]["run"] == first for r in receipts[:2]))
+                    self.assertEqual(len(sample["runs"]), 2)
+                    self.assertEqual(wait_for_apply(driver, first)["runId"], sample["runs"][1]["id"])
 
     def test_upstream_blocker_preempts_later_success_until_a_proven_successor(self):
         self.events.append(dict(self.receipt, settlement="opaque"))

@@ -12,7 +12,7 @@ import tempfile
 import time
 
 from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, inventory, stop_on_signals
-from bb_scripted_delivery import ScriptedDelivery
+from bb_scripted_delivery import ScriptedDelivery, remaining
 
 FIXTURE = REPO / "tests/fixtures/greeting"
 
@@ -123,7 +123,7 @@ def _deliver_greeting(instance, report, delivery):
     root, bb = instance.root, instance.bb
     parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
         "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",
-        "--prompt", "LOOP_FIXTURE_START")
+        "--prompt", "LOOP_FIXTURE_START", timeout=remaining(delivery.deadline))
     parent_id = parent.get("thread", parent)["id"]
     report["milestone"] = "parent-launched"
     ctx = {"BB_THREAD_ID": parent_id}
@@ -217,15 +217,120 @@ def collect_scripted(instance, report):
         summary["interventionEvidence"] = "unavailable"
 
 
-def execute(source, report_path, live=False, timeout=180, instance_factory=DisposableBB, scenario=None, seed_fixture=seed):
+SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-apply-revision")
+TRIAL_PHASES = ("Review", "Revise", "Apply", "Verify", "Archive")
+
+
+def allowed(value, choices):
+    return value if isinstance(value, str) and value in choices else "unavailable"
+
+
+def delivery_details(evidence):
+    choices = {
+        "wait": ("submission", "apply-acceptance", "early-replay", "apply-completion",
+                 "decision-replay", "owner-resume", "revise-clearance", "active-replay",
+                 "scope-review", "review-completion", "archive-release", "closed-replay",
+                 "parent-idle", "assertions"),
+        "phase": TRIAL_PHASES,
+        "stockStatus": ("queued", "running", "succeeded", "failed", "cancelled",
+                        "submission-pending", "submission-outcome-unknown"),
+        "category": ("settlement", "inspection", "command", "malformed", "deadline",
+                     "settlement-window", "control-deadline", "pending", "ambiguous",
+                     "owner-stale", "owner-answer", "owner-resume", "fixture", "timeout",
+                     "archive-held", "lineage", "assertion", "blocked", "resume-refused",
+                     "answer-refused"),
+    }
+    evidence_keys = ("notice", "accepted", "fixtureReport", "reply", "successor", "injected")
+    choices.update(dict.fromkeys(evidence_keys, ("observed", "absent")))
+    result = {key: allowed(evidence.get(key), values) for key, values in choices.items()}
+    for key in ("checkoutReleased", "answerRecorded"):
+        value = evidence.get(key)
+        result[key] = value if isinstance(value, bool) else "unavailable"
+    return result
+
+
+def cleanup_details(evidence):
+    return {key: evidence[key] if isinstance(evidence.get(key), bool) else "unavailable"
+            for key in ("portsClosed", "servicesStopped", "temporaryRootRemoved")}
+
+
+def failure_summary(report):
+    return {
+        "status": allowed(report.get("status"), ("failed", "blocked", "inconclusive")),
+        "scenario": allowed(report.get("scenario"), SCRIPTED_SCENARIOS),
+        "variant": allowed(report.get("variant"), ("default", "within", "beyond", "delivered")),
+        "failureStage": allowed(report.get("failure", {}).get("stage"),
+                                ("setup", "execution", "collection", "teardown")),
+        "delivery": delivery_details(report.get("delivery", {})),
+        "cleanup": cleanup_details(report["cleanup"]),
+        "secondaryFailures": [value for value in report.get("secondaryFailures", [])
+                              if allowed(value, ("scripted-history", "fixture-trace", "service-teardown",
+                                                 "temporary-root")) != "unavailable"],
+    }
+
+
+def record_trial_failure(report, error, stage):
+    failure = {"type": type(error).__name__, "stage": stage,
+               "lastMilestone": report.get("milestone", "initializing")}
+    if isinstance(error, TrialAssertion):
+        failure["assertion"] = error.assertion
+    operation = getattr(error, "operation", None)
+    if isinstance(operation, str):
+        prefix, noun, verb = (operation.split(" ") + ["", ""])[:3]
+        commands = {
+            "environment": ("create",), "machine": ("list",),
+            "openspec-loop": ("advance", "prepare", "release", "resume", "start", "status"),
+            "plugin": ("config", "disable", "enable", "install", "list", "rpc"),
+            "project": ("create",), "provider": ("list", "models"), "settings": ("ai-services",),
+            "thread": ("list", "queue", "show", "spawn", "stop", "tell", "wait"),
+            "workflows": ("list", "run", "stop", "validate"),
+        }
+        if prefix == "bb" and verb in commands.get(noun, ()) and operation == f"bb {noun} {verb}":
+            failure["operation"] = operation
+    report["failure"] = failure
+    report["status"] = "failed"
+
+
+def record_secondary_failure(report, label, stage):
+    if label not in report["secondaryFailures"]:
+        report["secondaryFailures"].append(label)
+    if "failure" not in report:
+        record_trial_failure(report, TrialAssertion(label), stage)
+
+
+def collect_teardown(instance, root, report):
+    try:
+        report["cleanup"] = cleanup_details(instance.cleanup)
+        if instance.cleanup.get("errors") or any(
+                report["cleanup"][key] is not True for key in ("portsClosed", "servicesStopped")):
+            record_secondary_failure(report, "service-teardown", "teardown")
+    except Exception:
+        report["cleanup"] = cleanup_details({})
+        record_secondary_failure(report, "service-teardown", "teardown")
+    try:
+        observations = fixture_events(root)
+        report["partialEvidence"] = {"fixtureEventCount": len(observations),
+            "phaseBegins": [allowed(e.get("stage"), TRIAL_PHASES)
+                            for e in observations if e.get("action") == "cleared"],
+            "nativeArchiveInvocations": sum(e.get("action") == "native-invocation" for e in observations)}
+    except Exception:
+        report["partialEvidence"] = dict.fromkeys(
+            ("fixtureEventCount", "phaseBegins", "nativeArchiveInvocations"), "unavailable")
+        record_secondary_failure(report, "fixture-trace", "collection")
+
+
+def execute(source, report_path, live=False, timeout=180, instance_factory=DisposableBB, scenario=None, seed_fixture=seed,
+            *, scenario_name=None, variant=None):
     source, report_path = Path(source).resolve(), Path(report_path).resolve()
     started = time.monotonic()
-    report = dict(schemaVersion=1, scenario="live-completion" if live else "scripted-greeting", status="failed",
+    report = dict(schemaVersion=1, scenario=scenario_name or ("live-completion" if live else "scripted-greeting"),
+                  status="failed", variant=variant or "default",
                   fixture={"sha256": "unavailable"}, package={"sha256": "unavailable"},
-                  bbVersion=json.loads((APP / "package.json").read_text())["version"],
-                  cleanup={"portsClosed": True, "servicesStopped": True}, usage="unavailable")
-    instance, root, stage = None, None, "setup"
+                  bbVersion="unavailable", cleanup={"portsClosed": True, "servicesStopped": True},
+                  secondaryFailures=[], usage="unavailable")
+    root, stage = None, "setup"
     try:
+        report["bbVersion"] = json.loads((APP / "package.json").read_text())["version"]
         report["milestone"] = "checking-source"
         report["fixture"]["sha256"] = fingerprint(FIXTURE)
         if not (source / "package.json").is_file():
@@ -240,16 +345,18 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Dispo
                 extra_env={"CODEX_HOME": os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))} if live else {})
             seed_fixture(instance.checkout)
             report["fixture"]["seedSha256"] = fingerprint(instance.checkout)
+            entered, body_error, stage = False, None, "setup"
             try:
                 report["milestone"] = "starting-services"
                 with instance:
-                    report["milestone"] = "services-ready"
-                    instance.install()
-                    report["package"]["installedSha256"] = fingerprint(instance.package)
-                    require(report, "selectedPackageIdentity", report["package"]["installedSha256"] == report["package"]["sha256"])
-                    report["milestone"] = "selected-package-installed"
-                    stage = "execution"
+                    entered = True
                     try:
+                        report["milestone"] = "services-ready"
+                        instance.install()
+                        report["package"]["installedSha256"] = fingerprint(instance.package)
+                        require(report, "selectedPackageIdentity", report["package"]["installedSha256"] == report["package"]["sha256"])
+                        report["milestone"] = "selected-package-installed"
+                        stage = "execution"
                         if scenario:
                             scenario(instance, report, timeout)
                         elif live:
@@ -257,31 +364,37 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Dispo
                             run_live(instance, report, timeout=timeout)
                         else:
                             run_scripted(instance, report, timeout)
+                    except Exception as error:
+                        body_error = error
+                        record_trial_failure(report, error, stage)
+                        raise
                     finally:
-                        if not live and hasattr(instance, "trial_parent"):
-                            collect_scripted(instance, report)
+                        if not live and "delivery" not in report and hasattr(instance, "trial_parent"):
+                            try:
+                                collect_scripted(instance, report)
+                            except Exception:
+                                record_secondary_failure(report, "scripted-history", "collection")
+            except Exception as error:
+                if not entered:
+                    record_trial_failure(report, error, stage)
+                elif error is not body_error:
+                    record_secondary_failure(report, "service-teardown", "teardown")
             finally:
-                report["cleanup"] = instance.cleanup
-                observations = fixture_events(root)
-                report["partialEvidence"] = {"fixtureEventCount": len(observations),
-                    "phaseBegins": [e["stage"] for e in observations if e.get("action") == "cleared"],
-                    "nativeArchiveInvocations": sum(e.get("action") == "native-invocation" for e in observations)}
+                collect_teardown(instance, root, report)
+            stage = "teardown"
     except Exception as error:
-        # Preserve evidence without provider output, transcripts, local paths or env values.
-        report["failure"] = {"type": type(error).__name__, "stage": stage,
-                             "lastMilestone": report.get("milestone", "initializing")}
-        if isinstance(error, TrialAssertion):
-            report["failure"]["assertion"] = error.assertion
-        if hasattr(error, "operation"):
-            report["failure"]["operation"] = error.operation
-        report["status"] = "failed"
+        if stage == "teardown":
+            record_secondary_failure(report, "temporary-root", "teardown")
+        else:
+            record_trial_failure(report, error, "setup")
     finally:
         report["cleanup"]["temporaryRootRemoved"] = root is None or not root.exists()
+        if not report["cleanup"]["temporaryRootRemoved"]:
+            record_secondary_failure(report, "temporary-root", "teardown")
         report["usage"] = report.get("live", report.get("scripted", {})).get("usage", "unavailable")
-        if not all(report["cleanup"].get(key) is True for key in ("portsClosed", "servicesStopped", "temporaryRootRemoved")):
-            report["status"] = "failed"
-            report.setdefault("failure", {"type": "TrialAssertion", "assertion": "teardown",
-                "lastMilestone": report.get("milestone", "initializing")})
+        if report["scenario"] in SCRIPTED_SCENARIOS:
+            if report["status"] != "passed":
+                report["delivery"] = delivery_details(report.get("delivery", {}))
         report["elapsedSeconds"] = round(time.monotonic() - started, 3)
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(report, indent=2) + "\n")
@@ -312,9 +425,10 @@ def main():
     limit = 480 if args.live_brief_delivery else 300
     args.timeout = args.timeout if args.timeout is not None else (480 if args.live_brief_delivery else 180)
     parser.error(f"--timeout must be between 10 and {limit} seconds") if not 10 <= args.timeout <= limit else None
-    scenario = None
+    scenario, scenario_name, variant = None, None, "default"
     if args.revision:
         from bb_scripted_revision import run_scripted_revision
+        scenario_name, variant = "scripted-apply-revision", args.revision
         def scenario(instance, report, timeout):
             return run_scripted_revision(instance, report, timeout,
                 scope="beyond" if args.revision == "beyond" else "within",
@@ -329,6 +443,8 @@ def main():
     elif args.brief_delivery or args.live_brief_delivery:
         from bb_brief_delivery import run_scripted_brief, run_native_brief
         scenario = run_native_brief if args.live_brief_delivery else run_scripted_brief
+        if args.brief_delivery:
+            scenario_name = "scripted-brief-delivery"
     elif args.brief_guidance_control:
         from bb_brief_delivery import run_guidance_control
         scenario = run_guidance_control
@@ -337,8 +453,12 @@ def main():
     if args.brief_delivery or args.live_brief_delivery or args.brief_guidance_control:
         from bb_brief_delivery import seed_brief
         seed_fixture = seed_brief
-    report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario, seed_fixture=seed_fixture)
-    print(json.dumps({"status": report["status"], "report": str(args.report)}))
+    report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario, seed_fixture=seed_fixture,
+                     scenario_name=scenario_name, variant=variant)
+    if report["status"] != "passed" and not native_setup and not args.brief_guidance_control:
+        print(json.dumps(failure_summary(report)))
+    else:
+        print(json.dumps({"status": report["status"], "report": str(args.report)}))
     return 0 if report["status"] == "passed" else 2 if report["status"] in ("blocked", "inconclusive") else 1
 
 

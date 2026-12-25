@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -198,9 +199,10 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
       failure = error.message;
     }
     const report = { ...receipt, ...context, notice: text, ...(failure && { failure }) };
-    log("parent-report", report);
-    return !injected && !failure && receipt?.workflowId && receipt.workflowId !== notification && active(receipt)
+    const reply = !injected && !failure && receipt?.workflowId && receipt.workflowId !== notification && active(receipt)
       ? launchReply("advance", receipt) : JSON.stringify(report);
+    log("parent-report", { ...report, replyDigest: createHash("sha256").update(reply).digest("hex") });
+    return reply;
   }
 
   async function owner(message) {

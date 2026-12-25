@@ -73,10 +73,10 @@ function log(message, extra = {}) {
 }
 const completionFollowUp = "BB will wake this thread when this phase finishes. I’ll run advance and report the next fixed phase or the final archive and release status.";
 function launchReply(command, launch) {
-  const status = launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
+  const status = delivery || launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
   const { workflowId, stockStatus, phase } = status;
   if (!workflowId || !["queued", "running"].includes(stockStatus)) {
-    const report = command === "advance" ? status : workflowId ? bb("openspec-loop", "status", workflowId) : status;
+    const report = delivery || command === "advance" || !workflowId ? status : bb("openspec-loop", "status", workflowId);
     log("parent-launch-outcome", { command, handoff: report.handoff, workflowId, stockStatus: report.stockStatus });
     return JSON.stringify(report);
   }

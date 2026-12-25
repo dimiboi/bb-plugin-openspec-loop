@@ -17,14 +17,21 @@
 ## 3. Preserve actionable failure evidence
 
 - [x] 3.1 Name the waits and freeze the first failure before dropping holds. In `tests/test_bb_scripted_revision.py`, cover injected-only, request without acceptance, acceptance without report, report without proven delivery and successor without receipt. Distinguish complete absence from unavailable history. Assert late events stay separate and collection cannot reconcile or release a claim.
-- [ ] 3.2 Extend the compact report and emit an allowlisted failure summary from the trial command. In `tests/test_bb_trial.py`, check scenario and variant, wait, last phase, stock status, evidence indicators, category and cleanup. Exercise unknown values and a generic settlement blocker without inferring expiry from free text.
-- [ ] 3.3 Force a failure through the CI trial command. Capture both streams and check the sanitized summary after teardown and the nonzero exit. Combine a malformed trace tail, a secondary cleanup failure and sensitive sentinels. Assert the original failure survives, secondary errors remain distinct and no private data leaks.
-- [ ] 3.4 Update `docs/contributor-trials.md` with budget sharing, finishing and blocked outcomes, owner controls, confirmed release and safe evidence interpretation. Compare the documented fields with the forced failure and run pinned documentation tests.
+- [x] 3.2 Extend the compact report and emit an allowlisted failure summary from the trial command. In `tests/test_bb_trial.py`, check scenario and variant, wait, last phase, stock status, evidence indicators, category and cleanup. Exercise unknown values and a generic settlement blocker without inferring expiry from free text.
+- [x] 3.3 Force a failure through the CI trial command. Capture both streams and check the sanitized summary after teardown and the nonzero exit. Combine a malformed trace tail, a secondary cleanup failure and sensitive sentinels. Assert the original failure survives, secondary errors remain distinct and no private data leaks.
+- [x] 3.4 Update `docs/contributor-trials.md` with budget sharing, finishing and blocked outcomes, owner controls, confirmed release and safe evidence interpretation. Compare the documented fields with the forced failure and run pinned documentation tests.
 
 ## 4. Verify the integrated behavior
 
-- [ ] 4.1 Run the deterministic greeting, scripted brief delivery and all three revision variants on the pinned toolchain. Check phase order, genuine notifications, owner decisions, one archive, release and clean teardown. Run the stock `fresh` replay control and verify unrelated fixture consumers retain their existing behavior.
-- [ ] 4.2 Run the focused Node and Python regressions, the archived-copy documentation check and `openspec validate --all --strict`. Record results and resolve independent review findings on the final candidate.
+- [x] 4.1 Run the deterministic greeting, scripted brief delivery and all three revision variants on the pinned toolchain. Check phase order, genuine notifications, owner decisions, one archive, release and clean teardown. Run the stock `fresh` replay control and verify unrelated fixture consumers retain their existing behavior.
+- [x] 4.2 Run the focused Node and Python regressions, the archived-copy documentation check and `openspec validate --all --strict`. Record results and resolve independent review findings on the final candidate.
+
+## Verification notes
+
+- Controlled coordinator responses reproduced the original harness stall before the fix. The regression now follows the same Review completion into the scripted parent and Python wait. A finishing worker can settle and dispatch Apply once. Conflicting inventory and a failed process scan leave the checkout held.
+- On the pinned toolchain, 41 focused Node tests, the separate native release check, 102 offline Python tests, typecheck, five archived-copy documentation tests and strict validation passed. The forced CI failure exited with code 1 after teardown and kept the primary failure without exposing the private test values.
+- Hosted Linux verified the five scripted deliveries, the stock replay control and the Python harness. The local host could not run the process inventory check. In an initial hosted run, a separate Archive dispatch control stopped at Verify after Linux denied a process-directory read. Preserve the refusal. This observation does not identify the earlier revision trial's trigger.
+- Independent review identified gaps in deadline coverage, reply attribution and evidence capture. The fixes cover startup, in-delivery stock reads, post-closeout replay, a partial trace, active stock runs and a second input in an accepted turn. Final hosted results belong in the pull request.
 
 ## Workflow follow-up
 

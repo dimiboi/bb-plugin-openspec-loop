@@ -9,7 +9,7 @@ pinned() {
 }
 
 trial() {
-  pinned npm run test:trial -- --source . --report "$RUNNER_TEMP/report.json" "$@"
+  pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/report.json" "$@"
 }
 
 case "$1" in
@@ -25,7 +25,9 @@ case "$1" in
   stock-*) pinned npm run test:stock -- --case "${1#stock-}" ;;
   trial-greeting) trial ;;
   trial-brief-delivery) trial --brief-delivery ;;
-  trial-brief-guidance) trial --brief-guidance-control ;;
+  trial-brief-guidance)
+    pinned npm run test:trial -- --source . --report "$RUNNER_TEMP/report.json" --brief-guidance-control
+    ;;
   trial-revision-*) trial --revision "${1#trial-revision-}" ;;
   trial-stock-correction)
     pinned python3 tests/bb_stock_correction_probe.py --source . --report "$RUNNER_TEMP/report.json"

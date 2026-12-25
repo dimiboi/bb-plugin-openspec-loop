@@ -1,4 +1,5 @@
 """Bounded observation of the deterministic parent. Only the parent advances Loop."""
+import hashlib
 import json
 import time
 
@@ -23,7 +24,7 @@ def presence(value):
     return "observed" if value else "absent"
 
 
-def notice_evidence(events, run):
+def notice_evidence(events, run, digest):
     requested = [e for e in events if _notice(e, run)]
     evidence = {"notice": presence(requested)}
     if any(not e["data"].get("requestId") for e in requested):
@@ -37,8 +38,14 @@ def notice_evidence(events, run):
                     and e.get("scope", {}).get("turnId") == turn
                     and e.get("data", {}).get("item", {}).get("type") == "agentMessage"
                     and e["createdAt"] >= handling["accepted"]["createdAt"]]
-        if not handling["steered"] and len(requested) == 1:
-            evidence["reply"] = presence(messages)
+        accepted = [e for e in events if e.get("type") == "turn/input/accepted"
+                    and (e.get("scope") or e["data"].get("scope", {})).get("turnId") == turn]
+        if not handling["steered"] and len(requested) == len(accepted) == 1:
+            if not messages:
+                evidence["reply"] = "absent"
+            elif any(hashlib.sha256(e["data"]["item"]["text"].encode()).hexdigest() == digest
+                     for e in messages if isinstance(e["data"]["item"].get("text"), str)):
+                evidence["reply"] = "observed"
     return evidence
 
 
@@ -48,6 +55,7 @@ class ScriptedDelivery:
         self.timeout, self.read_events = timeout, read_events
         self.parent = self.run = self.handoff = None
         self.events = []
+        self.replay_start = 0
         self.checked = set()
         self.runs = set()
         self.wait_name = "submission"
@@ -143,6 +151,25 @@ class ScriptedDelivery:
                 return result
             time.sleep(min(.3, remaining(limit)))
 
+    def replay(self, name, notice, run):
+        """A replay may target an earlier run even while its successor is active."""
+        self.wait_name, self.run = name, run
+        self.replay_start = len(self.read_events(self.instance.root))
+        deadline = time.monotonic() + self.timeout
+        cutoff = int((time.time() + self.timeout) * 1000)
+        self.instance.bb("thread", "tell", self.parent, f"LOOP_FIXTURE_INJECTED_NOTICE {cutoff} {notice}",
+                         context={"BB_THREAD_ID": self.parent}, timeout=remaining(deadline))
+
+        def replayed(events):
+            return next((e for e in events[self.replay_start:] if e.get("thread") == self.parent
+                         and e.get("action") == "parent-report" and e.get("injected")
+                         and e.get("handoff") == self.handoff and e.get("notification") == run
+                         and e.get("notice") == notice), None)
+        result = self.wait(name, replayed, run, deadline)
+        if result.get("failure"):
+            raise DeliveryFailure(result["failure"])
+        return result
+
     def completion(self, name, run=None):
         def match(events):
             for event in reversed(self.reports()):
@@ -165,6 +192,21 @@ class ScriptedDelivery:
     def freeze(self, error):
         """Snapshot before releasing holds. A failed evidence read must never mask the cause."""
         before = int(time.time() * 1000)
+        # A reply may have arrived between the last poll and the deadline.
+        complete = False
+        try:
+            self.events = self.read_events(self.instance.root)
+            complete = True
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            try:
+                prefix = []
+                for line in (self.instance.root / "events.jsonl").read_bytes().splitlines():
+                    prefix.append(json.loads(line))
+            except (ValueError, OSError):
+                if len(prefix) > len(self.events):
+                    self.events = prefix
+        except OSError:
+            pass
         data = self.report["delivery"] = dict.fromkeys(
             ("phase", "stockStatus", "notice", "accepted", "fixtureReport", "reply", "successor",
              "injected", "checkoutReleased"), "unavailable")
@@ -186,22 +228,22 @@ class ScriptedDelivery:
         for field in ("phase", "stockStatus", "checkoutReleased"):
             if field in receipt:
                 data[field] = receipt[field]
-        try:
-            complete = len(self.read_events(self.instance.root)) == len(self.events)
-        except Exception:
-            complete = False
-        for key, seen in (("fixtureReport", genuine), ("injected", any(e.get("injected") for e in reports))):
+        injected = any(e.get("injected") and e.get("notification") == run and e.get("action") == "parent-report"
+                       and e.get("thread") == self.parent and e.get("handoff") == self.handoff
+                       for e in self.events[self.replay_start:])
+        for key, seen in (("fixtureReport", genuine), ("injected", injected)):
             if complete or seen:
                 data[key] = presence(seen)
         try:
             history = self.instance.thread_events(self.parent, deadline=deadline)
-            data.update(notice_evidence([e for e in history if e["createdAt"] <= before], run))
+            data.update(notice_evidence([e for e in history if e["createdAt"] <= before], run,
+                                        receipt.get("replyDigest")))
         except Exception:
             pass  # Keep unknown observations unavailable.
         try:
             current, successor = self.stock(run, deadline, before)
             data["successor"] = presence(successor)
-            if current.get("finishedAt", before) <= before:
+            if current.get("finishedAt") is None or current["finishedAt"] <= before:
                 data["stockStatus"] = current["status"]
                 data["phase"] = current.get("phase") or data["phase"]
         except Exception:
