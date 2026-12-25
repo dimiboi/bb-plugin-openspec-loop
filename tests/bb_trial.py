@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 import time
 
-from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, inventory, stop_on_signals, until
+from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, inventory, stop_on_signals
+from bb_scripted_delivery import ScriptedDelivery
 
 FIXTURE = REPO / "tests/fixtures/greeting"
 
@@ -110,6 +111,16 @@ def run_scripted(instance, report, timeout=180):
         paidModelCalls=0, interventionCount="unknown", assertions={}, controls=["initial assignment"])
     report["milestone"] = "configuring-scripted-provider"
     configure_greeting_fixture(instance)
+    delivery = ScriptedDelivery(instance, report, timeout, fixture_events)
+    try:
+        _deliver_greeting(instance, report, delivery)
+    except Exception as error:
+        delivery.freeze(error)
+        raise
+
+
+def _deliver_greeting(instance, report, delivery):
+    root, bb = instance.root, instance.bb
     parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
         "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",
         "--prompt", "LOOP_FIXTURE_START")
@@ -117,15 +128,12 @@ def run_scripted(instance, report, timeout=180):
     report["milestone"] = "parent-launched"
     ctx = {"BB_THREAD_ID": parent_id}
     instance.trial_parent = parent_id
-    def completed():
-        events = fixture_events(root)
-        if any(e.get("action") == "error" for e in events):
-            raise RuntimeError("Scripted worker failed")
-        return next((e for e in events if e.get("action") == "parent-report"
-                     and e.get("disposition") == "confirmed-archive"), None)
-    result = until(completed, timeout)
+    delivery.parent = parent_id
+    result = delivery.completion("archive-release")
+    delivery.wait_name = "parent-idle"
     report["milestone"] = "confirmed-archive-observed"
     bb("thread", "wait", parent_id, "--status", "idle", "--timeout", "30s", context=ctx)
+    delivery.wait_name = "assertions"
     submission = json.loads((root / "submission.json").read_text())
     histories = delivery_history(instance, submission, ctx)
     runs = [rows[0] for rows in histories]

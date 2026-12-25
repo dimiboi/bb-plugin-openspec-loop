@@ -117,10 +117,10 @@ class DisposableBB:
         self.cleanup = {"portsClosed": None, "servicesStopped": None}
         self.processes = []
 
-    def bb(self, *args, context=None):
+    def bb(self, *args, context=None, timeout=55):
         result = subprocess.run([NODE, str(CLI), *args, "--json"], cwd=self.checkout,
                                 env={**self.env, **self.base, **(context or {})},
-                                capture_output=True, text=True, timeout=55)
+                                capture_output=True, text=True, timeout=timeout)
         if result.returncode:
             # Stock regressions inspect precise refusal diagnostics. Trial reports
             # serialize only safe assertion names and never this exception text.
@@ -200,9 +200,10 @@ class DisposableBB:
         self.bb("plugin", "install", str(self.package), "--yes")
         return self.package
 
-    def history(self, run_id, context=None):
+    def history(self, run_id, context=None, timeout=55):
         output = subprocess.check_output([NODE, str(CLI), "workflows", "history", run_id, "--limit", "100"],
-            cwd=self.checkout, env={**self.env, **self.base, **(context or {})}, text=True, timeout=55)
+            cwd=self.checkout, env={**self.env, **self.base, **(context or {})}, text=True, timeout=timeout,
+            stderr=subprocess.PIPE)
         rows = [json.loads(line) for line in output.splitlines()]
         # Two-call probe and greeting control must never silently truncate history.
         page = next((r for r in rows if r.get("type") == "page"), {})
@@ -210,10 +211,13 @@ class DisposableBB:
             raise RuntimeError("Unexpected truncated workflow history")
         return rows
 
-    def thread_events(self, thread_id):
+    def thread_events(self, thread_id, deadline=None):
         rows, after = [], 0
         while True:
-            with urlopen(f"{self.url}/api/v1/threads/{thread_id}/events?afterSeq={after}&order=asc&limit=100", timeout=10) as response:
+            timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("Thread history deadline expired")
+            with urlopen(f"{self.url}/api/v1/threads/{thread_id}/events?afterSeq={after}&order=asc&limit=100", timeout=timeout) as response:
                 result = json.load(response)
             batch = result if isinstance(result, list) else result.get("events", [])
             rows.extend(batch)
