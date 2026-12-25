@@ -84,13 +84,14 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         require(report, name, condition)
     configure_revision_fixture(instance, scope, delivery, cli_mode)
     hold = root / "hold-revision-response"
-    hold.touch()
     revise_hold = root / "hold-first-revise"
-    revise_hold.touch()
-    driver = ScriptedDelivery(instance, report, timeout, fixture_events)
+    driver = None
     histories = []
     events = []
     try:
+        hold.touch()
+        revise_hold.touch()
+        driver = ScriptedDelivery(instance, report, timeout, fixture_events)
         parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
             "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",
             "--prompt", "LOOP_FIXTURE_START", timeout=remaining(driver.deadline))
@@ -281,12 +282,13 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             and owner_inputs == expected_decisions and excluded == len(summary["controls"]) - owner_inputs)
         report["status"] = "passed"
     except Exception as error:
-        driver.freeze(error)
+        if driver is not None:
+            driver.freeze(error)
         raise
     finally:
         hold.unlink(missing_ok=True)
         revise_hold.unlink(missing_ok=True)
-        observed = driver.events if "delivery" in report else events
+        observed = driver.events if driver is not None and "delivery" in report else events
         summary.update(acceptedRevisions=sum(e["action"] == "accepted-revision" for e in observed),
             droppedResponses=sum(e["action"] == "response-dropped-before-stock" for e in observed),
             revisionRetriesDenied=sum(e["action"] == "revision-retry-denied" for e in observed),

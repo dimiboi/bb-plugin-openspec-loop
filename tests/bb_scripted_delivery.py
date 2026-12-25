@@ -9,9 +9,10 @@ from bb_live_revision import handling_turn
 
 
 class DeliveryFailure(RuntimeError):
-    def __init__(self, category):
+    def __init__(self, category, *, resume_stock=None):
         super().__init__(category)
         self.category = category
+        self.resume_stock = resume_stock
 
 
 def remaining(deadline):
@@ -104,6 +105,8 @@ class ScriptedDelivery:
         if (child.get("id") != children[0]["id"] or child.get("resumedFromRunId") != run
                 or child.get("args", {}).get("handoff") != self.handoff or child.get("originThreadId") != self.parent):
             raise DeliveryFailure("lineage")
+        if candidate is not None:
+            child = dict(child, createdAt=children[0].get("createdAt"))
         return current, child
 
     def check_progress(self, deadline):
@@ -135,11 +138,11 @@ class ScriptedDelivery:
                 if failure and owner_runs:
                     # Resume may finish before the worker can write any gate events.
                     for predecessor in reversed(owner_runs):
-                        _, successor = self.stock(predecessor, deadline, candidate=run)
+                        current, successor = self.stock(predecessor, deadline, candidate=run)
                         if successor:
                             self.runs.add(run)
                             self.run = predecessor
-                            raise DeliveryFailure(failure)
+                            raise DeliveryFailure(failure, resume_stock=(current, successor))
                     self.checked.add(index)
                 continue
             if failure or bound != run:
@@ -187,10 +190,13 @@ class ScriptedDelivery:
                     self.run = self.run or submission["workflowId"]
             except json.JSONDecodeError:
                 # The submission receipt may still be in flight.
-                result = None
-            else:
-                self.check_progress(limit)
-                result = predicate(self.events) if complete else None
+                complete = False
+            if name == "submission" and self.handoff:
+                # The next named wait checks progress before its dependent action.
+                remaining(limit)
+                return self.handoff
+            self.check_progress(limit)
+            result = predicate(self.events) if complete else None
             if result:
                 remaining(limit)
                 return result
@@ -292,7 +298,13 @@ class ScriptedDelivery:
         except Exception:
             pass  # Keep unknown observations unavailable.
         try:
-            current, successor = self.stock(run, deadline, before)
+            resume_stock = getattr(error, "resume_stock", None)
+            if resume_stock and resume_stock[0]["id"] == run:
+                current, successor = resume_stock
+                if (successor.get("createdAt") or 0) > before:
+                    successor = None
+            else:
+                current, successor = self.stock(run, deadline, before)
             data["successor"] = presence(successor)
             if (current.get("startedAt") or 0) <= before and (current.get("finishedAt") or 0) <= before:
                 data["stockStatus"] = current["status"]

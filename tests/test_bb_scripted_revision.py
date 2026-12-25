@@ -160,7 +160,8 @@ class DeliveryTests(unittest.TestCase):
         from bb_trial import delivery_details
         self.stock[0].update(phase="Apply", status="failed")
         child = self.bind()
-        child.update(id="wfr_fixture_revise", phase="Revise", status="failed", finishedAt=20)
+        child.update(id="wfr_fixture_revise", phase="Revise", status="failed", startedAt=12, finishedAt=20)
+        self.instance.history.return_value = [{key: value for key, value in child.items() if key != "createdAt"}]
         self.events.extend([
             dict(self.receipt, decision={"id": "expected"}),
             dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
@@ -177,14 +178,27 @@ class DeliveryTests(unittest.TestCase):
             self.driver.wait("revise-clearance", lambda _: True, self.run_id)
         self.assertIn(child["id"], self.driver.runs)
         self.assertNotIn("wfr_fixture_unrelated", self.driver.runs)
+        self.instance.bb.side_effect = subprocess.TimeoutExpired("bb", 1)
         self.driver.freeze(failure.exception)
         data = delivery_details(self.report["delivery"])
         self.assertEqual((data["phase"], data["stockStatus"], data["answerRecorded"]), ("Apply", "failed", True))
+        self.assertEqual(data["successor"], "observed")
         self.assertEqual((data["successorPhase"], data["successorStatus"], data["successorClearance"]),
                          ("Revise", "failed", "unavailable"))
+        with patch("bb_scripted_delivery.time.time", return_value=.015):
+            self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["successor"], data["successorPhase"], data["successorStatus"]),
+                         ("observed", "Revise", "unavailable"))
+        with patch("bb_scripted_delivery.time.time", return_value=.009):
+            self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["successor"], data["successorPhase"]), ("absent", "unavailable"))
         self.events.insert(-1, dict(action="waiting", stage="Revise", runId=child["id"], kind="pending"))
         self.driver.freeze(failure.exception)
         self.assertEqual(delivery_details(self.report["delivery"])["successorClearance"], "pending")
+        self.assertEqual(self.instance.bb.call_count, 2)
+        self.instance.history.assert_called_once()
         self.assertTrue(all(call.args[:2] == ("workflows", "list") for call in self.instance.bb.call_args_list))
 
     def test_owner_resumed_failure_requires_direct_stock_identity(self):
@@ -457,6 +471,24 @@ class RevisionFailureTests(unittest.TestCase):
                     driver.parent, driver.run, driver.handoff = parent, run, handoff
                     driver.freeze(DeliveryFailure("deadline"))
                     self.assertEqual(report["delivery"]["answerRecorded"], expected)
+
+    def test_initialization_interruption_preserves_signal_exit_and_removes_holds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def interrupt():
+                self.assertTrue((root / "hold-revision-response").exists())
+                self.assertTrue((root / "hold-first-revise").exists())
+                raise SystemExit(143)
+
+            instance = SimpleNamespace(root=root, bb=Mock())
+            with patch("bb_scripted_revision.configure_revision_fixture"), patch.object(ScriptedDelivery, "arm", side_effect=interrupt):
+                with self.assertRaises(SystemExit) as stopped:
+                    run_scripted_revision(instance, {})
+            self.assertEqual(stopped.exception.code, 143)
+            self.assertFalse((root / "hold-revision-response").exists())
+            self.assertFalse((root / "hold-first-revise").exists())
+            instance.bb.assert_not_called()
 
     def test_spawn_interruption_preserves_signal_exit_and_removes_holds(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -97,6 +97,34 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(raised.exception.category, "fixture")
         self.assertEqual(report["delivery"]["wait"], "submission")
 
+    def test_completed_submission_transitions_before_processing_same_poll_failure(self):
+        run = "wfr_fixture_review"
+        parent = "thr_fixture_parent"
+        handoff = "fixture-handoff"
+        blocker = dict(action="parent-report", thread=parent, handoff=handoff, notification=run,
+                       workflowId=run, settlement="blocked", checkoutReleased=False)
+        for event, category in ((blocker, "settlement"), (dict(action="error"), "fixture")):
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                stock = [dict(id=run, status="succeeded", phase="Review")]
+                bb = Mock(side_effect=[{"id": parent}, stock, stock])
+                instance = SimpleNamespace(root=root, checkout=root, project_id="fixture",
+                                           machine={"id": "fixture"}, bb=bb, thread_events=Mock(return_value=[]))
+                (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+                trace = [dict(action="cleared", stage="Review", runId=run), event]
+                (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trace))
+                report = {}
+                with patch("bb_trial.configure_greeting_fixture"):
+                    with self.assertRaises(DeliveryFailure) as raised:
+                        run_scripted(instance, report, timeout=1)
+
+                self.assertEqual(raised.exception.category, category)
+                self.assertEqual(report["delivery"]["wait"], "archive-release")
+                self.assertEqual(report["delivery"]["phase"], "Review")
+                self.assertEqual([call.args[:2] for call in bb.call_args_list],
+                                 [("thread", "spawn")] + [("workflows", "list")] *
+                                 (2 if category == "settlement" else 1))
+
     def test_seed_repeatable_and_json_requires_apply(self):
         with tempfile.TemporaryDirectory() as temp:
             a, b = Path(temp) / "a", Path(temp) / "b"
