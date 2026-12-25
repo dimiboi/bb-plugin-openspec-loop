@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { constants } from "node:os";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -21,6 +22,66 @@ async function exec(file: string, args: string[], env?: NodeJS.ProcessEnv) {
   }
 }
 
+type LinuxProbe = {
+  readdir(path: string): Promise<string[]>;
+  readFile(path: string, encoding: "utf8"): Promise<string>;
+  readlink(path: string): Promise<string>;
+  running(pid: number): Promise<boolean>;
+};
+const linuxProbe: LinuxProbe = { readdir, readFile, readlink, running };
+type ProcOperation = "cwd" | "fd-list" | "fd-link" | "fd-table";
+
+function errno(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && Object.hasOwn(constants.errno, code) ? code : "unknown";
+}
+
+async function linuxPidGone(pid: number, probe: LinuxProbe) {
+  try {
+    const status = await probe.readFile("/proc/self/status", "utf8");
+    // Signal PIDs can differ from procfs PIDs when procfs belongs to an outer namespace.
+    const namespacePid = /^NStgid:[ \t]+([1-9]\d*)[ \t]*$/m.exec(status)?.[1];
+    return namespacePid === String(process.pid) && !await probe.running(pid);
+  } catch {
+    return false;
+  }
+}
+
+export async function linuxProcessPaths(pid: number, probe = linuxProbe): Promise<string[]> {
+  const proc = "/proc/" + pid;
+  let operation: ProcOperation = "cwd";
+  let fd: string | undefined;
+  const incomplete = (code: string) => new Error(
+    `Linux process coverage incomplete: pid=${pid} operation=${operation} code=${code}` +
+    (operation === "fd-link" && fd !== undefined ? ` fd=${fd}` : ""),
+  );
+  try {
+    const found = [await probe.readlink(proc + "/cwd")];
+    operation = "fd-list";
+    const descriptors = await probe.readdir(proc + "/fd");
+    let checkTable = descriptors.length === 0;
+    operation = "fd-link";
+    for (fd of descriptors) {
+      try {
+        found.push(await probe.readlink(proc + "/fd/" + fd));
+      } catch (error) {
+        if (errno(error) !== "ENOENT") throw error;
+        checkTable = true;
+      }
+    }
+    if (!checkTable) return found;
+    // An exited thread-group leader can leave a live group with no visible descriptor table.
+    operation = "fd-table";
+    const status = await probe.readFile(proc + "/status", "utf8");
+    if (/^FDSize:[ \t]+[1-9]\d*[ \t]*$/m.test(status)) return found;
+  } catch (error) {
+    const code = errno(error);
+    if ((code === "ENOENT" || code === "ESRCH") && await linuxPidGone(pid, probe)) return [];
+    throw incomplete(code);
+  }
+  throw incomplete("unknown");
+}
+
 // Orphaned processes that started at or after `since` and work under one of `roots`.
 // Throws when the scan cannot complete, so a caller never mistakes a blind scan for an empty one.
 export async function detached(roots: string[], since: number): Promise<Detached[]> {
@@ -38,17 +99,7 @@ export async function detached(roots: string[], since: number): Promise<Detached
   if (!candidates.length) return [];
   const paths = new Map<number, string[]>();
   if (process.platform === "linux") {
-    for (const { pid } of candidates) {
-      const found: string[] = [];
-      try {
-        found.push(await readlink("/proc/" + pid + "/cwd"));
-        for (const fd of await readdir("/proc/" + pid + "/fd")) found.push(await readlink("/proc/" + pid + "/fd/" + fd).catch(() => ""));
-      } catch (error) {
-        // The process may have exited during the scan. Anything else is a coverage failure.
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Cannot read /proc/" + pid + ": " + error);
-      }
-      paths.set(pid, found);
-    }
+    for (const { pid } of candidates) paths.set(pid, await linuxProcessPaths(pid));
   } else {
     let pid = 0;
     for (const line of (await exec("lsof", ["-a", "-p", candidates.map(c => c.pid).join(","), "-Fpn"])).split("\n")) {

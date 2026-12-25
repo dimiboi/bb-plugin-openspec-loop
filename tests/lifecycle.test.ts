@@ -152,6 +152,35 @@ test("workspace drift after Review refuses advance and separately refuses Apply 
   assert.deepEqual(current(f, id).writerEvidence.grants, grants);
 });
 
+test("Linux process coverage failure blocks clearance and keeps the checkout held until an explicit close", async t => {
+  const f = harness(t);
+  const id = (await f.api.start("parent", request))!.handoff;
+  const { calls: [call] } = f.publish(id, "Review");
+  const blocker = "Linux process coverage incomplete: pid=123456 operation=fd-link code=EACCES fd=3";
+  const diagnostic = new RegExp(blocker);
+  const blockCoverage = () => {
+    f.hooks.detached = () => { throw new Error(blocker); };
+  };
+  blockCoverage();
+  await assert.rejects(phaseCall(f, call.childThreadId!, {
+    action: "begin", handoff: id, attempt: current(f, id).args.attempt, phase: "Review",
+  }), diagnostic);
+  assert.equal(current(f, id).clearance, undefined);
+  assert.equal((await f.api.status("parent", id))?.checkoutReleased, false);
+
+  delete f.hooks.detached;
+  await runPhase(f, id, accepted);
+  blockCoverage();
+  await assert.rejects(f.api.close("parent", id), diagnostic);
+  const held = await f.api.status("parent", id);
+  assert.match(held!.settlement!, diagnostic);
+  assert.equal(held!.checkoutReleased, false);
+  assert.equal(f.dispatches.length, 1);
+
+  delete f.hooks.detached;
+  assert.equal((await f.api.close("parent", id)).checkoutReleased, true);
+});
+
 test("Apply refuses begin when inputs drift during the host writability check", async t => {
   const { f, id } = await reviewed(t);
   const apply = await advanceTo(f, id, "apply");
