@@ -112,7 +112,7 @@ class DisposableBB:
                 shutil.copytree(toolchain, self.root / "instance/plugins" / toolchain.name, symlinks=True)
         self.checkout = self.root / "project"
         self.checkout.mkdir()
-        subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
+        subprocess.run(["git", "init", "-q", str(self.checkout)], check=True, capture_output=True)
         self.base, self.package = {}, None
         self.cleanup = {"portsClosed": None, "servicesStopped": None}
         self.processes = []
