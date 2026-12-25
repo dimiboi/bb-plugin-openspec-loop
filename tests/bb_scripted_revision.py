@@ -74,6 +74,10 @@ def wait_for_apply(driver, first):
         (e for e in events if e["action"] == "accepted-revision"), None), first)
 
 
+def wait_for_revise_clearance(driver, predecessor):
+    return driver.wait("revise-clearance", lambda _: driver.revise_clearances.get(predecessor), predecessor)
+
+
 def run_scripted_revision(instance, report, timeout=180, scope="within", delivery="lost", cli_mode="json"):
     root, bb = instance.root, instance.bb
     report["scenario"] = "scripted-apply-revision"
@@ -141,8 +145,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         report["milestone"] = "accepted-response-released"
         initial_completion = driver.completion("apply-completion", initial_apply)
         first_decision = answer_decision("initialRevision", initial_completion, initial_apply, 2)
-        driver.wait("revise-clearance", lambda events: any(
-            e["action"] == "cleared" and e["stage"] == "Revise" for e in events), initial_apply)
+        wait_for_revise_clearance(driver, initial_apply)
         replay_notice("duplicate of genuine completion while successor is active", initial_completion["notice"], "active-replay", initial_apply)
         active_runs = list_runs()
         check("activeDuplicateKeepsOneSuccessor", len(active_runs) == 3

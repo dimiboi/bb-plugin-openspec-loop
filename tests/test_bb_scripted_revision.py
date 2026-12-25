@@ -13,7 +13,8 @@ from urllib.error import URLError
 from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
 from test_bb_live_probe import event, notice
 
-from bb_scripted_revision import configure_revision_fixture, run_scripted_revision, wait_for_apply, saved_acceptance, saved_verify_checks
+from bb_scripted_revision import (configure_revision_fixture, run_scripted_revision, saved_acceptance,
+                                  saved_verify_checks, wait_for_apply, wait_for_revise_clearance)
 from bb_test_instance import NODE, REPO
 
 
@@ -152,10 +153,81 @@ class DeliveryTests(unittest.TestCase):
     def test_refused_resume_records_the_answer_and_stops_before_revise(self):
         self.events.append(dict(self.receipt, action="owner-failure", failure="resume-refused", answerRecorded=True))
         with self.assertRaisesRegex(DeliveryFailure, "resume-refused") as failure:
-            self.driver.wait("revise-clearance", lambda _: True)
+            wait_for_revise_clearance(self.driver, self.run_id)
         self.driver.freeze(failure.exception)
         self.assertTrue(self.report["delivery"]["answerRecorded"])
         self.assertEqual(self.report["delivery"]["wait"], "owner-resume")
+
+    def test_revise_clearance_waits_for_the_direct_successor(self):
+        child = self.bind()
+        child.update(id="wfr_fixture_revise", phase="Revise", status="running")
+        unrelated = "wfr_fixture_unrelated"
+        self.stock.append(dict(id=unrelated, resumedFromRunId="wfr_fixture_other"))
+        self.events.extend([
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(action="cleared", stage="Revise", runId=unrelated),
+            dict(action="waiting", stage="Revise", runId=child["id"], kind="pending"),
+        ])
+        direct = dict(action="cleared", stage="Revise", runId=child["id"])
+
+        def finish_clearance(_):
+            self.instance.history.assert_not_called()
+            self.events.append(direct)
+
+        with patch("bb_scripted_delivery.time.sleep", side_effect=finish_clearance) as poll:
+            self.assertEqual(wait_for_revise_clearance(self.driver, self.run_id), direct)
+        poll.assert_called_once()
+        self.instance.history.assert_called_once()
+        self.assertIn(child["id"], self.driver.runs)
+        self.assertNotIn(unrelated, self.driver.runs)
+
+    def test_earlier_unrelated_clearance_cannot_enable_its_parent_failure(self):
+        child = self.bind()
+        child.update(id="wfr_fixture_revise", phase="Revise", status="running")
+        unrelated = "wfr_fixture_unrelated"
+        self.stock.append(dict(id=unrelated, resumedFromRunId="wfr_fixture_other"))
+        direct = dict(action="cleared", stage="Revise", runId=child["id"])
+        self.events.append(dict(action="cleared", stage="Revise", runId=unrelated))
+        self.driver.wait("decision-replay", lambda _: True, self.run_id)
+        self.events.extend([
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(self.receipt, notification=unrelated, workflowId=unrelated, failure="blocked"),
+            direct,
+        ])
+        self.assertEqual(wait_for_revise_clearance(self.driver, self.run_id), direct)
+        self.assertNotIn(unrelated, self.driver.runs)
+
+    def test_revise_clearance_requires_matching_stock_history(self):
+        child = self.bind()
+        child.update(id="wfr_fixture_revise", phase="Revise", status="running")
+        self.events.extend([dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id),
+                            dict(action="cleared", stage="Revise", runId=child["id"])])
+        for field, value in (("originThreadId", "thr_fixture_other"), ("args", {"handoff": "other"}),
+                             ("resumedFromRunId", "wfr_fixture_other")):
+            with self.subTest(field=field):
+                self.instance.history.return_value = [dict(child, **{field: value})]
+                with self.assertRaisesRegex(DeliveryFailure, "^lineage$"):
+                    wait_for_revise_clearance(self.driver, self.run_id)
+                self.assertNotIn(child["id"], self.driver.runs)
+
+    def test_revise_clearance_proof_must_arrive_before_the_deadline(self):
+        child = self.bind()
+        child.update(id="wfr_fixture_revise", phase="Revise", status="running")
+        self.events.extend([dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id),
+                            dict(action="cleared", stage="Revise", runId=child["id"])])
+        with patch("bb_scripted_delivery.time.monotonic") as clock:
+            clock.return_value = 10
+            self.driver.deadline = 11
+
+            def finish_history(*args, timeout):
+                self.assertEqual(timeout, 1)
+                clock.return_value = 11
+                return [child]
+
+            self.instance.history.side_effect = finish_history
+            with self.assertRaisesRegex(DeliveryFailure, "^timeout$"):
+                wait_for_revise_clearance(self.driver, self.run_id)
+        self.assertNotIn(child["id"], self.driver.runs)
 
     def test_owner_resumed_run_failure_stops_before_clearance(self):
         from bb_trial import delivery_details
@@ -176,7 +248,7 @@ class DeliveryTests(unittest.TestCase):
         self.instance.bb.assert_called_once()
         self.events.append(dict(self.receipt, notification=child["id"], workflowId=child["id"], failure="blocked"))
         with self.assertRaisesRegex(DeliveryFailure, "^blocked$") as failure:
-            self.driver.wait("revise-clearance", lambda _: True, self.run_id)
+            wait_for_revise_clearance(self.driver, self.run_id)
         self.assertIn(child["id"], self.driver.runs)
         self.assertNotIn("wfr_fixture_unrelated", self.driver.runs)
         self.instance.bb.side_effect = subprocess.TimeoutExpired("bb", 1)
