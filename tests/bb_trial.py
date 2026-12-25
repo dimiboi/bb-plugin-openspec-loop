@@ -232,6 +232,8 @@ def delivery_details(evidence):
                  "scope-review", "review-completion", "archive-release", "closed-replay",
                  "parent-idle", "assertions"),
         "phase": TRIAL_PHASES,
+        "successorPhase": TRIAL_PHASES,
+        "successorClearance": ("pending", "gate-error", "cleared"),
         "stockStatus": ("queued", "running", "succeeded", "failed", "cancelled",
                         "submission-pending", "submission-outcome-unknown"),
         "category": ("settlement", "inspection", "command", "malformed", "deadline",
@@ -240,6 +242,7 @@ def delivery_details(evidence):
                      "archive-held", "lineage", "assertion", "blocked", "resume-refused",
                      "answer-refused"),
     }
+    choices["successorStatus"] = choices["stockStatus"]
     evidence_keys = ("notice", "accepted", "fixtureReport", "reply", "successor", "injected")
     choices.update(dict.fromkeys(evidence_keys, ("observed", "absent")))
     result = {key: allowed(evidence.get(key), values) for key, values in choices.items()}

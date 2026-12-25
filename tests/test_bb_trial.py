@@ -133,14 +133,16 @@ class TrialTests(unittest.TestCase):
             "failureStage": "execution", "delivery": {"wait": "owner-resume", "phase": "Apply",
                 "stockStatus": "failed", "category": "resume-refused", "notice": "observed", "accepted": "absent",
                 "fixtureReport": "observed", "reply": "unavailable", "successor": "unavailable",
+                "successorPhase": "unavailable", "successorStatus": "unavailable", "successorClearance": "unavailable",
                 "injected": "unavailable", "checkoutReleased": "unavailable", "answerRecorded": True},
             "cleanup": {"portsClosed": False, "servicesStopped": "unavailable", "temporaryRootRemoved": True},
             "secondaryFailures": ["service-teardown"]})
         report["delivery"].update(wait="private-value", phase="private-value", stockStatus="private-value",
+                                  successorPhase="private-value", successorStatus="private-value", successorClearance="private-value",
                                   category="settlement")
         delivery = failure_summary(report)["delivery"]
         self.assertEqual(delivery["category"], "settlement")
-        for key in ("wait", "phase", "stockStatus"):
+        for key in ("wait", "phase", "stockStatus", "successorPhase", "successorStatus", "successorClearance"):
             self.assertEqual(delivery[key], "unavailable")
 
     def test_secondary_failure_after_success_has_a_summary(self):

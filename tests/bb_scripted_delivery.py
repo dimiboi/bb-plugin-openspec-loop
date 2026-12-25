@@ -91,7 +91,7 @@ class ScriptedDelivery:
         if (child["id"] != children[0]["id"] or child.get("resumedFromRunId") != run
                 or child["args"]["handoff"] != self.handoff or child["originThreadId"] != self.parent):
             raise DeliveryFailure("lineage")
-        return current, child["id"]
+        return current, child
 
     def check_progress(self, deadline):
         for index, event in enumerate(self.events):
@@ -123,10 +123,10 @@ class ScriptedDelivery:
                     _, successor = self.stock(run, deadline)
                 except Exception as error:
                     raise DeliveryFailure(failure or "lineage") from error
-                if not successor or (bound and bound != run and bound != successor):
+                if not successor or (bound and bound != run and bound != successor["id"]):
                     raise DeliveryFailure(failure or "lineage")
-                self.runs.add(successor)
-                self.run = successor
+                self.runs.add(successor["id"])
+                self.run = successor["id"]
             self.checked.add(index)
 
     def wait(self, name, predicate, run=None, deadline=None):
@@ -222,8 +222,15 @@ class ScriptedDelivery:
         receipt = genuine[-1] if genuine else {}
         if run == last.get("runId"):
             data["phase"] = last.get("stage", "unavailable")
+        decision = receipt.get("decision")
         for event in self.events:
-            if event.get("action") == "owner-failure" and event.get("workflowId") == run:
+            if event.get("thread") != self.parent:
+                continue
+            if (event.get("action") == "owner-decision-answered" and event.get("runId") == run
+                    and isinstance(decision, dict) and decision.get("id") and event.get("decision") == decision["id"]):
+                data["answerRecorded"] = True
+            if (event.get("action") == "owner-failure" and event.get("workflowId") == run
+                    and event.get("handoff") == self.handoff and not data.get("answerRecorded")):
                 data["answerRecorded"] = event.get("answerRecorded") is True
         for field in ("phase", "stockStatus", "checkoutReleased"):
             if field in receipt:
@@ -243,8 +250,15 @@ class ScriptedDelivery:
         try:
             current, successor = self.stock(run, deadline, before)
             data["successor"] = presence(successor)
-            if current.get("finishedAt") is None or current["finishedAt"] <= before:
+            if (current.get("startedAt") or 0) <= before and (current.get("finishedAt") or 0) <= before:
                 data["stockStatus"] = current["status"]
                 data["phase"] = current.get("phase") or data["phase"]
+            if successor and (successor.get("startedAt") or 0) <= before:
+                if (successor.get("finishedAt") or 0) <= before:
+                    data["successorStatus"] = successor.get("status")
+                gate = next((e for e in reversed(self.events) if e.get("runId") == successor["id"]
+                             and e.get("action") in ("waiting", "cleared")), {})
+                data["successorPhase"] = gate.get("stage") or successor.get("phase")
+                data["successorClearance"] = "cleared" if gate.get("action") == "cleared" else gate.get("kind")
         except Exception:
             pass

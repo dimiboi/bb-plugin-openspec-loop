@@ -29,7 +29,7 @@
 ## Verification notes
 
 - Controlled coordinator responses reproduced the original harness stall before the fix. The regression now follows the same Review completion into the scripted parent and Python wait. A finishing worker can settle and dispatch Apply once. Conflicting inventory and a failed process scan leave the checkout held.
-- On the pinned toolchain, 41 focused Node tests, the separate native release check, 102 offline Python tests, typecheck, five archived-copy documentation tests and strict validation passed. The forced CI failure exited with code 1 after teardown and kept the primary failure without exposing the private test values.
+- On the pinned toolchain, 41 focused Node tests, the separate native release check, 103 offline Python tests, typecheck, five archived-copy documentation tests and strict validation passed. The forced CI failure exited with code 1 after teardown and kept the primary failure without exposing the private test values.
 - Hosted Linux verified the five scripted deliveries, the stock replay control and the Python harness. The local host could not run the process inventory check. In an initial hosted run, a separate Archive dispatch control stopped at Verify after Linux denied a process-directory read. Preserve the refusal. This observation does not identify the earlier revision trial's trigger.
 - Independent review identified gaps in deadline coverage, reply attribution and evidence capture. The fixes cover startup, in-delivery stock reads, post-closeout replay, a partial trace, active stock runs and a second input in an accepted turn. Final hosted results belong in the pull request.
 
@@ -37,4 +37,4 @@
 
 - After verification, archive the completed change and check the synchronized trial requirements.
 - Record hosted results in the pull request and hand off the verified candidate for human approval and manual merge.
-- Compare the next ordinary failure with the recorded hypotheses. Leave the historical trigger unresolved unless direct evidence identifies it.
+- A later beyond-scope trial stopped while awaiting Revise clearance. The Apply notice, parent reply and direct successor were observed. This rules out a missing wake-up at that transition. The summary did not establish the worker's failure cause. A regression now checks the linked successor's clearance and the matching owner acknowledgement separately from the intentionally failed Apply run. The historical trigger remains unresolved.

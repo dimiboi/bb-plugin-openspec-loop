@@ -71,6 +71,38 @@ class DeliveryTests(unittest.TestCase):
         self.rows.insert(-1, event("turn/input/accepted", 6, clientRequestId="another"))
         self.assertEqual(self.snapshot()["reply"], "unavailable")
 
+    def test_clearance_failure_keeps_owner_and_successor_evidence_separate(self):
+        from bb_trial import delivery_details
+        self.stock[0].update(phase="Apply", status="failed")
+        child = self.bind()
+        child.update(status="running", finishedAt=None)
+        self.events.extend([dict(self.receipt, decision={"id": "expected"}),
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(action="waiting", stage="Revise", runId=child["id"], kind="gate-error", reason="private"),
+            dict(action="cleared", stage="Verify", runId="wfr_fixture_unrelated"),
+            dict(action="error", message="private")])
+        with self.assertRaises(DeliveryFailure) as failure:
+            self.driver.wait("revise-clearance", lambda _: False, self.run_id)
+        self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["phase"], data["stockStatus"], data["answerRecorded"]), ("Apply", "failed", True))
+        self.assertEqual((data["successorPhase"], data["successorStatus"], data["successorClearance"]),
+                         ("Revise", "running", "gate-error"))
+        self.assertNotIn("private", json.dumps(data))
+        child.update(startedAt=101, phase="Revise")
+        with patch("bb_scripted_delivery.time.time", return_value=.1):
+            self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual(data["successor"], "observed")
+        for key in ("successorPhase", "successorStatus", "successorClearance"):
+            self.assertEqual(data[key], "unavailable")
+        self.events[1]["decision"] = "different"
+        child["originThreadId"] = "thr_fixture_other"
+        self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        for key in ("answerRecorded", "successorPhase", "successorStatus", "successorClearance"):
+            self.assertEqual(data[key], "unavailable")
+
     def test_snapshot_keeps_new_valid_records_and_running_stock_status(self):
         self.driver.wait("apply-completion", lambda _: True, self.run_id)
         self.stock[0].update(status="running", finishedAt=None)

@@ -40,6 +40,7 @@ When a trial fails and reaches reporting, the command prints a sanitized JSON su
 | `notice` and `accepted` | BB requested a genuine completion turn and the parent accepted its input. An injected replay is counted separately under `injected`. |
 | `fixtureReport` and `reply` | The fixture recorded its decision and BB recorded a parent reply. A trace alone cannot establish reply delivery. |
 | `successor` | Stock history links a new run to this exact completion and handoff, even if a command reply was lost. Look at that next run before diagnosing a dispatch stall. |
+| `successorPhase`, `successorStatus` and `successorClearance` | These describe the linked worker separately from the completed run. The last observed clearance was pending, the command failed (`gate-error`), or the worker cleared. A command error alone cannot identify its cause. |
 | `category` and `checkoutReleased` | A `settlement` blocker ends the trial with the checkout held. Only `settling` progress permits a brief same-ID recheck within the remaining budget and Loop's ten-minute window. Successful closeout requires both `confirmed-archive` and release. |
 | `cleanup` and `secondaryFailures` | Check service shutdown, closed ports and temporary directory removal separately from the original failure. |
 
