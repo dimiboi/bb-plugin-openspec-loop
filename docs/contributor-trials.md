@@ -33,7 +33,7 @@ inconclusive execution returns 2. Usage that BB cannot establish is `unavailable
 
 The greeting, scripted brief delivery and revision trials use `--timeout` (180 seconds by default) for each stretch of work between driver actions. The clock starts before spawning the parent, releasing a worker hold or sending an owner instruction. Consecutive observations share the remaining time. For example, waiting for submission and then for Apply to accept a revision uses one budget. An injected duplicate has its own acknowledgement deadline and cannot extend delivery.
 
-When a trial fails and reaches reporting, the command prints a sanitized JSON summary after teardown. The local report stays at the requested `--report` path. Start with the scenario, variant and `delivery.wait`. Check the phase and stock status separately from the failure category. A blocked Review can explain a timeout waiting for Apply.
+When a trial fails and reaches reporting, the command prints a sanitized JSON summary after teardown. The local report stays at the requested `--report` path. Start with the scenario, variant and `delivery.wait`. Check the phase and stock status separately from the failure category. A blocked Review can explain a timeout waiting for Apply. The `timeout` category also covers a driver operation that timed out while spawning the parent, sending a replay or reading thread events.
 
 | Observation | Interpretation |
 | --- | --- |

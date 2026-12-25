@@ -31,6 +31,7 @@
 - [x] 5.1 Recognize a resumed run that fails before clearance. Test direct lineage, unrelated runs, stock lookup failures and separation of predecessor and successor evidence.
 - [x] 5.2 Process a complete blocker before a partial trace tail and identify greeting and brief startup failures during submission. Test both with the original deadline.
 - [x] 5.3 Preserve uncertainty after a lost answer acknowledgement and keep signal exits intact during revision cleanup. Test the acknowledged path and release of both holds.
+- [x] 5.4 Report driver timeouts during parent startup, replay and thread history reads under the affected wait. Preserve other failure categories.
 
 ## Verification notes
 

@@ -97,6 +97,21 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(raised.exception.category, "fixture")
         self.assertEqual(report["delivery"]["wait"], "submission")
 
+    def test_parent_spawn_timeout_before_submission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = SimpleNamespace(root=root, checkout=root, project_id="fixture", machine={"id": "fixture"},
+                                       bb=Mock(side_effect=subprocess.TimeoutExpired("bb", 1)))
+            report = {}
+            with patch("bb_trial.configure_greeting_fixture"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    run_scripted(instance, report, timeout=1)
+
+            instance.bb.assert_called_once()
+            self.assertEqual(instance.bb.call_args.args[:2], ("thread", "spawn"))
+            data = report["delivery"]
+            self.assertEqual((data["wait"], data["category"]), ("submission", "timeout"))
+
     def test_completed_submission_transitions_before_processing_same_poll_failure(self):
         run = "wfr_fixture_review"
         parent = "thr_fixture_parent"

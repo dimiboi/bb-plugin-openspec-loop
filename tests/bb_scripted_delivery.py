@@ -3,6 +3,7 @@ import hashlib
 import json
 import subprocess
 import time
+from urllib.error import URLError
 
 from bb_live_probe import _notice
 from bb_live_revision import handling_turn
@@ -253,8 +254,12 @@ class ScriptedDelivery:
         data = self.report["delivery"] = dict.fromkeys(
             ("phase", "stockStatus", "notice", "accepted", "fixtureReport", "reply", "successor",
              "injected", "checkoutReleased"), "unavailable")
-        data.update(wait=self.wait_name, category=getattr(error, "category",
-                    "assertion" if isinstance(error, AssertionError) else "fixture"))
+        if (isinstance(error, (subprocess.TimeoutExpired, TimeoutError))
+                or isinstance(error, URLError) and isinstance(error.reason, TimeoutError)):
+            category = "timeout"
+        else:
+            category = "assertion" if isinstance(error, AssertionError) else "fixture"
+        data.update(wait=self.wait_name, category=getattr(error, "category", category))
         deadline = time.monotonic() + 5
         last = next((e for e in reversed(self.events) if e.get("action") == "cleared"), {})
         run = self.run or last.get("runId")

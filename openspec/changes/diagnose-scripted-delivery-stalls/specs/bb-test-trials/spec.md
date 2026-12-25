@@ -98,6 +98,10 @@ The runner SHALL retain a compact local report outside the disposable instance o
 - **WHEN** a receipt names a new binding but a stock lookup times out or fails
 - **THEN** the driver distinguishes lookup failure from conflicting lineage and keeps the new run's phase and status separate from the predecessor's notice
 
+#### Scenario: A driver operation times out
+- **WHEN** spawning the parent, sending a replay or reading thread events times out
+- **THEN** the local report and CI summary retain the named wait and classify the failure as `timeout`
+
 #### Scenario: The answer acknowledgement is lost
 - **WHEN** an answer may have been saved and the parent cannot establish the outcome
 - **THEN** the report marks `answerRecorded` unavailable and the parent never resends the answer

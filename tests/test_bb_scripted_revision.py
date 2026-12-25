@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
 from test_bb_live_probe import event, notice
@@ -252,11 +253,31 @@ class DeliveryTests(unittest.TestCase):
         self.driver.freeze(failure.exception)
         data = self.report["delivery"]
         self.assertEqual((data["wait"], data["phase"], data["injected"]), ("active-replay", "Review", "observed"))
-        self.instance.bb = Mock(side_effect=RuntimeError())
-        with self.assertRaises(RuntimeError) as failed_send:
-            self.driver.replay("active-replay", replay, self.run_id)
-        self.driver.freeze(failed_send.exception)
-        self.assertEqual(self.report["delivery"]["injected"], "absent")
+        for error, category in ((RuntimeError("timed out"), "fixture"),
+                                (subprocess.TimeoutExpired("bb", 1), "timeout")):
+            with self.subTest(error=type(error)):
+                self.instance.bb = Mock(side_effect=error)
+                with self.assertRaises(type(error)) as failed_send:
+                    self.driver.replay("active-replay", replay, self.run_id)
+                self.driver.freeze(failed_send.exception)
+                data = self.report["delivery"]
+                self.assertEqual((data["category"], data["injected"]), (category, "absent"))
+
+    def test_completion_history_failure_preserves_category(self):
+        self.events.append(self.receipt)
+        for error, category in ((TimeoutError(), "timeout"),
+                                (URLError(TimeoutError()), "timeout"),
+                                (URLError(ConnectionRefusedError("timed out")), "fixture"),
+                                (DeliveryFailure("settlement"), "settlement"),
+                                (AssertionError(), "assertion")):
+            with self.subTest(error=repr(error)):
+                self.instance.thread_events.side_effect = error
+                with self.assertRaises(type(error)) as failure:
+                    self.driver.completion("review-completion", self.run_id)
+                self.driver.freeze(failure.exception)
+                data = self.report["delivery"]
+                self.assertEqual((data["wait"], data["category"], data["notice"]),
+                                 ("review-completion", category, "unavailable"))
 
     def test_partial_sources_and_late_events_cannot_rewrite_failure(self):
         self.instance.thread_events.side_effect = TimeoutError()
