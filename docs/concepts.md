@@ -1,6 +1,6 @@
 # Loop concepts
 
-Read this when you want to understand the IDs, claims and state changes shared by the guides.
+A **handoff** tracks one change from plan admission to closeout. A **run** does one phase. For example, a clean delivery uses four runs under one handoff. If Review sends findings to Revise, the repair and the next Review each get their own run. See [which ID to use](guides/follow-progress.md) at each step.
 
 ## Terms
 
@@ -8,13 +8,13 @@ Read this when you want to understand the IDs, claims and state changes shared b
 | --- | --- |
 | Preparation | Owner-scoped reservation for writing the agreed brief into native artifacts. Its ID becomes the handoff ID when start admits that plan. |
 | Handoff | Durable Loop record for one named OpenSpec change. Holds the pinned workspace, current attempt, owner decisions and delivery evidence. Its ID stays stable across resumes. |
-| Attempt | One Loop submission reservation. It gets an ID before stock returns a run ID. A successful owner resume creates a successor attempt with a stock predecessor. |
+| Attempt | One Loop submission reservation. It gets an ID before stock returns a run ID. Advancing to another phase or resuming settled work creates a new attempt. |
 | Run | The stock BB Workflows execution bound to an attempt after Loop verifies its identity. |
 | Worker | Thread created by stock Workflows for a live phase call. Its clearance is scoped to the pinned assignment and stock identity. |
 | Owner and parent | The owner is the person who directs the change. The parent is the originating BB project thread that owns the handoff and can exercise the controls on the owner's instruction. |
 | Checkout claim | The preparation or open handoff's exclusive ownership of the canonical Git worktree root on its BB host and plugin database. |
 | Archive intent and hold | The recorded intent pins the expected native closeout and its destination before the archive invocation. Its hold protects the physical main-spec root, including when separate worktrees share a planning store. |
-| Settlement | Proof that the bound run, its resume ancestry and their writers are accounted for and have stopped work relevant to the handoff. |
+| Settlement | Proof that the bound run, its predecessor runs and their writers are accounted for and have stopped work relevant to the handoff. |
 | Disposition | Loop's recorded closeout verdict. See [Status JSON](reference/status.md) for its values and separate stock execution status. |
 
 ## Handoff states
@@ -25,7 +25,7 @@ flowchart TD
     reserved["Pending reservation"] -->|Verified binding| bound["Bound run, checkout held"]
     reserved -->|Eligible exact abandonment| closed["Owner closed, checkout released"]
     bound -->|Settled owner close| closed
-    bound -->|Owner resume qualifies| successor["Successor attempt"]
+    bound -->|Advance or resume qualifies| successor["Successor attempt"]
     successor -->|Verified binding| bound
     bound -->|Native archive authorized| intent["Archive intent, both claims held"]
     intent -->|Conflicting observation| inspection["Inspection, both claims held"]
@@ -39,9 +39,13 @@ A pending or uncertain resume keeps the claim and predecessor evidence. A confir
 
 ## Owner-driven continuation
 
-Loop does not mutate open handoffs or dispatch successors in the background. Each phase runs as one stock Workflows run. When BB delivers the completion notice, the owning parent runs `bb openspec-loop advance <completed-run-id> --json`; Loop finds the current non-superseded saved acceptance for that exact run, attempt, phase, call and worker, applies the fixed transition table, and reserves at most one successor after the settlement and input gates. Repeated `advance` calls for the same run are idempotent.
+BB sends the completion notice to the parent. Loop has no background dispatcher. The parent runs `bb openspec-loop advance <completed-run-id> --json` for that notice, even if a newer phase is already visible. Repeating the same ID cannot start a second successor.
 
-The transition table is: Review `next`→Apply, Review `iterate`→Revise→Review, Revise `next`→Review, Apply `next`→Verify, Verify `next`→Archive, Verify `iterate`→Apply repair→Verify. `escalate` ends the run for the parent. Writers cannot iterate. Loop does not automatically retry failed calls, recover infrastructure failures, revise plans, or accept missing command exits. The parent reads the current status and uses only explicit `advance`, `resume`, `answer`, `stop` or `close` controls. Every launch still runs the launch gate in the [status reference](reference/status.md#launch-gate).
+Loop matches the saved acceptance to the exact run, attempt, phase, call and worker. It checks that the acceptance is still current, the workspace matches and the previous work has settled. A stock success alone cannot authorize a transition.
+
+- **`next` or `iterate`** follows the [phase table](reference/phases.md#three-destination-outcome) if the [launch gate](reference/status.md#launch-gate) allows it.
+- **`escalate`, a failed call or a blocked gate** leaves the parent to [inspect the evidence and handle decisions](guides/review-repair-resume.md). An answer is delivered on explicit resume.
+- **Archive** uses [disk evidence and settlement](guides/close-out.md). Confirmation and checkout release are separate observations.
 
 ## Settlement
 

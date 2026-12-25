@@ -1,0 +1,120 @@
+# Disposable contributor trials
+
+Run commands from the repository root after [setting up the test environment](../CONTRIBUTING.md#test-environment). For a required check, use a [deterministic trial](#deterministic-trials). The [optional Codex trials](#optional-codex-trials) require local access and can incur charges.
+
+[`tests/bb_test_instance.py`](../tests/bb_test_instance.py) owns private instance setup,
+scoped CLI calls, source copies and teardown for both `npm run test:stock -- --case fresh`
+and the contributor trial. It starts a server and host with private ports, HOME and BB
+storage. It copies only the installed build toolchain cache. Provider logins and BB
+settings are not copied. Use the pinned Node on PATH and the contributor dependency checks.
+
+## Deterministic trials
+
+### Greeting and harness
+
+The default trial uses deterministic ACP workers, the versioned greeting fixture and
+an agreed JSON flag plan. It makes no paid model calls. Reports must be outside the
+disposable root. Choose a different filename when retaining several comparisons.
+
+```sh
+npm run test:trial -- --source . --report /tmp/bb-harness-greeting.json
+npm run test:harness
+```
+
+`--source` selects the package bytes to copy and install, including local edits.
+Reports fingerprint the fixture, source and installed copy, record external CLI
+assertions, native archive count, canonical specification update, checkout release,
+BB version and service teardown. Scratch repositories and logs are removed even on
+failure. The report retains compact partial evidence without provider transcripts,
+credentials or local filesystem paths. A failure returns exit code 1. Blocked or
+inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
+
+### Brief preparation and delivery
+
+The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The guidance control inspects the actual ACP input for a fresh parent and a stock child, and checks that only the parent receives the delivery instruction.
+
+```sh
+npm run test:trial -- --brief-guidance-control --source . --report /tmp/brief-guidance.json
+npm run test:trial -- --brief-delivery --source . --report /tmp/brief-scripted.json
+```
+
+### Plan revision
+
+The revision trials install the selected plugin and exercise an accepted Apply revision on the greeting fixture. Run the in-scope case, the acceptance-criterion change, and the delivered-response control separately.
+
+```sh
+npm run test:trial -- --revision within --source . --report /tmp/revision-within.json
+npm run test:trial -- --revision beyond --source . --report /tmp/revision-beyond.json
+npm run test:trial -- --revision delivered --source . --report /tmp/revision-delivered.json
+```
+
+Each case checks a separate stock run per phase. The lost-response cases drop Apply's reply after Loop saves its escalation. A duplicate notice cannot authorize Revise. The scripted owner answers the plan decision and resumes after settlement. In the beyond-scope case, independent Review escalates the changed acceptance criterion for a second owner answer and a fresh Revise and Review. Inspect the report for the destination and phase sequence, plain and JSON outputs, one archive and checkout release. Injected notices are identified separately from owner inputs and BB notifications.
+
+### Stock correction
+
+To see how stock BB requests a missing structured result, run the deterministic ACP probe. The worker ends its first turn without a result and submits one when Workflows asks again. The report records the stock call's repair count, the origin of the new input and whether the same worker received it.
+
+```sh
+python3 tests/bb_stock_correction_probe.py --source . --report /tmp/stock-correction.json --timeout 60
+```
+
+## Optional Codex trials
+
+Run these only on explicit request. Install Codex and sign in
+with its supported local CLI login first (`codex login status` checks availability).
+The driver keeps BB HOME and storage private and explicitly forwards the existing
+`CODEX_HOME` (or the invoking user's default Codex home) to the disposable provider.
+It never reads, copies or links authentication files, and strips API key variables.
+Codex may write its own normal session state to that provider home. A missing login
+or unavailable in-instance model blocks the probe before a parent or child launches.
+The driver never substitutes another model.
+
+### Settlement control
+
+These two controls check local native login and model availability, then use deterministic ACP for every role. Compare whether explicit resume can proceed with and without a recorded decline for the exact failed request.
+
+```sh
+npm run test:trial -- --revision-retry-control enabled --source . --report /tmp/retry-enabled.json
+npm run test:trial -- --revision-retry-control disabled --source . --report /tmp/retry-disabled.json
+```
+
+### Brief delivery
+
+The optional local Codex trial gives the agreed brief to the parent, observes the artifacts at first Review, then follows the ordinary delivery through independent Codex Verify and archive.
+
+```sh
+npm run test:trial -- --live-brief-delivery --source . --report /tmp/brief-native.json --timeout 480
+```
+
+### Revision at the owner gate
+
+To exercise the installed parent skill on a lost Apply reply, run the native revision trial with local Codex login.
+
+```sh
+npm run test:trial -- --live-revision --source . --report /tmp/revision-native.json --timeout 300
+```
+
+The native Codex parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response after Apply requests a plan revision. The trial reports `blocked` at the unanswered owner decision. It checks stock completion notices, parent commands, phase history, effective selections and interventions. Stock workers inherit the parent's `accept-edits` permission mode. Use the scripted cases to exercise owner answers and resumed delivery.
+
+### Completion notices
+
+```sh
+npm run test:trial -- --live --source . --report /tmp/bb-harness-live.json --timeout 180
+```
+
+The intended selection is Codex `gpt-6-luna`, medium reasoning for the parent and
+low reasoning for two children, with ordinary service. The single assignment
+authorizes exactly two single-child stock workflows. A bounded fixture barrier
+releases the first child only after the parent ends its launch turn. This control
+sends no parent message. The driver stops excess dispatches or a timed-out trial.
+`--timeout` accepts 10–300 seconds. These work limits are not a monetary ceiling.
+
+Interpret a positive result only with the full event chain: the original parent's
+ended launch turn, BB completion notice, second dispatch by that parent, distinct
+children, effective model evidence and independently checked fixture outputs. A
+human tool approval in either parent or child counts as an intervention, including
+an approval with no follow-up message. Provider interaction events may establish
+an automatic resolution. Unresolved attribution is unknown. A catalog selection
+alone does not prove access or provider-effective reasoning. Missing events,
+provider access, usage or attribution must stay explicit. A behavioral failure is
+an observed result only after the required access and event evidence exists.

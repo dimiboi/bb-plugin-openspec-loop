@@ -1,8 +1,8 @@
 # CLI reference
 
-Read this when you need a command's exact arguments or output format.
+Run `bb openspec-loop` in a BB project thread. Use the owning parent for handoff controls. Where the syntax says `<handoff-or-run>`, use the handoff ID or its bound BB Workflows run ID.
 
-Run these commands in a BB project thread. Handoff controls are scoped to the owning parent. A bound stock run ID can stand in for the handoff ID where the usage says `<handoff-or-run>`.
+## Syntax
 
 ```text
 bb openspec-loop prepare <change> --brief <agreed-brief-text> [--existing-plan] [--store <id>] [--checkout <path>] [--json]
@@ -18,18 +18,43 @@ bb openspec-loop resolve <handoff> <intent> --observation <digest> [--json]
 bb openspec-loop phase <operation-json> [--json]
 ```
 
-| Command | Arguments and constraints |
-| --- | --- |
-| `prepare` | Reserve the named change and checkout for parent planning. Supply the agreed brief. When explicitly adopting an identified partial plan, add `--existing-plan`. Replay with the same brief and location to recover the reservation. |
-| `release` | Release an unpromoted preparation by ID from its owning parent. Its planning files remain available. |
-| `start` | Give at most one change name of at most 100 characters, using lowercase ASCII letters or digits grouped with single hyphens. With no name, Loop uses the only active change in the resolved root. With none it refuses with `No active change. Write the plan in the parent first.`, and with several it refuses with `Several active changes: <names>. Name one.` The plan must already exist and pass admission. A missing change directory reports `No active plan at <dir>. Write the plan in the parent first.` `--store` selects a registered store. A store-backed start requires an explicit `--checkout` unless the OpenSpec declaration identifies the implementation checkout. Any explicit checkout must be absolute and resolve to the parent’s Git root. See [Start a handoff](../guides/start.md). |
-| `status` | Give zero or one ID. With no ID, return the active preparation when it is the parent's only open record, otherwise the newest handoff for that parent or JSON `null`. When the parent has several open records, return `{ records }` listing each one without rechecking it. A preparation ID resolves to its planning receipt until promotion, then to its delivery handoff. Loop deletes a closed handoff 30 days after it closes, so a closed handoff's ID is unknown after that. `--workflow` is a hint only and cannot establish a binding. See [Status JSON](status.md). |
-| `advance` | Give the exact stock run ID from the completion notice in the owning parent. Loop selects the current non-superseded saved outcome for that run and applies the fixed phase table after settlement and input checks. Concurrent or repeated calls for that completed run share one successor reservation. See [Follow progress](../guides/follow-progress.md). |
-| `close` | Give one ID for settled owner closure. `--abandon-unbound` is exclusive to `close` and requires the exact handoff ID and attempt for an initial unbound submission without execution evidence. Repeating `close` returns the recorded closure for 30 days; after that the handoff is deleted and the ID is unknown. |
-| `stop` | Give one ID to stop the handoff while retaining it. Loop saves the stop first, even while a peer holds an archive intent on the shared planning root, and then requests cancellation of the bound run, or of a run stock acknowledged before it was bound. A cancellation that fails still returns success, and the report's `cancellation` names the error and this same command as its retry. Repeating `stop` re-requests an outstanding cancellation once. |
-| `resume` | Give one ID. `--verify-only` is exclusive to `resume` and requires an eligible direct Verify checkpoint from a saved Apply acceptance. |
-| `answer` | Give exactly the handoff, attempt and decision IDs and a nonblank `--answer` for the scoped owner decision. |
-| `resolve` | Give the handoff and intent IDs and a nonempty `--observation` digest. Loop checks the matching observation before release. |
-| `phase` | Internal to Workflows workers, as is the `openspec_loop_phase` tool. Takes one JSON argument validated against the phase input schema. See [Phases and verdicts](phases.md). |
+With no command or with `--help`, Loop prints usage. Successful commands return JSON, indented by default and compact with `--json`. A CLI error exits with code 1 and writes a diagnostic to stderr. With `--json`, it also writes `{ "error": "diagnostic" }` to stdout. Check the returned report for delivery blockers even when the command succeeds.
 
-`--help` or calling `bb openspec-loop` without a command prints the usage lines. Successful commands return JSON, pretty-printed by default and compact with `--json`. A failure exits with code 1 and writes the diagnostic to stderr. With `--json` it also writes `{ "error": "diagnostic" }` to stdout.
+## Prepare and start
+
+| Command | Use and constraints |
+| --- | --- |
+| `prepare` | Reserve the named change and checkout for parent planning. Quote the nonblank agreed brief as one argument. Use `--existing-plan` only after identifying and selecting a partial plan for that brief. Repeat with the same brief and workspace to recover the reservation. After native scaffold creation, repeat before writing artifacts to pin the new directory identity. |
+| `release` | Release an unpromoted preparation by its ID from the owning parent. Repeating the command returns the release receipt. Plan files stay on disk. |
+| `start` | Admit an existing plan and begin Review. A successful admission promotes a matching preparation with the same ID. With no change name, Loop uses the sole active change in the resolved planning root. If there are none or several, Loop refuses. A named change needs an existing plan directory and must pass admission. Exact replays inspect the original reservation. |
+
+For `prepare` and `start`, a supplied change name has at most 100 characters and uses lowercase ASCII letters or digits in groups separated by single hyphens. `--store` selects a registered store. For a store-backed plan, supply `--checkout` unless the OpenSpec declaration identifies the parent checkout. An explicit checkout must be absolute and resolve to the parent environment's Git root. Use the pinned store and checkout options on both commands.
+
+See [Start a handoff](../guides/start.md).
+
+## Inspect and advance
+
+| Command | Use and constraints |
+| --- | --- |
+| `status` | Look up a preparation, handoff or bound run. A preparation ID resolves to the delivery handoff after promotion. With no ID, several open records return a saved summary list. A lone active preparation returns its receipt. Otherwise Loop reads the parent's latest handoff, or returns JSON `null` if none exists. The optional `--workflow` hint is ignored. |
+| `advance` | Use the exact completed Workflows run ID from the notice to the owning parent. Loop checks settlement and inputs before applying the fixed transition table to the current saved outcome. Concurrent or repeated calls for that run share one successor reservation. If the run reports `settling`, retry the same ID within the settlement window. |
+
+See [Status JSON](status.md) and [Follow progress](../guides/follow-progress.md).
+
+## Stop, resume and release a handoff
+
+| Command | Use and constraints |
+| --- | --- |
+| `stop` | Save an owner stop, retain the claim and request cancellation of the bound run or a run Workflows already acknowledged. Loop saves the stop even during a peer's archive hold. A cancellation failure still returns the report. Check `cancellation.error` and use the command in `cancellation.retry` when offered. |
+| `answer` | Record a nonblank answer for the exact handoff, current attempt and pending decision IDs. The receipt is `{ "accepted": true }`. Use `resume` after settlement to proceed with the answer. Native permission decisions use the original BB interaction or applicable policy. |
+| `resume` | Resume after the bound run and its stock predecessors settle. The eligible route starts a fresh Review, an owner-directed revision or a Verify from a matching Apply checkpoint. For an explicit direct Verify request, use `--verify-only` on an eligible bound handoff. Ordinary resume can also recover an expired unbound reservation or inspect a closed handoff or one with an archive intent. |
+| `close` | Close a settled handoff before archive intent, including eligible cases where stock history expired. To abandon an initial unbound submission without execution evidence, use `--abandon-unbound` with the exact handoff ID and attempt. Repeating close returns the saved disposition. Closed handoffs are retained for 30 days. |
+| `resolve` | Accept an inspected open archive intent on the owner's instruction. Supply the exact handoff ID, intent ID and saved observation digest. Loop rechecks the disk observation and settlement before release. An exact replay returns the recorded resolution. |
+
+**Check the binding first.** If the report has no `workflowId`, inspect the handoff with `status`. Avoid `resume` as a probe, even with `--verify-only`. The current implementation can [complete an expired reservation](../../src/loop.ts) and launch its original phase before checking direct Verify eligibility.
+
+See [Review, repair and resume](../guides/review-repair-resume.md) and [Close out a handoff](../guides/close-out.md).
+
+## Worker command
+
+`phase` and the `openspec_loop_phase` tool are for Workflows workers. Pass one JSON object with `action`, `handoff`, `attempt` and `phase`. The available actions are `begin`, `opened`, `result`, `observe`, `archive-info` and `authorize`. The schema also accepts action-specific `result`, `decision`, `processes` and `pid` fields. See [Phases and outcomes](phases.md).

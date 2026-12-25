@@ -1,11 +1,21 @@
 # OpenSpec Loop development
 
+These instructions apply when changing this repository. For running Loop in a project, read the [parent skill](skills/openspec-loop/SKILL.md) and [operator guides](README.md#documentation-map).
+
+## Before editing
+
+- Prefer a BB-managed worktree. Check the target branch and base. Start a descriptive branch from current `main`. Leave checkouts held by active deliveries alone because Loop treats edits as drift.
+- Check the [canonical OpenSpec requirements and scenarios](openspec/specs/openspec-change-loop/spec.md). Update the affected requirement and operator docs when changing behavior.
+- Use the [pinned Node version](.node-version) for tests and child processes. Run `npm ci` if dependencies are missing. See [test environment](CONTRIBUTING.md#test-environment).
+
 ## Find the relevant code
 
-- **CLI, status and recovery.** Start in [`src/cli.ts`](src/cli.ts) and [`src/loop.ts`](src/loop.ts). Claims and persisted handoffs live in [`src/handoffs.ts`](src/handoffs.ts).
-- **Phase behavior and stock integration.** Start in [`src/workflow.ts`](src/workflow.ts) for worker assignments and verdict routing, and [`src/stock.ts`](src/stock.ts) for transport and history.
-- **Workspace evidence and native archive.** Follow the RPC handlers in [`host.ts`](host.ts) to the evidence and closeout code.
-- **Tests.** Use [`tests/workflow.test.ts`](tests/workflow.test.ts) and its [shared harness](tests/fixtures/workflow-harness.ts) for coordinator regressions. Run `npm run test:stock -- --help` to list packaged integration cases.
+| Task | Start with | Focused checks |
+| --- | --- | --- |
+| Commands, reports and documentation | [CLI](src/cli.ts), [coordinator](src/loop.ts), [status fields](docs/reference/status.md) | [Documentation](tests/docs.test.ts) |
+| Handoffs, recovery and release | [Coordinator](src/loop.ts), [claims](src/handoffs.ts), [worker settlement](src/worker-settlement.ts) | [Workflow](tests/workflow.test.ts), [lifecycle](tests/lifecycle.test.ts) and their [shared harness](tests/fixtures/workflow-harness.ts) |
+| Phase assignments and stock integration | [Workflow](src/workflow.ts), [transport and history](src/stock.ts) | [Assignments](tests/assignments.test.ts) and `npm run test:stock -- --help` for packaged cases |
+| Workspace evidence and archive | [Host RPC](host.ts), [evidence](src/host-evidence.ts), [native closeout](src/native-closeout.ts) | [Evidence](tests/evidence.test.ts), [native closeout](tests/native-closeout.test.ts) |
 
 See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full layout.
 
@@ -17,25 +27,25 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 
 ## Make and verify changes
 
-- Prefer a BB-managed worktree. Check the target branch and base before editing. Don't edit files in a checkout held by an active delivery: Loop treats the change as drift.
-- Start a descriptive branch from current `main` and open a draft pull request to `main`. Obtain independent review of the final candidate and resolve findings. Require passing GitHub Actions checks before marking it ready and merging through GitHub. Never push directly to `main` or bypass protection. Fast-forward the clean local `main` checkout from `origin/main` after merge and verify the main push checks.
 - Reproduce the failure and trace it to the code that owns the decision. Check its callers, fix the root cause there, and verify the regression and the normal success path.
 - Reuse existing code and fixtures. When changing handoff state, check how existing records and retries behave.
 - Don't add migrations, rollback plans or compatibility paths for older handoffs or protocols; old loops are abandoned.
-- Use the [canonical OpenSpec spec](openspec/specs/openspec-change-loop/spec.md) for requirements and scenarios. Update the affected requirement and operator docs when changing behavior.
-- Use the Node version pinned in [`.node-version`](.node-version) for tests and child processes. Run `npm ci` if dependencies are missing.
 - Start with a focused check. Use the hosted [verification checklist](CONTRIBUTING.md#verification) on the final candidate and record the results. For docs-only changes, run `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`.
 - Test processes must not outlive their command. Stop every server or daemon you start in a checkout; leftovers block Loop's clearance.
 - Fix a delivery in the thread and checkout that own it, and put one change's defects into one repair.
+
+## Deliver through GitHub
+
+Follow the [pull request process](CONTRIBUTING.md#deliver-through-a-pull-request). Open a draft to `main`, obtain independent review of the final candidate and resolve findings. Record results in the PR. Require all GitHub Actions checks to pass before marking it ready and merging through GitHub. Never push directly to `main` or bypass protection. Fast-forward the clean local `main` checkout from `origin/main` after merge and verify the main push checks.
 
 ## Code enforces, agents judge
 
 Workers and the owning parent thread are models: their output varies between runs. Read [design principles](docs/design-principles.md) before adding a check, retry, recovery branch, limit or setting, or before editing a worker prompt or result schema.
 
 - Code enforces invariants, produces its own facts and validates each worker result against its schema. It never interprets model-written text or makes a judgement call. Never ask a worker to copy or report something Loop already has.
-- The independent checker judges correctness. Inside a run, typed results choose each step; any choice between different actions ends the run, and the parent picks one enum value. Beyond-scope and irreversible decisions go to the human.
-- Validation errors from Loop's tool go back to the same worker in the same call. Otherwise the run ends and the parent decides, apart from one identical repeat after a failure that carries no information. No normalising or fallbacks in code.
-- A defect in Loop's code needs a failing test. A mechanism aimed at agent or infrastructure behaviour needs a real or live run. Works out of the box. Prefer deletion.
+- The independent checker judges correctness. Each run performs one phase. The parent calls `advance` on completion and Loop follows the fixed table from the saved outcome. When a choice is required, end the run and have the parent select one allowed action. Beyond-scope and irreversible decisions go to the human.
+- Validation errors from Loop's tool go back to the same worker in the same call. Otherwise the run ends and the parent decides. Limit any repeat to one identical attempt after a failure that carries no information. Never add automatic retries. No normalising or fallbacks in code.
+- A defect in Loop's code needs a failing test. A mechanism aimed at agent or infrastructure behaviour needs a real or live run. Keep Loop usable with the documented prerequisites. Prefer deletion.
 - In claim, handoff and archive code, catch only the conflict you expect and let anything else surface.
 
 ## Keep the repository public

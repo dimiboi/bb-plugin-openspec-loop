@@ -1,54 +1,55 @@
 # Follow progress
 
-Read this when start or resume has returned and you want to track the run from the [owning parent](../concepts.md#terms).
+Track delivery in the [owning parent](../concepts.md#terms), the BB project thread that prepared or started the handoff. The owner directs decisions, stop and recovery. Each phase has its own stock Workflows run. After each completion notice, the parent runs `advance` to apply the [fixed phase transitions](../concepts.md#owner-driven-continuation).
+
+| ID | Where to get it | Where to use it |
+| --- | --- | --- |
+| Preparation ID | `id` from `prepare` | `status` and `release` during planning. This becomes the handoff ID on admission. |
+| Handoff ID | `handoff` from Loop | Prefer it for `status`, `stop`, `resume` and `close`. It stays stable through delivery. |
+| Stock run ID | Bound `workflowId`, or the exact run ID in a BB completion notice | Use the current `workflowId` for stock status and history. Use the ID from the notice for `advance`. |
+| Attempt and decision IDs | `attempt` and `decision.id` from Loop status | Use both with the handoff ID to [record the owner's answer](review-repair-resume.md#answer-a-decision-or-stop-a-run). |
 
 ## Read the launch receipt
 
-For a queued or running [stock run](../concepts.md#terms) with a verified binding, report its ID, stock status and observed phase, or “phase pending”. Show the stock preview if available. Say that BB will wake this thread when this phase finishes and that the parent will run `advance` and report the next fixed phase or the final archive and release status. End the turn after the receipt by default. Requests to “follow it through” or hear the final outcome use the completion notice for follow-up. The owner can stop the handoff with `bb openspec-loop stop <handoff> --json`. Each phase is its own stock run; Loop does not start successors or mutate handoffs in the background.
+For a bound `workflowId` with `stockStatus` of `queued` or `running`, report the handoff ID, run ID, stock status and returned `phase`. Say “phase pending” if Loop has yet to record a phase. If the stock preview is available, show `::workflow-preview{run="<run-id>"}` once on its own line with the bound ID. Tell the owner that BB will wake this parent when the phase finishes and the parent will run `advance` and report the next phase or final archive and release status.
 
-For an already-terminal run, report its recorded outcome. For an unproven binding, inspect the same [handoff](../concepts.md#terms) and report the blocker and diagnostic. An existing inspection or rejected resume takes precedence.
+End the turn after the receipt by default, including when asked to follow through to the final outcome. BB delivers the completion notice while the parent is idle. The owner can direct the parent to run `bb openspec-loop stop <handoff> --json` to request cancellation and keep the checkout claim.
+
+- **Rejected resume, recorded disposition, inspection or settlement.** Report that evidence first, including the diagnostic and held resources.
+- **Bound run already terminal.** Read Loop status for that exact run and report the recorded outcome.
+- **Stock history unavailable.** Report the verified run ID and `stockStatus` of `unavailable`. For an archive intent with expired history, use the [handoff ID for closeout inspection](close-out.md#inspect-after-workflows-history-expires).
+- **Binding still unproven.** Run `bb openspec-loop status <handoff> --json` on the same handoff. If status proves a binding, use the result. Otherwise report `submissionBlocker` and any `submissionDiagnostic`. Keep the reservation pending for inspection and end the turn without resubmitting.
 
 ## Check on demand or monitor continuously
 
-The stock preview shows live progress when available. A question such as “how’s it going?” gets one current progress report. For ongoing updates in chat, explicitly ask the parent to send updates while the run is active. The parent posts the current progress and each requested phase in chat before waiting again. A requested phase can be reported while the outcome is still pending. Use Loop status for handoff evidence and stock Workflows for execution detail. Stock history is paginated. Redirect a bounded page into thread storage when detailed output is needed.
+Use Loop status for handoff evidence and stock Workflows for execution detail. The stock preview shows live progress when available. Run these commands in the parent, replacing the placeholders with the IDs above. For detailed history, read a bounded page and save it to thread storage if needed.
 
 ```text
-bb openspec-loop status <handoff-or-run> --json
+bb openspec-loop status <handoff> --json
 bb workflows status <run-id>
 bb workflows history <run-id> --cursor 0 --limit 10
 ```
+
+For “how's it going?”, give one current progress report and end the turn. For explicit ongoing updates in chat, post the current progress before the first wait. Use a short wait followed by a separate status read. As soon as status shows a requested phase, post it before waiting again, even if `disposition` is still `pending`. After the requested updates, yield to BB's completion notice.
 
 New live [worker](../concepts.md#terms) titles use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair and `Inspect` labels an archive reconciliation call.
 
 ## Glance at the closeout card
 
-While a parent thread owns an open handoff or an active preparation, BB shows an OpenSpec Loop card above that thread's composer. It lists each change with one reason it is held, in this order of precedence:
-
-1. an owner decision is waiting, shown with its question;
-2. archive is confirmed and the checkout is held for writer settlement;
-3. inspection is required, shown with the first recorded difference;
-4. an archive hold;
-5. a submission not yet proven bound to a stock run;
-6. stopped by the owner;
-7. the checkout held for delivery.
-
-A preparation is listed as held for plan preparation. The card disappears when the thread owns nothing open, and it refreshes whenever Loop saves one of the owner's records. It follows the thread's composer, so BB hides it on an archived thread or one whose environment was removed. It is saved evidence only: it calls no stock or host service, can lag live status, and has no actions. Answer, resume, stop and close with the commands in this guide.
+The OpenSpec Loop card above the parent thread's composer lists each open handoff or preparation and its saved hold reason. It refreshes when Loop saves changes and is visible while the owning thread has a composer and open work. Use it to spot a pending decision, archive settlement, inspection or another hold. See [hold reason precedence](../reference/status.md#closeout-card). Use Loop status to recheck live evidence, and run controls in the owning parent.
 
 ## Read completion and failure evidence
 
-BB wakes the originating parent with a completion notice for each phase run. Run `bb openspec-loop advance <completed-stock-run-id> --json` in that parent with the ID from the notice. Loop finds the current saved outcome for that exact run and either starts the fixed next phase or reports escalation, a blocker or a final disposition. For an owner decision, [record the answer and resume](review-repair-resume.md#answer-a-decision-or-stop-a-run). Report a launched successor and end the turn for its completion notice. Repeat the same ID while Loop reports a finishing worker within the settlement window. Lead with the [disposition](../concepts.md#terms) and any `inspectionReason`, preserve the full `inspection.differences` when present, and show `checkoutReleased`, any `settlement` blocker, and `stockStatus` separately. Repeated notices report the same fixed outcome and launch nothing more. Unknown or superseded run IDs leave handoffs untouched. Only an explicit resume restarts a stopped delivery.
+1. **Advance the completed run.** In the parent that BB wakes, run `bb openspec-loop advance <completed-stock-run-id> --json` with the exact ID from the notice. Loop uses its saved outcome to launch the fixed successor or report the current blocker or disposition. For a successor with a verified binding, give its launch receipt and yield again. Repeating the notice reports the existing successor or disposition. On an unrelated ID or ownership refusal, report the error and end handling of that notice.
+2. **Wait for a finishing worker.** While Loop reports `settling`, tell the owner that the worker is finishing. Wait briefly and repeat `advance` with the same completed ID within the 10-minute window from the run's finish. If Loop reports a `settlement` blocker, report the identified run, call, worker, task or process and the held checkout. Recheck after the reported work settles. Use the current `settlement` field for blockers and treat IDs in `processes` as recorded evidence. See [settlement details](../concepts.md#settlement).
+3. **Handle a decision or failure.** Present a pending owner decision once. After the owner answers, [record it and resume](review-repair-resume.md#answer-a-decision-or-stop-a-run). Use the original worker interaction for native BB permissions. For a failed or escalated phase, read `stopReason`, `latest` and any recovery advice. Follow the [resume guide](review-repair-resume.md#resume-ordinary-work) or [Verify-only guidance](review-repair-resume.md#recover-a-failed-verify) as applicable. A stopped handoff requires an explicit resume.
+4. **Verify closeout.** Lead with `disposition` and any `inspectionReason`. A successful delivery through archive and release has `disposition: "confirmed-archive"` and `checkoutReleased: true`. Report `outcome.archive`, `outcome.checks` and `outcome.gitStatus` when confirmed. If the checkout is held, report the current blocker. For inspection, preserve the full `inspection.differences` and name the held checkout and spec root. If `settlement` is absent, end automatic settlement polling and direct the owner to [inspect the closeout](close-out.md). Show `stockStatus` separately from the Loop disposition.
 
-- For the run, read `runPhase`, `runResult` and `stockError`.
-- For the last call, read `callId`, `callPhase`, `callChild`, `callResult` and `callError`.
-- Preserve both stock errors and report `providerCause` separately when Loop ties it to the exact provider turn.
-- If `failedDispatch` is set for Archive, show the dispatch error and absence of an Archive worker. Report the preceding clean Verify under Verify.
-- A succeeded stock run can carry an escalated Loop outcome. When history expires after owner close, use saved `ownerClosure` evidence.
+Keep failure evidence attached to the phase that produced it. Use `runPhase`, `runResult` and the exact `stockError` for the run, and `callId`, `callPhase`, `callChild`, `callResult` and the exact `callError` for the last call. Include `providerCause` and `failureAttribution` when present. If `failedDispatch` is true, report the dispatch error and that no worker started for that phase. For failed Archive dispatch, report the preceding clean Verify under Verify. Preserve the Archive helper's exact diagnostic and exit code or signal when recorded. A succeeded stock run can carry a Loop escalation. When stock history expires after owner close, use saved `ownerClosure` evidence.
 
-During completion handling or continuous monitoring, use the current `settlement` field for any writer blocker. Recorded IDs in `processes` are historical evidence whose current state requires a separate check. If `disposition` is `inspection` and `settlement` is absent, report the reason and the held checkout and spec root for owner inspection, then end automatic settlement polling. If `settlement` identifies a current blocker, report it and check again after that work settles.
+If settlement names an unresolved stock provider retry, use `bb provider-retry explain <worker-id> --json` for the recorded decision and `bb provider-retry status <worker-id> --json` for pending work. An empty queue needs corroborating settlement evidence. A disabled provider-retry plugin leaves no decline record for failures it missed.
 
-If Loop reports an unresolved automatic retry for a stock provider request, use `bb provider-retry explain <worker-id> --json` for the latest recorded decision and `bb provider-retry status <worker-id> --json` for pending work. An empty queue alone cannot establish that the request has finished. The stock provider-retry plugin records a decline when it handles an ineligible failure. Disabling it before the failure leaves that evidence unavailable, and enabling it later does not recreate the decision.
-
-See [Status JSON](../reference/status.md) for field presence and [Close out a handoff](close-out.md) for the next action.
+See [Status JSON](../reference/status.md) for field presence and [Close out a handoff](close-out.md) for release and inspection commands.
 
 ## Spec
 
