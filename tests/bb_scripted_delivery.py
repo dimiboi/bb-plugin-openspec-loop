@@ -128,6 +128,7 @@ class ScriptedDelivery:
                     predecessor = owner_runs[-1]
                     _, successor = self.stock(predecessor, deadline, candidate=event["runId"])
                     if not successor:
+                        self.checked.add(index)
                         continue
                     remaining(deadline)
                     self.revise_clearances[predecessor] = event

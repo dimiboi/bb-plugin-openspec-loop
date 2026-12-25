@@ -180,6 +180,10 @@ class DeliveryTests(unittest.TestCase):
         self.instance.history.assert_called_once()
         self.assertIn(child["id"], self.driver.runs)
         self.assertNotIn(unrelated, self.driver.runs)
+        # A later wait must not spend its budget inspecting the rejected clearance again.
+        self.instance.bb.side_effect = TimeoutError()
+        self.assertTrue(self.driver.wait("active-replay", lambda _: True, self.run_id))
+        self.assertEqual(self.instance.bb.call_count, 2)
 
     def test_earlier_unrelated_clearance_cannot_enable_its_parent_failure(self):
         child = self.bind()
