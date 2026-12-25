@@ -36,7 +36,11 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 
 ## Deliver through GitHub
 
-Follow the [pull request process](CONTRIBUTING.md#deliver-through-a-pull-request). Open a draft to `main`, obtain independent review of the final candidate and resolve findings. Record results in the PR. Require all GitHub Actions checks to pass before marking it ready and merging through GitHub. Never push directly to `main` or bypass protection. Fast-forward the clean local `main` checkout from `origin/main` after merge and verify the main push checks.
+**A human must approve the final changes and manually merge every pull request through GitHub.** Agents must never approve a PR, merge it or enable auto-merge, even after a human approves it. Never push directly to `main` or bypass protection.
+
+Follow the [pull request process](CONTRIBUTING.md#deliver-through-a-pull-request). Open a draft to `main`, obtain independent review of the final candidate and resolve findings. Record the review and check results in the PR. Once all GitHub Actions checks pass, mark it ready, share the PR link and stop for human approval and merge. If the changes are revised, repeat verification and hand off the new candidate for approval.
+
+After a human merges the PR, fast-forward the clean local `main` checkout from `origin/main` and verify the main push checks.
 
 ## Code enforces, agents judge
 
