@@ -1,43 +1,59 @@
 # OpenSpec Loop
 
-OpenSpec Loop delivers an agreed brief or an existing OpenSpec plan through independent plan review, implementation, independent verification and native OpenSpec archive. The `start` command submits to stock BB Workflows, which runs the phase workers and reports completion to the originating thread. Loop records the handoff, owner decisions and delivery evidence.
+OpenSpec Loop is a BB plugin that takes an agreed brief or a ready OpenSpec plan through independent review, implementation, independent verification and native OpenSpec archive. You work in one BB project thread. That **parent thread** keeps the delivery moving and brings decisions back to you.
 
 ## Requirements
 
-- BB 0.52.0 or newer and Plugin SDK 0.6.255 or newer. New submissions also check the running [BB server version](docs/guides/start.md#pin-the-workspace-and-qualify-the-host).
-- Stock BB Workflows enabled in the parent project, Git and OpenSpec on the workspace host, and the installed [phase skills](docs/reference/phases.md). Loop supports only the standalone OpenSpec binary from the official installer, version 2.3.0 or newer, on macOS and Linux: `curl -fsSL https://openspec.dev/cli/install.sh | sh`. An npm-installed `openspec` is refused. Archive uses a Node runtime with POSIX process replacement support, such as the repository's pinned Node 24, and a temporary directory on an executable filesystem.
+- **BB** 0.52.0 or newer (release server), Plugin SDK 0.6.255 or newer and stock Workflows enabled in the project.
+- **Workspace host** running macOS or Linux with Git, a Git checkout and the [required OpenSpec skills](docs/reference/phases.md). Archive needs Node with POSIX `process.execve` support and an executable temporary directory. The [repository's Node pin](.node-version) works.
+- **Planning root** in the checkout or a registered OpenSpec store, using the built-in `spec-driven` layout.
+- **Standalone OpenSpec** 2.3.0 or newer from the [official installer](https://openspec.dev/cli/install.sh). Check `openspec --version` and `command -v openspec` on the host. An npm wrapper first on BB's PATH will fail [host qualification](docs/guides/start.md#pin-the-workspace-and-qualify-the-host).
+
+Install the plugin once, review the source BB shows and confirm the installation.
+
+```sh
+bb plugin install https://github.com/dimiboi/bb-plugin-openspec-loop.git
+bb plugin list
+```
+
+Check that `openspec-loop` and `workflows` are enabled. Open a BB project thread at the checkout root. Run `openspec list --json` to confirm that OpenSpec finds your project. If it reports no root, [initialize the checkout or select a registered store](docs/guides/start.md#pin-the-workspace-and-qualify-the-host) before starting.
 
 ## Start from the parent thread
 
-After agreeing on the outcome, constraints and acceptance criteria in Explore, tell the parent **“deliver this.”** The installed `openspec-loop` skill reserves the named change, prepares the plan with OpenSpec and hands it to independent Review. For an existing ready plan, you can start it directly.
+**Have an agreed brief?** In Explore, agree on the outcome, constraints and acceptance criteria. Say **“deliver this”**. The parent uses the installed [OpenSpec Loop skill](skills/openspec-loop/SKILL.md) to reserve the checkout, prepare the plan and start Review.
+
+**Already have a plan?** Pick the active change by name. It needs a complete plan with work still unchecked. For example, in the parent thread run the following for a change named `add-search`.
 
 ```sh
+openspec list --json
 bb openspec-loop start add-search --json
-bb openspec-loop start --json
 ```
+
+Omit the name only when there is exactly one active change. For a registered store or partially written plan, follow [Start a handoff](docs/guides/start.md).
+
+## Follow one delivery
 
 ```mermaid
 flowchart LR
-  accTitle: OpenSpec Loop
-  accDescr: Review, Apply, Verify, Archive. Review findings go through Revise and back to Review. Verify findings go back to Apply.
+  accTitle: OpenSpec Loop phase transitions
+  accDescr: Review findings go through Revise and back to Review. Verify findings go back to Apply. Clean verification leads to Archive.
   R[Review] -->|Clean| A[Apply] --> V[Verify] -->|Clean| Z[Archive]
-  R -. Findings .-> F[Revise]
-  F --> R
-  V -. Findings .-> A
+  R -->|Findings| F[Revise] --> R
+  V -->|Findings| A
 ```
 
-An admitted plan starts at **Review**.
+Each phase gets a separate BB Workflows run. The **handoff ID** stays the same. On each BB completion notice the parent calls `bb openspec-loop advance <completed-run-id> --json` with that notice's run ID. Loop checks the saved outcome and workspace before starting another phase. Leave the checkout to Loop while it holds the claim.
+
+To check progress, ask the parent for `bb openspec-loop status <handoff> --json`. A successful stock run can still leave an owner decision pending. **Delivery succeeds when `disposition` is `confirmed-archive` and `checkoutReleased` is `true`.** Publishing the resulting code follows your repository's own process.
 
 ## Documentation map
 
-| Page | Read this when |
+| I want to… | Start here |
 | --- | --- |
-| [Loop concepts](docs/concepts.md) | You need to understand handoffs, claims, states or settlement. |
-| [Start a handoff](docs/guides/start.md) | You have agreed the change and need to select its starting point, store or checkout. |
-| [Follow progress](docs/guides/follow-progress.md) | You want to read the launch receipt, monitor the run or report a failure. |
-| [Review, repair and resume](docs/guides/review-repair-resume.md) | A check found issues, an owner decision is pending, or a run needs to continue. |
-| [Close out a handoff](docs/guides/close-out.md) | You need to confirm archive, resolve an inspection or release a settled checkout. |
-| [CLI reference](docs/reference/cli.md) | You need exact command arguments or error output. |
-| [Status JSON](docs/reference/status.md) | You need to interpret a report or parse its fields. |
-| [Phases and verdicts](docs/reference/phases.md) | You need worker assignments, model settings or verdict rules. |
-| [Contributing](CONTRIBUTING.md) | You want to change the plugin or run its verification checks. |
+| Understand ownership, IDs and settlement | [Loop concepts](docs/concepts.md) |
+| Select a plan, store, checkout or phase model | [Start a handoff](docs/guides/start.md) |
+| Read a receipt or handle a completion notice | [Follow progress](docs/guides/follow-progress.md) |
+| Answer a decision, stop or recover after failure | [Review, repair and resume](docs/guides/review-repair-resume.md) |
+| Check archive evidence or release a claim | [Close out a handoff](docs/guides/close-out.md) |
+| Look up exact inputs and outputs | [CLI](docs/reference/cli.md) · [Status JSON](docs/reference/status.md) · [Phases and outcomes](docs/reference/phases.md) |
+| Work on this plugin | [Contributing](CONTRIBUTING.md) · [Agent instructions](AGENTS.md) · [Design principles](docs/design-principles.md) |

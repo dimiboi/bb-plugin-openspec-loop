@@ -1,10 +1,8 @@
 # Design principles
 
-OpenSpec Loop coordinates models. Its workers and the parent thread that owns a delivery are language models, and their output varies from run to run: the same task produces different wording, different structure and sometimes different conclusions. This page is for contributors. It explains how Loop is meant to handle that, and which designs to avoid.
+**Code enforces invariants. Agents judge the work.** A parent or worker can reach different conclusions on successive runs. Use [who decides what](#who-decides-what) to locate a failure and [the contributor checklist](#before-you-add-code-check) before adding a mechanism.
 
-The short version: **code enforces, agents judge.**
-
-The [canonical spec](../openspec/specs/openspec-change-loop/spec.md) states current behaviour; this page states direction. Change behaviour through an OpenSpec change that updates the spec, not as a side effect of other work. [Known gaps](#known-gaps) lists where they differ today.
+The [canonical spec](../openspec/specs/openspec-change-loop/spec.md) defines required behavior. This page explains the design and [known gaps](#known-gaps). Change behavior through an OpenSpec change that updates the spec. For the operating procedure, see [Loop concepts](concepts.md).
 
 ## Why this matters
 
@@ -12,7 +10,7 @@ When a delivery stalls, first ask which part failed. Did the worker make a mista
 
 ### Lessons from past deliveries
 
-**Save the verdict once.** In one delivery, Apply recorded 1,240 characters of evidence and returned a 419-character summary to BB Workflows. The verdict was unchanged, yet Verify could not start. Resuming sent the work through Review again. [Rules for abbreviated checks](../openspec/changes/archive/2026-12-13-tolerate-benign-verdict-forwarding-drift/proposal.md) still left other ways for the copies to differ. [Receipt routing](../openspec/changes/archive/2026-12-19-route-phase-results-by-receipt/proposal.md) removed the need to reproduce the verdict. If two model-written accounts must match, first ask why the second account exists.
+**Save the verdict once.** In one delivery, Apply recorded 1,240 characters of evidence and returned a 419-character summary to BB Workflows. The verdict was unchanged, yet Verify could not start. Resuming sent the work through Review again. [Rules for abbreviated checks](../openspec/changes/archive/2026-12-13-tolerate-benign-verdict-forwarding-drift/proposal.md) still left other ways for the copies to differ. [Receipt routing](../openspec/changes/archive/2026-12-19-route-phase-results-by-receipt/proposal.md) removed the need to reproduce the verdict. Today [Loop's saved acceptance](concepts.md#owner-driven-continuation) supplies the transition directly. If two model-written accounts must match, first ask why the second account exists.
 
 **Keep progress separate from activity.** The [old progress check](../openspec/changes/archive/2026-12-20-remove-full-verdict-transport/proposal.md) used the first word of the evidence and the findings. Rephrasing could make an unchanged repair look different. Loop can establish whether the checked workspace changed. Only independent Verify can judge whether the repair resolved the defect.
 
@@ -26,11 +24,11 @@ When a delivery stalls, first ask which part failed. Did the worker make a mista
 
 | Concern | Owner | Examples |
 |---|---|---|
-| Invariants | Code | Workspace ownership and claims, writer settlement, archive safety, round and budget limits |
+| Invariants | Code | Workspace ownership and claims, writer settlement, archive safety, checker round limits |
 | Facts | Code | Facts code produces itself: workspace fingerprints, digests it computes, native archive validation, exit codes of commands it runs |
 | Result structure | Code | Validating each worker result against its schema |
 | Whether a change is correct | Independent checker (Review, Verify) | Findings, verdict kind, scope classification |
-| What happens after a run ends off the designed path | Owning parent thread | Redispatch, resume, stop or escalate |
+| What happens after a run ends off the designed path | Owning parent thread | Report a blocker, request an owner decision or carry out an authorized control |
 | Scope and irreversible calls | Human | Beyond-scope changes, plan decisions, actions that can't be undone |
 
 Code never interprets model-written text or makes a judgement call. It may match machine-defined values: exit codes, error codes, digests and enum fields. An agent never overrides an invariant.
@@ -49,23 +47,22 @@ Code never interprets model-written text or makes a judgement call. It may match
 
 ## Runs and the parent
 
-Each stock run performs one fixed phase. The phase worker submits a strict outcome with one destination: `next`, `iterate` or `escalate`. Review `iterate` sends findings to Revise and then a fresh Review; Verify `iterate` sends findings to Apply repair and then a fresh Verify. Writers may only use `next` or `escalate`. Loop's saved acceptance is authoritative; the parent runs `advance` after the completion notice and Loop applies the fixed table. Don't write recovery branches.
+Each stock run performs one phase. On completion the parent calls `advance` with that exact run ID. Loop uses the saved acceptance and [fixed transition table](reference/phases.md#three-destination-outcome). Archive success comes from observed disk state and settlement.
 
-- **No automatic retries or recovery.** A failed call, a block, an `escalate`, an infrastructure error or a missing exit ends the run for explicit owner/parent action. Stock-created replacement calls or workers get no clearance without the shared settlement proof.
-- **Anything else ends the run.** A choice between different actions ends the run with a typed reason. Between runs, the owning parent picks one value from a fixed enum, and code carries it out and records it. If the parent isn't live, nothing advances.
-- **Rails are code.** The parent can stop before a limit, never after it. It can't release a held checkout, skip a clean Verify or bypass archive safety.
-- **The human decides by rule.** Beyond-scope and irreversible decisions go to the human because of what they are, not because a model feels unsure. Self-assessed uncertainty is not a safety rail.
-- **Status at runtime, transcripts for diagnosis.** At runtime the parent decides from Loop's status: the recorded outcomes, rounds and frozen settings. A contributor diagnosing a failure reads the worker transcripts.
+- **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop refuses stock replacements and provider retries. The owner can direct a fresh attempt after settlement.
+- **Keep choices with the owner.** The parent reports evidence and uses the authorized command. Beyond-scope changes and irreversible choices go to the human. The parent's confidence cannot grant authority.
+- **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit, bypass a required Verify or release an unsettled checkout.
+- **Use status for action.** The parent uses [Loop status](reference/status.md) for outcomes, rounds and frozen settings. Contributors diagnosing a failure can also inspect worker transcripts.
 
 ## Evidence before mechanism
 
-What counts as evidence depends on what the change addresses:
+Choose evidence based on the failure you want to prevent.
 
 - **A defect in Loop's own code,** such as a race, a broad `catch` or a lost hold: a deterministic failing test or stock case is enough. The defect is real once the test shows it.
 - **An invariant guarding an irreversible action:** a deterministic reproduction through Loop's own code is enough. If the reproduction needs a scripted worker to misbehave, the next point applies.
 - **A mechanism aimed at agent or infrastructure behaviour,** such as a retry, a check on worker output, a limit or a required setting: it needs real agents or real infrastructure failing in a real or live run. A scripted fake doesn't count, and analysis alone is a hypothesis.
 
-Then:
+### Choose the smallest fix
 
 - **Ask what the agent was missing.** When a failure recurs, look first at the agent's context, tools and instructions, then fix the mechanism that owns the decision. Don't add a retry, and don't just tell the agent to try harder.
 - **A flaky test is a bug.** Fix the test or the race behind it. Never add a rerun.
@@ -88,7 +85,7 @@ flowchart TD
 
 ## Out of the box
 
-Loop must work in a repository with no setup beyond installing the plugin. Requiring a final-checks file made Loop refuse a repository at start to guard against a verifier skipping checks. We had identified that risk by reading code and had seen no such failure in a delivery. Don't add required per-repository files, settings or steps. An optional setting needs a default that works.
+Once the [host and project requirements](../README.md#requirements) are met, Loop should need no additional repository-specific configuration. Requiring a final-checks file made Loop refuse a repository at start to guard against a verifier skipping checks. We had identified that risk by reading code and had seen no such failure in a delivery. Don't add required per-repository files, settings or steps. An optional setting needs a default that works.
 
 ## Prefer deletion
 

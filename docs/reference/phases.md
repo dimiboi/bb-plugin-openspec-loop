@@ -1,71 +1,69 @@
 # Phases and outcomes
 
-Read this when you need to know what a Workflows worker is assigned, how its result is interpreted or how the loop advances.
+Each BB Workflows run has one phase. The worker calls `openspec_loop_phase` with `action: "begin"` and the assigned handoff, attempt and phase before accessing the change. Clearance identifies the pinned workspace and supplies prior outcomes, owner answers and outstanding findings. Revise, Apply and Verify then call `opened` and use the accepted skill content before starting phase work.
 
 | Phase | Assignment | Installed skill |
 | --- | --- | --- |
-| Review | Independently read the full plan and applicable canonical requirements and scenarios. Use the clearance assessment for strict validation and isolated native archive, and run any additional agreed checks. | |
-| Revise | Repair located planning findings and preserve unaffected requirements and scenarios. Return `next` when complete or `escalate` for new authority or an owner decision. | `openspec-update-change` |
-| Apply | Implement the reviewed tasks and repair outstanding findings, even when every task is checked. Preserve reviewed artifacts and task wording; only existing checkbox completions may change. Return `next`, or `escalate` before editing the plan if a plan change is needed. | `openspec-apply-change` |
-| Verify | Independently check all tasks, agreed acceptance criteria, implementation and any prior findings. Run all agreed final checks on the final candidate, even if an earlier worker ran them, and report them in `checks`. | `openspec-verify-change` |
-| Archive | Follow the cleared next action. Run the packaged native helper in the foreground when instructed, then observe, or observe directly when instructed. Archive confirmation comes from Loop's disk observation, not a model success result. | Packaged `openspec-loop` helper |
-
-Loop runs **one phase assignment per stock Workflows run**. On the completion notice for that run, the owning parent runs `bb openspec-loop advance <completed-run-id> --json`; Loop finds the saved acceptance for that exact run, attempt, phase, call and worker and follows the fixed transition table. Loop never mutates an open handoff or starts a successor in the background.
+| Review | Independently check the full plan, applicable canonical requirements and scenarios, and agreement among the planning artifacts. Use the clearance assessment for strict validation and isolated native archive. Check any agreed criteria the assessment leaves open. Send back tasks that require Apply to edit reviewed plan content or require archive first. | Built-in Review instructions |
+| Revise | Repair the located planning findings. Preserve unaffected requirements and scenarios. Escalate if the repair needs new authority or an owner decision. | `openspec-update-change` |
+| Apply | Implement the reviewed tasks and repair outstanding findings, even when every task is checked. The only allowed plan edit is completing an existing task checkbox. Record implementation and test evidence in the result. Escalate before editing the plan if it needs revision. | `openspec-apply-change` |
+| Verify | Independently check the implementation against every task, acceptance criterion and prior finding. Before accepting, run every agreed final check on the final candidate and record the results in `checks`. For a failing check, report the actionable failures it already established. | `openspec-verify-change` |
+| Archive | Follow the `nextAction` from clearance. Loop confirms the archive after disk observation and writer settlement. | Packaged `openspec-loop` helper |
 
 ## Three-destination outcome
 
-Every non-Archive phase worker submits one strict result through `openspec_loop_phase`:
-
-```json
-{
-  "destination": "next | iterate | escalate",
-  "reason": "nonblank explanation",
-  "findings": [{ "location": "...", "evidence": "...", "expected": "..." }],
-  "checks": ["free-form notes"]
-}
-```
-
-- `destination` is the only routing field.
-- `reason`, `findings` and `checks` are stored and passed verbatim to the next worker or the parent. Loop never parses their wording.
-- Every `next` has zero findings.
-- A checker `iterate` has one or more findings. A writer `iterate` is invalid and is returned to the same worker in the same call.
-- An `escalate` ends the run and hands the payload to the parent. It may carry a typed `decision` (`routine`, `scope` or `permission`); a `permission` decision records a native-permission blocker and is not answerable through `bb openspec-loop answer`.
+Non-Archive workers submit `action: "result"` through `openspec_loop_phase` with a `result` object. It requires a `destination` and a nonblank `reason`. The optional arrays `findings` and `checks` default to empty. Each finding has nonblank `location`, `evidence` and `expected` strings. Each check is a string. Loop routes on `destination` and preserves the payload for the next worker or parent.
 
 | Current phase | `next` | `iterate` | `escalate` |
 | --- | --- | --- | --- |
-| Review (checker) | Apply | Revise, then Review | End run for the parent |
-| Revise (writer) | Review | Invalid | End run for the parent |
-| Apply (writer/repair) | Verify | Invalid | End run for the parent |
-| Verify (checker) | Archive | Apply repair, then Verify | End run for the parent |
-| Archive (terminal) | Loop-only closeout after disk observation and settlement | Invalid | End run for the parent |
+| Review | Apply | Revise, then fresh Review | End run for the parent |
+| Revise | Review | Invalid | End run for the parent |
+| Apply | Verify | Invalid | End run for the parent |
+| Verify | Archive | Apply repair, then fresh Verify | End run for the parent |
+| Archive | Invalid. Successful closeout uses disk evidence. | Invalid | End run for the parent |
+
+Use zero findings with `next` and at least one with `iterate`. An `escalate` may include a sibling `decision` object with `kind`, `question`, `evidence`, `consequence` and the boolean `planRevision`. The kinds are `routine`, `scope` and `permission`. Only `scope` can set `planRevision: true`. For `permission`, Loop records the blocker and the owner follows BB's native permission path. An escalation may also report pending `processes` as `{ pid, label? }` entries for settlement checks.
+
+For example, a Verify worker that found a failing acceptance test could submit this `result` object with its assigned handoff, attempt and phase.
+
+```json
+{
+  "destination": "iterate",
+  "reason": "Search omits exact matches.",
+  "findings": [{
+    "location": "src/search.ts",
+    "evidence": "The exact-match test returned no rows for an existing title.",
+    "expected": "Return the matching title when the full query matches it."
+  }],
+  "checks": ["The exact-match test failed. The empty-query test passed."]
+}
+```
+
+Run commands in the foreground and wait for them before reporting. If Loop returns a result correction, address it and resubmit in the same worker call.
 
 ## Code-owned gates
 
-Loop keeps these checks independent of the model's destination:
-
-- the live worker must be the caller for the exact bound run, call and phase;
-- Review and Verify snapshots must stay unchanged during the check;
-- reviewed, applied and verified input fingerprints must still match;
-- native OpenSpec strict validation and isolated archive assessment must pass before Apply. A Review `iterate` can still send findings to Revise when the assessment reports defects. An unavailable assessment stops the run;
-- pending owner decisions block clearance and `advance`;
-- a checker that repeats findings on the same fingerprint after repair, or reaches eight rounds, is stopped with its findings preserved;
-- pending or denied native BB permission blocks continuation on every result;
-- stock-created replacement calls, workers and provider retries receive no clearance. Explicit owner resume requires settlement;
-- claims, archive holds and settlement are always enforced before release.
-
-Observed plan or main-spec drift is a veto: Loop records a parent/owner decision and does not automatically run Revise, Verify or Archive.
+- Loop checks the caller against the bound run, call, worker and phase. A stock replacement call, replacement worker or provider retry has no clearance.
+- Review and Verify must leave their checked snapshots unchanged. Loop checks the accepted fingerprints again before a successor can use them.
+- To advance from Review to Apply, native strict validation and the isolated archive assessment must pass. If the assessment finds plan defects, a Review `iterate` can route to Revise. If Loop cannot reassess the plan, the run stops.
+- Observed drift in the plan or relevant main specs can require an owner decision, followed by Revise and fresh Review. A pending owner decision or native permission blocks continuation.
+- A checker `iterate` stops if repair left the checked fingerprint unchanged or the checker reached eight rounds. The findings stay in the report.
+- Loop checks claims, archive holds and settlement before release. Ordinary resume requires settlement. An eligible Verify-only resume checks the saved Apply checkpoint both at resume and at Verify clearance.
 
 ## Results and transport
 
-Loop saves each accepted outcome once in its handoff record. Workers do not copy a receipt, verdict or Archive observation into stock. The workflow script uses a schema-less `agent()` call for one phase and ignores the model's final text; Loop's saved acceptance is authoritative. `advance` selects only the current non-superseded acceptance for the completed run and applies the fixed table; a missing, altered or paraphrased stock result cannot grant or deny the saved transition.
+The owning parent runs `bb openspec-loop advance <completed-stock-run-id> --json` on each completion notice. Loop matches the exact run, attempt, phase, call and worker to the current saved acceptance, then applies the table. The workflow makes one agent call without a result schema. Workers record outcomes in Loop and finish their turn. Stock results describe execution. Loop's saved acceptance drives transitions. If a call ends without a usable acceptance, or a blocker or escalation prevents advance, the owning parent decides how to proceed. Each successor requires a parent command.
 
-Archive is confirmed only from a fresh disk observation after writer settlement. The Archive worker runs the helper, calls `observe`, and ends its turn; status/advance confirms or reports inspection.
+## Archive actions
 
-An explicit `--verify-only` owner resume can start a fresh Verify from a matching saved Apply checkpoint after a failed live Verify. The checkpoint is validated at resume and at first clearance across the one-phase runs.
+- For `run-helper`, use Node to run the installed skill's sibling `archive.mjs` in the foreground with `nextAction.handoff` and `nextAction.attempt`, in that order. On success, call `observe`. On failure, return `escalate` with the exact available diagnostic and exit code or signal in `reason`, then end the call.
+- For `observe`, call `observe` directly. Follow any corrective `nextAction` returned by an early observation in the same call.
+
+End the turn after a successful observation. Loop saves the evidence and the owning parent checks `status` or runs `advance` for fresh observation and closeout after settlement. See the [Loop skill](../../skills/openspec-loop/SKILL.md) for the helper procedure.
 
 ## Removed automatic behavior
 
-Loop no longer performs automatic infrastructure recovery, deferral scheduling, background reconciliation, retryable-block replacements, automatic plan revisions/reroute or missing-exit risk acceptance. A failed call, block or escalation ends the run for explicit owner/parent action. This removes the previous automatic transitions without removing the settlement, claim or archive proofs.
+Loop leaves failed calls, blocked runs and escalations for [explicit action by the parent](../guides/review-repair-resume.md). It does not schedule retries, reroute revisions, accept missing exit evidence or reconcile open handoffs in the background.
 
 ## Spec
 
@@ -84,6 +82,5 @@ Loop no longer performs automatic infrastructure recovery, deferral scheduling, 
 - [Accepted evidence across phase runs](../../openspec/specs/openspec-change-loop/spec.md#requirement-accepted-evidence-across-phase-runs)
 - [Workers report only after their own commands exit](../../openspec/specs/openspec-change-loop/spec.md#requirement-workers-report-only-after-their-own-commands-exit)
 - [Phase results wait for the worker's background work](../../openspec/specs/openspec-change-loop/spec.md#requirement-phase-results-wait-for-the-workers-background-work)
-
 - [Isolated live checks](../../openspec/specs/openspec-change-loop/spec.md#requirement-isolated-live-checks)
 - [Review checks the plan against phase rules](../../openspec/specs/openspec-change-loop/spec.md#requirement-review-checks-the-plan-against-phase-rules)
