@@ -57,10 +57,12 @@ class ScriptedDelivery:
         self.instance, self.report = instance, report
         self.timeout, self.read_events = timeout, read_events
         self.parent = self.run = self.handoff = None
+        self.submitted_run = None
         self.events = []
         self.replay_start = 0
         self.checked = set()
         self.runs = set()
+        self.revise_clearances = {}
         self.wait_name = "submission"
         (instance.root / "scripted-delivery").touch()
         self.arm()
@@ -118,7 +120,21 @@ class ScriptedDelivery:
             if event["action"] == "error":
                 raise DeliveryFailure("fixture")
             if event["action"] == "cleared":
+                # Resume has no advance receipt. Bind its clearance to the answered run
+                # before accepting either the clearance or a later report from that worker.
+                if event["stage"] == "Revise":
+                    if not owner_runs:
+                        continue
+                    predecessor = owner_runs[-1]
+                    _, successor = self.stock(predecessor, deadline, candidate=event["runId"])
+                    if not successor:
+                        self.checked.add(index)
+                        continue
+                    remaining(deadline)
+                    self.revise_clearances[predecessor] = event
                 self.runs.add(event["runId"])
+                self.checked.add(index)
+                continue
             if event.get("thread") != self.parent or event.get("injected"):
                 continue
             if event["action"] == "owner-decision-answered" and event.get("runId") in self.runs:
@@ -187,8 +203,9 @@ class ScriptedDelivery:
                 if self.handoff is None and (self.instance.root / "submission.json").exists():
                     submission = json.loads((self.instance.root / "submission.json").read_text())
                     self.handoff = submission["handoff"]
-                    self.runs.add(submission["workflowId"])
-                    self.run = self.run or submission["workflowId"]
+                    self.submitted_run = submission["workflowId"]
+                    self.runs.add(self.submitted_run)
+                    self.run = self.run or self.submitted_run
             except json.JSONDecodeError:
                 # The submission receipt may still be in flight.
                 complete = False
@@ -261,16 +278,17 @@ class ScriptedDelivery:
             category = "assertion" if isinstance(error, AssertionError) else "fixture"
         data.update(wait=self.wait_name, category=getattr(error, "category", category))
         deadline = time.monotonic() + 5
-        last = next((e for e in reversed(self.events) if e.get("action") == "cleared"), {})
-        run = self.run or last.get("runId")
+        last = next((e for e in reversed(self.events) if e.get("action") == "cleared"
+                     and e.get("runId") in self.runs), {})
+        run = self.run or last.get("runId") or self.submitted_run
         if not run:
             return
         reports = [e for e in self.reports() if e.get("notification") == run]
         genuine = [e for e in reports if not e.get("injected")]
         receipt = genuine[-1] if genuine else {}
-        cleared = next((e for e in reversed(self.events) if e.get("action") == "cleared"
-                        and e.get("runId") == run), {})
-        data["phase"] = cleared.get("stage", "unavailable")
+        gate = next((e for e in reversed(self.events) if e.get("action") in ("waiting", "cleared")
+                     and e.get("runId") == run), {})
+        data["phase"] = gate.get("stage", "unavailable")
         decision = receipt.get("decision")
         for event in self.events:
             if event.get("thread") != self.parent:

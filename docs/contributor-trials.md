@@ -46,7 +46,9 @@ When a trial fails and reaches reporting, the command prints a sanitized JSON su
 
 Evidence fields use `observed` for a witnessed event, `absent` for a complete read with no match, and `unavailable` if the trial cannot tell. A partial final trace record leaves earlier complete reports usable. The driver captures the failed wait before releasing worker holds. A subsequent event during teardown cannot turn that wait into a success. The summary omits transcripts, diagnostics, private IDs, credentials and local paths. A terminated runner may leave no summary.
 
-If the wait is `submission`, check whether the parent acknowledged a stock run. After an owner resume, a linked run can fail before its worker receives clearance. A stock lookup timeout leaves the relationship unverified. Keep the completed run's phase and status separate from the new binding when reading that notice.
+If the wait is `submission`, check whether the parent acknowledged a stock run. In greeting and brief delivery, `archive-release` starts as soon as submission succeeds. A timeout there can still show Review running while the first worker waits for clearance.
+
+After an owner resume, a linked run can fail before its worker receives clearance. The `revise-clearance` wait accepts only the direct successor of the answered Apply run on the same handoff and parent thread. A stock lookup timeout leaves the relationship unverified. Keep the completed run's phase and status separate from the new binding when reading that notice.
 
 ### Brief preparation and delivery
 

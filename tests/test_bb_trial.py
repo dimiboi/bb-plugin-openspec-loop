@@ -140,6 +140,62 @@ class TrialTests(unittest.TestCase):
                                  [("thread", "spawn")] + [("workflows", "list")] *
                                  (2 if category == "settlement" else 1))
 
+    def test_archive_wait_timeout_keeps_the_submitted_review_before_clearance(self):
+        run = "wfr_fixture_review"
+        parent = "thr_fixture_parent"
+        handoff = "fixture-handoff"
+        unrelated = "wfr_fixture_unrelated"
+        for stock_available in (True, False):
+            with self.subTest(stock_available=stock_available), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                stock = [dict(id=unrelated, status="succeeded", phase="Verify"), dict(id=run, status="running")]
+                bb = Mock(side_effect=[{"id": parent}, stock if stock_available else TimeoutError()])
+                instance = SimpleNamespace(root=root, checkout=root, project_id="fixture",
+                                           machine={"id": "fixture"}, bb=bb, thread_events=Mock(return_value=[]))
+                (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+                trace = [dict(action="waiting", stage="Review", runId=run, kind="pending"),
+                         dict(action="waiting", stage="Verify", runId=unrelated, kind="pending")]
+                (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trace))
+                report = {}
+                with patch("bb_trial.configure_greeting_fixture"), patch(
+                        "bb_scripted_delivery.time.sleep", side_effect=DeliveryFailure("timeout")):
+                    with self.assertRaisesRegex(DeliveryFailure, "^timeout$"):
+                        run_scripted(instance, report, timeout=1)
+
+                data = report["delivery"]
+                self.assertEqual((data["wait"], data["category"], data["phase"]),
+                                 ("archive-release", "timeout", "Review"))
+                self.assertEqual(data["stockStatus"], "running" if stock_available else "unavailable")
+                self.assertEqual(data["notice"], "absent")
+                self.assertEqual([call.args[:2] for call in bb.call_args_list],
+                                 [("thread", "spawn"), ("workflows", "list")])
+                self.assertEqual(bb.call_args.kwargs["context"], {"BB_THREAD_ID": parent})
+
+    def test_archive_wait_keeps_later_clearance_and_specific_waits_keep_their_run(self):
+        review, apply = "wfr_fixture_review", "wfr_fixture_apply"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = SimpleNamespace(root=root, bb=Mock(return_value=[
+                dict(id=review, status="succeeded"), dict(id=apply, status="running")]),
+                thread_events=Mock(return_value=[]))
+            (root / "submission.json").write_text(json.dumps(dict(handoff="fixture-handoff", workflowId=review)))
+            events = [dict(action="cleared", stage="Review", runId=review),
+                      dict(action="cleared", stage="Apply", runId=apply)]
+            report = {}
+            delivery = ScriptedDelivery(instance, report, 10, lambda _: events)
+            delivery.parent = "thr_fixture_parent"
+            delivery.wait("submission", lambda _: True)
+            for name, run, phase, status in (
+                    ("archive-release", None, "Apply", "running"),
+                    ("review-completion", review, "Review", "succeeded")):
+                with self.subTest(wait=name), patch("bb_scripted_delivery.time.sleep",
+                                                     side_effect=DeliveryFailure("timeout")):
+                    with self.assertRaisesRegex(DeliveryFailure, "^timeout$") as raised:
+                        delivery.completion(name, run)
+                    delivery.freeze(raised.exception)
+                    data = report["delivery"]
+                    self.assertEqual((data["wait"], data["phase"], data["stockStatus"]), (name, phase, status))
+
     def test_seed_repeatable_and_json_requires_apply(self):
         with tempfile.TemporaryDirectory() as temp:
             a, b = Path(temp) / "a", Path(temp) / "b"
