@@ -6,11 +6,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
+from bb_scripted_revision import wait_for_apply
 from bb_test_instance import DisposableBB, NODE, REPO, copy_package
-from bb_trial import collect_scripted, execute, failure_summary, fingerprint, greeting_outputs, main, seed
+from bb_trial import (collect_scripted, execute, failure_summary, fingerprint, fixture_events,
+                      greeting_outputs, main, run_scripted, seed)
 
 
 class FixtureTeardownFailure:
@@ -48,6 +52,51 @@ def fail_revision(instance, report, timeout, **options):
 
 
 class TrialTests(unittest.TestCase):
+    def test_partial_trace_exposes_review_blocker_during_apply_wait_and_freeze(self):
+        run = "wfr_fixture_review"
+        parent = "thr_fixture_parent"
+        handoff = "fixture-handoff"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = SimpleNamespace(root=root, bb=Mock(return_value=[dict(id=run, status="succeeded")]),
+                                       thread_events=Mock(return_value=[]))
+            report = {}
+            delivery = ScriptedDelivery(instance, report, 1, fixture_events)
+            delivery.parent = parent
+            (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+            records = [dict(action="cleared", stage="Review", runId=run),
+                       dict(action="parent-report", thread=parent, handoff=handoff, notification=run,
+                            workflowId=run, settlement="blocked", checkoutReleased=False)]
+            (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records) + '{"action":')
+            with patch("bb_scripted_delivery.time.sleep", side_effect=DeliveryFailure("timeout")) as sleep:
+                with self.assertRaises(DeliveryFailure) as raised:
+                    wait_for_apply(delivery, run)
+            delivery.freeze(raised.exception)
+
+        self.assertEqual(raised.exception.category, "settlement")
+        sleep.assert_not_called()
+        data = report["delivery"]
+        self.assertEqual(data["wait"], "apply-acceptance")
+        self.assertEqual(data["phase"], "Review")
+        self.assertEqual(data["fixtureReport"], "observed")
+        self.assertEqual(data["injected"], "unavailable")
+        self.assertIs(data["checkoutReleased"], False)
+
+    def test_parent_startup_failure_before_submission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = SimpleNamespace(root=root, checkout=root, project_id="fixture", machine={"id": "fixture"},
+                                       bb=Mock(return_value={"id": "thr_fixture_parent"}))
+            (root / "events.jsonl").write_text('{"action":"error"}\n')
+            report = {}
+            with patch("bb_trial.configure_greeting_fixture"):
+                with self.assertRaises(DeliveryFailure) as raised:
+                    run_scripted(instance, report, timeout=1)
+            self.assertFalse((root / "submission.json").exists())
+
+        self.assertEqual(raised.exception.category, "fixture")
+        self.assertEqual(report["delivery"]["wait"], "submission")
+
     def test_seed_repeatable_and_json_requires_apply(self):
         with tempfile.TemporaryDirectory() as temp:
             a, b = Path(temp) / "a", Path(temp) / "b"

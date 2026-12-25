@@ -26,6 +26,12 @@
 - [x] 4.1 Run the deterministic greeting, scripted brief delivery and all three revision variants on the pinned toolchain. Check phase order, genuine notifications, owner decisions, one archive, release and clean teardown. Run the stock `fresh` replay control and verify unrelated fixture consumers retain their existing behavior.
 - [x] 4.2 Run the focused Node and Python regressions, the archived-copy documentation check and `openspec validate --all --strict`. Record results and resolve independent review findings on the final candidate.
 
+## 5. Repair gaps found during review
+
+- [x] 5.1 Recognize a resumed run that fails before clearance. Test direct lineage, unrelated runs, stock lookup failures and separation of predecessor and successor evidence.
+- [x] 5.2 Process a complete blocker before a partial trace tail and identify greeting and brief startup failures during submission. Test both with the original deadline.
+- [x] 5.3 Preserve uncertainty after a lost answer acknowledgement and keep signal exits intact during revision cleanup. Test the acknowledged path and release of both holds.
+
 ## Verification notes
 
 - Controlled coordinator responses reproduced the original harness stall before the fix. The regression now follows the same Review completion into the scripted parent and Python wait. A finishing worker can settle and dispatch Apply once. Conflicting inventory and a failed process scan leave the checkout held.

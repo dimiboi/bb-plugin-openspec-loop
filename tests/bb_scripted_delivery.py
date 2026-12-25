@@ -1,6 +1,7 @@
 """Bounded observation of the deterministic parent. Only the parent advances Loop."""
 import hashlib
 import json
+import subprocess
 import time
 
 from bb_live_probe import _notice
@@ -74,26 +75,39 @@ class ScriptedDelivery:
                 and e.get("action") == "parent-report" and e.get("handoff") == self.handoff
                 and e.get("notification") in self.runs]
 
-    def stock(self, run, deadline, before=None):
+    def stock(self, run, deadline, before=None, candidate=None):
         """Check direct successor independently of advance replies, including a lost reply."""
         ctx = {"BB_THREAD_ID": self.parent}
-        rows = self.instance.bb("workflows", "list", "--limit", "50", context=ctx, timeout=remaining(deadline))
-        if len(rows) >= 50:
-            raise ValueError("Incomplete stock listing")
-        current = next(r for r in rows if r["id"] == run)
-        children = [r for r in rows if r.get("resumedFromRunId") == run
-                    and (before is None or r["createdAt"] <= before)]
-        if len(children) > 1:
-            raise DeliveryFailure("lineage")
-        if not children:
-            return current, None
-        child = self.instance.history(children[0]["id"], ctx, timeout=remaining(deadline))[0]
-        if (child["id"] != children[0]["id"] or child.get("resumedFromRunId") != run
-                or child["args"]["handoff"] != self.handoff or child["originThreadId"] != self.parent):
+        try:
+            rows = self.instance.bb("workflows", "list", "--limit", "50", context=ctx, timeout=remaining(deadline))
+            current = next((r for r in rows if r["id"] == run), None)
+            if len(rows) >= 50 or current is None:
+                raise DeliveryFailure("inspection")
+            children = [r for r in rows if r.get("resumedFromRunId") == run
+                        and (before is None or r["createdAt"] <= before)]
+            if not children or (candidate is not None and not any(r["id"] == candidate for r in children)):
+                return current, None
+            if len(children) > 1:
+                raise DeliveryFailure("lineage")
+            history = self.instance.history(children[0]["id"], ctx, timeout=remaining(deadline))
+            if not history:
+                raise DeliveryFailure("inspection")
+        except DeliveryFailure:
+            raise
+        except (subprocess.TimeoutExpired, TimeoutError) as error:
+            raise DeliveryFailure("timeout") from error
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as error:
+            raise DeliveryFailure("command") from error
+        except json.JSONDecodeError as error:
+            raise DeliveryFailure("malformed") from error
+        child = history[0]
+        if (child.get("id") != children[0]["id"] or child.get("resumedFromRunId") != run
+                or child.get("args", {}).get("handoff") != self.handoff or child.get("originThreadId") != self.parent):
             raise DeliveryFailure("lineage")
         return current, child
 
     def check_progress(self, deadline):
+        owner_runs = []
         for index, event in enumerate(self.events):
             if index in self.checked:
                 continue
@@ -103,6 +117,8 @@ class ScriptedDelivery:
                 self.runs.add(event["runId"])
             if event.get("thread") != self.parent or event.get("injected"):
                 continue
+            if event["action"] == "owner-decision-answered" and event.get("runId") in self.runs:
+                owner_runs.append(event["runId"])
             if event["action"] == "owner-failure" and event.get("handoff") == self.handoff:
                 self.run = event.get("workflowId")
                 self.wait_name = "owner-resume"
@@ -110,42 +126,71 @@ class ScriptedDelivery:
             if event["action"] != "parent-report" or event.get("handoff") != self.handoff:
                 continue
             run, bound = event["notification"], event.get("workflowId")
-            if run not in self.runs:
-                continue
             failure = event.get("failure")
             if event.get("settlement"):
                 failure = "settlement"
             if event.get("disposition") == "confirmed-archive" and not event.get("checkoutReleased"):
                 failure = failure or "archive-held"
+            if run not in self.runs:
+                if failure and owner_runs:
+                    # Resume may finish before the worker can write any gate events.
+                    for predecessor in reversed(owner_runs):
+                        _, successor = self.stock(predecessor, deadline, candidate=run)
+                        if successor:
+                            self.runs.add(run)
+                            self.run = predecessor
+                            raise DeliveryFailure(failure)
+                    self.checked.add(index)
+                continue
             if failure or bound != run:
                 self.run = run
                 try:
                     _, successor = self.stock(run, deadline)
-                except Exception as error:
-                    raise DeliveryFailure(failure or "lineage") from error
+                except DeliveryFailure as error:
+                    if failure:
+                        raise DeliveryFailure(failure) from error
+                    raise
                 if not successor or (bound and bound != run and bound != successor["id"]):
                     raise DeliveryFailure(failure or "lineage")
                 self.runs.add(successor["id"])
                 self.run = successor["id"]
             self.checked.add(index)
 
+    def read_trace(self):
+        """Refresh observed records and report whether the trace was read in full."""
+        try:
+            self.events = self.read_events(self.instance.root)
+            return True
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # A partial append must not hide earlier records or establish absence.
+            prefix = []
+            for line in (self.instance.root / "events.jsonl").read_bytes().splitlines():
+                try:
+                    prefix.append(json.loads(line))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    break
+            if len(prefix) > len(self.events):
+                self.events = prefix
+            return False
+
     def wait(self, name, predicate, run=None, deadline=None):
         self.wait_name, self.run = name, run
         limit = deadline if deadline is not None else self.deadline
         while True:
             remaining(limit)
+            complete = self.read_trace()
             try:
-                self.events = self.read_events(self.instance.root)
                 if self.handoff is None and (self.instance.root / "submission.json").exists():
                     submission = json.loads((self.instance.root / "submission.json").read_text())
                     self.handoff = submission["handoff"]
                     self.runs.add(submission["workflowId"])
                     self.run = self.run or submission["workflowId"]
-                self.check_progress(limit)
-                result = predicate(self.events)
             except json.JSONDecodeError:
-                # The writer may still be appending the last JSONL record.
+                # The submission receipt may still be in flight.
                 result = None
+            else:
+                self.check_progress(limit)
+                result = predicate(self.events) if complete else None
             if result:
                 remaining(limit)
                 return result
@@ -154,7 +199,8 @@ class ScriptedDelivery:
     def replay(self, name, notice, run):
         """A replay may target an earlier run even while its successor is active."""
         self.wait_name, self.run = name, run
-        self.replay_start = len(self.read_events(self.instance.root))
+        self.read_trace()
+        self.replay_start = len(self.events)
         deadline = time.monotonic() + self.timeout
         cutoff = int((time.time() + self.timeout) * 1000)
         self.instance.bb("thread", "tell", self.parent, f"LOOP_FIXTURE_INJECTED_NOTICE {cutoff} {notice}",
@@ -195,16 +241,7 @@ class ScriptedDelivery:
         # A reply may have arrived between the last poll and the deadline.
         complete = False
         try:
-            self.events = self.read_events(self.instance.root)
-            complete = True
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            try:
-                prefix = []
-                for line in (self.instance.root / "events.jsonl").read_bytes().splitlines():
-                    prefix.append(json.loads(line))
-            except (ValueError, OSError):
-                if len(prefix) > len(self.events):
-                    self.events = prefix
+            complete = self.read_trace()
         except OSError:
             pass
         data = self.report["delivery"] = dict.fromkeys(
@@ -220,8 +257,9 @@ class ScriptedDelivery:
         reports = [e for e in self.reports() if e.get("notification") == run]
         genuine = [e for e in reports if not e.get("injected")]
         receipt = genuine[-1] if genuine else {}
-        if run == last.get("runId"):
-            data["phase"] = last.get("stage", "unavailable")
+        cleared = next((e for e in reversed(self.events) if e.get("action") == "cleared"
+                        and e.get("runId") == run), {})
+        data["phase"] = cleared.get("stage", "unavailable")
         decision = receipt.get("decision")
         for event in self.events:
             if event.get("thread") != self.parent:
@@ -230,10 +268,16 @@ class ScriptedDelivery:
                     and isinstance(decision, dict) and decision.get("id") and event.get("decision") == decision["id"]):
                 data["answerRecorded"] = True
             if (event.get("action") == "owner-failure" and event.get("workflowId") == run
-                    and event.get("handoff") == self.handoff and not data.get("answerRecorded")):
-                data["answerRecorded"] = event.get("answerRecorded") is True
+                    and event.get("handoff") == self.handoff):
+                answer = event.get("answerRecorded")
+                if answer is True:
+                    data["answerRecorded"] = True
+                elif answer is False:
+                    data.setdefault("answerRecorded", False)
+                elif data.get("answerRecorded") is not True:
+                    data["answerRecorded"] = "unavailable"
         for field in ("phase", "stockStatus", "checkoutReleased"):
-            if field in receipt:
+            if field in receipt and (field == "checkoutReleased" or receipt.get("workflowId") == run):
                 data[field] = receipt[field]
         injected = any(e.get("injected") and e.get("notification") == run and e.get("action") == "parent-report"
                        and e.get("thread") == self.parent and e.get("handoff") == self.handoff

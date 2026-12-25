@@ -156,6 +156,70 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.report["delivery"]["answerRecorded"])
         self.assertEqual(self.report["delivery"]["wait"], "owner-resume")
 
+    def test_owner_resumed_run_failure_stops_before_clearance(self):
+        from bb_trial import delivery_details
+        self.stock[0].update(phase="Apply", status="failed")
+        child = self.bind()
+        child.update(id="wfr_fixture_revise", phase="Revise", status="failed", finishedAt=20)
+        self.events.extend([
+            dict(self.receipt, decision={"id": "expected"}),
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(self.receipt, notification="wfr_fixture_unrelated", workflowId="wfr_fixture_unrelated",
+                 failure="inspection"),
+        ])
+        self.assertTrue(self.driver.wait("revise-clearance", lambda _: True, self.run_id))
+        self.instance.bb.assert_called_once()
+        self.instance.history.assert_not_called()
+        self.assertTrue(self.driver.wait("revise-clearance", lambda _: True, self.run_id))
+        self.instance.bb.assert_called_once()
+        self.events.append(dict(self.receipt, notification=child["id"], workflowId=child["id"], failure="blocked"))
+        with self.assertRaisesRegex(DeliveryFailure, "^blocked$") as failure:
+            self.driver.wait("revise-clearance", lambda _: True, self.run_id)
+        self.assertIn(child["id"], self.driver.runs)
+        self.assertNotIn("wfr_fixture_unrelated", self.driver.runs)
+        self.driver.freeze(failure.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["phase"], data["stockStatus"], data["answerRecorded"]), ("Apply", "failed", True))
+        self.assertEqual((data["successorPhase"], data["successorStatus"], data["successorClearance"]),
+                         ("Revise", "failed", "unavailable"))
+        self.events.insert(-1, dict(action="waiting", stage="Revise", runId=child["id"], kind="pending"))
+        self.driver.freeze(failure.exception)
+        self.assertEqual(delivery_details(self.report["delivery"])["successorClearance"], "pending")
+        self.assertTrue(all(call.args[:2] == ("workflows", "list") for call in self.instance.bb.call_args_list))
+
+    def test_owner_resumed_failure_requires_direct_stock_identity(self):
+        child = self.bind()
+        self.events.extend([
+            dict(action="owner-decision-answered", thread=self.parent, runId=self.run_id, decision="expected"),
+            dict(self.receipt, notification=child["id"], workflowId=child["id"], failure="blocked"),
+        ])
+        for field, value in (("originThreadId", "thr_fixture_other"), ("args", {"handoff": "other"}),
+                             ("resumedFromRunId", "wfr_fixture_other")):
+            with self.subTest(field=field):
+                self.instance.history.return_value = [dict(child, **{field: value})]
+                with self.assertRaisesRegex(DeliveryFailure, "^lineage$"):
+                    self.driver.wait("revise-clearance", lambda _: True, self.run_id)
+                self.assertNotIn(child["id"], self.driver.runs)
+
+    def test_stock_read_failure_preserves_category_and_predecessor_evidence(self):
+        self.events.extend([
+            dict(action="cleared", stage="Review", runId=self.run_id),
+            dict(self.receipt, workflowId="wfr_fixture_apply", phase="Apply", stockStatus="running"),
+            dict(action="cleared", stage="Apply", runId="wfr_fixture_apply"),
+        ])
+        for error, category in ((subprocess.TimeoutExpired("bb", 1), "timeout"),
+                                (RuntimeError("stock command failed"), "command")):
+            with self.subTest(category=category):
+                self.instance.bb.reset_mock()
+                self.instance.bb.side_effect = error
+                with self.assertRaisesRegex(DeliveryFailure, "^" + category + "$") as failure:
+                    self.driver.wait("apply-acceptance", lambda _: True)
+                self.instance.bb.assert_called_once()
+                self.driver.freeze(failure.exception)
+                data = self.report["delivery"]
+                self.assertEqual((data["phase"], data["stockStatus"], data["successor"], data["category"]),
+                                 ("Review", "unavailable", "unavailable", category))
+
     def test_failed_replay_tracks_the_original_run_not_the_latest_worker(self):
         self.events.extend([self.receipt, dict(self.receipt, injected=True),
                             dict(action="cleared", stage="Revise", runId="wfr_fixture_revise")])
@@ -373,6 +437,45 @@ class RevisionFixtureTests(unittest.TestCase):
             "--live-revision", "--revision", "within"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("not allowed with argument", result.stderr)
+
+
+class RevisionFailureTests(unittest.TestCase):
+    def test_owner_failure_preserves_answer_evidence(self):
+        run = "wfr_fixture_apply"
+        parent = "thr_fixture_parent"
+        handoff = "fixture-handoff"
+        failure = dict(action="owner-failure", thread=parent, workflowId=run, handoff=handoff)
+        with tempfile.TemporaryDirectory() as temp:
+            instance = SimpleNamespace(root=Path(temp), thread_events=Mock(return_value=[]),
+                bb=Mock(return_value=[dict(id=run, status="failed")]))
+            for states, expected in (([False], False), (["unavailable", False], "unavailable"),
+                    (["unavailable", True, False], True)):
+                with self.subTest(states=states):
+                    report = {}
+                    driver = ScriptedDelivery(instance, report, 1,
+                        lambda _: [dict(failure, answerRecorded=state) for state in states])
+                    driver.parent, driver.run, driver.handoff = parent, run, handoff
+                    driver.freeze(DeliveryFailure("deadline"))
+                    self.assertEqual(report["delivery"]["answerRecorded"], expected)
+
+    def test_spawn_interruption_preserves_signal_exit_and_removes_holds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def spawn(*args, **kwargs):
+                self.assertEqual(args[:2], ("thread", "spawn"))
+                self.assertTrue((root / "hold-revision-response").exists())
+                self.assertTrue((root / "hold-first-revise").exists())
+                raise SystemExit(143)
+
+            instance = SimpleNamespace(root=root, checkout=root, project_id="fixture-project",
+                machine={"id": "fixture-machine"}, bb=spawn)
+            with patch("bb_scripted_revision.configure_revision_fixture"):
+                with self.assertRaises(SystemExit) as stopped:
+                    run_scripted_revision(instance, {})
+            self.assertEqual(stopped.exception.code, 143)
+            self.assertFalse((root / "hold-revision-response").exists())
+            self.assertFalse((root / "hold-first-revise").exists())
 
 
 if __name__ == "__main__":

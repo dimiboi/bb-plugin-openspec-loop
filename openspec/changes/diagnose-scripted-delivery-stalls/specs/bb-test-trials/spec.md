@@ -63,6 +63,11 @@ The default trial SHALL exercise a prepared OpenSpec change using scripted BB wo
 - **AND** the trial never invokes native archive a second time
 - **AND** success requires a genuine report for the expected Archive run with both `confirmed-archive` and `checkoutReleased: true`
 
+#### Scenario: An owner resume fails before worker clearance
+- **WHEN** a parent reports a failed run after resume and stock history links it directly to the answered run, handoff and owning parent
+- **THEN** the driver surfaces the failure without waiting for worker clearance
+- **AND** an unrelated run cannot satisfy or interrupt the wait
+
 ### Requirement: Local trial evidence
 The runner SHALL retain a compact local report outside the disposable instance on success, failure and blocked execution. The report SHALL distinguish BB notifications, parent actions and driver or human interventions, and identify unavailable evidence explicitly. For failed scripted deliveries reaching reporting, the runner SHALL identify the last observed progress and expose a sanitized summary in the CI log.
 
@@ -88,3 +93,24 @@ The runner SHALL retain a compact local report outside the disposable instance o
 - **THEN** it preserves the failure and evidence boundary before releasing fixture holds, collects evidence passively and distinguishes any later progress
 - **AND** partial traces, unavailable history or cleanup failures cannot replace the original failure
 - **AND** the command exits nonzero and leaves a readable summary after teardown without raw diagnostics, transcripts, credentials, local paths or private identifiers
+
+#### Scenario: A stock lookup fails during a transition
+- **WHEN** a receipt names a new binding but a stock lookup times out or fails
+- **THEN** the driver distinguishes lookup failure from conflicting lineage and keeps the new run's phase and status separate from the predecessor's notice
+
+#### Scenario: The answer acknowledgement is lost
+- **WHEN** an answer may have been saved and the parent cannot establish the outcome
+- **THEN** the report marks `answerRecorded` unavailable and the parent never resends the answer
+- **AND** an acknowledged answer remains recorded if a later resume fails
+
+#### Scenario: A partial trace follows a complete blocker
+- **WHEN** the trace ends with a partial record after a complete unresolved blocker
+- **THEN** the driver processes the blocker promptly and keeps inconclusive evidence unavailable
+
+#### Scenario: Startup fails before submission
+- **WHEN** the scripted greeting or brief delivery parent fails before acknowledging submission
+- **THEN** the report identifies the submission wait and subsequent observations share the existing deadline
+
+#### Scenario: A signal interrupts a revision
+- **WHEN** a revision receives a termination or interrupt signal before final evidence collection
+- **THEN** cleanup drops both worker holds and preserves the signal exit status

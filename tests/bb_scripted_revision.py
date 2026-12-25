@@ -89,6 +89,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
     revise_hold.touch()
     driver = ScriptedDelivery(instance, report, timeout, fixture_events)
     histories = []
+    events = []
     try:
         parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
             "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",

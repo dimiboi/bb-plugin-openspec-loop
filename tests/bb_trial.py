@@ -129,6 +129,7 @@ def _deliver_greeting(instance, report, delivery):
     ctx = {"BB_THREAD_ID": parent_id}
     instance.trial_parent = parent_id
     delivery.parent = parent_id
+    delivery.wait("submission", lambda _: delivery.handoff)
     result = delivery.completion("archive-release")
     delivery.wait_name = "parent-idle"
     report["milestone"] = "confirmed-archive-observed"

@@ -229,8 +229,12 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
           ? "Draft the JSON-only proposal for independent scope review. Do not authorize implementation."
           : "Reuse the existing formatter and preserve both greeting modes.";
       stage = "answer";
+      const timeout = Math.ceil(remaining(limit));
       answered.add(decision.id);
-      const ack = await json(limit, "openspec-loop", "answer", handoff, status.attempt, decision.id, "--answer", answer);
+      answerRecorded = "unavailable";
+      const ack = parse(await run(cli,
+        ["openspec-loop", "answer", handoff, status.attempt, decision.id, "--answer", answer, "--json"],
+        timeout, limit.category));
       if (ack?.accepted !== true) throw new Failure("answer-refused");
       answerRecorded = true;
       log("owner-decision-answered", { decision: decision.id, runId: status.workflowId });

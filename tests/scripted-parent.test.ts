@@ -199,13 +199,28 @@ test("stale owner control and a refused resume end without repeating any action"
   assert.equal(f.calls.filter(args => args[1] === "resume").length, 1);
 });
 
+test("owner distinguishes a lost acknowledgement from expiry before dispatch", async t => {
+  const waiting = { ...receipt, decision };
+  const lost = fixture(t, [waiting, "{", waiting]);
+  assert.equal(JSON.parse(await lost.parent.owner(owner())).answerRecorded, "unavailable");
+  assert.equal(JSON.parse(await lost.parent.owner(owner())).failure, "owner-stale");
+  assert.deepEqual(lost.calls.map(args => args[1]), ["status", "answer", "status"]);
+
+  const expired = fixture(t, [({ now }) => { now(1_000); return waiting; }]);
+  const report = JSON.parse(await expired.parent.owner(owner()));
+  assert.equal(report.failure, "deadline");
+  assert.equal(report.answerRecorded, false);
+  assert.deepEqual(expired.calls.map(args => args[1]), ["status"]);
+});
+
 async function replay(t: TestContext, scenario: string, marked = true) {
+  const ownerTimeout = scenario === "owner-timeout";
   const root = mkdtempSync(join(tmpdir(), "loop-scripted-acp-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "owner"), thread);
   writeFileSync(join(root, "submission.json"), JSON.stringify(receipt));
   if (marked) writeFileSync(join(root, "scripted-delivery"), "");
-  if (scenario.startsWith("siblings"))
+  if (scenario.startsWith("siblings") || ownerTimeout)
     writeFileSync(join(root, "revision-config.json"), JSON.stringify({ notices: "concurrent", cliMode: "text" }));
   const cli = join(root, "fixture-bb");
   writeFileSync(cli, `#!${process.execPath}
@@ -215,7 +230,12 @@ const args = process.argv.slice(2);
 const root = process.env.LOOP_FIXTURE_ROOT;
 const scenario = process.env.LOOP_TEST_SCENARIO;
 fs.appendFileSync(path.join(root, "calls.jsonl"), JSON.stringify({ args, pid: process.pid }) + "\\n");
-if (args[1] === "history") {
+if (args[1] === "status") {
+  console.log(${JSON.stringify(JSON.stringify({ ...receipt, decision }))});
+} else if (scenario === "owner-timeout" && args[1] === "answer") {
+  fs.writeFileSync(path.join(root, "saved-answer"), args[6]);
+  setTimeout(() => {}, 5_000);
+} else if (args[1] === "history") {
   console.log(${JSON.stringify(JSON.stringify(history))});
 } else if (scenario === "hung") {
   process.on("SIGTERM", () => {});
@@ -241,7 +261,7 @@ if (args[1] === "history") {
   }
 }
 `, { mode: 0o755 });
-  if (marked) writeFileSync(join(root, "delivery-deadline"), String(Date.now() + (scenario === "hung" ? 1_000 : 5_000)));
+  if (marked) writeFileSync(join(root, "delivery-deadline"), String(Date.now() + (scenario === "hung" || ownerTimeout ? 1_000 : 5_000)));
   const agent = fileURLToPath(new URL("./fixtures/agent.mjs", import.meta.url));
   const stdout = await new Promise<string>((resolve, reject) => {
     const child = execFile(process.execPath, [agent], {
@@ -251,7 +271,7 @@ if (args[1] === "history") {
     }, (error, stdout) => error ? reject(error) : resolve(stdout));
     child.stdin!.end(JSON.stringify({
       jsonrpc: "2.0", id: 1, method: "session/prompt", params: {
-        sessionId: "fixture-session", prompt: [{ type: "text", text: notice }],
+        sessionId: "fixture-session", prompt: [{ type: "text", text: ownerTimeout ? owner() : notice }],
       },
     }) + "\n");
   });
@@ -261,10 +281,20 @@ if (args[1] === "history") {
   };
   const events = lines<Event>("events.jsonl");
   assert.match(stdout, /end_turn/);
-  assert.equal(events.filter(e => e.action === "parent-report").length, 1);
-  return { events, report: events.find(e => e.action === "parent-report")!,
+  const action = ownerTimeout ? "owner-failure" : "parent-report";
+  assert.equal(events.filter(e => e.action === action).length, 1);
+  return { events, report: events.find(e => e.action === action)!, root,
     calls: lines<{ args: string[]; pid: number }>("calls.jsonl") };
 }
+
+test("a real answer CLI can save the answer and hang before acknowledging it", async t => {
+  const result = await replay(t, "owner-timeout");
+  assert.equal(readFileSync(join(result.root, "saved-answer"), "utf8"), answer);
+  assert.equal(result.report.failure, "deadline");
+  assert.equal(result.report.answerRecorded, "unavailable");
+  assert.deepEqual(result.calls.map(call => call.args[1]), ["status", "answer"]);
+  assert.throws(() => process.kill(result.calls[1].pid, 0), { code: "ESRCH" });
+});
 
 test("a real hung CLI is killed, reaped and never resent", async t => {
   const result = await replay(t, "hung");
