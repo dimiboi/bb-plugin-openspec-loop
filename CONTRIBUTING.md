@@ -2,6 +2,18 @@
 
 Read this when you need to change the plugin, keep its documentation current or verify a candidate.
 
+## Deliver through a pull request
+
+Start a descriptive topic branch from up-to-date `main`. Keep BB environment IDs, private context and personal data out of public branches, changes and reports. Run focused checks locally, push the topic branch and open a draft pull request to `main`. Never push directly to `main`.
+
+[Verify](.github/workflows/verify.yml) runs when any pull request opens, reopens or receives new commits, including while it is a draft. Marking a draft ready keeps the checks from the same commit. For first-time contributors working from a fork, a maintainer must review the changes and approve the workflow run. This approval starts CI and is separate from review of the final candidate. Every push to `main` also triggers verification.
+
+The clean Linux jobs use the pinned Node version, BB 0.52.0 and standalone OpenSpec 2.3.0. They run the checklist, each stock case separately, the Python harness and deterministic contributor trials without provider credentials. Keep the matrix in sync with `npm run test:stock -- --help`. The [job runner](.github/verify.sh) maps each check name to its local command.
+
+Get independent review of the final candidate, resolve findings and wait for every required check, including **Repository verification**. Record the review and check results in the pull request. The solo-maintainer policy requires zero GitHub approval votes and still requires independent review. Mark the pull request ready only after verification passes. Merge through GitHub with all requirements satisfied. Protection applies to administrators too. Coordinate check renames with the protection settings before changing the workflow.
+
+After merge, fetch `origin` and fast-forward the clean checkout holding `main` with `git merge --ff-only origin/main`. Verify its commit against the remote and check the main push run.
+
 ## Source and spec
 
 | Surface | Responsibility |
@@ -44,7 +56,7 @@ The `fresh` case exercises packaged prompt delivery and the clean lifecycle, inc
 
 When the full stock matrix runs longer than an agent's foreground command limit, run each case in the foreground with `npm run test:stock -- --case <name>`. `npm run test:stock -- --help` lists the cases.
 
-Run the final checks below once on the final candidate. [`tests/pinned-node.sh`](tests/pinned-node.sh) puts the Node pinned in [`.node-version`](.node-version) first on `PATH` for each command.
+The hosted workflow runs these final checks on the pull request. Use the same commands to reproduce them locally. [`tests/pinned-node.sh`](tests/pinned-node.sh) puts the Node pinned in [`.node-version`](.node-version) first on `PATH` for each command.
 
 ```sh
 sh tests/pinned-node.sh npm test

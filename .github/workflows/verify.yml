@@ -1,0 +1,87 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  OPENSPEC_TELEMETRY: '0'
+  DO_NOT_TRACK: '1'
+
+jobs:
+  verify:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - checklist
+          - harness
+          - trial-greeting
+          - trial-brief-delivery
+          - trial-brief-guidance
+          - trial-revision-within
+          - trial-revision-beyond
+          - trial-revision-delivered
+          - trial-stock-correction
+          - stock-fresh
+          - stock-phase-models
+          - stock-phase-models-no-primary
+          - stock-content
+          - stock-mode
+          - stock-close-apply
+          - stock-close-archive
+          - stock-ownership
+          - stock-retention
+          - stock-stale-release
+          - stock-verify-only
+          - stock-verify-fallback
+          - stock-archive-dispatch
+          - stock-apply-drift
+          - stock-node-free-path
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install pinned tools
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = "v$(cat .node-version)"
+          npm ci --no-audit --no-fund
+          node -e 'new (require("better-sqlite3"))(":memory:").prepare("SELECT 1").get()'
+          tools="$RUNNER_TEMP/tools"
+          mkdir -p "$tools/bin"
+          npm install --prefix "$tools" --no-audit --no-fund bb-app@0.52.0
+          echo "$tools/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "BB_APP_PACKAGE=$tools/node_modules/bb-app" >> "$GITHUB_ENV"
+          cd "$tools"
+          curl --retry 3 -fsSL https://github.com/Fission-AI/OpenSpec/releases/download/v2.3.0/openspec-linux-x64.tar.gz -o openspec.tar.gz
+          echo '2f6a191511e8dab2924a763cf83d4008a427a01b4ae7adc0b512e5e1bfcdfc59  openspec.tar.gz' | sha256sum --check
+          tar -xzf openspec.tar.gz -C bin openspec
+          echo "$tools/bin" >> "$GITHUB_PATH"
+      - name: Run verification
+        env:
+          CHECK: ${{ matrix.check }}
+        run: bash .github/verify.sh "$CHECK"
+
+  required:
+    name: Repository verification
+    needs: verify
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every matrix job
+        env:
+          RESULT: ${{ needs.verify.result }}
+        run: test "$RESULT" = success

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run one hosted check with the same entry points contributors use locally.
+set -euo pipefail
+bb --version
+openspec --version
+
+pinned() {
+  sh tests/pinned-node.sh "$@"
+}
+
+trial() {
+  pinned npm run test:trial -- --source . --report "$RUNNER_TEMP/report.json" "$@"
+}
+
+case "$1" in
+  checklist)
+    pinned npm test
+    pinned npm run typecheck
+    bb plugin types --check
+    pinned npm run test:docs:archived
+    bb plugin build
+    openspec validate --all --strict
+    ;;
+  harness) pinned npm run test:harness ;;
+  stock-*) pinned npm run test:stock -- --case "${1#stock-}" ;;
+  trial-greeting) trial ;;
+  trial-brief-delivery) trial --brief-delivery ;;
+  trial-brief-guidance) trial --brief-guidance-control ;;
+  trial-revision-*) trial --revision "${1#trial-revision-}" ;;
+  trial-stock-correction)
+    pinned python3 tests/bb_stock_correction_probe.py --source . --report "$RUNNER_TEMP/report.json"
+    ;;
+  *) echo "Unknown verification check $1" >&2; exit 1 ;;
+esac

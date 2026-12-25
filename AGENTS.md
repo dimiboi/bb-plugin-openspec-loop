@@ -18,13 +18,13 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 ## Make and verify changes
 
 - Prefer a BB-managed worktree. Check the target branch and base before editing. Don't edit files in a checkout held by an active delivery: Loop treats the change as drift.
-- To ship work from a worktree branch, merge it into `main` in the checkout that has `main`, then push `main`. Never push a worktree branch, or a commit rebuilt from it, straight to `origin/main`.
+- Start a descriptive branch from current `main` and open a draft pull request to `main`. Obtain independent review of the final candidate and resolve findings. Require passing GitHub Actions checks before marking it ready and merging through GitHub. Never push directly to `main` or bypass protection. Fast-forward the clean local `main` checkout from `origin/main` after merge and verify the main push checks.
 - Reproduce the failure and trace it to the code that owns the decision. Check its callers, fix the root cause there, and verify the regression and the normal success path.
 - Reuse existing code and fixtures. When changing handoff state, check how existing records and retries behave.
 - Don't add migrations, rollback plans or compatibility paths for older handoffs or protocols; old loops are abandoned.
 - Use the [canonical OpenSpec spec](openspec/specs/openspec-change-loop/spec.md) for requirements and scenarios. Update the affected requirement and operator docs when changing behavior.
 - Use the Node version pinned in [`.node-version`](.node-version) for tests and child processes. Run `npm ci` if dependencies are missing.
-- Start with a focused check. Run the full [verification checklist](CONTRIBUTING.md#verification) once on the final candidate and record the results. For docs-only changes, run `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`.
+- Start with a focused check. Use the hosted [verification checklist](CONTRIBUTING.md#verification) on the final candidate and record the results. For docs-only changes, run `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`.
 - Test processes must not outlive their command. Stop every server or daemon you start in a checkout; leftovers block Loop's clearance.
 - Fix a delivery in the thread and checkout that own it, and put one change's defects into one repair.
 
@@ -46,5 +46,5 @@ This repository is public. Specs, docs, code, tests, commit messages and branch 
 - **No names from outside this repository.** Don't name the owner's other projects, employers, clients or colleagues.
 - **No personal data.** Use the `dimiboi` GitHub noreply identity for commits. Leave out real names, personal or corporate emails, home-directory paths, machine names and OS build strings. Write "macOS", not a Darwin version.
 - **Placeholders in tests.** Use `fixture@example.invalid`, `example.com` and `thr_fixture_*` IDs.
-- **Don't push BB worktree branches named after an environment ID.** Push only `main` or a branch with a descriptive name.
+- **Don't push BB worktree branches named after an environment ID.** Push only a descriptive topic branch.
 - **Before committing, scan the staged diff:** `git diff --cached | grep -nE '\bthr_[a-z0-9]{10}\b|\b(env|wfr)_[a-z0-9-]{8,}|/Users/|\b[0-9a-f]{7,40}\b'`. Remove anything that isn't a placeholder.
