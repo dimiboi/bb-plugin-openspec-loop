@@ -133,12 +133,15 @@ def stock_remaining(deadline):
     return seconds
 
 
-def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
+def wait_stock_phases(root, history, parent, seed, phases, diagnostics, *,
                        predecessor=None, earlier_attempts=(), timeout=120):
     deadline = time.monotonic() + timeout
     handoff = seed["handoff"]
     dispatch_failure = diagnostics.details["case"] == "archive-dispatch"
-    diagnostics.details["wait"] = "archive-dispatch" if dispatch_failure else "archive-release"
+    if phases[-1] == "Apply":
+        diagnostics.details["wait"] = "initial-apply"
+    else:
+        diagnostics.details["wait"] = "archive-dispatch" if dispatch_failure else "archive-release"
     proven = {}
 
     def read_history(binding, cap=55):
@@ -170,6 +173,7 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
         reports = [row for row in before_error if owned_report(row, parent, handoff)]
 
         run, attempt = seed["workflowId"], seed["attempt"]
+        receipt = seed
         attempts = set(earlier_attempts)
         chain = [(run, attempt, predecessor, phases[0])]
         stock = bound(chain[0])
@@ -180,7 +184,8 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
             notices = [row for row in reports if row.get("notification") == run]
             local = [row for row in notices if row.get("workflowId") == run and row.get("attempt") == attempt
                      and row.get("phase") == phase]
-            observed = local[-1] if local else {"stockStatus": stock.get("status")}
+            observed = local[-1] if local else dict(stockStatus=stock.get("status"),
+                                                    checkoutReleased=receipt.get("checkoutReleased"))
             clearance = next(("cleared" if row["action"] == "cleared" else "gate-error"
                               for row in reversed(before_error) if row.get("runId") == run and row.get("stage") == phase
                               and (row.get("action") == "cleared" or
@@ -189,9 +194,11 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
                 diagnostics.observe(phase, observed, trace=trace_state, clearance=clearance)
             blocker = next((row for row in reversed(local) if row.get("settlement") and not row.get("settling")
                             and row.get("stockStatus") in TERMINAL_STOCK and row.get("checkoutReleased") is False), None)
-            if phase == "Archive" and complete:
+            if phase == phases[-1] and complete:
                 for row in reversed(local):
-                    if dispatch_failure:
+                    if phase == "Apply":
+                        expected = row.get("stockStatus") == "succeeded" and not row.get("settlement")
+                    elif dispatch_failure:
                         expected = (row.get("stockStatus") == "failed" and row.get("failedDispatch") is True
                                     and row.get("checkoutReleased") is False and not row.get("settlement"))
                     else:
@@ -201,7 +208,7 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
                         diagnostics.observe(phase, row, trace=trace_state, clearance=clearance)
                         if error_index < len(trace):
                             raise StockWaitFailure("fixture")
-                        if not dispatch_failure:
+                        if phase == "Archive" and not dispatch_failure:
                             assert sum(event.get("action") == "native-invocation" for event in trace) == 1
                         histories = []
                         for binding in (chain[-1:] if dispatch_failure else chain):
@@ -211,7 +218,7 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
                             histories.append(rows)
                         return row, histories
             next_phase = phases[index + 1] if index + 1 < len(phases) else None
-            candidates = {(candidate, next_attempt) for row in notices
+            candidates = {(candidate, next_attempt): row for row in notices
                           if next_phase and row.get("phase") in (None, next_phase)
                           and isinstance(candidate := row.get("workflowId"), str) and candidate != run
                           and isinstance(next_attempt := row.get("attempt"), str) and next_attempt not in attempts}
@@ -225,6 +232,7 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
                         raise
                     linked = False
                 if linked:
+                    receipt = candidates[candidate, next_attempt]
                     chain.append(binding)
                     run, attempt = candidate, next_attempt
                     stock = linked
@@ -875,28 +883,9 @@ def run(root, case, diagnostics=None):
                 return
 
             if case=="apply-drift":
-                operation("initial-apply")
-                def initial_apply():
-                    trace, complete, oversized = stock_trace(root)
-                    diagnostics.details["trace"] = "complete" if complete else "unavailable"
-                    result = None
-                    for row in trace:
-                        if row.get("action") == "error":
-                            raise StockWaitFailure("fixture")
-                        if not owned_report(row, parent, submission["handoff"]):
-                            continue
-                        if (row.get("notification") == row.get("workflowId") == workflow
-                                and row.get("attempt") == submission["attempt"] and row.get("phase") == "Review"):
-                            diagnostics.observe("Review", row, trace=diagnostics.details["trace"])
-                        if (row.get("phase") == "Apply" and row.get("stockStatus") == "succeeded"
-                                and row.get("notification") == row.get("workflowId")):
-                            result = result or row
-                    if oversized:
-                        raise StockWaitFailure("trace-oversize")
-                    return result if complete else None
-                report=until(initial_apply,120)
-                runs=phase_chain(workflow,["Review","Apply"])
-                diagnostics.observe("Apply", report, trace="complete")
+                initial = ["Review", "Apply"]
+                report, histories = wait_stock_phases(root, history_for, parent, submission, initial, diagnostics)
+                runs = [live_phase(rows, phase) for rows, phase in zip(histories, initial, strict=True)]
                 saved,observed=held_without_dispatch()
                 operation("apply-decision")
                 record=saved[0][0]
@@ -925,7 +914,7 @@ def run(root, case, diagnostics=None):
                 resumed=bb("openspec-loop","resume",submission["handoff"],context=ctx)
                 assert resumed["handoff"]==submission["handoff"]
                 expected=["Revise","Review","Apply","Verify","Archive"]
-                observation=wait_stock_archive(root,history_for,parent,resumed,expected,diagnostics,
+                observation=wait_stock_phases(root,history_for,parent,resumed,expected,diagnostics,
                     predecessor=applied["id"], earlier_attempts=[run["args"]["attempt"] for run,_ in runs])
                 successor=verify_archive(resumed["workflowId"],expected,observation)
                 assert successor[0][0]["resumedFromRunId"]==runs[-1][0]["id"]
@@ -935,7 +924,7 @@ def run(root, case, diagnostics=None):
                 print(json.dumps(dict(case=case,phases=["Review","Apply",*expected],explicitAnswer=True)))
                 return
 
-            report,histories=wait_stock_archive(root,history_for,parent,submission,["Review","Apply","Verify","Archive"],diagnostics)
+            report,histories=wait_stock_phases(root,history_for,parent,submission,["Review","Apply","Verify","Archive"],diagnostics)
             operation("dispatch-history")
             archive=failed_archive_dispatch(histories[0])
             assert archive["id"]==report["workflowId"]

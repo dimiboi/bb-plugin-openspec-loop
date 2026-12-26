@@ -74,7 +74,7 @@ class StockWaitTests(unittest.TestCase):
     def wait(self, case, phases, seed, history, **options):
         self.diagnostics = stock.StockDiagnostics(case)
         with self.diagnostics.capture():
-            completed, _ = stock.wait_stock_archive(self.root, history, PARENT, seed, phases, self.diagnostics, **options)
+            completed, _ = stock.wait_stock_phases(self.root, history, PARENT, seed, phases, self.diagnostics, **options)
             return completed
 
     def test_incident_replays_stop_at_verify_and_resumed_revise_before_polling(self):
@@ -465,7 +465,7 @@ def cli_replay(case, diagnostic, *, interrupt=False):
 
         try:
             with evidence.capture():
-                stock.wait_stock_archive(root, history, PARENT, seed, INITIAL, evidence)
+                stock.wait_stock_phases(root, history, PARENT, seed, INITIAL, evidence)
         finally:
             write_trace(root, bindings + [report("run-3", "Archive", stockStatus="failed", failedDispatch=True)])
             evidence.cleanup.update(servicesStopped=True, portsClosed=False, errors=[PRIVATE])
@@ -477,7 +477,7 @@ def cli_replay(case, diagnostic, *, interrupt=False):
 
 class StockOutputTests(unittest.TestCase):
     def test_apply_drift_failure_identifies_the_operation_and_verified_progress(self):
-        for failure, category in (("submission", "timeout"), ("initial-apply", "timeout"),
+        for failure, category in (("submission", "timeout"), ("initial-apply", "timeout"), ("running-apply", "timeout"),
                                   ("held-status", "settlement"), ("answer", "command"), ("resume", "command")):
             with self.subTest(failure=failure):
                 seed, proof, bindings = chain(("Review", "Apply"))
@@ -511,6 +511,9 @@ class StockOutputTests(unittest.TestCase):
                     if failure == "initial-apply":
                         write_trace(root, [report("run-0", "Review"),
                                            report("run-0", "Review", injected=True, checkoutReleased=True)])
+                    if failure == "running-apply":
+                        proof["run-1"][0]["status"] = "running"
+                        write_trace(root, bindings)
                     if failure in ("held-status", "answer", "resume"):
                         write_trace(root, [*bindings, applied])
                         fixture_db(root, dict(record, hostId="fixture-host"))
@@ -525,21 +528,21 @@ class StockOutputTests(unittest.TestCase):
                       patch.object(stock.subprocess, "check_output", return_value=""),
                       patch.object(stock, "fixture_dispatches", return_value=[{}, {}]),
                       patch.object(stock, "plugin_route", return_value=dict(exitCode=1, stdout=decision["id"])),
-                      patch("bb_test_instance.time", Clock()),
+                      patch("bb_test_instance.time", Clock()), patch.object(stock, "time", Clock()),
                       redirect_stdout(out), redirect_stderr(err)):
                     self.assertEqual(stock.main(["--case", "apply-drift"]), 1)
                 self.assertEqual(out.getvalue(), "")
                 for sentinel in PRIVATE.split():
                     self.assertNotIn(sentinel, err.getvalue())
                 summary = json.loads(err.getvalue())
-                self.assertEqual(summary["wait"], failure)
+                self.assertEqual(summary["wait"], "initial-apply" if failure == "running-apply" else failure)
                 self.assertEqual(summary["category"], category)
                 if failure == "held-status":
                     self.assertEqual(summary["source"], "status")
                     self.assertEqual(summary["processCoverage"], dict(operation="cwd", code="EACCES"))
                 if failure != "submission":
                     self.assertEqual(summary["phase"], "Review" if failure == "initial-apply" else "Apply")
-                    self.assertEqual(summary["stockStatus"], "succeeded")
+                    self.assertEqual(summary["stockStatus"], "running" if failure == "running-apply" else "succeeded")
                     self.assertIs(summary["checkoutReleased"], False)
                 else:
                     self.assertEqual(summary["phase"], "unavailable")

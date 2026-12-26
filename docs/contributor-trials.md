@@ -56,7 +56,7 @@ The `archive-dispatch` case expects `failedDispatch` in Archive with zero calls 
 
 Both waits require a complete trace for success. A partial append can finish within the original deadline. A blocker in the readable prefix still ends the wait. If the trace exceeds 1 MiB and no earlier failure is established, the case fails with `trace-oversize`. An unreadable poll leaves `trace` unavailable and preserves the last verified progress.
 
-For `apply-drift`, `initial-apply` identifies the wait before the owner can answer. A failure at `answer` or `resume` retains the verified Apply result. The `close-archive` case records `priorProgress` as `archive-escalation` once it verifies the saved acceptance. The fixture move is `native-archive` and the explicit owner command is `close`. A failure at either step stops the case. Idempotence controls run only after owner closure and release.
+For `apply-drift`, `initial-apply` identifies the wait before the owner can answer. A timeout there shows the last verified run, including a running Apply once its binding is established. A failure at `answer` or `resume` retains the verified Apply result. The `close-archive` case records `priorProgress` as `archive-escalation` once it verifies the saved acceptance. The fixture move is `native-archive` and the explicit owner command is `close`. A failure at either step stops the case. Idempotence controls run only after owner closure and release.
 
 The `held-status` check verifies that an owner status read leaves the checkout held and dispatches no work. A settlement blocker here has `source` set to `status`. In `archive-dispatch`, this check runs after the expected Archive dispatch failure.
 
