@@ -72,7 +72,15 @@ jobs:
       - name: Run verification
         env:
           CHECK: ${{ matrix.check }}
-        run: bash .github/verify.sh "$CHECK"
+        # Give the check its own process list. Init still adopts detached test
+        # processes, but unrelated runner services cannot enter the scan.
+        run: |
+          sudo -n /usr/bin/unshare --pid --fork --mount-proc --kill-child \
+            --setgid "$(id -g)" --setuid "$(id -u)" \
+            /usr/bin/env PATH="$PATH" HOME="$HOME" USER="$USER" \
+            RUNNER_TEMP="$RUNNER_TEMP" BB_APP_PACKAGE="$BB_APP_PACKAGE" \
+            OPENSPEC_TELEMETRY="$OPENSPEC_TELEMETRY" DO_NOT_TRACK="$DO_NOT_TRACK" \
+            /usr/bin/docker-init -- bash .github/verify.sh "$CHECK"
 
   required:
     name: Repository verification
