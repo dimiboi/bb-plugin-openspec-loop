@@ -1718,8 +1718,31 @@ Every settlement proof that releases a checkout SHALL also look for a detached p
 
 #### Scenario: The scan cannot complete
 
-- **WHEN** the pinned host cannot list processes or their open files
-- **THEN** Loop keeps the claim and reports a process coverage blocker
+- **WHEN** the pinned host cannot list processes or determine a candidate's working directory or open files
+- **THEN** Loop denies the clearance or settlement that requires the scan, keeps the claim and reports a process coverage blocker
+
+#### Scenario: A Linux process is confirmed gone during the scan
+
+- **WHEN** a Linux observation of a candidate's working directory or descriptors indicates absence and a bounded host check confirms the candidate PID is gone
+- **THEN** Loop continues scanning the other candidates
+- **AND** the host check accepts process absence only when procfs and the signal check use the same PID namespace
+
+#### Scenario: A descriptor closes during the Linux scan
+
+- **WHEN** a listed Linux descriptor disappears but the host can still establish coverage of the candidate's descriptor table
+- **THEN** Loop skips that descriptor and checks the remaining entries
+- **AND** a readable descriptor under either pinned root still ties the candidate to the checkout or change
+
+#### Scenario: The Linux thread-group leader exits after the working directory is read
+
+- **WHEN** a Linux candidate's descriptor listing is empty or a listed descriptor disappears and the candidate's descriptor table is unavailable while its PID remains present
+- **THEN** Loop reports a coverage blocker
+
+#### Scenario: Linux process coverage remains uncertain
+
+- **WHEN** a Linux working-directory or descriptor observation is denied, fails unexpectedly, or is missing without enough evidence to classify the absence
+- **THEN** Loop reports `Linux process coverage incomplete: pid=<n> operation=<cwd|fd-list|fd-link|fd-table> code=<errno|unknown>` with the observed values
+- **AND** the coverage diagnostic omits the candidate's command, environment and file targets
 
 ### Requirement: Durable stale-released reporting
 

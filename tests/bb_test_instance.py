@@ -23,6 +23,10 @@ def port():
         return sock.getsockname()[1]
 
 
+class WaitTimeout(RuntimeError):
+    pass
+
+
 def until(fn, timeout=45):
     deadline = time.monotonic() + timeout
     while True:
@@ -33,7 +37,7 @@ def until(fn, timeout=45):
         except (OSError, ValueError, subprocess.CalledProcessError):
             pass
         if time.monotonic() > deadline:
-            raise RuntimeError("Timed out waiting for " + fn.__name__)
+            raise WaitTimeout("Timed out waiting for " + fn.__name__)
         time.sleep(.3)
 
 
@@ -65,6 +69,27 @@ def service(script, args, env, log, runtime=NODE):
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+
+
+def fixture_events(root):
+    path = root / "events.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def fixture_event_prefix(payload):
+    """Keep complete JSONL events up to the first interrupted or invalid record."""
+    rows = []
+    for line in payload.splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            return rows, False
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return rows, False
+        if not isinstance(row, dict):
+            return rows, False
+        rows.append(row)
+    return rows, True
 
 
 def inventory(directory):
@@ -112,7 +137,7 @@ class DisposableBB:
                 shutil.copytree(toolchain, self.root / "instance/plugins" / toolchain.name, symlinks=True)
         self.checkout = self.root / "project"
         self.checkout.mkdir()
-        subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
+        subprocess.run(["git", "init", "-q", str(self.checkout)], check=True, capture_output=True)
         self.base, self.package = {}, None
         self.cleanup = {"portsClosed": None, "servicesStopped": None}
         self.processes = []
@@ -179,15 +204,26 @@ class DisposableBB:
 
     def __exit__(self, kind, value, traceback):
         errors = []
+        ports_closed = None
+
+        def finished_probing_ports():
+            nonlocal ports_closed
+            ports_closed = None
+            try:
+                ports_closed = self.services_closed()
+            except OSError as error:
+                errors.append(type(error).__name__)
+            return ports_closed is not False
+
         try:
             self.stack.close()
         except Exception as error:
             errors.append(type(error).__name__)
         try:
-            until(self.services_closed, 8)
+            until(finished_probing_ports, 8)
         except Exception as error:
             errors.append(type(error).__name__)
-        self.cleanup.update(portsClosed=self.services_closed(),
+        self.cleanup.update(portsClosed=ports_closed,
                             servicesStopped=all(p.poll() is not None for p in self.processes))
         if errors:
             self.cleanup["errors"] = errors

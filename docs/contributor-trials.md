@@ -50,6 +50,18 @@ If the wait is `submission`, check whether the parent acknowledged a stock run. 
 
 After an owner resume, a linked run can fail before its worker receives clearance. The `revise-clearance` wait accepts only the direct successor of the answered Apply run on the same handoff and parent thread. A stock lookup timeout leaves the relationship unverified. Keep the completed run's phase and status separate from the new binding when reading that notice.
 
+### Diagnose stock settlement failures
+
+The `archive-dispatch` case expects `failedDispatch` in Archive with zero calls and a held checkout. The `apply-drift` case expects one native Archive invocation and a released checkout on the chain started by the explicit resume. Both waits follow the exact predecessor and per-phase attempt from Loop's binding reports. A matching hard `settlement` report ends the wait promptly. `settling` still allows a later confirmation and release for the same run within the original deadline.
+
+Both waits require a complete trace for success. A partial append can finish within the original deadline. A blocker in the readable prefix still ends the wait. If the trace exceeds 1 MiB and no earlier failure is established, the case fails with `trace-oversize`. An unreadable poll leaves `trace` unavailable and preserves the last verified progress.
+
+For `apply-drift`, `initial-apply` identifies the wait before the owner can answer. A timeout there shows the last verified run, including a running Apply once its binding is established. A failure at `answer` or `resume` retains the verified Apply result. The `close-archive` case records `priorProgress` as `archive-escalation` once it verifies the saved acceptance. The fixture move is `native-archive` and the explicit owner command is `close`. A failure at either step stops the case. Idempotence controls run only after owner closure and release.
+
+The `held-status` check verifies that an owner status read leaves the checkout held and dispatches no work. A settlement blocker here has `source` set to `status`. In `archive-dispatch`, this check runs after the expected Archive dispatch failure.
+
+These three cases print a sanitized JSON failure summary after teardown. Read `wait` and `expected` alongside the observed `phase`, `stockStatus` and `checkoutReleased`. For example, `archive-dispatch` can report a `settlement` category at a succeeded Verify run while the expected outcome is `failed-archive-dispatch`. `processCoverage` can add an allowlisted operation and errno such as `cwd` and `EACCES`. The process identity and diagnostic text stay out of the summary. An incomplete trace or lookup leaves the corresponding evidence `unavailable`. `cleanup` and `cleanupFailed` describe teardown separately from the original failure.
+
 ### Brief preparation and delivery
 
 The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The guidance control inspects the actual ACP input for a fresh parent and a stock child, and checks that only the parent receives the delivery instruction.
