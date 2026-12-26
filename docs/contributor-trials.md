@@ -58,6 +58,8 @@ Both waits require a complete trace for success. A partial append can finish wit
 
 For `apply-drift`, `initial-apply` identifies the wait before the owner can answer. A failure at `answer` or `resume` retains the verified Apply result. The `close-archive` case records `priorProgress` as `archive-escalation` once it verifies the saved acceptance. The fixture move is `native-archive` and the explicit owner command is `close`. A failure at either step stops the case. Idempotence controls run only after owner closure and release.
 
+The `held-status` check verifies that an owner status read leaves the checkout held and dispatches no work. A settlement blocker here has `source` set to `status`. In `archive-dispatch`, this check runs after the expected Archive dispatch failure.
+
 These three cases print a sanitized JSON failure summary after teardown. Read `wait` and `expected` alongside the observed `phase`, `stockStatus` and `checkoutReleased`. For example, `archive-dispatch` can report a `settlement` category at a succeeded Verify run while the expected outcome is `failed-archive-dispatch`. `processCoverage` can add an allowlisted operation and errno such as `cwd` and `EACCES`. The process identity and diagnostic text stay out of the summary. An incomplete trace or lookup leaves the corresponding evidence `unavailable`. `cleanup` and `cleanupFailed` describe teardown separately from the original failure.
 
 ### Brief preparation and delivery

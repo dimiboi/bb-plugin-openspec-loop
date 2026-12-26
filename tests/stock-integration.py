@@ -96,7 +96,7 @@ class StockDiagnostics:
                                      "unavailable")
         source = "close-command" if self.details["wait"] == "close" else "driver"
         if category == "settlement":
-            source = "parent-report"
+            source = "status" if self.details["wait"] == "held-status" else "parent-report"
         self.failure.update(self.details, category=category, source=source, processCoverage=coverage)
 
     def summary(self, error, temporary_root_removed):
@@ -141,24 +141,24 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
     diagnostics.details["wait"] = "archive-dispatch" if dispatch_failure else "archive-release"
     proven = {}
 
-    def read_history(run, cap=55):
+    def read_history(binding, cap=55):
+        run, attempt, prior, phase = binding
         rows = history(run, timeout=min(stock_remaining(deadline), cap))
         stock_remaining(deadline)
-        return rows
+        observed = rows[0] if rows and isinstance(rows[0], dict) else {}
+        args = observed.get("args")
+        matches = (observed.get("type") == "run" and observed.get("id") == run
+                   and observed.get("originThreadId") == parent and observed.get("resumedFromRunId") == prior
+                   and isinstance(args, dict)
+                   and args.get("handoff") == handoff and args.get("attempt") == attempt
+                   and args.get("entry") == phase.lower() and observed.get("phase") in (None, phase))
+        return rows if matches else None
 
-    def bound(run, attempt, prior, phase, *, optional=False):
-        key = (run, attempt, prior, phase)
-        if key not in proven:
-            rows = read_history(run, 2 if optional else 55)
-            observed = rows[0] if rows and isinstance(rows[0], dict) else {}
-            args = observed.get("args")
-            matches = (observed.get("type") == "run" and observed.get("id") == run
-                       and observed.get("originThreadId") == parent and observed.get("resumedFromRunId") == prior
-                       and isinstance(args, dict)
-                       and args.get("handoff") == handoff and args.get("attempt") == attempt
-                       and args.get("entry") == phase.lower() and observed.get("phase") in (None, phase))
-            proven[key] = observed if matches else None
-        return proven[key]
+    def bound(binding, *, optional=False):
+        if binding not in proven:
+            rows = read_history(binding, 2 if optional else 55)
+            proven[binding] = rows[0] if rows else None
+        return proven[binding]
 
     while True:
         stock_remaining(deadline)
@@ -166,23 +166,23 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
         trace_state = "complete" if complete else "unavailable"
         diagnostics.details["trace"] = trace_state
         error_index = next((index for index, row in enumerate(trace) if row.get("action") == "error"), len(trace))
-        reports = [row for row in trace[:error_index] if owned_report(row, parent, handoff)]
+        before_error = trace[:error_index]
+        reports = [row for row in before_error if owned_report(row, parent, handoff)]
 
         run, attempt = seed["workflowId"], seed["attempt"]
         attempts = set(earlier_attempts)
-        stock = bound(run, attempt, predecessor, phases[0])
+        chain = [(run, attempt, predecessor, phases[0])]
+        stock = bound(chain[0])
         if attempt in attempts or not stock:
             raise StockWaitFailure("lineage")
         attempts.add(attempt)
-        chain = []
         for index, phase in enumerate(phases):
-            chain.append(run)
             notices = [row for row in reports if row.get("notification") == run]
             local = [row for row in notices if row.get("workflowId") == run and row.get("attempt") == attempt
                      and row.get("phase") == phase]
             observed = local[-1] if local else {"stockStatus": stock.get("status")}
             clearance = next(("cleared" if row["action"] == "cleared" else "gate-error"
-                              for row in reversed(trace) if row.get("runId") == run and row.get("stage") == phase
+                              for row in reversed(before_error) if row.get("runId") == run and row.get("stage") == phase
                               and (row.get("action") == "cleared" or
                                    (row.get("action") == "waiting" and row.get("kind") == "gate-error"))), "unavailable")
             if trace or complete or "phase" not in diagnostics.details:
@@ -201,10 +201,15 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
                         diagnostics.observe(phase, row, trace=trace_state, clearance=clearance)
                         if error_index < len(trace):
                             raise StockWaitFailure("fixture")
-                        if dispatch_failure:
-                            return row, [read_history(run)]
-                        assert sum(event.get("action") == "native-invocation" for event in trace) == 1
-                        return row, [read_history(run_id) for run_id in chain]
+                        if not dispatch_failure:
+                            assert sum(event.get("action") == "native-invocation" for event in trace) == 1
+                        histories = []
+                        for binding in (chain[-1:] if dispatch_failure else chain):
+                            rows = read_history(binding)
+                            if rows is None:
+                                raise StockWaitFailure("lineage")
+                            histories.append(rows)
+                        return row, histories
             next_phase = phases[index + 1] if index + 1 < len(phases) else None
             candidates = {(candidate, next_attempt) for row in notices
                           if next_phase and row.get("phase") in (None, next_phase)
@@ -212,13 +217,15 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
                           and isinstance(next_attempt := row.get("attempt"), str) and next_attempt not in attempts}
             if len(candidates) == 1:
                 candidate, next_attempt = next(iter(candidates))
+                binding = (candidate, next_attempt, run, next_phase)
                 try:
-                    linked = bound(candidate, next_attempt, run, next_phase, optional=blocker is not None)
+                    linked = bound(binding, optional=blocker is not None)
                 except (AttributeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     if blocker is None:
                         raise
                     linked = False
                 if linked:
+                    chain.append(binding)
                     run, attempt = candidate, next_attempt
                     stock = linked
                     attempts.add(attempt)
@@ -771,11 +778,18 @@ def run(root, case, diagnostics=None):
                 return runs
 
             def held_without_dispatch():
+                operation("held-status")
                 before=stored(),fixture_dispatches(root)
-                observed=status()
-                assert observed["checkoutReleased"] is False
-                assert not observed.get("settlement"),observed
-                assert status()==observed and (stored(),fixture_dispatches(root))==before
+                def held_status():
+                    observed=status()
+                    assert observed["checkoutReleased"] is False
+                    if observed.get("settlement"):
+                        if diagnostics is None:
+                            raise AssertionError(observed)
+                        raise StockWaitFailure("settlement", linux_coverage(observed["settlement"]))
+                    return observed
+                observed=held_status()
+                assert held_status()==observed and (stored(),fixture_dispatches(root))==before
                 return before,observed
 
             def live_phase(history,phase):
@@ -862,9 +876,29 @@ def run(root, case, diagnostics=None):
 
             if case=="apply-drift":
                 operation("initial-apply")
-                report=terminal("Apply","succeeded")
+                def initial_apply():
+                    trace, complete, oversized = stock_trace(root)
+                    diagnostics.details["trace"] = "complete" if complete else "unavailable"
+                    result = None
+                    for row in trace:
+                        if row.get("action") == "error":
+                            raise StockWaitFailure("fixture")
+                        if not owned_report(row, parent, submission["handoff"]):
+                            continue
+                        if (row.get("notification") == row.get("workflowId") == workflow
+                                and row.get("attempt") == submission["attempt"] and row.get("phase") == "Review"):
+                            diagnostics.observe("Review", row, trace=diagnostics.details["trace"])
+                        if (row.get("phase") == "Apply" and row.get("stockStatus") == "succeeded"
+                                and row.get("notification") == row.get("workflowId")):
+                            result = result or row
+                    if oversized:
+                        raise StockWaitFailure("trace-oversize")
+                    return result if complete else None
+                report=until(initial_apply,120)
                 runs=phase_chain(workflow,["Review","Apply"])
+                diagnostics.observe("Apply", report, trace="complete")
                 saved,observed=held_without_dispatch()
+                operation("apply-decision")
                 record=saved[0][0]
                 decision=observed["decision"]
                 applied=runs[-1][0]
@@ -876,7 +910,6 @@ def run(root, case, diagnostics=None):
                 assert "answer" not in decision and observed["stopReason"]["kind"]=="revision",observed
                 assert record["latest"]["result"]["destination"]=="next" and record["latest"]["stop"]
                 assert record["latest"]["call"]==runs[-1][1]["id"] and len(saved[1])==2
-                diagnostics.observe("Apply", observed)
                 assert (change/"tasks.md").read_text()=="- [ ] Create greeting.txt\n"
                 assert not (checkout/"greeting.txt").exists()
                 operation("resume-before-answer")
@@ -903,9 +936,11 @@ def run(root, case, diagnostics=None):
                 return
 
             report,histories=wait_stock_archive(root,history_for,parent,submission,["Review","Apply","Verify","Archive"],diagnostics)
+            operation("dispatch-history")
             archive=failed_archive_dispatch(histories[0])
             assert archive["id"]==report["workflowId"]
             saved,observed=held_without_dispatch()
+            operation("dispatch-controls")
             record,hold=saved[0]
             verify_run=archive["resumedFromRunId"]
             verify,=calls_for(verify_run)

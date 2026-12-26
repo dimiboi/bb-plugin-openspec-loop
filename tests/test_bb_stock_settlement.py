@@ -121,6 +121,36 @@ class StockWaitTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             stock.failed_archive_dispatch([archive, {"type": "call"}])
 
+    def test_final_histories_must_match_the_proven_bindings(self):
+        cases = [
+            ("archive-dispatch", INITIAL, None, "run-3", dict(stockStatus="failed", failedDispatch=True)),
+            ("apply-drift", RESUMED, "answered-apply", "run-2",
+             dict(disposition="confirmed-archive", checkoutReleased=True)),
+        ]
+        for case, phases, prior, changed_run, fields in cases:
+            with self.subTest(case=case):
+                seed, proof, bindings = chain(phases, prior)
+                archive = report(f"run-{len(phases) - 1}", "Archive", **fields)
+                write_trace(self.root, [*bindings, {"action": "native-invocation"}, archive])
+                original = proof[changed_run][0]
+                changed = dict(original, resumedFromRunId="unrelated-run")
+                changed_history = iter(([original], [changed]))
+
+                def history(run, timeout):
+                    return next(changed_history) if run == changed_run else proof[run]
+
+                with self.assertRaisesRegex(stock.StockWaitFailure, "^lineage$"):
+                    self.wait(case, phases, seed, history, predecessor=prior)
+
+    def test_clearance_after_fixture_error_cannot_update_diagnostics(self):
+        seed, proof, bindings = chain(INITIAL)
+        gate = dict(action="waiting", kind="gate-error", runId="run-2", stage="Verify")
+        cleared = dict(action="cleared", runId="run-2", stage="Verify")
+        write_trace(self.root, [*bindings[:-1], gate, {"action": "error"}, cleared])
+        with self.assertRaisesRegex(stock.StockWaitFailure, "^fixture$"):
+            self.wait("archive-dispatch", INITIAL, seed, lambda run, timeout: proof[run])
+        self.assertEqual(self.diagnostics.failure["clearance"], "gate-error")
+
     def test_oversized_trace_cannot_hide_a_conflicting_archive_binding(self):
         padding = {"padding": "x" * (1024 * 1024)}
         cases = [
@@ -448,7 +478,7 @@ def cli_replay(case, diagnostic, *, interrupt=False):
 class StockOutputTests(unittest.TestCase):
     def test_apply_drift_failure_identifies_the_operation_and_verified_progress(self):
         for failure, category in (("submission", "timeout"), ("initial-apply", "timeout"),
-                                  ("answer", "command"), ("resume", "command")):
+                                  ("held-status", "settlement"), ("answer", "command"), ("resume", "command")):
             with self.subTest(failure=failure):
                 seed, proof, bindings = chain(("Review", "Apply"))
                 for rows in proof.values():
@@ -457,6 +487,8 @@ class StockOutputTests(unittest.TestCase):
                 decision = dict(id="decision-fixture", planRevision=True, evidence=PRIVATE)
                 applied = report("run-1", "Apply", decision=decision)
                 status = {**applied, "stopReason": dict(kind="revision", evidence=PRIVATE)}
+                if failure == "held-status":
+                    status["settlement"] = LEGACY
                 record = dict(id=HANDOFF, workflowId="run-1", args=dict(attempt=applied["attempt"]),
                               latest=dict(call="Apply", result=dict(destination="next"), stop=True))
                 operations = []
@@ -476,7 +508,10 @@ class StockOutputTests(unittest.TestCase):
                 def instance(root, **kwargs):
                     if failure != "submission":
                         (root / "submission.json").write_text(json.dumps({**seed, "submit": False}))
-                    if failure in ("answer", "resume"):
+                    if failure == "initial-apply":
+                        write_trace(root, [report("run-0", "Review"),
+                                           report("run-0", "Review", injected=True, checkoutReleased=True)])
+                    if failure in ("held-status", "answer", "resume"):
                         write_trace(root, [*bindings, applied])
                         fixture_db(root, dict(record, hostId="fixture-host"))
                     proof[seed["workflowId"]][0]["sourceHash"] = hashlib.sha256(b"").hexdigest()
@@ -499,8 +534,11 @@ class StockOutputTests(unittest.TestCase):
                 summary = json.loads(err.getvalue())
                 self.assertEqual(summary["wait"], failure)
                 self.assertEqual(summary["category"], category)
-                if category == "command":
-                    self.assertEqual(summary["phase"], "Apply")
+                if failure == "held-status":
+                    self.assertEqual(summary["source"], "status")
+                    self.assertEqual(summary["processCoverage"], dict(operation="cwd", code="EACCES"))
+                if failure != "submission":
+                    self.assertEqual(summary["phase"], "Review" if failure == "initial-apply" else "Apply")
                     self.assertEqual(summary["stockStatus"], "succeeded")
                     self.assertIs(summary["checkoutReleased"], False)
                 else:

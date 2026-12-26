@@ -204,15 +204,26 @@ class DisposableBB:
 
     def __exit__(self, kind, value, traceback):
         errors = []
+        ports_closed = None
+
+        def finished_probing_ports():
+            nonlocal ports_closed
+            ports_closed = None
+            try:
+                ports_closed = self.services_closed()
+            except OSError as error:
+                errors.append(type(error).__name__)
+            return ports_closed is not False
+
         try:
             self.stack.close()
         except Exception as error:
             errors.append(type(error).__name__)
         try:
-            until(self.services_closed, 8)
+            until(finished_probing_ports, 8)
         except Exception as error:
             errors.append(type(error).__name__)
-        self.cleanup.update(portsClosed=self.services_closed(),
+        self.cleanup.update(portsClosed=ports_closed,
                             servicesStopped=all(p.poll() is not None for p in self.processes))
         if errors:
             self.cleanup["errors"] = errors

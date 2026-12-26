@@ -1,4 +1,5 @@
 """Focused lifecycle, seed, report and source-selection checks; never paid models."""
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
 from bb_scripted_revision import wait_for_apply
-from bb_test_instance import DisposableBB, NODE, REPO, copy_package
+from bb_test_instance import DisposableBB, NODE, REPO, WaitTimeout, copy_package
 from bb_trial import (collect_scripted, execute, failure_summary, fingerprint, fixture_events,
                       greeting_outputs, main, run_scripted, seed)
 
@@ -227,6 +228,22 @@ class TrialTests(unittest.TestCase):
                     raise original
             self.assertIs(raised.exception, original)
             self.assertEqual(instance.cleanup, {"portsClosed": True, "servicesStopped": True})
+
+    def test_startup_timeout_survives_cleanup_port_probe_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            instance = DisposableBB(Path(temp))
+            startup = WaitTimeout("fixture startup timeout")
+            service = nullcontext(Mock(poll=Mock(return_value=0)))
+            with (patch("bb_test_instance.service", return_value=service),
+                  patch("bb_test_instance.time", Mock(monotonic=Mock(side_effect=[0, 0, 9]))),
+                  patch.object(instance, "listening", side_effect=startup),
+                  patch.object(instance, "services_closed", side_effect=OSError("fixture probe failure")) as probe):
+                with self.assertRaises(WaitTimeout) as raised:
+                    with instance:
+                        self.fail("startup unexpectedly succeeded")
+            self.assertIs(raised.exception, startup)
+            self.assertEqual(instance.cleanup, {"portsClosed": None, "servicesStopped": True, "errors": ["OSError"]})
+            probe.assert_called_once_with()
 
     def test_failures_preserve_partial_report_without_error_text(self):
         class FakeInstance:
