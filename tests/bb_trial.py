@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, inventory, stop_on_signals
+from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, fixture_events, inventory, stop_on_signals
 from bb_scripted_delivery import ScriptedDelivery, remaining
 
 FIXTURE = REPO / "tests/fixtures/greeting"
@@ -64,11 +64,6 @@ def canonical_greeting_contract(text):
     """Check acceptance content, allowing independently chosen requirement names."""
     baseline = (FIXTURE / "openspec/specs/greeting/spec.md").read_text().split("## Requirements\n", 1)[1].strip()
     return baseline in text and all(part in text for part in ("--json", "message"))
-
-
-def fixture_events(root):
-    path = root / "events.jsonl"
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
 def verify_greeting(checkout, report):

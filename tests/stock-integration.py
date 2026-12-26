@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import json
 import os
@@ -11,18 +12,301 @@ import shutil
 import shlex
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import Request, urlopen
 
-from bb_test_instance import (REPO, CLI, APP, NODE, DisposableBB, copy_package,
-                              until, inventory, stop_on_signals)
+from bb_test_instance import (REPO, CLI, APP, NODE, DisposableBB, WaitTimeout, copy_package,
+                              fixture_event_prefix, fixture_events as events, until, inventory, stop_on_signals)
 
 WORKER_PROVIDER = "acp-loop-fixture"
 WORKER_MODEL = "fixture"
 WORKER_REASONING = "medium"
 MIXED_PROVIDER = "acp-loop-mixed"
 UNKNOWN_PROVIDER = "acp-loop-unknown"
+
+STOCK_EXPECTATIONS = {
+    "archive-dispatch": "failed-archive-dispatch",
+    "apply-drift": "confirmed-archive-release",
+    "close-archive": "owner-closed",
+}
+TERMINAL_STOCK = ("succeeded", "failed", "cancelled")
+STOCK_STATES = ("queued", "running", *TERMINAL_STOCK)
+
+
+class StockWaitFailure(RuntimeError):
+    def __init__(self, category, coverage="unavailable"):
+        super().__init__(category)
+        self.category = category
+        self.coverage = coverage
+
+
+def linux_coverage(diagnostic):
+    """Keep only machine-defined fields from the two known envelopes."""
+    if not isinstance(diagnostic, str):
+        return "unavailable"
+    match = re.search(r"Linux process coverage incomplete: pid=[0-9]+ "
+                      r"operation=(cwd|fd-list|fd-link|fd-table) code=([A-Z][A-Z0-9]*|unknown)(?=\s|$|[):,])",
+                      diagnostic)
+    if match:
+        operation, code = match.groups()
+        return dict(operation=operation, code=code if code in errno.errorcode.values() else "unknown")
+    if ("Cannot scan for detached processes" in diagnostic and
+            re.search(r"\bEACCES\b[^\n]*\breadlink ['\"]/proc/[0-9]+/cwd['\"]", diagnostic)):
+        return dict(operation="cwd", code="EACCES")
+    return "unavailable"
+
+
+class StockDiagnostics:
+    def __init__(self, case):
+        self.details = dict(case=case, wait="setup", expected=STOCK_EXPECTATIONS[case])
+        self.error = None
+        self.cleanup = {}
+
+    def observe(self, phase, report, *, trace="unavailable", successor="unavailable", clearance="unavailable"):
+        state = report.get("stockStatus")
+        released = report.get("checkoutReleased")
+        self.details.update(phase=phase, stockStatus=state if state in STOCK_STATES else "unavailable",
+                            checkoutReleased=released if isinstance(released, bool) else "unavailable",
+                            trace=trace, successor=successor, clearance=clearance)
+
+    @contextlib.contextmanager
+    def capture(self):
+        try:
+            yield
+        except Exception as error:
+            self.freeze(error)
+            raise
+
+    def freeze(self, error):
+        if self.error is not None:
+            return
+        self.error = error
+        coverage = "unavailable"
+        if isinstance(error, StockWaitFailure):
+            category, coverage = error.category, error.coverage
+        elif isinstance(error, (TimeoutError, WaitTimeout, subprocess.TimeoutExpired)):
+            category = "timeout"
+        elif isinstance(error, AssertionError):
+            category = "assertion"
+        else:
+            category = "command"
+        self.failure = dict.fromkeys(("phase", "stockStatus", "checkoutReleased", "trace", "successor", "clearance"),
+                                     "unavailable")
+        source = "close-command" if self.details["wait"] == "close" else "driver"
+        if category == "settlement":
+            source = "status" if self.details["wait"] == "held-status" else "parent-report"
+        self.failure.update(self.details, category=category, source=source, processCoverage=coverage)
+
+    def summary(self, error, temporary_root_removed):
+        cleanup = {key: value if isinstance(value := self.cleanup.get(key), bool) else "unavailable"
+                   for key in ("servicesStopped", "portsClosed")}
+        cleanup["temporaryRootRemoved"] = temporary_root_removed
+        return {**self.failure, "cleanup": cleanup,
+                "cleanupFailed": error is not self.error or bool(self.cleanup.get("errors"))
+                or any(value is False for value in cleanup.values())}
+
+
+def stock_trace(root):
+    """Distinguish a partial append from a trace that exceeds the read limit."""
+    limit = 1024 * 1024
+    try:
+        with (root / "events.jsonl").open("rb") as trace:
+            payload = trace.read(limit + 1)
+    except OSError:
+        return [], False, False
+    rows, complete = fixture_event_prefix(payload[:limit])
+    oversized = len(payload) > limit
+    return rows, complete and not oversized, oversized
+
+
+def owned_report(row, parent, handoff):
+    return (row.get("action") == "parent-report" and row.get("thread") == parent
+            and row.get("handoff") == handoff and row.get("injected") is False)
+
+
+def stock_remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("Stock wait expired")
+    return seconds
+
+
+def wait_stock_phases(root, history, parent, seed, phases, diagnostics, *,
+                       predecessor=None, earlier_attempts=(), timeout=120):
+    deadline = time.monotonic() + timeout
+    handoff = seed["handoff"]
+    dispatch_failure = diagnostics.details["case"] == "archive-dispatch"
+    if phases[-1] == "Apply":
+        diagnostics.details["wait"] = "initial-apply"
+    else:
+        diagnostics.details["wait"] = "archive-dispatch" if dispatch_failure else "archive-release"
+    proven = {}
+
+    def read_history(binding, cap=55):
+        run, attempt, prior, phase = binding
+        rows = history(run, timeout=min(stock_remaining(deadline), cap))
+        stock_remaining(deadline)
+        observed = rows[0] if rows and isinstance(rows[0], dict) else {}
+        args = observed.get("args")
+        matches = (observed.get("type") == "run" and observed.get("id") == run
+                   and observed.get("originThreadId") == parent and observed.get("resumedFromRunId") == prior
+                   and isinstance(args, dict)
+                   and args.get("handoff") == handoff and args.get("attempt") == attempt
+                   and args.get("entry") == phase.lower() and observed.get("phase") in (None, phase))
+        return rows if matches else None
+
+    def bound(binding, *, optional=False):
+        if binding not in proven:
+            rows = read_history(binding, 2 if optional else 55)
+            proven[binding] = rows[0] if rows else None
+        return proven[binding]
+
+    while True:
+        stock_remaining(deadline)
+        trace, complete, oversized = stock_trace(root)
+        trace_state = "complete" if complete else "unavailable"
+        diagnostics.details["trace"] = trace_state
+        error_index = next((index for index, row in enumerate(trace) if row.get("action") == "error"), len(trace))
+        before_error = trace[:error_index]
+        reports = [row for row in before_error if owned_report(row, parent, handoff)]
+
+        run, attempt = seed["workflowId"], seed["attempt"]
+        receipt = seed
+        attempts = set(earlier_attempts)
+        chain = [(run, attempt, predecessor, phases[0])]
+        stock = bound(chain[0])
+        if attempt in attempts or not stock:
+            raise StockWaitFailure("lineage")
+        attempts.add(attempt)
+        for index, phase in enumerate(phases):
+            notices = [row for row in reports if row.get("notification") == run]
+            local = [row for row in notices if row.get("workflowId") == run and row.get("attempt") == attempt
+                     and row.get("phase") == phase]
+            observed = local[-1] if local else dict(stockStatus=stock.get("status"),
+                                                    checkoutReleased=receipt.get("checkoutReleased"))
+            clearance = next(("cleared" if row["action"] == "cleared" else "gate-error"
+                              for row in reversed(before_error) if row.get("runId") == run and row.get("stage") == phase
+                              and (row.get("action") == "cleared" or
+                                   (row.get("action") == "waiting" and row.get("kind") == "gate-error"))), "unavailable")
+            if trace or complete or "phase" not in diagnostics.details:
+                diagnostics.observe(phase, observed, trace=trace_state, clearance=clearance)
+            blocker = next((row for row in reversed(local) if row.get("settlement") and not row.get("settling")
+                            and row.get("stockStatus") in TERMINAL_STOCK and row.get("checkoutReleased") is False), None)
+            if phase == phases[-1] and complete:
+                for row in reversed(local):
+                    if phase == "Apply":
+                        expected = row.get("stockStatus") == "succeeded" and not row.get("settlement")
+                    elif dispatch_failure:
+                        expected = (row.get("stockStatus") == "failed" and row.get("failedDispatch") is True
+                                    and row.get("checkoutReleased") is False and not row.get("settlement"))
+                    else:
+                        expected = (row.get("stockStatus") == "succeeded" and row.get("disposition") == "confirmed-archive"
+                                    and row.get("checkoutReleased") is True)
+                    if expected:
+                        diagnostics.observe(phase, row, trace=trace_state, clearance=clearance)
+                        if error_index < len(trace):
+                            raise StockWaitFailure("fixture")
+                        if phase == "Archive" and not dispatch_failure:
+                            assert sum(event.get("action") == "native-invocation" for event in trace) == 1
+                        histories = []
+                        for binding in (chain[-1:] if dispatch_failure else chain):
+                            rows = read_history(binding)
+                            if rows is None:
+                                raise StockWaitFailure("lineage")
+                            histories.append(rows)
+                        return row, histories
+            next_phase = phases[index + 1] if index + 1 < len(phases) else None
+            candidates = {(candidate, next_attempt): row for row in notices
+                          if next_phase and row.get("phase") in (None, next_phase)
+                          and isinstance(candidate := row.get("workflowId"), str) and candidate != run
+                          and isinstance(next_attempt := row.get("attempt"), str) and next_attempt not in attempts}
+            if len(candidates) == 1:
+                candidate, next_attempt = next(iter(candidates))
+                binding = (candidate, next_attempt, run, next_phase)
+                try:
+                    linked = bound(binding, optional=blocker is not None)
+                except (AttributeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    if blocker is None:
+                        raise
+                    linked = False
+                if linked:
+                    receipt = candidates[candidate, next_attempt]
+                    chain.append(binding)
+                    run, attempt = candidate, next_attempt
+                    stock = linked
+                    attempts.add(attempt)
+                    continue
+            if blocker is not None:
+                diagnostics.observe(phase, blocker, trace=trace_state, clearance=clearance,
+                                    successor="absent" if complete and not candidates else "unavailable")
+                raise StockWaitFailure("settlement", linux_coverage(blocker["settlement"]))
+            break
+        if error_index < len(trace):
+            raise StockWaitFailure("fixture")
+        if oversized:
+            raise StockWaitFailure("trace-oversize")
+        time.sleep(min(.3, stock_remaining(deadline)))
+
+
+def saved_archive_escalation(record):
+    latest = record.get("latest") or {}
+    run = record.get("workflowId")
+    attempt = record["args"]["attempt"]
+    call = latest.get("call")
+    if (record.get("closed") or not record.get("assessed") or latest.get("phase") != "Archive"
+            or latest.get("attempt") != attempt or (latest.get("result") or {}).get("destination") != "escalate"
+            or not run or not call or not latest.get("child")):
+        return False
+    key = latest.get("acceptanceId") or call
+    # Loop's latest pointer has no run. Its acceptance supplies the current run.
+    accepted = next((entry for entry in record.get("acceptances", [])
+                     if not entry.get("superseded") and entry.get("run") == run
+                     and entry.get("attempt") == attempt and entry.get("phase") == "Archive"
+                     and entry.get("call") == call and entry.get("child") == latest.get("child")
+                     and (entry.get("acceptanceId") or entry.get("call")) == key), None)
+    return accepted is not None and accepted["result"]["destination"] == "escalate"
+
+
+def wait_archive_escalation(stored, timeout=120):
+    deadline = time.monotonic() + timeout
+    while True:
+        record, hold = stored(timeout=min(5, stock_remaining(deadline)))
+        remaining = stock_remaining(deadline)
+        if saved_archive_escalation(record):
+            return record, hold
+        time.sleep(min(.3, remaining))
+
+
+def observe_escalation(root, parent, record, diagnostics):
+    trace, complete, _ = stock_trace(root)
+    latest = next((row for row in reversed(trace) if owned_report(row, parent, record["id"])
+                   and row.get("notification") == row.get("workflowId") == record["workflowId"]
+                   and row.get("attempt") == record["args"]["attempt"] and row.get("phase") == "Archive"), None)
+    diagnostics.details["priorProgress"] = "archive-escalation"
+    status = (latest or diagnostics.details).get("stockStatus")
+    diagnostics.observe("Archive", dict(stockStatus=status, checkoutReleased=False),
+                        trace="complete" if complete else "unavailable")
+
+
+def failed_archive_dispatch(history):
+    archive, *details = history
+    assert archive["phase"] == "Archive" and archive["status"] == "failed", archive
+    assert "unavailable-fixture-model" in archive["error"] and "not available" in archive["error"]
+    assert not any(row["type"] == "call" for row in details)
+    return archive
+
+
+def close_stock_archive(command, key, diagnostics):
+    diagnostics.details["wait"] = "close"
+    result = command("openspec-loop", "close", key)
+    if result.returncode:
+        raise StockWaitFailure("command", linux_coverage(result.stderr + "\n" + result.stdout))
+    closed = json.loads(result.stdout)
+    diagnostics.observe("Archive", closed, trace=diagnostics.details["trace"])
+    return closed
+
 
 def worker_selection(provider=WORKER_PROVIDER):
     return dict(provider=provider, model=WORKER_MODEL, reasoningLevel=WORKER_REASONING)
@@ -192,11 +476,20 @@ def phase_models_browser(root, bb, env, checkout, url, m, project_id):
         subprocess.run([NODE, CLI, "browser-automation", "close", session, "--json"],
                        env={**os.environ, **ambient}, capture_output=True, text=True, timeout=60)
 
-def run(root, case):
+def run(root, case, diagnostics=None):
+    if diagnostics is None and case in STOCK_EXPECTATIONS:
+        diagnostics = StockDiagnostics(case)
+
+    def operation(name):
+        if diagnostics is not None:
+            diagnostics.details["wait"] = name
+
     # The stale-release case settles a handoff exactly as close-apply does, then deletes its owner.
     stale = case == "stale-release"
     if stale: case = "close-apply"
     instance = DisposableBB(root, separate_host_data_dir=case == "phase-models-no-primary")
+    if diagnostics is not None:
+        diagnostics.cleanup = instance.cleanup
     url, env = instance.url, instance.env
     node_free=case=="node-free-path"
     launch_control=case in ("ownership", "retention")
@@ -239,7 +532,7 @@ def run(root, case):
                         "commit","-qm","Fixture root","--allow-empty"], env=env,check=True)
     instance.server_env, instance.server_runtime = server_env, server_runtime
     bb = instance.bb
-    with instance:
+    with instance, diagnostics.capture() if diagnostics is not None else contextlib.nullcontext():
         m, project_id, base = instance.machine, instance.project_id, instance.base
         bb("plugin","enable","provider-acp")
         if node_free:
@@ -350,6 +643,7 @@ def run(root, case):
             (root/"pause-first").touch()
         if case in ("fresh","mode"):
             (root/"pause-observe").touch()
+        operation("spawn-parent")
         thread=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
                   "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","LOOP_FIXTURE_START",context=base)
         parent=thread.get("thread",thread)["id"]
@@ -358,16 +652,16 @@ def run(root, case):
             errors=[e for e in events(root) if e["action"]=="error"]
             if errors: raise RuntimeError(str(errors[-1]))
             return json.loads((root/"submission.json").read_text())
+        operation("submission")
         submission=until(prepared,120)
         assert not submission["submit"] and not (checkout/".bb/workflows").exists()
         workflow=submission["workflowId"]
+        operation("workflow-source")
         source=subprocess.check_output([NODE,"--input-type=module","-e",
                 'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'],
-                cwd=package,text=True)
-        def history_for(run_id):
-            output=subprocess.check_output([CLI,"workflows","history",run_id,"--limit","100"],
-                                           env={**env,**ctx},cwd=checkout,text=True)
-            return [json.loads(line) for line in output.splitlines()]
+                cwd=package,text=True,stderr=subprocess.PIPE,timeout=55)
+        def history_for(run_id, timeout=55):
+            return instance.history(run_id,ctx,timeout=timeout)
         def calls_for(run_id):
             return [row for row in history_for(run_id) if row["type"]=="call"]
         def parent_event(action, **fields):
@@ -387,8 +681,10 @@ def run(root, case):
             assert "final archive and release status" in receipt["report"],receipt
             assert receipt["preview"]==f'::workflow-preview{{run="{run_id}"}}',receipt
             assert not parent_event("parent-report",notification=run_id)
+        operation("initial-history")
         original=history_for(workflow)[0]
         assert "brief" not in original["args"] and original["sourceHash"]==hashlib.sha256(source.encode()).hexdigest()
+        operation("workflow-list")
         runs=bb("workflows","list",context=ctx)
         if selection_case:
             assert {row["id"] for row in runs}=={workflow,probe},runs
@@ -452,9 +748,9 @@ def run(root, case):
         if lifecycle:
             (root/"pause-first").unlink()
 
-        def stored():
+        def stored(timeout=5):
             database=root/"instance/plugins/openspec-loop/data.db"
-            with contextlib.closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True)) as db:
+            with contextlib.closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True, timeout=timeout)) as db:
                 record=json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (submission["handoff"],)).fetchone()[0])
                 hold=db.execute("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?",
                                 (record["hostId"], str(checkout))).fetchone()
@@ -479,9 +775,7 @@ def run(root, case):
                 runs=[]
                 for phase in expected:
                     assert run_id is not None, runs
-                    run=history_for(run_id)[0]
-                    call,=calls_for(run_id)
-                    assert (run["phase"],call["phase"],call["source"])==(phase,phase,"live"),(run,call)
+                    run,call=live_phase(history_for(run_id),phase)
                     if runs:
                         assert run["resumedFromRunId"]==runs[-1][0]["id"],run
                     runs.append((run,call))
@@ -492,16 +786,34 @@ def run(root, case):
                 return runs
 
             def held_without_dispatch():
+                operation("held-status")
                 before=stored(),fixture_dispatches(root)
-                observed=status()
-                assert observed["checkoutReleased"] is False
-                assert not observed.get("settlement"),observed
-                assert status()==observed and (stored(),fixture_dispatches(root))==before
+                def held_status():
+                    observed=status()
+                    assert observed["checkoutReleased"] is False
+                    if observed.get("settlement"):
+                        if diagnostics is None:
+                            raise AssertionError(observed)
+                        raise StockWaitFailure("settlement", linux_coverage(observed["settlement"]))
+                    return observed
+                observed=held_status()
+                assert held_status()==observed and (stored(),fixture_dispatches(root))==before
                 return before,observed
 
-            def verify_archive(first, expected):
-                completed=terminal("Archive","succeeded")
-                runs=phase_chain(first,expected)
+            def live_phase(history,phase):
+                run=history[0]
+                call,=(row for row in history if row["type"]=="call")
+                assert (run["phase"],call["phase"],call["source"])==(phase,phase,"live"),(run,call)
+                return run,call
+
+            def verify_archive(first, expected, observation=None):
+                if observation is None:
+                    completed=terminal("Archive","succeeded")
+                    runs=phase_chain(first,expected)
+                else:
+                    completed,histories=observation
+                    runs=[live_phase(history,phase) for history,phase in zip(histories,expected,strict=True)]
+                    assert first==runs[0][0]["id"]
                 assert completed["workflowId"]==runs[-1][0]["id"]
                 assert all(run["status"]==call["status"]=="succeeded" for run,call in runs),runs
                 record,hold=stored()
@@ -571,27 +883,40 @@ def run(root, case):
                 return
 
             if case=="apply-drift":
-                report=terminal("Apply","succeeded")
-                runs=phase_chain(workflow,["Review","Apply"])
+                initial = ["Review", "Apply"]
+                report, histories = wait_stock_phases(root, history_for, parent, submission, initial, diagnostics)
+                runs = [live_phase(rows, phase) for rows, phase in zip(histories, initial, strict=True)]
                 saved,observed=held_without_dispatch()
+                operation("apply-decision")
                 record=saved[0][0]
                 decision=observed["decision"]
+                applied=runs[-1][0]
+                assert applied["id"]==report["workflowId"]==record["workflowId"]==observed["workflowId"]
+                assert applied["args"]["attempt"]==report["attempt"]==record["args"]["attempt"]==observed["attempt"]
+                assert applied["args"]["handoff"]==report["handoff"]==record["id"]==observed["handoff"]==submission["handoff"]
+                assert applied["originThreadId"]==parent
                 assert report["decision"]==decision and decision["planRevision"] and decision["evidence"]==observed["stopReason"]["evidence"]
                 assert "answer" not in decision and observed["stopReason"]["kind"]=="revision",observed
                 assert record["latest"]["result"]["destination"]=="next" and record["latest"]["stop"]
                 assert record["latest"]["call"]==runs[-1][1]["id"] and len(saved[1])==2
                 assert (change/"tasks.md").read_text()=="- [ ] Create greeting.txt\n"
                 assert not (checkout/"greeting.txt").exists()
+                operation("resume-before-answer")
                 refused=plugin_route(url,ctx,["resume",submission["handoff"]],plugin="openspec-loop")
                 assert refused["exitCode"]==1 and decision["id"] in refused["stdout"],refused
                 assert (stored(),fixture_dispatches(root))==saved
                 answer="Keep the greeting contract and revise the implementation plan."
+                operation("answer")
                 bb("openspec-loop","answer",submission["handoff"],observed["attempt"],decision["id"],
                    "--answer",answer,context=ctx)
                 assert fixture_dispatches(root)==saved[1]
+                operation("resume")
                 resumed=bb("openspec-loop","resume",submission["handoff"],context=ctx)
+                assert resumed["handoff"]==submission["handoff"]
                 expected=["Revise","Review","Apply","Verify","Archive"]
-                successor=verify_archive(resumed["workflowId"],expected)
+                observation=wait_stock_phases(root,history_for,parent,resumed,expected,diagnostics,
+                    predecessor=applied["id"], earlier_attempts=[run["args"]["attempt"] for run,_ in runs])
+                successor=verify_archive(resumed["workflowId"],expected,observation)
                 assert successor[0][0]["resumedFromRunId"]==runs[-1][0]["id"]
                 record,_=stored()
                 assert record["reviewedDecision"]==record["revisedDecision"]==decision["id"],record
@@ -599,12 +924,12 @@ def run(root, case):
                 print(json.dumps(dict(case=case,phases=["Review","Apply",*expected],explicitAnswer=True)))
                 return
 
-            report=terminal("Archive","failed")
-            archive=history_for(report["workflowId"])[0]
-            assert archive["phase"]=="Archive" and archive["status"]=="failed",archive
-            assert "unavailable-fixture-model" in archive["error"] and "not available" in archive["error"]
-            assert not calls_for(archive["id"])
+            report,histories=wait_stock_phases(root,history_for,parent,submission,["Review","Apply","Verify","Archive"],diagnostics)
+            operation("dispatch-history")
+            archive=failed_archive_dispatch(histories[0])
+            assert archive["id"]==report["workflowId"]
             saved,observed=held_without_dispatch()
+            operation("dispatch-controls")
             record,hold=saved[0]
             verify_run=archive["resumedFromRunId"]
             verify,=calls_for(verify_run)
@@ -625,12 +950,14 @@ def run(root, case):
             phase="Apply" if case=="close-apply" else "Archive"
             if phase=="Apply":
                 until(lambda:stored()[0].get("decision"),120)
+                record, hold=stored()
             else:
-                until(lambda:stored()[0].get("latest",{}).get("phase")=="Archive",120)
-            record, hold=stored()
+                operation("archive-escalation")
+                record, hold=wait_archive_escalation(stored)
+                observe_escalation(root, parent, record, diagnostics)
             assert hold is None and not record.get("intent")
             if phase=="Archive":
-                assert record["assessed"] and record["latest"]["phase"]=="Archive"
+                operation("native-archive")
                 subprocess.run(["openspec","archive","show-greeting","--yes","--json"],env=env,cwd=checkout,check=True,capture_output=True)
                 assert not change.exists()
             else:
@@ -686,7 +1013,13 @@ def run(root, case):
                 return
             key=workflow if phase=="Archive" else submission["handoff"]
             closing=int(time.time()*1000)
-            status=bb("openspec-loop","close",key,context=ctx)
+            if phase=="Archive":
+                observe_escalation(root, parent, record, diagnostics)
+                def close_command(*argv):
+                    return raw_bb({**env,**ctx},checkout,*argv)
+                status=close_stock_archive(close_command,key,diagnostics)
+            else:
+                status=bb("openspec-loop","close",key,context=ctx)
             closed=int(time.time()*1000)
             assert status["disposition"]=="owner-closed" and status["stockStatus"]=="succeeded", status
             assert status["checkoutReleased"] is True
@@ -696,6 +1029,8 @@ def run(root, case):
             assert closing<=saved["closedAt"]<=closed,(closing,saved["closedAt"],closed)
             assert saved=={**record,"closed":True,"closedAt":saved["closedAt"],"ownerClosure":status["ownerClosure"]} and hold is None
             assert inventory(checkout)==before
+            if phase=="Archive":
+                operation("close-controls")
             new=bb("openspec-loop","start","next-change",context=ctx)
             assert new["workflowId"] and new["handoff"]!=submission["handoff"]
             for command in ["status","close","resume"]:
@@ -1137,23 +1472,36 @@ def retention_fixture(bb, base, project, machine, checkout, root, url):
     assert len(fixture_dispatches(root))==2
     print(json.dumps(dict(case="retention", restart=True, pruned=first, surviving=surviving, coverage="pending")))
 
-def events(root):
-    file=root/"events.jsonl"
-    return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
-if __name__=="__main__":
+def main(argv=None):
     stop_on_signals()
     cases=["fresh","phase-models","phase-models-no-primary","content","mode","close-apply","close-archive","ownership","retention","stale-release",
            "verify-only","verify-fallback","archive-dispatch","apply-drift","node-free-path"]
     parser=argparse.ArgumentParser()
     parser.add_argument("--case", choices=cases)
-    selected=parser.parse_args().case
+    selected=parser.parse_args(argv).case
     for case in [selected] if selected else cases:
-        with tempfile.TemporaryDirectory(prefix="loop-stock-") as temp:
-            root=Path(temp).resolve()
-            try: run(root, case)
-            except Exception:
-                print("Fixture events",events(root)[-40:])
-                pattern="*.log" if case=="node-free-path" else "*stdio.log"
-                for file in [root/"daemon.log",root/"server.log",*(root/"instance/logs").glob(pattern)]:
-                    if file.exists(): print(file.name,file.read_text(errors="replace")[-1100:])
+        diagnostics = StockDiagnostics(case) if case in STOCK_EXPECTATIONS else None
+        root = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="loop-stock-") as temp:
+                root=Path(temp).resolve()
+                try:
+                    run(root, case, diagnostics)
+                except Exception:
+                    if diagnostics is None:
+                        print("Fixture events",events(root)[-40:])
+                        pattern="*.log" if case=="node-free-path" else "*stdio.log"
+                        for file in [root/"daemon.log",root/"server.log",*(root/"instance/logs").glob(pattern)]:
+                            if file.exists(): print(file.name,file.read_text(errors="replace")[-1100:])
+                    raise
+        except Exception as error:
+            if diagnostics is None:
                 raise
+            diagnostics.freeze(error)
+            print(json.dumps(diagnostics.summary(error, root is None or not root.exists())), file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

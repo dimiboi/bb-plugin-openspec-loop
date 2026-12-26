@@ -75,7 +75,9 @@ The parent can prepare or start one unrelated change alongside a quarantine only
 
 ### A detached process
 
-All release proofs scan the pinned host for processes adopted by init that started after the reservation and have a working directory or open file in the checkout or change directory. A live match keeps the claim held and the diagnostic identifies the PID, command and path. If the host cannot establish process coverage, the diagnostic names the gap. Recheck after the process exits or coverage is restored.
+All release proofs scan the pinned host for processes adopted by init that started after the reservation and have a working directory or open file in the checkout or change directory. A live match keeps the claim held and the diagnostic identifies the PID, command and path.
+
+On Linux, incomplete coverage of a candidate keeps the claim held and reports `Linux process coverage incomplete` with the PID, the failed operation and the system error code when available. `cwd` reads the working directory, `fd-list` lists descriptors, `fd-link` reads a listed descriptor and `fd-table` checks whether the descriptor table is visible. After the process exits or the host can read the required evidence, recheck with `status` or repeat the blocked `close`.
 
 ## Spec
 
