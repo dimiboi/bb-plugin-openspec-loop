@@ -7,6 +7,7 @@ from urllib.error import URLError
 
 from bb_live_probe import _notice
 from bb_live_revision import handling_turn
+from bb_test_instance import fixture_event_prefix
 
 
 class DeliveryFailure(RuntimeError):
@@ -183,12 +184,7 @@ class ScriptedDelivery:
             return True
         except (json.JSONDecodeError, UnicodeDecodeError):
             # A partial append must not hide earlier records or establish absence.
-            prefix = []
-            for line in (self.instance.root / "events.jsonl").read_bytes().splitlines():
-                try:
-                    prefix.append(json.loads(line))
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    break
+            prefix, _ = fixture_event_prefix((self.instance.root / "events.jsonl").read_bytes())
             if len(prefix) > len(self.events):
                 self.events = prefix
             return False

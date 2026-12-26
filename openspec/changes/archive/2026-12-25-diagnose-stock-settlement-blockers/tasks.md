@@ -5,12 +5,14 @@
 - [x] 1.1 Add offline regressions through the stock wait paths using a controlled clock, trace records and stock history. Replay Verify with a held checkout while expecting failed Archive dispatch and post-resume Revise with a held checkout while expecting successful Archive. Reproduce the full deadline on the old logic and verify both cases now fail as settlement blockers before the next poll.
 - [x] 1.2 Bind the two waits to the acknowledged submission or resume and its exact predecessor. Verify fresh per-phase attempts and matching Loop binding and stock predecessor. Cover wrong parent, handoff, attempt, notice, injected report, a stock-only fork, a stale blocker with a proven successor in both record orders, and unavailable history.
 - [x] 1.3 Replay a transient gate error followed by clearance, ordinary `settling`, and an idle wait with sleeps and history calls bounded by the original deadline. Preserve `failedDispatch` with zero calls and a held checkout. Replay held Archive `settling` followed by release on the same run and attempt with one native invocation. Assert no additional corrective or archive commands.
+- [x] 1.4 Reproduce a conflicting binding beyond the trace limit in both Archive waits. Require a complete read to pass, allow a partial append to finish and preserve an earlier blocker.
 
 ## 2. Report failure from passive evidence
 
 - [x] 2.1 Resolve the saved Archive escalation through the exact current acceptance before the fixture move and report failure from the explicit close's exit. Replay the persisted acceptance shape, legacy and structured scan denials, and an unrelated close error. Preserve owner close and idempotent close controls on success, and assert no follow-up close after refusal.
 - [x] 2.2 Capture the first failure before teardown and emit a bounded allowlisted summary afterward. Exercise a complete blocker followed by a partial trace, a failed optional history read, a late successor, and a secondary cleanup failure. Test diagnostic allowlisting for both Linux forms, including unknown codes and private suffixes. Check both CLI output streams after failed history and setup subprocesses for sentinel credentials, paths, PIDs, private identifiers and raw diagnostics. Assert nonzero exit, separate cleanup, unavailable coverage, passive reads and preserved signal exit behavior.
 - [x] 2.3 Document the focused cases' evidence fields and outcome distinctions in the contributor guide. Check the examples against offline replay output and run the pinned documentation test.
+- [x] 2.4 Verify that an unreadable poll preserves prior progress. Distinguish submission and Apply timeouts, answer and resume failures, and a failed fixture move after the saved Archive escalation.
 
 ## 3. Verify the integrated harness
 

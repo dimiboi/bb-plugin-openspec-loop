@@ -1,5 +1,5 @@
 """Replay stock settlement observations without starting BB services."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -121,6 +121,66 @@ class StockWaitTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             stock.failed_archive_dispatch([archive, {"type": "call"}])
 
+    def test_oversized_trace_cannot_hide_a_conflicting_archive_binding(self):
+        padding = {"padding": "x" * (1024 * 1024)}
+        cases = [
+            ("archive-dispatch", INITIAL, None, dict(stockStatus="failed", failedDispatch=True)),
+            ("apply-drift", RESUMED, "answered-apply", dict(disposition="confirmed-archive", checkoutReleased=True)),
+        ]
+        for case, phases, prior, fields in cases:
+            with self.subTest(case=case):
+                seed, proof, bindings = chain(phases, prior)
+                archive = report(f"run-{len(phases) - 1}", "Archive", **fields)
+                if case == "archive-dispatch":
+                    proof[archive["workflowId"]][0].update(status="failed",
+                                                          error="unavailable-fixture-model is not available")
+                conflict = dict(bindings[-1], workflowId="other-archive", attempt="other-attempt")
+                write_trace(self.root, [*bindings, {"action": "native-invocation"}, archive, padding, conflict])
+                with self.assertRaisesRegex(stock.StockWaitFailure, "^trace-oversize$"):
+                    self.wait(case, phases, seed, lambda run, timeout: proof[run], predecessor=prior, timeout=.4)
+                self.assertEqual(self.clock.now, 0)
+                self.assertEqual(self.diagnostics.failure["phase"], "Archive")
+                self.assertEqual(self.diagnostics.failure["trace"], "unavailable")
+
+        seed, proof, bindings = chain(INITIAL)
+        blocker = report("run-2", "Verify", settlement=LEGACY)
+        write_trace(self.root, [*bindings[:-1], blocker, padding])
+        with self.assertRaisesRegex(stock.StockWaitFailure, "^settlement$"):
+            self.wait("archive-dispatch", INITIAL, seed, lambda run, timeout: proof[run])
+        self.assertEqual(self.diagnostics.failure["successor"], "unavailable")
+
+    def test_partial_append_must_finish_before_archive_success(self):
+        seed, proof, bindings = chain(INITIAL)
+        failed = report("run-3", "Archive", stockStatus="failed", failedDispatch=True)
+        write_trace(self.root, [*bindings, failed], '{"action":"fixture-event"}')
+
+        def finish(seconds):
+            self.clock.now += seconds
+            with (self.root / "events.jsonl").open("a") as trace:
+                trace.write("\n")
+
+        self.clock.sleep = Mock(side_effect=finish)
+        self.assertEqual(self.wait("archive-dispatch", INITIAL, seed, lambda run, timeout: proof[run], timeout=.4),
+                         failed)
+        self.clock.sleep.assert_called_once_with(.3)
+
+    def test_unreadable_final_trace_preserves_progress(self):
+        seed, proof, bindings = chain(INITIAL)
+        trace = self.root / "events.jsonl"
+        write_trace(self.root, [*bindings[:-1], report("run-2", "Verify"),
+                                dict(action="cleared", runId="run-2", stage="Verify")])
+
+        def lose_trace(seconds):
+            self.clock.now += seconds
+            trace.unlink(missing_ok=True)
+
+        self.clock.sleep = lose_trace
+        with self.assertRaises(TimeoutError):
+            self.wait("archive-dispatch", INITIAL, seed, lambda run, timeout: proof[run], timeout=.4)
+        for field, value in dict(phase="Verify", stockStatus="succeeded", checkoutReleased=False,
+                                 clearance="cleared", trace="unavailable").items():
+            self.assertEqual(self.diagnostics.failure[field], value, field)
+
     def test_stock_fork_and_wrong_loop_binding_cannot_hide_a_blocker(self):
         seed, proof, bindings = chain(INITIAL)
         failed = report("run-3", "Archive", stockStatus="failed", failedDispatch=True)
@@ -215,20 +275,42 @@ class StockWaitTests(unittest.TestCase):
         self.assertEqual(self.diagnostics.failure["successor"], "unavailable")
 
 
+def fixture_db(root, record):
+    path = root / "instance/plugins/openspec-loop/data.db"
+    path.parent.mkdir(parents=True)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE workflow_handoffs(id TEXT, body TEXT)")
+        db.execute("CREATE TABLE workflow_archive_holds(host TEXT, root TEXT, handoff TEXT, intent TEXT)")
+        db.execute("INSERT INTO workflow_handoffs VALUES (?, ?)", (HANDOFF, json.dumps(record)))
+    return path
+
+
+class Fixture:
+    def __init__(self, root, bb, history):
+        self.checkout = root / "project"
+        self.checkout.mkdir()
+        self.url, self.env, self.cleanup = "http://example.com", {}, {}
+        self.base, self.project_id = {}, "fixture-project"
+        self.machine = {"id": "fixture-host"}
+        self.bb, self.history = bb, history
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 class StockCloseTests(unittest.TestCase):
     def test_saved_escalation_before_move_and_idempotence_only_after_success(self):
-        for refuse in (False, True):
-            with self.subTest(refuse=refuse), tempfile.TemporaryDirectory() as temp:
+        for failure in (None, "native-archive", "close"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                checkout = root / "project"
-                checkout.mkdir()
-                db_path = root / "instance/plugins/openspec-loop/data.db"
-                db_path.parent.mkdir(parents=True)
                 record = dict(id=HANDOFF, hostId="fixture-host", workflowId="archive", assessed=True,
                               args=dict(attempt="attempt-archive"),
                               latest=dict(phase="Archive", attempt="attempt-archive", child="thr_fixture_archive",
                                           call="call-fixture", result=dict(destination="escalate"), at=10))
-                if refuse:
+                if failure:
                     record["latest"]["acceptanceId"] = "acceptance-fixture"
                 acceptance = {key: value for key, value in record["latest"].items() if key != "at"}
                 acceptance.update(run="archive", meaning="fixture")
@@ -240,17 +322,15 @@ class StockCloseTests(unittest.TestCase):
                     {**acceptance, "call": "another-call"},
                     {**acceptance, "child": "thr_fixture_other"},
                 ]
-                with sqlite3.connect(db_path) as db:
-                    db.execute("CREATE TABLE workflow_handoffs(id TEXT, body TEXT)")
-                    db.execute("CREATE TABLE workflow_archive_holds(host TEXT, root TEXT, handoff TEXT, intent TEXT)")
-                    db.execute("INSERT INTO workflow_handoffs VALUES (?, ?)", (HANDOFF, json.dumps(record)))
+                db_path = fixture_db(root, record)
 
                 def save(**fields):
                     with sqlite3.connect(db_path) as db:
                         db.execute("UPDATE workflow_handoffs SET body=?", (json.dumps({**record, **fields}),))
 
                 (root / "submission.json").write_text(json.dumps(dict(handoff=HANDOFF, workflowId="review", submit=False)))
-                write_trace(root, [report("archive", "Archive")])
+                if failure != "close":
+                    write_trace(root, [report("archive", "Archive")])
                 operations = []
                 clock = Clock()
                 closed = dict(phase="Archive", runPhase="Archive", disposition="owner-closed",
@@ -267,12 +347,16 @@ class StockCloseTests(unittest.TestCase):
                     operations.append("move-fixture")
                     self.assertTrue(stock.saved_archive_escalation(stock.fixture_record(root, HANDOFF)))
                     self.assertEqual(argv[:3], ["openspec", "archive", "show-greeting"])
-                    shutil.rmtree(checkout / "openspec/changes/show-greeting")
+                    if failure == "native-archive":
+                        raise subprocess.CalledProcessError(1, argv, PRIVATE, PRIVATE)
+                    # The parent can report completion after the saved escalation.
+                    write_trace(root, [report("archive", "Archive")])
+                    shutil.rmtree(instance.checkout / "openspec/changes/show-greeting")
 
                 def explicit_close(env, cwd, *argv):
                     self.assertEqual(argv, ("openspec-loop", "close", "review"))
                     operations.append("explicit-close")
-                    if refuse:
+                    if failure == "close":
                         return subprocess.CompletedProcess(argv, 1, PRIVATE, DENIAL)
                     save(closed=True, closedAt=int(clock.now * 1000), ownerClosure=closed["ownerClosure"])
                     return subprocess.CompletedProcess(argv, 0, json.dumps(closed), "")
@@ -289,11 +373,9 @@ class StockCloseTests(unittest.TestCase):
                         operations.append((argv[1], argv[2]))
                         return closed
 
-                instance = SimpleNamespace(checkout=checkout, url="http://example.com", env={}, cleanup={},
-                                           base={"BB_PROJECT_ID": "fixture-project"}, project_id="fixture-project",
-                                           machine={"id": "fixture-host"}, bb=bb,
-                                           history=Mock(return_value=[dict(args={}, sourceHash=hashlib.sha256(b"").hexdigest())]))
-                with (patch.object(stock, "DisposableBB", return_value=self.instance_context(instance)),
+                history = Mock(return_value=[dict(args={}, sourceHash=hashlib.sha256(b"").hexdigest())])
+                instance = Fixture(root, bb, history)
+                with (patch.object(stock, "DisposableBB", return_value=instance),
                       patch.object(stock, "fixture_package", return_value=root),
                       patch.object(stock, "APP", stock.REPO),
                       patch.object(stock, "raw_bb", side_effect=explicit_close),
@@ -302,13 +384,23 @@ class StockCloseTests(unittest.TestCase):
                       patch.object(stock.subprocess, "run", side_effect=command),
                       redirect_stdout(io.StringIO())):
                     diagnostics = stock.StockDiagnostics("close-archive")
-                    if refuse:
-                        with self.assertRaisesRegex(stock.StockWaitFailure, "^command$"):
-                            stock.run(root, "close-archive", diagnostics)
-                    else:
+                    if failure is None:
                         stock.run(root, "close-archive", diagnostics)
+                    else:
+                        error_type = subprocess.CalledProcessError if failure == "native-archive" else stock.StockWaitFailure
+                        with self.assertRaises(error_type):
+                            stock.run(root, "close-archive", diagnostics)
+                        self.assertEqual(diagnostics.failure["wait"], failure)
+                        self.assertEqual(diagnostics.failure["category"], "command")
+                        self.assertEqual(diagnostics.failure["phase"], "Archive")
+                        self.assertEqual(diagnostics.failure["stockStatus"], "succeeded")
+                        self.assertIs(diagnostics.failure["checkoutReleased"], False)
+                        self.assertEqual(diagnostics.failure["priorProgress"], "archive-escalation")
+                if failure == "native-archive":
+                    self.assertEqual(operations, ["escalation-saved", "move-fixture"])
+                    continue
                 self.assertEqual(operations[:3], ["escalation-saved", "move-fixture", "explicit-close"])
-                if refuse:
+                if failure:
                     self.assertEqual(len(operations), 3)
                     self.assertFalse(stock.fixture_record(root, HANDOFF).get("closed"))
                 else:
@@ -316,30 +408,16 @@ class StockCloseTests(unittest.TestCase):
                                                      ("close", "review"), ("close", HANDOFF),
                                                      ("resume", "review"), ("resume", HANDOFF)])
 
-    @staticmethod
-    def instance_context(instance):
-        class Fixture:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        fixture = Fixture()
-        vars(fixture).update(vars(instance))
-        return fixture
-
 
 def cli_replay(case, diagnostic, *, interrupt=False):
     def run(root, selected, evidence):
         if interrupt:
             raise SystemExit(143)
         if selected == "close-archive":
-            record = dict(id=HANDOFF, workflowId="archive", args={"attempt": "attempt-archive"})
-            write_trace(root, [report("archive", "Archive")])
+            evidence.observe("Archive", report("archive", "Archive"))
             cmd = Mock(return_value=subprocess.CompletedProcess([], 1, PRIVATE, diagnostic))
             with evidence.capture():
-                stock.close_stock_archive(cmd, root, "review", {"BB_THREAD_ID": PARENT}, record, evidence)
+                stock.close_stock_archive(cmd, "review", evidence)
         seed, proof, bindings = chain(INITIAL)
         blocker = report("run-2", "Verify", settlement=diagnostic)
         write_trace(root, bindings + [blocker], '{"partial":' + PRIVATE)
@@ -368,6 +446,67 @@ def cli_replay(case, diagnostic, *, interrupt=False):
 
 
 class StockOutputTests(unittest.TestCase):
+    def test_apply_drift_failure_identifies_the_operation_and_verified_progress(self):
+        for failure, category in (("submission", "timeout"), ("initial-apply", "timeout"),
+                                  ("answer", "command"), ("resume", "command")):
+            with self.subTest(failure=failure):
+                seed, proof, bindings = chain(("Review", "Apply"))
+                for rows in proof.values():
+                    phase = rows[0]["phase"]
+                    rows.append(dict(type="call", id=phase, phase=phase, source="live", status="succeeded"))
+                decision = dict(id="decision-fixture", planRevision=True, evidence=PRIVATE)
+                applied = report("run-1", "Apply", decision=decision)
+                status = {**applied, "stopReason": dict(kind="revision", evidence=PRIVATE)}
+                record = dict(id=HANDOFF, workflowId="run-1", args=dict(attempt=applied["attempt"]),
+                              latest=dict(call="Apply", result=dict(destination="next"), stop=True))
+                operations = []
+
+                def bb(*args, **kwargs):
+                    if args[0] == "thread":
+                        return {"id": PARENT}
+                    if args[0] == "workflows":
+                        return [{"id": seed["workflowId"]}]
+                    if args[:2] == ("openspec-loop", "status"):
+                        return status
+                    if args[0] == "openspec-loop":
+                        operations.append(args[1])
+                        if args[1] == failure:
+                            raise RuntimeError(PRIVATE)
+
+                def instance(root, **kwargs):
+                    if failure != "submission":
+                        (root / "submission.json").write_text(json.dumps({**seed, "submit": False}))
+                    if failure in ("answer", "resume"):
+                        write_trace(root, [*bindings, applied])
+                        fixture_db(root, dict(record, hostId="fixture-host"))
+                    proof[seed["workflowId"]][0]["sourceHash"] = hashlib.sha256(b"").hexdigest()
+                    return Fixture(root, bb, lambda run, *args, **kwargs: proof[run])
+
+                out, err = io.StringIO(), io.StringIO()
+                with (patch.object(stock, "stop_on_signals"),
+                      patch.object(stock, "DisposableBB", side_effect=instance),
+                      patch.object(stock, "fixture_package", return_value=stock.REPO),
+                      patch.object(stock, "APP", stock.REPO),
+                      patch.object(stock.subprocess, "check_output", return_value=""),
+                      patch.object(stock, "fixture_dispatches", return_value=[{}, {}]),
+                      patch.object(stock, "plugin_route", return_value=dict(exitCode=1, stdout=decision["id"])),
+                      patch("bb_test_instance.time", Clock()),
+                      redirect_stdout(out), redirect_stderr(err)):
+                    self.assertEqual(stock.main(["--case", "apply-drift"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                for sentinel in PRIVATE.split():
+                    self.assertNotIn(sentinel, err.getvalue())
+                summary = json.loads(err.getvalue())
+                self.assertEqual(summary["wait"], failure)
+                self.assertEqual(summary["category"], category)
+                if category == "command":
+                    self.assertEqual(summary["phase"], "Apply")
+                    self.assertEqual(summary["stockStatus"], "succeeded")
+                    self.assertIs(summary["checkoutReleased"], False)
+                else:
+                    self.assertEqual(summary["phase"], "unavailable")
+                self.assertEqual(operations, {"answer": ["answer"], "resume": ["answer", "resume"]}.get(failure, []))
+
     def invoke_cli(self, command, env=None):
         result = subprocess.run([sys.executable, "-c", "from test_bb_stock_settlement import *\n" + command],
                                 cwd=Path(__file__).parent, env=env, capture_output=True, text=True, timeout=10)

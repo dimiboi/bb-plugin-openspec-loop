@@ -17,8 +17,8 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 
-from bb_test_instance import (REPO, CLI, APP, NODE, DisposableBB, copy_package,
-                              until, inventory, stop_on_signals)
+from bb_test_instance import (REPO, CLI, APP, NODE, DisposableBB, WaitTimeout, copy_package,
+                              fixture_event_prefix, fixture_events as events, until, inventory, stop_on_signals)
 
 WORKER_PROVIDER = "acp-loop-fixture"
 WORKER_MODEL = "fixture"
@@ -86,7 +86,7 @@ class StockDiagnostics:
         coverage = "unavailable"
         if isinstance(error, StockWaitFailure):
             category, coverage = error.category, error.coverage
-        elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        elif isinstance(error, (TimeoutError, WaitTimeout, subprocess.TimeoutExpired)):
             category = "timeout"
         elif isinstance(error, AssertionError):
             category = "assertion"
@@ -109,24 +109,16 @@ class StockDiagnostics:
 
 
 def stock_trace(root):
-    """Read a bounded prefix. A partial append cannot erase an earlier complete report."""
+    """Distinguish a partial append from a trace that exceeds the read limit."""
     limit = 1024 * 1024
     try:
         with (root / "events.jsonl").open("rb") as trace:
             payload = trace.read(limit + 1)
     except OSError:
-        return [], False
-    complete = len(payload) <= limit
-    rows = []
-    for line in payload[:limit].splitlines():
-        try:
-            row = json.loads(line)
-        except (ValueError, UnicodeError):
-            return rows, False
-        if not isinstance(row, dict):
-            return rows, False
-        rows.append(row)
-    return rows, complete
+        return [], False, False
+    rows, complete = fixture_event_prefix(payload[:limit])
+    oversized = len(payload) > limit
+    return rows, complete and not oversized, oversized
 
 
 def owned_report(row, parent, handoff):
@@ -170,7 +162,9 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
 
     while True:
         stock_remaining(deadline)
-        trace, complete = stock_trace(root)
+        trace, complete, oversized = stock_trace(root)
+        trace_state = "complete" if complete else "unavailable"
+        diagnostics.details["trace"] = trace_state
         error_index = next((index for index, row in enumerate(trace) if row.get("action") == "error"), len(trace))
         reports = [row for row in trace[:error_index] if owned_report(row, parent, handoff)]
 
@@ -191,11 +185,11 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
                               for row in reversed(trace) if row.get("runId") == run and row.get("stage") == phase
                               and (row.get("action") == "cleared" or
                                    (row.get("action") == "waiting" and row.get("kind") == "gate-error"))), "unavailable")
-            trace_state = "complete" if complete else "unavailable"
-            diagnostics.observe(phase, observed, trace=trace_state, clearance=clearance)
+            if trace or complete or "phase" not in diagnostics.details:
+                diagnostics.observe(phase, observed, trace=trace_state, clearance=clearance)
             blocker = next((row for row in reversed(local) if row.get("settlement") and not row.get("settling")
                             and row.get("stockStatus") in TERMINAL_STOCK and row.get("checkoutReleased") is False), None)
-            if phase == "Archive":
+            if phase == "Archive" and complete:
                 for row in reversed(local):
                     if dispatch_failure:
                         expected = (row.get("stockStatus") == "failed" and row.get("failedDispatch") is True
@@ -236,6 +230,8 @@ def wait_stock_archive(root, history, parent, seed, phases, diagnostics, *,
             break
         if error_index < len(trace):
             raise StockWaitFailure("fixture")
+        if oversized:
+            raise StockWaitFailure("trace-oversize")
         time.sleep(min(.3, stock_remaining(deadline)))
 
 
@@ -268,6 +264,17 @@ def wait_archive_escalation(stored, timeout=120):
         time.sleep(min(.3, remaining))
 
 
+def observe_escalation(root, parent, record, diagnostics):
+    trace, complete, _ = stock_trace(root)
+    latest = next((row for row in reversed(trace) if owned_report(row, parent, record["id"])
+                   and row.get("notification") == row.get("workflowId") == record["workflowId"]
+                   and row.get("attempt") == record["args"]["attempt"] and row.get("phase") == "Archive"), None)
+    diagnostics.details["priorProgress"] = "archive-escalation"
+    status = (latest or diagnostics.details).get("stockStatus")
+    diagnostics.observe("Archive", dict(stockStatus=status, checkoutReleased=False),
+                        trace="complete" if complete else "unavailable")
+
+
 def failed_archive_dispatch(history):
     archive, *details = history
     assert archive["phase"] == "Archive" and archive["status"] == "failed", archive
@@ -276,19 +283,13 @@ def failed_archive_dispatch(history):
     return archive
 
 
-def close_stock_archive(command, root, key, context, record, diagnostics):
+def close_stock_archive(command, key, diagnostics):
     diagnostics.details["wait"] = "close"
-    trace, complete = stock_trace(root)
-    reports = [row for row in trace if owned_report(row, context["BB_THREAD_ID"], record["id"])
-               and row.get("notification") == row.get("workflowId") == record["workflowId"]
-               and row.get("attempt") == record["args"]["attempt"] and row.get("phase") == "Archive"]
-    observed = dict(reports[-1] if reports else {}, checkoutReleased=record.get("closed") is True)
-    diagnostics.observe("Archive", observed, trace="complete" if complete else "unavailable")
     result = command("openspec-loop", "close", key)
     if result.returncode:
         raise StockWaitFailure("command", linux_coverage(result.stderr + "\n" + result.stdout))
     closed = json.loads(result.stdout)
-    diagnostics.observe("Archive", closed, trace="complete" if complete else "unavailable")
+    diagnostics.observe("Archive", closed, trace=diagnostics.details["trace"])
     return closed
 
 
@@ -463,6 +464,11 @@ def phase_models_browser(root, bb, env, checkout, url, m, project_id):
 def run(root, case, diagnostics=None):
     if diagnostics is None and case in STOCK_EXPECTATIONS:
         diagnostics = StockDiagnostics(case)
+
+    def operation(name):
+        if diagnostics is not None:
+            diagnostics.details["wait"] = name
+
     # The stale-release case settles a handoff exactly as close-apply does, then deletes its owner.
     stale = case == "stale-release"
     if stale: case = "close-apply"
@@ -622,6 +628,7 @@ def run(root, case, diagnostics=None):
             (root/"pause-first").touch()
         if case in ("fresh","mode"):
             (root/"pause-observe").touch()
+        operation("spawn-parent")
         thread=bb("thread","spawn","--project",project_id,"--environment",str(checkout),"--machine",m["id"],
                   "--provider",WORKER_PROVIDER,"--model",WORKER_MODEL,"--prompt","LOOP_FIXTURE_START",context=base)
         parent=thread.get("thread",thread)["id"]
@@ -630,9 +637,11 @@ def run(root, case, diagnostics=None):
             errors=[e for e in events(root) if e["action"]=="error"]
             if errors: raise RuntimeError(str(errors[-1]))
             return json.loads((root/"submission.json").read_text())
+        operation("submission")
         submission=until(prepared,120)
         assert not submission["submit"] and not (checkout/".bb/workflows").exists()
         workflow=submission["workflowId"]
+        operation("workflow-source")
         source=subprocess.check_output([NODE,"--input-type=module","-e",
                 'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'],
                 cwd=package,text=True,stderr=subprocess.PIPE,timeout=55)
@@ -657,8 +666,10 @@ def run(root, case, diagnostics=None):
             assert "final archive and release status" in receipt["report"],receipt
             assert receipt["preview"]==f'::workflow-preview{{run="{run_id}"}}',receipt
             assert not parent_event("parent-report",notification=run_id)
+        operation("initial-history")
         original=history_for(workflow)[0]
         assert "brief" not in original["args"] and original["sourceHash"]==hashlib.sha256(source.encode()).hexdigest()
+        operation("workflow-list")
         runs=bb("workflows","list",context=ctx)
         if selection_case:
             assert {row["id"] for row in runs}=={workflow,probe},runs
@@ -850,6 +861,7 @@ def run(root, case, diagnostics=None):
                 return
 
             if case=="apply-drift":
+                operation("initial-apply")
                 report=terminal("Apply","succeeded")
                 runs=phase_chain(workflow,["Review","Apply"])
                 saved,observed=held_without_dispatch()
@@ -864,15 +876,19 @@ def run(root, case, diagnostics=None):
                 assert "answer" not in decision and observed["stopReason"]["kind"]=="revision",observed
                 assert record["latest"]["result"]["destination"]=="next" and record["latest"]["stop"]
                 assert record["latest"]["call"]==runs[-1][1]["id"] and len(saved[1])==2
+                diagnostics.observe("Apply", observed)
                 assert (change/"tasks.md").read_text()=="- [ ] Create greeting.txt\n"
                 assert not (checkout/"greeting.txt").exists()
+                operation("resume-before-answer")
                 refused=plugin_route(url,ctx,["resume",submission["handoff"]],plugin="openspec-loop")
                 assert refused["exitCode"]==1 and decision["id"] in refused["stdout"],refused
                 assert (stored(),fixture_dispatches(root))==saved
                 answer="Keep the greeting contract and revise the implementation plan."
+                operation("answer")
                 bb("openspec-loop","answer",submission["handoff"],observed["attempt"],decision["id"],
                    "--answer",answer,context=ctx)
                 assert fixture_dispatches(root)==saved[1]
+                operation("resume")
                 resumed=bb("openspec-loop","resume",submission["handoff"],context=ctx)
                 assert resumed["handoff"]==submission["handoff"]
                 expected=["Revise","Review","Apply","Verify","Archive"]
@@ -912,11 +928,12 @@ def run(root, case, diagnostics=None):
                 until(lambda:stored()[0].get("decision"),120)
                 record, hold=stored()
             else:
-                diagnostics.details["wait"]="archive-escalation"
+                operation("archive-escalation")
                 record, hold=wait_archive_escalation(stored)
+                observe_escalation(root, parent, record, diagnostics)
             assert hold is None and not record.get("intent")
             if phase=="Archive":
-                assert saved_archive_escalation(record)
+                operation("native-archive")
                 subprocess.run(["openspec","archive","show-greeting","--yes","--json"],env=env,cwd=checkout,check=True,capture_output=True)
                 assert not change.exists()
             else:
@@ -973,9 +990,10 @@ def run(root, case, diagnostics=None):
             key=workflow if phase=="Archive" else submission["handoff"]
             closing=int(time.time()*1000)
             if phase=="Archive":
+                observe_escalation(root, parent, record, diagnostics)
                 def close_command(*argv):
                     return raw_bb({**env,**ctx},checkout,*argv)
-                status=close_stock_archive(close_command,root,key,ctx,record,diagnostics)
+                status=close_stock_archive(close_command,key,diagnostics)
             else:
                 status=bb("openspec-loop","close",key,context=ctx)
             closed=int(time.time()*1000)
@@ -988,7 +1006,7 @@ def run(root, case, diagnostics=None):
             assert saved=={**record,"closed":True,"closedAt":saved["closedAt"],"ownerClosure":status["ownerClosure"]} and hold is None
             assert inventory(checkout)==before
             if phase=="Archive":
-                diagnostics.details["wait"]="close-controls"
+                operation("close-controls")
             new=bb("openspec-loop","start","next-change",context=ctx)
             assert new["workflowId"] and new["handoff"]!=submission["handoff"]
             for command in ["status","close","resume"]:
@@ -1429,11 +1447,6 @@ def retention_fixture(bb, base, project, machine, checkout, root, url):
     assert bb("openspec-loop",*start,context=ctx)["handoff"]==pending["handoff"]
     assert len(fixture_dispatches(root))==2
     print(json.dumps(dict(case="retention", restart=True, pruned=first, surviving=surviving, coverage="pending")))
-
-def events(root):
-    file=root/"events.jsonl"
-    return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
-
 
 def main(argv=None):
     stop_on_signals()

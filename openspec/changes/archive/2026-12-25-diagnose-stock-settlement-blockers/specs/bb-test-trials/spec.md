@@ -18,6 +18,7 @@ The stock runner SHALL end the Archive waits in `archive-dispatch` and `apply-dr
 - **THEN** those observations alone neither fail nor satisfy the wait, and the original deadline remains in effect
 - **AND** a successor can supersede a blocker only with a matching Loop binding, its own attempt and the exact stock predecessor
 - **AND** incomplete or conflicting lineage cannot satisfy the wait, and optional evidence failure cannot replace a known blocker
+- **AND** a partial trace can establish a blocker, but success requires a complete read within the trace size limit
 
 #### Scenario: The focused stock controls reach their expected outcomes
 - **WHEN** the case reaches its expected outcome on the verified run chain
@@ -37,6 +38,8 @@ For a failed focused stock case, the runner SHALL preserve the first failure and
 #### Scenario: A stock case fails with incomplete evidence
 - **WHEN** a focused case fails and some trace or history observations are incomplete, unavailable or arrive after failure
 - **THEN** the summary gives the case, wait or command, expected result, last attributable phase and stock status, checkout release state, failure category and cleanup status
+- **AND** an unreadable poll preserves the last verified progress and marks the current trace unavailable
+- **AND** a timeout names the wait that expired, and a fixture move failure retains the preceding Archive escalation
 - **AND** it reports absence only where coverage is complete and keeps secondary collection and teardown errors from replacing the first failure
 - **AND** legacy procfs denials and structured Linux process coverage errors supply only optional allowlisted operation and error-code context
 - **AND** neither output stream contains raw diagnostics, transcripts, credentials, local paths, PIDs or private identifiers, including when a setup subprocess fails

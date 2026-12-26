@@ -37,6 +37,7 @@ After teardown, emit a small allowlisted summary with the case, named wait or co
 
 ## Risks / Trade-offs
 
-- Reports can arrive during an append or out of order. Retain the complete prefix and check for proven successors before classifying a blocker. An untagged replay already used by another stock control keeps its existing behavior.
+- Reports can arrive during an append or out of order. Use the complete prefix to identify blockers and check for proven successors. Require a complete trace for success because the unseen tail could contain a conflicting binding. Allow an append to finish within the original deadline. Fail if the trace exceeds the read limit.
+- Record the current operation before it starts and retain the last verified progress across an unreadable poll. This keeps a failed fixture move distinct from waiting for Archive escalation.
 - History may be unavailable or truncated. Attribute only proven relationships and preserve a known primary failure if optional evidence fails.
 - The harness hypothesis is that both reports were available to their waits before expiry and the phase/status filter hid them. Offline replays verify that behavior. An ordinary hosted run where the report arrives only after expiry, or a successor already proves progress when the blocker is observed, would disprove that explanation for that run.
