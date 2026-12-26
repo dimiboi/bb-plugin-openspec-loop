@@ -21,6 +21,12 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 
 ## Keep delivery proportional
 
+Loop should take an agreed OpenSpec change through review, implementation, verification and archive with as little manual intervention as the required safeguards allow.
+
+- Reuse BB Workflows wherever it meets Loop's requirements. If Loop must own part of the workflow, adapt the existing implementation and change only what a requirement or demonstrated failure demands. Plan with the BB capabilities available today.
+- Before adding a check, setting or recovery path, identify the delivery problem it solves. Prefer deleting or simplifying existing logic. For example, trace an unusual worker status to a stalled delivery or unsafe action before adding recovery logic.
+- A defect in Loop's code needs a failing test. A mechanism aimed at agent or infrastructure behaviour needs a real or live run. Keep Loop usable with the documented prerequisites.
+- Stop expanding scope once the agreed outcome and required safeguards are verified. In review, tie each blocking finding to a demonstrated defect or unmet requirement. Keep optional improvements out of the acceptance criteria.
 - Group related tasks that share an outcome and can ship together into one OpenSpec change. Map each task to acceptance criteria and keep its tracker entry. Split only when scope, risk or independent release requires it.
 - Choose the least expensive capable model for each role. Reserve the strongest model for architectural decisions and concrete blockers.
 - For agent behaviour, state the hypothesis and the observation that would disprove it. Use historical runs and inspect subsequent ordinary deliveries. Leave the question open if the relevant path hasn't occurred. Skip dedicated before-and-after model trials unless requested.
@@ -49,7 +55,6 @@ Workers and the owning parent thread are models: their output varies between run
 - Code enforces invariants, produces its own facts and validates each worker result against its schema. It never interprets model-written text or makes a judgement call. Never ask a worker to copy or report something Loop already has.
 - The independent checker judges correctness. Each run performs one phase. The parent calls `advance` on completion and Loop follows the fixed table from the saved outcome. When a choice is required, end the run and have the parent select one allowed action. Beyond-scope and irreversible decisions go to the human.
 - Validation errors from Loop's tool go back to the same worker in the same call. Otherwise the run ends and the parent decides. Limit any repeat to one identical attempt after a failure that carries no information. Never add automatic retries. No normalising or fallbacks in code.
-- A defect in Loop's code needs a failing test. A mechanism aimed at agent or infrastructure behaviour needs a real or live run. Keep Loop usable with the documented prerequisites. Prefer deletion.
 - In claim, handoff and archive code, catch only the conflict you expect and let anything else surface.
 
 ## Keep the repository public
