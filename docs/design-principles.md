@@ -33,6 +33,14 @@ When a delivery stalls, first ask which part failed. Did the worker make a mista
 
 Code never interprets model-written text or makes a judgement call. It may match machine-defined values: exit codes, error codes, digests and enum fields. An agent never overrides an invariant.
 
+## Enforce ownership of writes
+
+**Reliable automation requires enforceable ownership of writes.** Loop's claims serialize cooperating deliveries. Its [settlement checks](concepts.md#settlement) inspect workers, queues, terminals and processes. A quiet worker can become active after the last check. Neither a saved claim nor another scan revokes access to the files.
+
+The design goal is to prevent an earlier attempt from changing the checkout or shared spec root once authority passes to another writer. BB or the host could revoke write access and drain existing writers before transfer. Another approach is to isolate each attempt and let a trusted operation publish only the exact verified changes against an unchanged baseline. A separate worktree alone gives no such guarantee if the old worker can still write to the destination.
+
+Keep the current checks and holds wherever ownership remains uncertain. Before adding another observation, identify the write it would prevent, what enforces that boundary, and which checks the guarantee could replace. Test the boundary by trying a late write from the old attempt after transfer and a permitted write from the new one.
+
 ## Results
 
 - **Structured, once.** A worker records its result once, through Loop's tool, whose schema uses fixed enums where a choice is involved. Loop validates it, saves it and routes on the typed fields. The saved result is authoritative.
