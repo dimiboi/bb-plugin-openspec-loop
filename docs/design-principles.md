@@ -37,9 +37,9 @@ Code never interprets model-written text or makes a judgement call. It may match
 
 **Reliable automation requires enforceable ownership of writes.** Loop's claims serialize cooperating deliveries. Its [settlement checks](concepts.md#settlement) inspect workers, queues, terminals and processes. A quiet worker can become active after the last check. Neither a saved claim nor another scan revokes access to the files.
 
-The design goal is to prevent an earlier attempt from changing the checkout or shared spec root once authority passes to another writer. BB or the host could revoke write access and drain existing writers before transfer. Another approach is to isolate each attempt and let a trusted operation publish only the exact verified changes against an unchanged baseline. A separate worktree alone gives no such guarantee if the old worker can still write to the destination.
+The design goal is to prevent an earlier attempt from changing the checkout or shared spec root after release or transfer. BB or the host could revoke access and wait for existing writers to finish before releasing either resource. Another approach is to isolate each attempt and let a trusted operation publish only the exact verified changes against an unchanged baseline. A separate worktree alone gives no such guarantee if the old worker can still write to the destination.
 
-Keep the current checks and holds wherever ownership remains uncertain. Before adding another observation, identify the write it would prevent, what enforces that boundary, and which checks the guarantee could replace. Test the boundary by trying a late write from the old attempt after transfer and a permitted write from the new one.
+Keep the current checks and holds wherever ownership remains uncertain. Diagnostics can explain a refusal. Before adding a safety check, identify the write it would prevent, what enforces that boundary and which checks the guarantee could replace. Test that the old attempt cannot write while the checkout is unclaimed or after a new writer takes over. Verify that the new writer can make its authorized changes.
 
 ## Results
 
@@ -59,7 +59,7 @@ Each stock run performs one phase. On completion the parent calls `advance` with
 
 - **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop refuses stock replacements and provider retries. The owner can direct a fresh attempt after settlement.
 - **Keep choices with the owner.** The parent reports evidence and uses the authorized command. Beyond-scope changes and irreversible choices go to the human. The parent's confidence cannot grant authority.
-- **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit, bypass a required Verify or release an unsettled checkout.
+- **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit or bypass a required Verify. Loop must refuse release when required evidence is missing or shows unsettled work.
 - **Use status for action.** The parent uses [Loop status](reference/status.md) for outcomes, rounds and frozen settings. Contributors diagnosing a failure can also inspect worker transcripts.
 
 ## Evidence before mechanism
