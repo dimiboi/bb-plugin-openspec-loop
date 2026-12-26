@@ -64,7 +64,7 @@ When the full stock matrix runs longer than an agent's foreground command limit,
 
 The [workflow](.github/workflows/verify.yml) uses clean Linux runners with the pinned Node version, BB 0.52.0 and standalone OpenSpec 2.3.0. The [job runner](.github/verify.sh) maps each check name to its commands. [`tests/pinned-node.sh`](tests/pinned-node.sh) places the pinned Node first on PATH.
 
-Hosted checks run as the runner user in a private Linux PID namespace with its own `/proc`. This keeps unrelated runner services out of the detached process scan. `docker-init` adopts orphaned test processes as PID 1 so Loop can still detect them. Local commands use the caller's process namespace.
+The [CI wrapper](.github/verify-isolated.sh) runs each hosted check as the runner user in a private Linux PID namespace with its own `/proc`. This keeps unrelated runner services out of the detached process scan. `docker-init` adopts orphaned test processes as PID 1 so Loop can still detect them. Local commands use the caller's process namespace.
 
 | Required checks | Local equivalent |
 | --- | --- |
