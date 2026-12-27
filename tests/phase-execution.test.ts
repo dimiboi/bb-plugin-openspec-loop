@@ -596,7 +596,7 @@ test("launch snapshots the inherited selection and reuses an exact environment b
   assert.equal(e.attempt, started.attempt);
   assert.equal(e.call, started.execution.callId);
   assert.equal(e.attachment?.workerId, workerId);
-  assert.equal(e.attachment?.requestId, "spawn");
+  assert.equal(e.dispatch?.requestId, "spawn");
   assert.deepEqual(e.selection, reviewModel);
   assert.equal(f.spawned[0].parentNotifications, "off");
   assert.equal(f.spawned[0].title, "Review: feature");
@@ -613,8 +613,7 @@ test("launch snapshots the inherited selection and reuses an exact environment b
   assert.equal(f.saved().writerEvidence.grants.length, 0);
   const clearance = await f.begin();
   assert.ok("clearance" in clearance && clearance.clearance);
-  assert.equal(f.saved().clearance?.dispatch?.requestId, "spawn");
-  assert.equal(f.saved().clearance?.dispatch?.turnId, "spawn-turn");
+  assert.deepEqual(currentExecution(f.saved())?.dispatch, { requestId: "spawn", turnId: "spawn-turn", startedAt: 2 });
   assert.equal((await f.result()).accepted, true);
   f.finish(workerId);
   await f.settle(workerId);

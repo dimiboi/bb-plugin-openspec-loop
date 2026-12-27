@@ -232,6 +232,25 @@ class EvidenceTests(unittest.TestCase):
             e["events"][e["parent"]][-2]["data"]["item"].update(command="bb openspec-loop status " + run))
         self.assert_loses_evidence("archiveArtifactsAndCanonicalSpec", lambda e: e.update(archiveArtifacts=False))
 
+    def test_exact_advance_and_archive_receipt_require_typed_command_success(self):
+        for status, exit_code in (("completed", 0), ("interrupted", None), ("completed", None),
+                                  ("interrupted", 0), ("completed", False), ("completed", 1)):
+            with self.subTest(status=status, exit_code=exit_code):
+                evidence = valid_evidence()
+                parent = evidence["parent"]
+                rows = evidence["events"][parent]
+                item = rows[-2]["data"]["item"]
+                item["status"] = status
+                if exit_code is None:
+                    item.pop("exitCode")
+                else:
+                    item["exitCode"] = exit_code
+                expected = status == "completed" and type(exit_code) is int and exit_code == 0
+                self.assertEqual(parent_archive_receipt(rows, evidence["runs"][-1], parent) is not None, expected)
+                assertions = assess(evidence)["assertions"]
+                self.assertIs(assertions["parentConfirmedBeforeObserver"], expected)
+                self.assertIs(assertions["parentAdvancesEachExactCompletedRun"], expected)
+
     def test_terminal_blocker_is_observed_even_when_downstream_outputs_cannot_exist(self):
         evidence = valid_evidence(revision=True)
         command_event = evidence["events"][evidence["parent"]][-2]["data"]["item"]

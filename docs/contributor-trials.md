@@ -128,7 +128,7 @@ The `--live-brief-delivery` trial gives the agreed brief to the parent, observes
 
 To exercise the installed parent skill on a lost Apply reply, use `--live-revision` with local Codex login.
 
-The native Codex parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response after Apply requests a plan revision. The trial can observe the unanswered owner gate in the exact parent advance receipt even when the wake-up evidence is inconclusive. It checks parent commands, exact attempt ancestry, effective selections and interventions. Loop workers inherit the parent's `accept-edits` permission mode. Use the scripted cases to exercise owner answers and resumed delivery.
+The native Codex parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response after Apply requests a plan revision. The trial can observe the unanswered owner gate in the exact parent advance receipt even when the wake-up evidence is inconclusive. It checks parent commands, exact attempt ancestry, effective selections and interventions. A successful advance requires a completed command for the exact run with an explicit zero exit code. Owner Archive confirmation also requires the matching receipt. Loop workers inherit the parent's `accept-edits` permission mode. Use the scripted cases to exercise owner answers and resumed delivery.
 
 ### Completion notices
 
@@ -147,8 +147,9 @@ an automatic resolution. Live notice attribution requires a structured link
 between the exact completion send and the accepted BB request. The current BB
 send evidence lacks that link, so otherwise complete records leave wake-up
 attribution and intervention count unknown. Loop origin, turn acceptance and an
-exact advance can be observed independently. An access refusal requires
-structured provider error evidence on the identified failed turn.
+exact advance can be observed independently. An access refusal requires ordered,
+correlated request, turn start, acceptance, structured error and failed
+completion events.
 Deterministic controls check the expected fixture payload after checking BB
 origin and acceptance. The persisted summaries omit raw events, diagnostics and
 private identifiers.

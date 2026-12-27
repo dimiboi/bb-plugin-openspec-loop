@@ -32,7 +32,7 @@ import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
-import { completedWithoutDispatch, currentExecution, executionView, workerMetadata, type PhaseExecution } from "./execution-record.ts";
+import { completedWithoutDispatch, currentExecution, executionView, preservesDispatch, workerMetadata, type PhaseExecution } from "./execution-record.ts";
 import { savedLaterPermission } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { phaseExecution } from "./phase-execution.ts";
@@ -1111,9 +1111,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (!isDeepStrictEqual(tail, events.at(-1))) throw new Error("BB dispatch events changed during the worker recheck");
     if (checked) await recheckDeclines(bb.sdk, checked.declines);
     await checkTerminals(workerId);
-    if (dispatch?.completion?.turnId && dispatch.startedAt !== undefined) {
-      const call = { id: e.call, turnId: dispatch.completion.turnId, startedAt: dispatch.startedAt,
-        finishedAt: dispatch.completion.at };
+    if (dispatch?.completion && "turnId" in dispatch.observed) {
+      const { turnId, startedAt } = dispatch.observed;
+      const call = { id: e.call, turnId, startedAt, finishedAt: dispatch.completion.at };
       return { ...call, permission: permissionFromEvents(call, workerId, events) };
     }
   }
@@ -1786,7 +1786,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         ? await host.call("approvedPlan", r.workspace, opts) : undefined;
       const final = await live(r, thread, input);
       await directInventory(r, direct, thread);
-      if (!isDeepStrictEqual(final.dispatch, initialDispatch))
+      if (!preservesDispatch(initialDispatch, final.dispatch))
         throw new Error("BB dispatch evidence changed during clearance.");
       if ((await host.call("snapshot", r.workspace, opts)).full !== before.full)
         throw new Error("Inputs changed during " + stage + " clearance.");
@@ -1801,12 +1801,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         if (before.full !== r.clearance.before.full && !r.intent)
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
-        records.clearance(r, { runId: direct.id, workerId: thread, ...final.dispatch }, (v) => {
+        records.clearance(r, { runId: direct.id, workerId: thread, identity: final.dispatch }, (v) => {
           const grants = v.writerEvidence.grants;
           if (!grants.some(w => w.run === v.boundRunId && w.call === call.id && w.child === thread))
             grants.push({ run: v.boundRunId!, attempt: v.args.attempt, call: call.id, child: thread, phase: stage });
-          const { requestId, turnId } = final.dispatch;
-          v.clearance = { child: thread, phase: stage, call: call.id, before, dispatch: { requestId, turnId } };
+          v.clearance = { child: thread, phase: stage, call: call.id, before };
           if (baseline) {
             const { hold: _resolved, ...interrupted } = v.interrupted!;
             v.interrupted = { ...interrupted, trusted: interrupted.trusted ?? before,

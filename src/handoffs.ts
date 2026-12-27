@@ -7,7 +7,10 @@ import type { Selections } from "./phase-skills.ts";
 import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys, type ProcessIdentity } from "./host-contract.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
-import { completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution, type PhaseExecution } from "./execution-record.ts";
+import {
+  completedWithoutDispatch, currentExecution, neverDispatched, preservesDispatch, reserveExecution,
+  type DispatchIdentity, type PhaseExecution,
+} from "./execution-record.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export interface Request {
@@ -114,8 +117,7 @@ export interface Interrupted {
 interface ClearanceDispatch {
   runId: string;
   workerId: string;
-  requestId: string;
-  startedAt: number;
+  identity: DispatchIdentity;
 }
 export interface Submission {
   handoff: string;
@@ -255,7 +257,6 @@ export interface Record {
     phase: string;
     call: string;
     before: Evidence;
-    dispatch?: { requestId: string; turnId: string };
     original?: Evidence;
     opened?: boolean;
     processes?: ProcessEntry[];
@@ -485,14 +486,10 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       if (row.quarantine || before?.id !== dispatch.runId || after?.id !== dispatch.runId ||
           before.attachment?.workerId !== dispatch.workerId || after.attachment?.workerId !== dispatch.workerId)
         return false;
-      if ([before.attachment.requestId, after.attachment.requestId].some(id => id !== undefined && id !== dispatch.requestId) ||
-          [before.startedAt, after.startedAt].some(at => at !== undefined && at !== dispatch.startedAt))
+      if (!preservesDispatch(before.dispatch, after.dispatch) || !preservesDispatch(after.dispatch, dispatch.identity))
         return false;
-      // Status may have filled exactly the original dispatch facts that clearance independently proved.
-      if (before.attachment.requestId === undefined && after.attachment.requestId !== undefined)
-        before.attachment.requestId = after.attachment.requestId;
-      if (before.startedAt === undefined && after.startedAt !== undefined)
-        before.startedAt = after.startedAt;
+      // Only a concurrent observation of the same accepted dispatch can agree with the live proof.
+      if (after.dispatch && "turnId" in after.dispatch) before.dispatch = after.dispatch;
     }
     return isDeepStrictEqual(bare(row), snapshot);
   }
@@ -690,9 +687,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     current,
     clearance(expected: Record, dispatch: ClearanceDispatch, grant: (r: Record) => void) {
       return update(expected, r => {
-        const attempt = currentExecution(r)!;
-        attempt.attachment!.requestId = dispatch.requestId;
-        attempt.startedAt = dispatch.startedAt;
+        currentExecution(r)!.dispatch = dispatch.identity;
         grant(r);
       }, dispatch);
     },

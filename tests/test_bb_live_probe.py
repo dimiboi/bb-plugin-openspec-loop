@@ -173,7 +173,8 @@ class EvidenceTests(unittest.TestCase):
             self.assertNotIn("secret", json.dumps(result))
 
     def test_structured_access_requires_the_unique_exact_failed_turn(self):
-        for evidence_kind in ("exact", "other-turn", "ambiguous", "other-cause"):
+        for evidence_kind in ("exact", "other-turn", "ambiguous", "other-cause",
+                              "cause-before-request", "start-before-request", "cause-before-acceptance"):
             with self.subTest(evidence=evidence_kind):
                 observed = valid_evidence()
                 worker = observed["events"]["thr_fixture_first"]
@@ -187,12 +188,19 @@ class EvidenceTests(unittest.TestCase):
                                              error={"message": "arbitrary failure"})]
                 if evidence_kind == "ambiguous":
                     worker.insert(3, {**failure, "seq": 38, "createdAt": 38, "data": {"message": ""}})
+                if evidence_kind == "cause-before-request":
+                    worker[1].update(seq=18, createdAt=18)
+                    failure.update(seq=20, createdAt=20)
+                if evidence_kind == "start-before-request":
+                    worker[1].update(seq=20, createdAt=20)
+                if evidence_kind == "cause-before-acceptance":
+                    failure.update(seq=35, createdAt=35)
                 observed["attempts"][0]["completion"] = {"kind": "failed", "at": 39,
                     "requestId": "fixture-worker-request", "turnId": "turn-fixture-1"}
                 result = assess(observed)
                 self.assertEqual("providerAccess" in result["missingEvidence"], evidence_kind == "exact")
                 self.assertEqual("providerAccessAttribution" in result["missingEvidence"],
-                                 evidence_kind in ("other-turn", "ambiguous"))
+                                 evidence_kind not in ("exact", "other-cause"))
                 self.assertNotIn("private diagnostic", json.dumps(result))
 
 

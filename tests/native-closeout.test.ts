@@ -161,7 +161,8 @@ function settledLoop(
     e.permissionMode = "accept-edits";
     e.dispatchedAt = 1;
     e.acknowledgedWorker = "child";
-    e.attachment = { workerId: "child", requestId: "spawn", at: 1 };
+    e.attachment = { workerId: "child", at: 1 };
+    e.dispatch = { requestId: "spawn" };
     e.completion = { kind: "completed", requestId: "spawn", turnId: "spawn-turn", at: 4 };
     row.boundRunId = e.id;
     row.clearance = { ...row.clearance!, call: e.call };

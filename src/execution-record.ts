@@ -6,6 +6,21 @@ import { currentExecution, savedLaterPermission } from "./execution-projection.t
 import type { WorkerPreference } from "./phase-preferences.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
+export interface DispatchIdentity {
+  requestId: string;
+  turnId: string;
+  startedAt: number;
+}
+
+export type DispatchObservation = { requestId: string } | DispatchIdentity;
+
+export function preservesDispatch(previous: DispatchObservation | undefined, observed: DispatchObservation | undefined) {
+  if (!previous) return true;
+  if (!observed || previous.requestId !== observed.requestId) return false;
+  return !("turnId" in previous) ||
+    ("turnId" in observed && previous.turnId === observed.turnId && previous.startedAt === observed.startedAt);
+}
+
 export interface PhaseExecution {
   id: string;
   attempt: string;
@@ -21,8 +36,8 @@ export interface PhaseExecution {
   dispatchedAt?: number;
   // The direct SDK reply and verified attachment are separate facts.
   acknowledgedWorker?: string;
-  attachment?: { workerId: string; at: number; requestId?: string; queueId?: string };
-  startedAt?: number;
+  attachment?: { workerId: string; at: number; queueId?: string };
+  dispatch?: DispatchObservation;
   workerArchivedAt?: number;
   diagnostic?: string;
   launchHeld?: true;
@@ -79,12 +94,13 @@ export function executionView(r: Handoff, e: PhaseExecution) {
   const current = currentExecution(r)?.id === e.id;
   const attachment = e.attachment;
   const workerId = attachment?.workerId;
-  const queued = !!attachment?.queueId && !attachment.requestId && e.startedAt === undefined;
+  const startedAt = e.dispatch && "startedAt" in e.dispatch ? e.dispatch.startedAt : undefined;
+  const queued = !!attachment?.queueId && !e.dispatch;
   const expiredDispatch = current && e.dispatchedAt !== undefined && (r.submission?.leaseUntil ?? Infinity) <= Date.now();
   const held = !workerId && (e.launchHeld || expiredDispatch || (current && (r.closed || r.ownerStopped)));
   const state: ExecutionState = e.completion?.kind ?? (e.cancellation ? "cancelling" :
     e.workerArchivedAt !== undefined ? "archived" : held ? "held" :
-    e.startedAt !== undefined ? "running" : queued ? "queued" : workerId ? "attached" :
+    startedAt !== undefined ? "running" : queued ? "queued" : workerId ? "attached" :
     e.dispatchedAt !== undefined ? "dispatching" : "reserved");
   const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.cancellation;
   const evidenceGap = e.cancellation && queued && !e.completion ? "queue-cancellation-unproven" : undefined;
@@ -96,7 +112,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     ownerThreadId: r.owner, change: r.request.change, reservedAt: e.reservedAt, dispatchedAt: e.dispatchedAt,
     current, state, active: active && state !== "held" && state !== "archived",
     canStop: active && r.boundRunId === e.id && (state === "queued" || state === "running"),
-    workerId, attachedAt: attachment?.at, startedAt: e.startedAt, workerArchivedAt: e.workerArchivedAt,
+    workerId, attachedAt: attachment?.at, startedAt, workerArchivedAt: e.workerArchivedAt,
     evidenceGap,
     diagnostic: evidenceGap ? "Awaiting exact BB cancellation or dispatch evidence for the original queued message."
       : e.diagnostic ?? (held && expiredDispatch ? "Exact BB spawn evidence is unavailable. The attempt stays held." : undefined),

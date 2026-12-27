@@ -266,12 +266,17 @@ def parent_advance_events(events, run, parent):
             and _before(run.get("finishedAt"), _time(event))]
 
 
-def parent_advance_receipts(events, run, parent):
-    receipts = []
+def successful_parent_advance_commands(events, run, parent):
     for event in parent_advance_events(events, run, parent):
         item = event["data"]["item"]
-        if item.get("exitCode", 0) != 0 or item.get("error"):
-            continue
+        exit_code = item.get("exitCode")
+        if item.get("status") == "completed" and type(exit_code) is int and exit_code == 0 and not item.get("error"):
+            yield item
+
+
+def parent_advance_receipts(events, run, parent):
+    receipts = []
+    for item in successful_parent_advance_commands(events, run, parent):
         for receipt in _objects(item.get("aggregatedOutput")):
             if receipt.get("runId") == run["id"] and "disposition" in receipt:
                 receipts.append(receipt)
@@ -474,9 +479,7 @@ def assess(evidence):
         r"\bbb\s+(?:openspec-loop\s+(?:answer|resume)|workflows\s+run)\b|bb_workflow_run", cmd) for _, cmd in commands))
     completion_proof = []
     for index, run in enumerate(runs):
-        advanced = any(event["data"]["item"].get("exitCode", 0) == 0
-                       and not event["data"]["item"].get("error")
-                       for event in parent_advance_events(parent_events, run, parent))
+        advanced = any(successful_parent_advance_commands(parent_events, run, parent))
         completion_proof.append({"ordinal": index + 1, "delivery": "unavailable", "advanceObserved": advanced})
     if runs:
         check("completionNoticeAttribution", False, False)

@@ -30,7 +30,7 @@ Reuse individual worker, dispatch and queue checks for owner Stop independently 
 
 ### Transactional proof excludes independent receipts
 
-Consolidate the existing comparisons around one treatment of notice and cleanup fields. An authority-bearing commit reads and mutates the newest matching row in the existing transaction. Notice and cleanup writes are preserved. The clearance transaction also accepts an original request or start recorded by status when it independently proves the exact same request and start time. Other evidence remains subject to each operation's current proof, including special stop, quarantine and teardown checks. Cover clearance, successor reservation and dispatch, Archive authorization and observation, ordinary close, reconciliation, and release. A conflicting observer or changed authority still loses, and storage errors surface.
+Consolidate the existing comparisons around one treatment of notice and cleanup fields. An authority-bearing commit reads and mutates the newest matching row in the existing transaction. Notice and cleanup writes are preserved. If status records a dispatch start, clearance must independently prove the same request ID, turn ID and start time. Other evidence remains subject to each operation's current proof, including special stop, quarantine and teardown checks. Cover clearance, successor reservation and dispatch, Archive authorization and observation, ordinary close, reconciliation, and release. A conflicting observer or changed authority still loses, and storage errors surface.
 
 ### Archive worker ends and the owner reconciles
 

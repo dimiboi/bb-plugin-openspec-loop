@@ -150,8 +150,9 @@ def provider_access(events_by_thread, parent, completions):
             starts = [event for event in _turns(events, "started") if event.get("scope", {}).get("turnId") == turn]
             saved = completions.get(thread, {})
             if (len(causes) != 1 or len(requests) != 1 or len(starts) != 1
-                    or not _event_before(requests[0], accepted[0])
-                    or not _event_before(starts[0], causes[0])
+                    or not _event_before(requests[0], starts[0])
+                    or not _event_before(starts[0], accepted[0])
+                    or not _event_before(accepted[0], causes[0])
                     or (thread != parent and (saved.get("kind"), saved.get("requestId"), saved.get("turnId"))
                         != ("failed", request_id, turn))):
                 unknown = True

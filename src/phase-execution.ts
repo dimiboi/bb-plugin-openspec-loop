@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { dispatchEvidence, exactInput, executionEvents, hasDispatchActivity, matchesExecution } from "./execution-evidence.ts";
-import { currentExecution, executionPrompt, executionView, promptDigest, workerMetadata, type PhaseExecution } from "./execution-record.ts";
+import { currentExecution, executionPrompt, executionView, preservesDispatch, promptDigest, workerMetadata, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
 
@@ -141,13 +141,12 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       });
       return;
     }
-    const requestId = evidence.dispatch?.requestId;
     const queueId = evidence.queued?.id;
     const attached = records.updateExecution(e.id, (row, v) => {
       if (v.acknowledgedWorker !== workerId || v.attachment || v.completion ||
           (cancellationOnly && (!row.ownerStopped || row.closed || currentExecution(row)?.id !== v.id))) return false;
-      v.attachment = { workerId, at: Date.now(), ...(requestId && { requestId }), ...(queueId && { queueId }) };
-      if (evidence.dispatch?.startedAt !== undefined) v.startedAt = evidence.dispatch.startedAt;
+      v.attachment = { workerId, at: Date.now(), ...(queueId && { queueId }) };
+      v.dispatch = evidence.dispatch?.observed;
       delete v.launchHeld;
       delete v.diagnostic;
       if (!row.closed && currentExecution(row)?.id === v.id) {
@@ -250,8 +249,6 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       throw new Error("The exact Loop worker has no active turn.");
     const dispatch = await readDispatch(e, threadId);
     if (!dispatch?.live) throw new Error("Wait read-only for the exact accepted BB spawn turn.");
-    if (r.clearance?.dispatch && (r.clearance.dispatch.requestId !== dispatch.live.requestId ||
-        r.clearance.dispatch.turnId !== dispatch.live.turnId)) throw new Error("BB turn differs from the saved clearance.");
     const blocked = await checks.launchGate(r);
     if (blocked) throw new Error(blocked);
     return dispatch.live;
@@ -395,17 +392,16 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       }
     }
     const archivedAt = thread?.archivedAt;
+    const observed = dispatch?.observed;
     records.updateExecution(runId, (_r, v) => {
-      if (v.attachment?.workerId !== workerId) return false;
+      if (v.attachment?.workerId !== workerId || (observed && !preservesDispatch(v.dispatch, observed))) return false;
       const newCompletion = !v.completion && completion;
-      const newRequest = !v.attachment.requestId && dispatch?.requestId;
-      const newStart = v.startedAt === undefined ? dispatch?.startedAt : undefined;
+      const newDispatch = observed && !preservesDispatch(observed, v.dispatch);
       const newArchive = !v.completion && archivedAt != null && v.workerArchivedAt !== archivedAt;
       if (newCompletion) v.completion = newCompletion;
-      if (newRequest) v.attachment.requestId = newRequest;
-      if (newStart !== undefined) v.startedAt = newStart;
+      if (newDispatch) v.dispatch = observed;
       if (newArchive) v.workerArchivedAt = archivedAt;
-      return !!(newCompletion || newRequest || newStart !== undefined || newArchive);
+      return !!(newCompletion || newDispatch || newArchive);
     });
     const fresh = records.execution(runId);
     if (!fresh?.attempt.completion) return;

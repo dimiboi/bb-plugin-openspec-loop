@@ -102,16 +102,24 @@ test("the owning parent can start a fresh handoff with its old worker still in t
 test("sparse BB events settle when they retain the original request's acceptance", async t => {
   const { f, id, review } = await reviewed(t);
   let omitAcceptance = true;
+  let differentTurn = false;
   f.hooks.rewriteEvents = ({ threadId, rows }) => threadId === review.thread
     ? rows.filter(event => !omitAcceptance || event.type !== "turn/input/accepted")
-      .map(event => ({ ...event, seq: event.seq * 2 }))
+      .map(event => {
+        if (differentTurn && event.scope.kind === "turn") Object.assign(event.scope, { turnId: "fixture-conflicting-turn" });
+        return { ...event, seq: event.seq * 2 };
+      })
     : rows;
   const blocked = await f.api.advance("parent", review.h.run.id);
-  assert.match(blocked.settlement!, /call .* worker .*Missing or conflicting terminal outcome/);
+  assert.match(blocked.settlement!, /call .* worker .*Missing or conflicting BB dispatch evidence/);
   assert.equal(blocked.checkoutReleased, false);
   assert.equal(f.dispatches.length, 1);
-  await assert.rejects(f.api.close("parent", id), /Missing or conflicting terminal outcome/);
+  await assert.rejects(f.api.close("parent", id), /Missing or conflicting BB dispatch evidence/);
   omitAcceptance = false;
+  differentTurn = true;
+  await assert.rejects(f.api.close("parent", id), /Missing or conflicting BB dispatch evidence/);
+  assert.equal(current(f, id).closed, undefined);
+  differentTurn = false;
   await advanceTo(f, id, "apply");
 });
 
@@ -857,8 +865,9 @@ test("first clearance requires the adopted baseline after resume reserves the Re
   });
 });
 
-test("queued clearance tolerates only concurrent matching request and start evidence", async t => {
-  for (const control of ["matching", "different request", "terminal", "uncontended"] as const) await t.test(control, async t => {
+test("queued clearance tolerates only concurrent matching dispatch evidence", async t => {
+  const controls = ["matching", "different request", "different turn", "different start", "terminal", "uncontended"] as const;
+  for (const control of controls) await t.test(control, async t => {
     const f = harness(t);
     f.hooks.lifecycle = () => [];
     f.hooks.queue = worker => {
@@ -870,8 +879,7 @@ test("queued clearance tolerates only concurrent matching request and start evid
     const { handoff, attempt, runId } = (await f.api.start("parent", request))!;
     const queued = currentExecution(current(f, handoff))!;
     assert.equal(queued.attachment?.queueId, "fixture-queue");
-    assert.equal(queued.attachment.requestId, undefined);
-    assert.equal(queued.startedAt, undefined);
+    assert.equal(queued.dispatch, undefined);
     delete f.hooks.lifecycle;
     delete f.hooks.queue;
     const { calls: [call] } = f.publish(handoff, "Review");
@@ -879,7 +887,9 @@ test("queued clearance tolerates only concurrent matching request and start evid
     if (control === "matching") {
       f.hooks.review = async () => {
         assert.equal((await inspect()).execution.startedAt, 2);
-        assert.equal(currentExecution(current(f, handoff))?.attachment?.requestId, "spawn");
+        const observed = current(f, handoff);
+        assert.deepEqual(currentExecution(observed)?.dispatch, { requestId: "spawn", turnId: "spawn-turn", startedAt: 2 });
+        assert.equal(observed.writerEvidence.grants.length, 0);
         return { findings: [], requirements: [] };
       };
     } else if (control !== "uncontended") {
@@ -889,8 +899,14 @@ test("queued clearance tolerates only concurrent matching request and start evid
           if (control === "terminal") call.status = "succeeded";
           else f.hooks.rewriteEvents = ({ rows }) => {
             for (const row of rows) {
-              if (row.type === "client/turn/requested") Object.assign(row.data, { requestId: "fixture-conflicting-request" });
-              if (row.type === "turn/input/accepted") Object.assign(row.data, { clientRequestId: "fixture-conflicting-request" });
+              if (control === "different request") {
+                if (row.type === "client/turn/requested") Object.assign(row.data, { requestId: "fixture-conflicting-request" });
+                if (row.type === "turn/input/accepted") Object.assign(row.data, { clientRequestId: "fixture-conflicting-request" });
+              } else if (control === "different turn" && row.scope.kind === "turn") {
+                Object.assign(row.scope, { turnId: "fixture-conflicting-turn" });
+              } else if (control === "different start" && row.type === "turn/started") {
+                row.createdAt = 3;
+              }
             }
             return rows;
           };
@@ -904,15 +920,18 @@ test("queued clearance tolerates only concurrent matching request and start evid
       assert.ok("clearance" in await begin());
       const saved = current(f, handoff);
       assert.equal(saved.writerEvidence.grants.length, 1);
-      assert.equal(saved.clearance?.dispatch?.requestId, "spawn");
-      assert.equal(currentExecution(saved)?.attachment?.requestId, "spawn");
-      assert.equal(currentExecution(saved)?.startedAt, 2);
+      assert.equal(saved.clearance?.call, call.id);
+      assert.deepEqual(currentExecution(saved)?.dispatch, { requestId: "spawn", turnId: "spawn-turn", startedAt: 2 });
     } else {
       await assert.rejects(begin(), /evidence changed concurrently/i);
       const saved = current(f, handoff);
       assert.equal(saved.clearance, undefined);
       assert.equal(saved.writerEvidence.grants.length, 0);
-      assert.equal(currentExecution(saved)?.attachment?.requestId, control === "terminal" ? "spawn" : "fixture-conflicting-request");
+      assert.deepEqual(currentExecution(saved)?.dispatch, {
+        requestId: control === "different request" ? "fixture-conflicting-request" : "spawn",
+        turnId: control === "different turn" ? "fixture-conflicting-turn" : "spawn-turn",
+        startedAt: control === "different start" ? 3 : 2,
+      });
       assert.equal(currentExecution(saved)?.completion?.kind, control === "terminal" ? "completed" : undefined);
     }
   });

@@ -354,8 +354,8 @@ Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected
 - **AND** quarantine checks remain in force and unrelated storage errors surface
 
 #### Scenario: Status records the same start that clearance proves
-- **WHEN** exact status records the original request or start time while the first clearance checks its own dispatch and inputs
-- **THEN** the grant can commit if the recorded request and start agree with the exact dispatch proved by clearance
+- **WHEN** exact status records the original dispatch start while the first clearance checks its own dispatch and inputs
+- **THEN** the grant can commit only when clearance independently proves the same request ID, turn ID and start time
 - **AND** changed identity, incompatible start evidence, cancellation, terminal completion or any other proof conflict still blocks the grant
 
 ### Requirement: Exact execution failure attribution
