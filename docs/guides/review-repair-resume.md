@@ -73,7 +73,7 @@ Read exact owner status and inspect the edits associated with `interruptedBaseli
 bb openspec-loop answer <handoff> <attempt> <decision> --adopt <fingerprint> [--answer <explanation>] --json
 ```
 
-The optional explanation is recorded as evidence. Loop checks the fingerprint at adoption and again at ordinary resume. If the inputs changed, inspect the new candidate before obtaining fresh authorization. The owner can leave the hold pending or restore the exact trusted inputs and resume once the usual checks pass. Adoption still requires fresh independent Review and Verify.
+The optional explanation is recorded as evidence. Loop checks the fingerprint at adoption, ordinary resume and the first clearance of the resumed attempt. If the inputs changed before that clearance, the decision remains available for inspection and the worker receives no grant. Inspect the new candidate before obtaining fresh authorization. The owner can leave the hold pending or restore the exact trusted inputs and resume once the usual checks pass. Adoption still requires fresh independent Review and Verify.
 
 Fresh Review compares the live plan and partial work against the trusted inputs and write grants. The checker records checked tasks it cannot verify as evidence for Apply. Apply inspects the existing diff and verifies or redoes partial work before relying on it. Independent Verify then checks the result. If another interruption occurs while that work is still untrusted, Loop carries the original trusted inputs forward across resumes.
 

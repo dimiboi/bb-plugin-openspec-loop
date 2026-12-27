@@ -1,6 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { currentExecution } from "./execution-record.ts";
+import { currentExecution } from "./execution-projection.ts";
 import type { Preparation, Record } from "./handoffs.ts";
 
 export const reasons = [

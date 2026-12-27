@@ -122,7 +122,8 @@ class BriefDeliveryTests(unittest.TestCase):
     def test_parent_provenance_and_meaningful_receipt_without_product_wording(self):
         evidence = native_evidence()
         result = NativeBriefDelivery.assess(evidence, assess(evidence))
-        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("completionNoticeAttribution", result["missingEvidence"])
         self.assertTrue(all(result["briefDelivery"]["assertions"].values()))
 
     def test_first_write_or_scaffold_before_claim_cannot_be_hidden_by_later_write(self):
@@ -159,20 +160,21 @@ class BriefDeliveryTests(unittest.TestCase):
             evidence = native_evidence()
             evidence["brief"]["reviewSnapshot"]["acceptanceScope"][field] = False
             result = NativeBriefDelivery.assess(evidence, assess(evidence))
-            self.assertNotEqual(result["status"], "passed")
+            self.assertFalse(result["assertions"]["nativePlanCarriesAgreedAcceptanceAndConstraints"])
         evidence = native_evidence()
         for row in evidence["events"][evidence["parent"]]:
             item = row.get("data", {}).get("item", {})
             if "prepare show-greeting" in item.get("command", ""):
                 item["aggregatedOutput"] = item["aggregatedOutput"].replace(evidence["parent"], "thr_fixture_foreign")
-        self.assertNotEqual(NativeBriefDelivery.assess(evidence, assess(evidence))["status"], "passed")
+        result = NativeBriefDelivery.assess(evidence, assess(evidence))
+        self.assertFalse(result["assertions"]["actualParentPreparedBeforePlanWrites"])
 
     def test_extra_owner_input_is_an_intervention(self):
         evidence = native_evidence()
         evidence["events"][evidence["parent"]].append(event("client/turn/requested", 250, initiator="user"))
         result = NativeBriefDelivery.assess(evidence, assess(evidence))
-        self.assertNotEqual(result["interventionCount"], 0)
-        self.assertNotEqual(result["status"], "passed")
+        self.assertEqual(result["interventions"]["knownHumanCount"], 1)
+        self.assertEqual(result["interventionCount"], "unknown")
 
     def test_no_authentication_cannot_launch_paid_parent(self):
         instance = SimpleNamespace(env={})

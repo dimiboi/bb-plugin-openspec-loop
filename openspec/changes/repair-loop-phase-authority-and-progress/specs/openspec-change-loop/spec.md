@@ -256,6 +256,7 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 - **THEN** Loop identifies the exact handoff, attempt, decision and candidate workspace fingerprint
 - **AND** adopting those inputs requires an explicit affirmative action tied to that decision and fingerprint, with any free-text explanation recorded only as evidence
 - **AND** a different caller, generic answer, stale decision or changed fingerprint confers no adoption authority at the action or at resume
+- **AND** the resumed attempt must match the authorized fingerprint through its first clearance, and changed inputs leave the baseline decision inspectable with no grant
 - **AND** the parent can leave the hold pending or restore the exact trusted baseline and resume after the applicable proofs, and independent Review and Verify still govern delivery
 
 #### Scenario: A Revise attempt ended before receiving a grant
@@ -352,6 +353,11 @@ Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected
 - **AND** a changed grant, worker, terminal result, acceptance, cancellation, owner stop, ownership, intent or competing observation still conflicts where its proof depends on that fact
 - **AND** quarantine checks remain in force and unrelated storage errors surface
 
+#### Scenario: Status records the same start that clearance proves
+- **WHEN** exact status records the original request or start time while the first clearance checks its own dispatch and inputs
+- **THEN** the grant can commit if the recorded request and start agree with the exact dispatch proved by clearance
+- **AND** changed identity, incompatible start evidence, cancellation, terminal completion or any other proof conflict still blocks the grant
+
 ### Requirement: Exact execution failure attribution
 
 Loop status and the originating parent's completion report SHALL identify the execution phase and preserve available execution and call errors. Reported verdicts, workers and errors SHALL be attributed to their exact attempt and call. A separate provider cause SHALL require BB evidence of which turn caused that failure.
@@ -405,6 +411,7 @@ Loop status and the originating parent's completion report SHALL identify the ex
 #### Scenario: One exact permission interaction blocks continuation
 - **WHEN** an attributable native denial is visible before result acceptance, arrives after acceptance but before advance, or ends the turn without a result
 - **THEN** advance, exact status and the parent report agree on the typed permission blocker, retaining the exact worker and available interaction ID and native remedy
+- **AND** a later saved permission blocker appears in the attempt panel alongside the previously accepted outcome, with diagnostic details available through exact owner status
 - **AND** the blocker never creates an answerable Loop scope decision or erases a saved judgment
 
 #### Scenario: Failure classification is independent of diagnostic prose
@@ -565,6 +572,7 @@ Loop SHALL show one preview per reserved attempt, live progress above the owning
 #### Scenario: Panel Stop discovers newer execution evidence than its saved view
 - **WHEN** a saved view still offers Stop and fresh evidence makes cancellation ineligible
 - **THEN** Stop refuses without targeting another attempt or sending a cancellation
+- **AND** a queued first message is a valid target only if a fresh event read after the queue read still shows no dispatch activity
 - **AND** the view identifies the saved state and directs the parent to exact attempt status for current evidence
 
 ### Requirement: Archive worker's next action

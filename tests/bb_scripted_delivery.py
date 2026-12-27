@@ -1,13 +1,13 @@
 """Bounded observation of the deterministic parent. Only the parent advances Loop."""
 import hashlib
 import json
+import re
 import sqlite3
 import subprocess
 import time
 from urllib.error import URLError
 
-from bb_live_probe import fixture_notice
-from bb_live_revision import accepted_notice
+from bb_live_probe import _event_before, _turns
 from bb_test_instance import fixture_event_prefix
 
 
@@ -27,6 +27,40 @@ def remaining(deadline):
 
 def presence(value):
     return "observed" if value else "absent"
+
+
+def fixture_notice(event, run_id=None):
+    """Check the deterministic fixture payload after checking BB origin."""
+    data = event.get("data", {})
+    inputs = data.get("input", [])
+    run = re.escape(run_id) if run_id else r"loop_[\w-]+"
+    pattern = rf"^OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run {run} ended \(\w+\)\."
+    return (event.get("type") == "client/turn/requested" and data.get("originPluginId") == "openspec-loop"
+            and data.get("source") == "tell" and data.get("retryOfRequestId") is None
+            and data.get("retryAttempt") is None and len(inputs) == 1
+            and inputs[0].get("visibility") == "agent-only" and inputs[0].get("type") == "text"
+            and bool(re.match(pattern, inputs[0].get("text", ""))))
+
+
+def accepted_notice(events, notice):
+    """Match one original BB request and acceptance to its actual turn."""
+    request = notice.get("data", {}).get("requestId")
+    if not request or sum(event.get("type") == "client/turn/requested"
+                          and event.get("data", {}).get("requestId") == request for event in events) != 1:
+        return None
+    accepts = [event for event in _turns(events, "input/accepted") if
+               event.get("data", {}).get("clientRequestId") == request]
+    if len(accepts) != 1:
+        return None
+    accepted, = accepts
+    turn = accepted.get("scope", {}).get("turnId")
+    starts = [event for event in _turns(events, "started") if turn and event.get("scope", {}).get("turnId") == turn]
+    ends = [event for event in _turns(events, "completed") if turn and event.get("scope", {}).get("turnId") == turn]
+    if (len(starts) != 1 or len(ends) > 1 or not _event_before(notice, accepted)
+            or not _event_before(starts[0], accepted) or (ends and not _event_before(accepted, ends[0]))):
+        return None
+    return {"notice": notice, "accepted": accepted, "start": starts[0], "end": ends[0] if ends else None,
+            "steered": _event_before(starts[0], notice)}
 
 
 def notice_evidence(events, run, digest):

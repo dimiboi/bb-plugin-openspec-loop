@@ -47,6 +47,7 @@ function fixture(t: TestContext) {
   const controls = {
     reply: async () => {},
     inventory: async () => {},
+    queue: async () => {},
     notice: async () => {},
     stop: async () => {},
     archive: async () => {},
@@ -125,7 +126,11 @@ function fixture(t: TestContext) {
         (!types || types.includes(e.type)));
       return (order === "desc" ? rows.reverse() : rows).slice(0, Number(limit));
     } },
-    queue: { list: async ({ threadId }: { threadId: string }) => queue.get(threadId) ?? [] },
+    queue: { list: async ({ threadId }: { threadId: string }) => {
+      const entries = queue.get(threadId) ?? [];
+      await controls.queue();
+      return entries;
+    } },
     send: async (input: Send) => { notices.push(input); await controls.notice(); },
     stop: async ({ threadId }: { threadId: string }) => { stopped.push(threadId); await controls.stop(); },
     archive: async ({ threadId }: { threadId: string }) => {
@@ -1084,6 +1089,12 @@ test("queued cancellation requires the exact attached first message", async t =>
   f.events.set(workerId, lifecycleEvents(workerId, "another-turn").slice(0, -1));
   assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: false });
   f.events.delete(workerId);
+  f.controls.queue = async () => { f.events.set(workerId, lifecycleEvents(workerId, "another-turn").slice(0, 2)); };
+  assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: false });
+  assert.equal(f.api.execution.details(run)?.cancellation, undefined);
+  assert.deepEqual(f.stopped, []);
+  f.controls.queue = async () => {};
+  f.events.delete(workerId);
   assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: true });
   assert.deepEqual(f.stopped, [workerId]);
   f.queue.delete(workerId);
@@ -1166,6 +1177,26 @@ test("clearance rechecks hidden worker inventory and retains native permission d
   assert.equal(acceptance?.blocker?.kind, "permission");
   assert.match(acceptance!.blocker!.evidence, /BB permission denied.*fixture-denial/);
   assert.equal(acceptance?.stop, true);
+});
+
+test("saved progress projects the exact native permission blocker after a result replay", async t => {
+  const f = fixture(t);
+  const { runId } = (await f.api.start(parentId, request))!;
+  await f.begin();
+  await f.result();
+  const ui = uiClient(f.reload());
+  const before = await ui.details(runId);
+  assert.equal(before?.outcome, "next");
+  assert.equal(before?.blocker, null);
+  const rows = f.events.get(workerId)!;
+  rows.push({ ...rows.at(-1)!, seq: 4, createdAt: 4, type: "system/permissionGrant/lifecycle",
+    data: { interactionId: "fixture-private-denial", status: "resolved", resolution: { decision: "deny" } } as never });
+  assert.deepEqual(await f.result(), { accepted: true });
+  assert.equal((await f.reload().status(parentId, runId))?.stopReason?.kind, "permission");
+  const after = await ui.details(runId);
+  assert.equal(after?.outcome, "next");
+  assert.equal(after?.blocker, "permission");
+  assert.doesNotMatch(JSON.stringify(after), /fixture-private-denial|Use the original BB interaction/);
 });
 
 

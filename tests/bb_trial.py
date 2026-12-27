@@ -198,11 +198,12 @@ def collect_scripted(instance, report):
         # Shared classifier is also used by the live completion probe.
         from bb_live_probe import classify_interventions
         from bb_scripted_delivery import fixture_notice_ids
-        notices = fixture_notice_ids(events["parent"], [call["runId"] for call in calls])
-        attribution = classify_interventions(events, notice_ids=notices)
+        run_ids = {run_id for call in calls if (run_id := call.get("runId"))}
+        notices = fixture_notice_ids(events["parent"], run_ids)
+        attribution = classify_interventions(events, scripted_notice_ids=notices)
         summary["interventions"] = attribution
         summary["interventionCount"] = attribution["count"]
-        complete = (len(threads) == len(calls) + 1 and len(calls) == 4
+        complete = (len(threads) == len(calls) + 1 and len(run_ids) == len(calls) == 4
                     and all(any(e.get("type") == "client/turn/requested" for e in rows)
                             and any(e.get("type") == "turn/completed" for e in rows)
                             for rows in events.values()))

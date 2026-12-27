@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Answer, Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
 import { assignmentTitle, phaseAssignment } from "./assignment.ts";
+import { currentExecution, savedLaterPermission } from "./execution-projection.ts";
 import type { WorkerPreference } from "./phase-preferences.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
@@ -55,9 +56,7 @@ export function executionPrompt(r: Handoff, e: Pick<PhaseExecution, "id" | "call
   return `[OpenSpec Loop ${e.phase} · run ${e.id} · call ${e.call}]\n\n${phaseAssignment(r.args, e.phase)}`;
 }
 
-export function currentExecution(r: Handoff) {
-  return r.executions?.find(e => e.attempt === r.args.attempt);
-}
+export { currentExecution };
 
 export function neverDispatched(e: PhaseExecution) {
   return e.dispatchedAt === undefined && !e.acknowledgedWorker && !e.attachment && !e.launchHeld && !e.cancellation;
@@ -106,6 +105,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
       { archiveConfirmed: !!r.outcome, checkoutReleased: r.closed === true } : undefined,
     cancellation: e.cancellation && { ...cancellation, ...(claim && { leaseUntil: claim.until }) },
     notice: e.notice, cleanup: e.cleanup, acceptance,
+    blocker: savedLaterPermission(r, e)?.kind ?? acceptance?.blocker?.kind,
     selection: e.selection, permissionMode: e.permissionMode,
   };
 }

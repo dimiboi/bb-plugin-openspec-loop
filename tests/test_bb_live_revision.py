@@ -109,32 +109,37 @@ def coalesced_evidence():
 
 
 class EvidenceTests(unittest.TestCase):
-    def assert_rejected(self, mutate):
+    def assert_loses_evidence(self, assertion, mutate):
         evidence = valid_evidence()
+        self.assertIs(assess(evidence)["assertions"][assertion], True)
         mutate(evidence)
-        self.assertNotEqual(assess(evidence)["status"], "passed")
+        self.assertIsNot(assess(evidence)["assertions"][assertion], True)
 
-    def test_complete_phase_chain_uses_saved_outcomes_and_allowlisted_report(self):
+    def test_complete_phase_chain_retains_outcomes_without_crediting_notice_delivery(self):
         evidence = valid_evidence()
         evidence["calls"][2]["result"] = {"untrusted": "private transport"}
         result = assess(evidence)
-        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["status"], "inconclusive", result)
+        self.assertIsNone(result["assertions"]["completionNoticeAttribution"])
         self.assertEqual(result["workerCallsByRun"], [1, 1, 1, 1])
         self.assertEqual([row["destination"] for row in result["savedOutcomes"]], ["next"] * 3)
         self.assertEqual(result["effectiveSelections"][0]["observed"][0], PARENT)
         self.assertEqual(result["effectiveSelections"][1]["observed"], [CHILD])
-        self.assertEqual(result["interventionCount"], 0)
+        self.assertEqual(result["interventionCount"], "unknown")
         for forbidden in ("thr_fixture", "loop_fixture", "fixture-source", "private transport", "Verify evidence"):
             self.assertNotIn(forbidden, json.dumps(result))
 
     def test_saved_verify_identity_destination_and_checks_are_required(self):
         for field in ("handoff", "attempt", "run", "call", "child", "phase"):
-            self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"].update({field: "fixture-other"}))
-        self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"]["result"].update(destination="iterate"))
-        self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"]["result"]["checks"].pop())
-        self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"].update(matchesSavedChecks=False))
-        self.assert_rejected(lambda e: e.update(acceptances={}))
-        self.assert_rejected(lambda e: e["final"]["outcome"]["checks"].reverse())
+            self.assert_loses_evidence("savedPhaseOutcomes",
+                                      lambda e: e["acceptances"]["fixture-call-2"].update({field: "fixture-other"}))
+        self.assert_loses_evidence("savedPhaseOutcomes",
+                                  lambda e: e["acceptances"]["fixture-call-2"]["result"].update(destination="iterate"))
+        self.assert_loses_evidence("sevenAcceptedVerifyChecksPreserved",
+                                  lambda e: e["acceptances"]["fixture-call-2"]["result"]["checks"].pop())
+        self.assert_loses_evidence("savedPhaseOutcomes", lambda e: e.update(acceptances={}))
+        self.assert_loses_evidence("sevenAcceptedVerifyChecksPreserved",
+                                  lambda e: e["final"]["outcome"]["checks"].reverse())
 
     def test_public_tool_observations_are_redacted_and_optional(self):
         evidence = valid_evidence()
@@ -155,64 +160,77 @@ class EvidenceTests(unittest.TestCase):
     def test_native_revision_observes_lost_acceptance_and_unanswered_owner_gate(self):
         evidence = valid_evidence(revision=True)
         result = assess(evidence)
-        self.assertEqual((result["status"], result["observedCause"]), ("blocked", "owner-decision-required"), result)
+        self.assertEqual(result["status"], "inconclusive", result)
+        self.assertTrue(result["assertions"]["unansweredOwnerDecisionHeld"])
+        self.assertTrue(result["assertions"]["acceptedApplyResponseLost"])
         self.assertEqual(result["phaseOrder"], ["Review", "Apply"])
         self.assertEqual(result["verificationTiming"]["firstIndependentVerify"], "not-reached")
-        self.assertEqual(result["interventionCount"], 0)
+        self.assertEqual(result["interventionCount"], "unknown")
         self.assertEqual([row["destination"] for row in outcome_audit(evidence)], ["next", "escalate"])
-        for mutate in (
-                lambda e: e["fault"].pop(),
-                lambda e: e["acceptances"]["fixture-call-1"]["revision"].update(id="fixture-other"),
-                lambda e: e["acceptances"]["fixture-call-1"].update(ownerDecisionPending=False),
-                lambda e: e["fault"].append({"action": "cleared", "stage": "Revise"}),
-                lambda e: e["calls"].append(copy.deepcopy(e["calls"][1]))):
+        for assertion, mutate in (
+                ("acceptedApplyResponseLost", lambda e: e["fault"].pop()),
+                ("unansweredOwnerDecisionHeld", lambda e: e["acceptances"]["fixture-call-1"]["revision"].update(id="fixture-other")),
+                ("unansweredOwnerDecisionHeld", lambda e: e["acceptances"]["fixture-call-1"].update(ownerDecisionPending=False)),
+                ("unansweredOwnerDecisionHeld", lambda e: e["fault"].append({"action": "cleared", "stage": "Revise"})),
+                ("oneLiveCallPerRun", lambda e: e["calls"].append(copy.deepcopy(e["calls"][1])))):
             altered = copy.deepcopy(evidence)
             mutate(altered)
-            self.assertNotEqual(assess(altered)["observedCause"], "owner-decision-required")
+            self.assertFalse(assess(altered)["assertions"][assertion])
 
-    def test_wrong_or_missing_completion_cannot_authorize_advance(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]].__setitem__(4, notice("loop_fixture_other", 40)))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][7]["data"]["item"].update(
-            command="bb openspec-loop advance loop_fixture_run_0-other --json"))
-        self.assert_rejected(lambda e: e["runs"][1].update(createdAt=45))
-        self.assert_rejected(lambda e: e["runs"][1].update(resumedFromRunId="loop_fixture_other"))
-        self.assert_rejected(lambda e: e["runs"][1]["args"].update(entry="revise"))
-        self.assert_rejected(lambda e: e["runs"][0].update(notificationOutcome="pending"))
+    def test_exact_advance_and_successor_lineage_are_observed_independently(self):
+        self.assert_loses_evidence("parentAdvancesEachExactCompletedRun", lambda e:
+            e["events"][e["parent"]][7]["data"]["item"].update(command="bb openspec-loop advance loop_fixture_run_0-other --json"))
+        self.assert_loses_evidence("oneSuccessorPerCompletedRun",
+                                  lambda e: e["runs"][1].update(resumedFromRunId="loop_fixture_other"))
+        self.assert_loses_evidence("oneLiveCallPerRun", lambda e: e["runs"][1]["args"].update(entry="revise"))
 
-    def test_authenticated_steers_are_bound_to_actual_containing_turn(self):
+    def test_actions_inside_coalesced_turn_do_not_prove_a_notice_trigger(self):
         evidence = coalesced_evidence()
         result = assess(evidence)
-        self.assertEqual(result["status"], "passed", result)
-        self.assertEqual([row["delivery"] for row in result["completionProof"]], ["wake", "steer", "steer", "steer"])
-        rows = evidence["events"][evidence["parent"]]
-        accepted = next(row for row in rows if row.get("data", {}).get("clientRequestId") == "creq_fixture_notice_1")
-        accepted.update(seq=161, createdAt=161)
-        self.assertNotEqual(assess(evidence)["status"], "passed")
+        self.assertTrue(result["assertions"]["parentAdvancesEachExactCompletedRun"])
+        self.assertIsNone(result["assertions"]["completionNoticeAttribution"])
+        self.assertEqual([row["delivery"] for row in result["completionProof"]], ["unavailable"] * 4)
+        self.assertEqual(result["interventionCount"], "unknown")
 
-    def test_approval_or_extra_input_cannot_be_zero_interventions(self):
+    def test_unrelated_loop_origin_spawn_cannot_prove_parent_wake(self):
+        evidence = valid_evidence()
+        request = evidence["events"][evidence["parent"]][4]["data"]
+        request.update(source="spawn", target={"kind": "thread-start"})
+        request["input"][0]["text"] = "Unrelated plugin assignment"
+        result = assess(evidence)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["interventionCount"], "unknown")
+        self.assertTrue(result["assertions"]["parentAdvancesEachExactCompletedRun"])
+
+    def test_approval_or_extra_input_is_still_counted(self):
         for thread in ("thr_fixture_parent", "thr_fixture_child_2"):
-            self.assert_rejected(lambda e: e["events"][thread].append(event("client/turn/requested", 900, initiator="user")))
-            self.assert_rejected(lambda e: e["events"][thread].append(event("system/interaction/lifecycle", 900,
-                interaction={"id": "fixture-approval", "status": "resolved", "resolution": {"decision": "approved"}})))
+            evidence = valid_evidence()
+            evidence["events"][thread].append(event("client/turn/requested", 900, initiator="user"))
+            evidence["events"][thread].append(event("system/interaction/lifecycle", 901,
+                interaction={"id": "fixture-approval", "status": "resolved", "resolution": {"decision": "approved"}}))
+            interventions = assess(evidence)["interventions"]
+            self.assertEqual(interventions["knownHumanCount"], 1)
+            self.assertEqual(interventions["unknownCount"], 5)
 
-    def test_missing_native_evidence_blocks_a_positive_claim(self):
-        self.assert_rejected(lambda e: e.update(effective={}))
-        self.assert_rejected(lambda e: e["effective"]["thr_fixture_child_2"][0].update(reasoningLevel="medium"))
-        self.assert_rejected(lambda e: e["calls"][2].update(resolvedProvider="acp-loop-fixture"))
-        self.assert_rejected(lambda e: e.update(eventsComplete=None))
-        self.assert_rejected(lambda e: e["events"][e["parent"]].append(event("provider/modelFallback", 901)))
-        self.assert_rejected(lambda e: e.update(threadCount=9))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][0]["data"]["execution"].update(permissionMode="auto"))
+    def test_missing_native_evidence_stays_visible(self):
+        self.assert_loses_evidence("nativeSelection-0", lambda e: e.update(effective={}))
+        self.assert_loses_evidence("nativeSelection-1", lambda e: e["effective"]["thr_fixture_child_2"][0].update(reasoningLevel="medium"))
+        self.assert_loses_evidence("frozenWorkerSelections", lambda e: e["calls"][2].update(resolvedProvider="acp-loop-fixture"))
+        self.assert_loses_evidence("completeEventHistory", lambda e: e.update(eventsComplete=None))
+        self.assert_loses_evidence("noFallback", lambda e: e["events"][e["parent"]].append(event("provider/modelFallback", 901)))
+        self.assert_loses_evidence("noUnexpectedThreads", lambda e: e.update(threadCount=9))
+        self.assert_loses_evidence("appliedPermission-0", lambda e: e["events"][e["parent"]][0]["data"]["execution"].update(permissionMode="auto"))
 
     def test_parent_confirmation_must_come_from_successful_advance(self):
         evidence = valid_evidence()
         parent = evidence["events"][evidence["parent"]]
         run = evidence["runs"][-1]["id"]
         self.assertIsNotNone(parent_archive_receipt(parent, evidence["runs"][-1], evidence["parent"]))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][-2]["data"]["item"].pop("aggregatedOutput"))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][-2]["data"]["item"].update(
-            command="bb openspec-loop status " + run))
-        self.assert_rejected(lambda e: e.update(archiveArtifacts=False))
+        self.assert_loses_evidence("parentConfirmedBeforeObserver",
+                                  lambda e: e["events"][e["parent"]][-2]["data"]["item"].pop("aggregatedOutput"))
+        self.assert_loses_evidence("parentConfirmedBeforeObserver", lambda e:
+            e["events"][e["parent"]][-2]["data"]["item"].update(command="bb openspec-loop status " + run))
+        self.assert_loses_evidence("archiveArtifactsAndCanonicalSpec", lambda e: e.update(archiveArtifacts=False))
 
     def test_terminal_blocker_is_observed_even_when_downstream_outputs_cannot_exist(self):
         evidence = valid_evidence(revision=True)
@@ -356,8 +374,9 @@ class BoundaryTests(unittest.TestCase):
                 report = {}
                 run_live_revision(instance, report, timeout=3)
             waits.assert_called_once_with(.25)
-            self.assertEqual(report["status"], "blocked", report)
+            self.assertEqual(report["status"], "inconclusive", report)
             self.assertEqual(report["live"]["stopReason"], "owner-decision-required")
+            self.assertTrue(report["live"]["assertions"]["unansweredOwnerDecisionHeld"])
             self.assertEqual(sum(c[:3] == ("thread", "queue", "send") for c in calls), 1)
             self.assertFalse(any(c[0] == "openspec-loop" or c[:2] == ("thread", "tell") for c in calls))
             self.assertEqual(sum(c[:2] == ("thread", "stop") for c in calls), 3)

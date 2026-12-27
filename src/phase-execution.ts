@@ -300,7 +300,10 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       if (thread.archivedAt != null) return false;
       if (dispatch) {
         if (!dispatch.live || !["starting", "active"].includes(thread.status)) return false;
-      } else if (!attached.queueId || queued?.id !== attached.queueId) return false;
+      } else {
+        if (!attached.queueId || queued?.id !== attached.queueId) return false;
+        if (hasDispatchActivity(await executionEvents(sdk, workerId))) return false;
+      }
     } catch {
       return false;
     }

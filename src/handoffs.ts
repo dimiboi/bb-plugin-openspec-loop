@@ -111,6 +111,12 @@ export interface Interrupted {
   before?: Evidence;
   hold?: OwnerDecision;
 }
+interface ClearanceDispatch {
+  runId: string;
+  workerId: string;
+  requestId: string;
+  startedAt: number;
+}
 export interface Submission {
   handoff: string;
   attempt: string;
@@ -457,7 +463,9 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     },
   );
   // Quarantine has operation-specific guards. Notice and cleanup are independent receipts.
-  function sameRow(row: Record, expected: Record, options?: { allowTeardownWitness?: boolean; allowStop?: boolean }) {
+  function sameRow(row: Record, expected: Record, options?: {
+    allowTeardownWitness?: boolean; allowStop?: boolean; clearance?: ClearanceDispatch;
+  }) {
     const bare = (r: Record) => {
       const c = JSON.parse(JSON.stringify(r)) as Record;
       delete c.quarantine;
@@ -469,17 +477,34 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       }
       return c;
     };
-    return isDeepStrictEqual(bare(row), bare(expected));
+    const snapshot = bare(expected);
+    const dispatch = options?.clearance;
+    if (dispatch) {
+      const before = currentExecution(snapshot);
+      const after = currentExecution(row);
+      if (row.quarantine || before?.id !== dispatch.runId || after?.id !== dispatch.runId ||
+          before.attachment?.workerId !== dispatch.workerId || after.attachment?.workerId !== dispatch.workerId)
+        return false;
+      if ([before.attachment.requestId, after.attachment.requestId].some(id => id !== undefined && id !== dispatch.requestId) ||
+          [before.startedAt, after.startedAt].some(at => at !== undefined && at !== dispatch.startedAt))
+        return false;
+      // Status may have filled exactly the original dispatch facts that clearance independently proved.
+      if (before.attachment.requestId === undefined && after.attachment.requestId !== undefined)
+        before.attachment.requestId = after.attachment.requestId;
+      if (before.startedAt === undefined && after.startedAt !== undefined)
+        before.startedAt = after.startedAt;
+    }
+    return isDeepStrictEqual(bare(row), snapshot);
   }
-  function current(expected: Record, r = get(expected.id)) {
-    if (!sameRow(r, expected))
+  function current(expected: Record, r = get(expected.id), clearance?: ClearanceDispatch) {
+    if (!sameRow(r, expected, { clearance }))
       throw new EvidenceConflict("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
     return r;
   }
-  function update<T>(expected: Record, fn: (r: Record) => T) {
+  function update<T>(expected: Record, fn: (r: Record) => T, clearance?: ClearanceDispatch) {
     return db
       .transaction(() => {
-        const r = current(expected);
+        const r = current(expected, undefined, clearance);
         peer(r.hostId, r.workspace.planningRoot, r.id);
         const result = fn(r);
         save(r);
@@ -663,6 +688,14 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     create: create.immediate,
     update,
     current,
+    clearance(expected: Record, dispatch: ClearanceDispatch, grant: (r: Record) => void) {
+      return update(expected, r => {
+        const attempt = currentExecution(r)!;
+        attempt.attachment!.requestId = dispatch.requestId;
+        attempt.startedAt = dispatch.startedAt;
+        grant(r);
+      }, dispatch);
+    },
     close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
       const row = get(expected.id);
       if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");

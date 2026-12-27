@@ -35,7 +35,7 @@ function runView(run: ExecutionView): LoopRunView {
     diagnostic: publicDiagnostic(run),
     cancellation: run.cancellation?.state ?? null,
     outcome: runOutcome.safeParse(run.acceptance?.result).data?.destination ?? null,
-    blocker: run.acceptance?.blocker?.kind ?? null,
+    blocker: run.blocker ?? null,
     closeout: run.closeout ?? null,
   };
 }

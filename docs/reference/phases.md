@@ -47,7 +47,7 @@ Run commands in the foreground and wait for them before reporting. If Loop retur
 
 ## Code-owned gates
 
-- Loop checks the caller against the bound run, call, worker and phase. Clearance, result intake and native authorization require a unique live original request, start and acceptance. An unexplained extra start or accepted input blocks authority even when its request event is missing. Complete project inventory and predecessor settlement still apply at clearance. The saved begin refusal identifies the worker and any known run or call.
+- Loop checks the caller against the bound run, call, worker and phase. Clearance, result intake and native authorization require a unique live original request, start and acceptance. An unexplained extra start or accepted input blocks authority even when its request event is missing. A concurrent status read can record the same request and start that clearance independently proves. Complete project inventory and predecessor settlement still apply at clearance. The saved begin refusal identifies the worker and any known run or call.
 - Review and Verify must leave their checked snapshots unchanged. Loop checks the accepted fingerprints again before a successor can use them.
 - To advance from Review to Apply, native strict validation and the isolated archive assessment must pass. If the assessment finds plan defects, a Review `iterate` can route to Revise. If Loop cannot reassess the plan, the run stops.
 - Observed drift in the plan or relevant main specs can require an owner decision, followed by Revise and fresh Review. A pending owner decision or native permission blocks continuation.

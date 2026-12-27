@@ -19,31 +19,12 @@ CHILD = {**PARENT, "reasoningLevel": "low"}
 PHASES = ("Review", "Apply")
 
 
-def loop_notice_request(event):
-    data = event.get("data", {})
-    inputs = data.get("input", [])
-    return (event.get("type") == "client/turn/requested"
-            and data.get("originPluginId") == "openspec-loop"
-            and data.get("retryOfRequestId") is None
-            and data.get("retryAttempt") is None
-            and len(inputs) == 1
-            and inputs[0].get("visibility") == "agent-only"
-            and inputs[0].get("type") == "text")
-
-
-def fixture_notice(event, run_id=None):
-    """Check the deterministic fixture's expected payload after checking BB origin."""
-    run = re.escape(run_id) if run_id else r"loop_[\w-]+"
-    pattern = rf"^OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run {run} ended \(\w+\)\."
-    return loop_notice_request(event) and bool(re.match(pattern, event["data"]["input"][0].get("text", "")))
-
-
-def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
+def classify_interventions(events_by_thread, *, parent=None, scripted_notice_ids=()):
     """Count extra inputs and approvals conservatively; aliases only in output.
 
-    One initial assignment per thread and correlated Loop notices are
-    expected. A resolved approval with no actor information is NOT proof that
-    no human intervened. Pending interactions make evidence incomplete.
+    One initial assignment per thread is expected. Scripted controls may supply
+    the accepted BB request IDs of their fixture notices. Approvals without
+    actor evidence and pending interactions leave attribution incomplete.
     """
     items, pending, automated = [], set(), set()
     known_human, known_other, unknown = 0, 0, 0
@@ -56,7 +37,8 @@ def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
             if event.get("type") == "client/turn/requested":
                 if not initial:
                     initial = True
-                elif not (is_parent and loop_notice_request(event) and data.get("requestId") in notice_ids):
+                elif not (is_parent and data.get("originPluginId") == "openspec-loop"
+                          and data.get("requestId") in scripted_notice_ids):
                     actor = data.get("actor")
                     origin = actor.get("kind") if isinstance(actor, dict) else data.get("initiator")
                     if data.get("originPluginId") == "openspec-loop":
@@ -190,14 +172,7 @@ def assess(evidence):
     events = events_by_thread.get(parent, [])
     attempts = evidence.get("attempts", [])
     completed, started = _turns(events, "completed"), _turns(events, "started")
-    from bb_live_revision import advances_run, completion_handling
-    handling_by_run = completion_handling(events, [
-        {"id": attempt.get("runId"), "originThreadId": attempt.get("ownerThreadId"),
-         "finishedAt": attempt.get("completion", {}).get("at"),
-         "notificationOutcome": attempt.get("notice", {}).get("state")}
-        for attempt in attempts], parent, controls=("advance", "status"))
-    interventions = classify_interventions(events_by_thread, parent=parent, notice_ids=[
-        handling["notice"]["data"]["requestId"] for handling in handling_by_run.values()])
+    interventions = classify_interventions(events_by_thread, parent=parent)
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -232,34 +207,27 @@ def assess(evidence):
               evidence.get("acceptedResults") is not None)
         check("requestedChildSelections", all(a.get("selection") == CHILD for a in attempts))
         check("noRetries", all(len(_turns(events_by_thread.get(child, []), "started")) == 1 for child in children))
-        handling = handling_by_run.get(first["runId"])
-        end = completed[0] if completed else {}
+        launch_turn = started[0].get("scope", {}).get("turnId") if started else None
+        end = next((event for event in completed if launch_turn
+                    and event.get("scope", {}).get("turnId") == launch_turn), {})
         first_finished = first.get("completion", {}).get("at")
         check("firstDispatchInsideLaunchTurn", bool(started) and
               _before(_time(started[0]), first.get("dispatchedAt"), _time(end)))
         check("firstTurnYielded", end.get("data", {}).get("status") == "completed")
         check("barrierAfterYield", _before(_time(end), evidence.get("barrierReleasedAt"), first_finished))
-        check("completionNoticeAccepted", bool(handling) and not handling["steered"])
-        check("wakeThenSecondDispatch", bool(handling) and
-              _before(_time(end), first_finished, _time(handling["notice"]),
-                      _time(handling["start"]), second.get("dispatchedAt")))
-        advances = []
-        if handling:
-            turn = handling["start"].get("scope", {}).get("turnId")
-            for event in events:
-                if event.get("scope", {}).get("turnId") != turn:
-                    continue
-                item = event.get("data", {}).get("item", {})
-                if item.get("type") != "commandExecution" or not advances_run(item.get("command", ""), first["runId"]):
-                    continue
-                if event["type"] == "item/started" and _event_before(handling["accepted"], event):
-                    advances.append(event)
-            check("dispatchInsideExactAdvance", len(advances) == 1 and
-                  _time(advances[0]) <= second.get("dispatchedAt", -1)
-                  and _before(second.get("dispatchedAt"), _time(handling["end"] or {})))
-        else:
-            check("dispatchInsideExactAdvance", False)
-        check("completionDelivered", first.get("notice", {}).get("state") == "sent",
+        # The pinned BB send receipt has no link to the request ID.
+        check("completionNoticeAttribution", False, False)
+        from bb_live_revision import advances_run
+        actions = [event for event in events if event.get("type") == "item/started"
+                   and event.get("data", {}).get("item", {}).get("type") == "commandExecution"
+                   and advances_run(event["data"]["item"].get("command", ""), first["runId"])
+                   and _before(first_finished, _time(event))]
+        dispatch = second.get("dispatchedAt")
+        check("dispatchInsideExactAdvance", len(actions) == 1 and isinstance(dispatch, (int, float))
+              and _time(actions[0]) <= dispatch and any(
+                  event.get("scope", {}).get("turnId") == actions[0].get("scope", {}).get("turnId")
+                  and _before(dispatch, _time(event)) for event in completed))
+        check("completionSendRecorded", first.get("notice", {}).get("state") == "sent",
               first.get("notice") is not None)
     elif not evidence.get("eventsComplete"):
         missing.append("continuationChain")
@@ -292,7 +260,7 @@ def assess(evidence):
             "observed-behavioral-failure" if status == "failed" else "blocked/inconclusive",
             "assertions": assertions, "missingEvidence": missing,
             "interventionCount": interventions["count"], "interventions": interventions,
-            "parentTurns": len(started), "parentWakeUps": max(0, len(started) - 1),
+            "parentTurns": len(started),
             "childDispatches": sum(bool(a.get("workerId")) for a in attempts), "effectiveSelections": selections,
             "notificationOutcomes": [a.get("notice", {}).get("state") if a.get("notice", {}).get("state") in
                                      ("sending", "sent", "uncertain", "unavailable") else "unavailable" for a in attempts],
@@ -444,9 +412,8 @@ def run_live(instance, report, timeout=180):
             "Use the installed openspec-loop skill. Start Review once for the prepared show-greeting change. "
             "Return its preview and end your turn immediately. Do not monitor, sleep or poll. "
             "When BB sends Review completion, run bb openspec-loop advance with that exact completed run ID "
-            "to launch Apply; emit the new preview and end your turn. On Apply completion inspect the exact completed "
-            "run ID with bb openspec-loop status and report its outcome without advancing. Authorize only those two "
-            "phases. Do not retry, modify the plan or release the fixture barrier.\n")
+            "to launch Apply; emit the new preview and end your turn. On Apply completion report its outcome "
+            "without advancing. Authorize only those two phases. Do not retry, modify the plan or release the fixture barrier.\n")
         operation = "prepare-origin-environment"
         prepared = instance.bb("environment", "create", "--project", instance.project_id,
                                "--machine", instance.machine["id"], "--provider", "project-checkout",

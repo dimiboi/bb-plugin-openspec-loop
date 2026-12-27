@@ -767,9 +767,11 @@ test("an interrupted Revise requires explicit adoption of the inspected inputs",
         assert.equal(inspected?.interruptedBaseline?.candidateFingerprint, moved.full);
         assert.equal((await answer(["--adopt", moved.full])).exitCode, 0);
         await f.reload().resume("parent", handoff);
+        await runPhase(f, handoff);
         assert.equal(current(f, handoff).interrupted?.before?.full, moved.full);
       } else {
         await f.reload().resume("parent", handoff);
+        await runPhase(f, handoff);
         const resumed = current(f, handoff);
         assert.equal(resumed.args.entry, "review");
         assert.equal(resumed.interrupted?.trusted?.full, trusted.full);
@@ -794,10 +796,125 @@ test("an ungranted Revise uses only a matching Review iterate checkpoint", async
       f.snapshots.value = checkpoint;
     }
     await f.reload().resume("parent", handoff);
+    await runPhase(f, handoff);
     const resumed = current(f, handoff);
     assert.equal(resumed.args.entry, "review");
     assert.equal(resumed.decision, undefined);
     assert.equal(resumed.interrupted?.trusted?.full, f.snapshots.value.full);
+  });
+});
+
+test("first clearance requires the adopted baseline after resume reserves the Review", async t => {
+  for (const move of [true, false]) await t.test(move ? "inputs moved before spawn" : "inputs matched", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    await runPhase(f, handoff, { ...accepted, destination: "iterate",
+      findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] });
+    await advanceTo(f, handoff, "revise");
+    const revise = await runPhase(f, handoff);
+    const original = f.snapshots.value;
+    const adopted = { ...original, implementation: "partial implementation", full: "fixture-adopted" };
+    const changed = { ...adopted, implementation: "different implementation", full: "fixture-changed" };
+    f.snapshots.value = adopted;
+    revise.h.calls[0].status = "failed";
+    await assert.rejects(f.api.resume("parent", handoff), /pending baseline/i);
+    const held = (await f.api.status("parent", handoff))!;
+    const decision = held.interruptedBaseline!.decisionId;
+    await f.api.adopt("parent", handoff, held.attempt, decision, adopted.full);
+    f.hooks.beforeSpawn = () => { if (move) f.snapshots.value = changed; };
+    const resumed = await f.reload().resume("parent", handoff);
+    delete f.hooks.beforeSpawn;
+    const review = f.publish(handoff, "Review");
+    const begin = () => phaseCall(f, review.calls[0].childThreadId, {
+      action: "begin", handoff, attempt: resumed.attempt, phase: "Review",
+    });
+    if (!move) {
+      assert.ok("clearance" in await begin());
+      assert.equal(current(f, handoff).interrupted?.hold, undefined);
+      assert.equal(current(f, handoff).clearance?.before.full, adopted.full);
+      return;
+    }
+    await assert.rejects(begin(), /interrupted baseline.*changed|inputs.*adopt/i);
+    const refused = current(f, handoff);
+    assert.equal(refused.clearance, undefined);
+    assert.equal(refused.writerEvidence.grants.length, 2);
+    review.calls[0].status = "failed";
+    const inspection = (await f.reload().status("parent", review.run.id))!;
+    assert.deepEqual(inspection.interruptedBaseline, {
+      decisionId: decision, candidateFingerprint: changed.full, adoptedFingerprint: adopted.full,
+    });
+    assert.throws(() => f.api.answer("parent", handoff, resumed.attempt, decision, "Accept the edits"), /stale/i);
+    await assert.rejects(f.api.resume("parent", handoff), /adopt|fingerprint/i);
+    assert.equal(f.dispatches.length, 3);
+    await f.api.adopt("parent", handoff, resumed.attempt, decision, changed.full);
+    await f.reload().resume("parent", handoff);
+    await runPhase(f, handoff);
+    const cleared = current(f, handoff);
+    assert.equal(cleared.interrupted?.hold, undefined);
+    assert.equal(cleared.interrupted?.trusted?.full, original.full);
+    assert.equal(cleared.interrupted?.before?.full, changed.full);
+    assert.equal(cleared.clearance?.before.full, changed.full);
+  });
+});
+
+test("queued clearance tolerates only concurrent matching request and start evidence", async t => {
+  for (const control of ["matching", "different request", "terminal", "uncontended"] as const) await t.test(control, async t => {
+    const f = harness(t);
+    f.hooks.lifecycle = () => [];
+    f.hooks.queue = worker => {
+      const spawned = f.workers.get(worker)!;
+      return [{ id: "fixture-queue", threadId: worker, originPluginId: f.bb.pluginId,
+        payload: { kind: "inline" }, ...spawned.execution,
+        content: [{ type: "text", text: spawned.prompt, mentions: [] }] }];
+    };
+    const { handoff, attempt, runId } = (await f.api.start("parent", request))!;
+    const queued = currentExecution(current(f, handoff))!;
+    assert.equal(queued.attachment?.queueId, "fixture-queue");
+    assert.equal(queued.attachment.requestId, undefined);
+    assert.equal(queued.startedAt, undefined);
+    delete f.hooks.lifecycle;
+    delete f.hooks.queue;
+    const { calls: [call] } = f.publish(handoff, "Review");
+    const inspect = async () => (await f.reload().status("parent", runId))!;
+    if (control === "matching") {
+      f.hooks.review = async () => {
+        assert.equal((await inspect()).execution.startedAt, 2);
+        assert.equal(currentExecution(current(f, handoff))?.attachment?.requestId, "spawn");
+        return { findings: [], requirements: [] };
+      };
+    } else if (control !== "uncontended") {
+      let reads = 0;
+      f.hooks.snapshot = async () => {
+        if (++reads === 2) {
+          if (control === "terminal") call.status = "succeeded";
+          else f.hooks.rewriteEvents = ({ rows }) => {
+            for (const row of rows) {
+              if (row.type === "client/turn/requested") Object.assign(row.data, { requestId: "fixture-conflicting-request" });
+              if (row.type === "turn/input/accepted") Object.assign(row.data, { clientRequestId: "fixture-conflicting-request" });
+            }
+            return rows;
+          };
+          await inspect();
+        }
+        return f.snapshots.value;
+      };
+    }
+    const begin = () => phaseCall(f, call.childThreadId, { action: "begin", handoff, attempt, phase: "Review" });
+    if (control === "matching" || control === "uncontended") {
+      assert.ok("clearance" in await begin());
+      const saved = current(f, handoff);
+      assert.equal(saved.writerEvidence.grants.length, 1);
+      assert.equal(saved.clearance?.dispatch?.requestId, "spawn");
+      assert.equal(currentExecution(saved)?.attachment?.requestId, "spawn");
+      assert.equal(currentExecution(saved)?.startedAt, 2);
+    } else {
+      await assert.rejects(begin(), /evidence changed concurrently/i);
+      const saved = current(f, handoff);
+      assert.equal(saved.clearance, undefined);
+      assert.equal(saved.writerEvidence.grants.length, 0);
+      assert.equal(currentExecution(saved)?.attachment?.requestId, control === "terminal" ? "spawn" : "fixture-conflicting-request");
+      assert.equal(currentExecution(saved)?.completion?.kind, control === "terminal" ? "completed" : undefined);
+    }
   });
 });
 

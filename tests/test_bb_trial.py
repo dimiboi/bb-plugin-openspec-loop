@@ -406,10 +406,13 @@ class TrialTests(unittest.TestCase):
     def test_missing_child_history_cannot_report_zero_interventions(self):
         class Instance:
             trial_parent = "thr_fixture_parent"
+            omit_history = True
             def loop_attempts(self, *args):
-                return [{"workerId": f"thr_fixture_child_{n}"} for n in range(4)]
+                attempts = [{"workerId": f"thr_fixture_child_{n}", "runId": f"loop_fixture_run_{n}"} for n in range(3)]
+                attempts.append({"workerId": "thr_fixture_child_3"})
+                return attempts
             def thread_events(self, thread):
-                if thread == "thr_fixture_child_3":
+                if self.omit_history and thread == "thr_fixture_child_3":
                     return []
                 return [{"type": "client/turn/requested", "data": {}},
                         {"type": "turn/started", "data": {}},
@@ -418,11 +421,14 @@ class TrialTests(unittest.TestCase):
             instance = Instance()
             instance.root = Path(temp)
             (instance.root / "submission.json").write_text('{"runId":"loop_fixture_run","handoff":"fixture-handoff"}')
-            report = {}
-            collect_scripted(instance, report)
-            self.assertEqual(report["scripted"]["interventionCount"], "unknown")
-            self.assertEqual(report["scripted"]["parentWakeUps"], 0)
-            self.assertEqual(report["scripted"]["interventionEvidence"], "incomplete")
+            for omit_history in (True, False):
+                with self.subTest(omit_history=omit_history):
+                    instance.omit_history = omit_history
+                    report = {}
+                    collect_scripted(instance, report)
+                    self.assertEqual(report["scripted"]["interventionCount"], "unknown")
+                    self.assertEqual(report["scripted"]["parentWakeUps"], 0)
+                    self.assertEqual(report["scripted"]["interventionEvidence"], "incomplete")
 
 
 if __name__ == "__main__":

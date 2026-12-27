@@ -106,7 +106,7 @@ test("the registered Loop surfaces render their exact attempt, worker and Stop e
   const panel = (runId: string) => render(tabs[0].component, { threadId: owner, params: { runId } });
 
   assert.match(preview(earlyId), new RegExp(earlyId));
-  assert.match(preview(earlyId), /Complete.*Loop result.*Proceed/s);
+  assert.match(preview(earlyId), /Complete.*Loop result.*Next phase requested/s);
   assert.match(preview(earlyId), /Elapsed time since the BB turn started/);
   assert.doesNotMatch(preview(earlyId), new RegExp(laterId));
   assert.match(panel(earlyId), /Open worker thread thr_fixture_worker/);

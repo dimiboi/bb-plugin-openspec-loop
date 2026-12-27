@@ -14,7 +14,7 @@ import subprocess
 import time
 
 from bb_live_probe import (CHILD, PARENT, _before, _event_before, _time, _turns, _usage,
-                           classify_interventions, effective_selections, loop_notice_request,
+                           classify_interventions, effective_selections,
                            preflight, provider_access)
 from bb_test_instance import NODE
 
@@ -244,28 +244,7 @@ def public_outcome_evidence(evidence):
     return {"workers": proof, "parentRefusals": list(dict.fromkeys(parent_refusals))}
 
 
-def accepted_notice(events, notice):
-    """Match one original BB request and acceptance to its actual turn."""
-    request = notice.get("data", {}).get("requestId")
-    if not request or sum(event.get("type") == "client/turn/requested"
-                          and event.get("data", {}).get("requestId") == request for event in events) != 1:
-        return None
-    accepts = [event for event in _turns(events, "input/accepted") if
-               event.get("data", {}).get("clientRequestId") == request]
-    if len(accepts) != 1:
-        return None
-    accepted, = accepts
-    turn = accepted.get("scope", {}).get("turnId")
-    starts = [event for event in _turns(events, "started") if turn and event.get("scope", {}).get("turnId") == turn]
-    ends = [event for event in _turns(events, "completed") if turn and event.get("scope", {}).get("turnId") == turn]
-    if (len(starts) != 1 or len(ends) > 1 or not _event_before(notice, accepted)
-            or not _event_before(starts[0], accepted) or (ends and not _event_before(accepted, ends[0]))):
-        return None
-    return {"notice": notice, "accepted": accepted, "start": starts[0], "end": ends[0] if ends else None,
-            "steered": _event_before(starts[0], notice), "explicit": True}
-
-
-def loop_action(command, run_id, controls):
+def advances_run(command, run_id):
     try:
         args = shell_split(command)
         if (len(args) == 3 and Path(args[0]).name in ("sh", "bash", "zsh")
@@ -274,67 +253,33 @@ def loop_action(command, run_id, controls):
     except ValueError:
         return False
     return (len(args) in (4, 5) and Path(args[0]).name == "bb" and args[1] == "openspec-loop"
-            and args[2] in controls and args[3] == run_id and args[4:] in ([], ["--json"]))
+            and args[2:4] == ["advance", run_id] and args[4:] in ([], ["--json"]))
 
 
-def advances_run(command, run_id):
-    return loop_action(command, run_id, ("advance",))
-
-
-def completion_handling(events, runs, parent, *, controls=("advance",)):
-    """Associate exact executed CLI actions with uniquely attributable BB inputs."""
-    accepted = [binding for event in events if loop_notice_request(event)
-                and (binding := accepted_notice(events, event))]
-    by_run = {}
-    for run in runs:
-        if parent != run.get("originThreadId") or run.get("notificationOutcome") != "sent":
-            continue
-        candidates = [binding for binding in accepted if _before(run.get("finishedAt"), _time(binding["notice"]))]
-        matched = {}
-        for event in events:
-            item = event.get("data", {}).get("item", {})
-            if (event.get("type") not in ("item/started", "item/completed")
-                    or item.get("type") != "commandExecution"
-                    or not loop_action(item.get("command", ""), run["id"], controls)):
-                continue
-            inputs = [binding for binding in candidates if
-                      binding["start"]["scope"]["turnId"] == event.get("scope", {}).get("turnId")
-                      and _event_before(binding["accepted"], event)
-                      and (not binding["end"] or _event_before(event, binding["end"]))]
-            for binding in inputs:
-                matched[binding["notice"]["data"]["requestId"]] = binding
-        if len(matched) == 1:
-            by_run[run["id"]] = next(iter(matched.values()))
-    return {run: binding for run, binding in by_run.items()
-            if sum(other["notice"]["data"]["requestId"] == binding["notice"]["data"]["requestId"]
-                   for other in by_run.values()) == 1}
-
-
-def parent_wake_receipts(events, run, parent):
-    run_id = run["id"]
-    handling = completion_handling(events, [run], parent).get(run_id)
-    if not handling:
+def parent_advance_events(events, run, parent):
+    """Observe exact commands in the parent history independently of wake-up."""
+    if parent is None or run.get("originThreadId") != parent:
         return []
-    wake, ended = handling["start"], handling["end"]
+    return [event for event in events if event.get("type") == "item/completed"
+            and event.get("data", {}).get("item", {}).get("type") == "commandExecution"
+            and advances_run(event["data"]["item"].get("command", ""), run["id"])
+            and _before(run.get("finishedAt"), _time(event))]
+
+
+def parent_advance_receipts(events, run, parent):
     receipts = []
-    for event in events:
-        if (event.get("type") != "item/completed" or not ended
-                or event.get("scope", {}).get("turnId") != wake.get("scope", {}).get("turnId")
-                or not _event_before(handling["accepted"], event) or not _event_before(event, ended)):
+    for event in parent_advance_events(events, run, parent):
+        item = event["data"]["item"]
+        if item.get("exitCode", 0) != 0 or item.get("error"):
             continue
-        item = event.get("data", {}).get("item", {})
-        command = item.get("command", "") if item.get("type") == "commandExecution" else json.dumps(item.get("arguments", {}))
-        if not advances_run(command, run_id) or item.get("exitCode", 0) != 0 or item.get("error"):
-            continue
-        output = item.get("aggregatedOutput", item.get("result"))
-        for receipt in _objects(output):
-            if receipt.get("runId") == run_id and "disposition" in receipt:
+        for receipt in _objects(item.get("aggregatedOutput")):
+            if receipt.get("runId") == run["id"] and "disposition" in receipt:
                 receipts.append(receipt)
     return receipts
 
 
 def parent_archive_receipt(events, run, parent):
-    return next((receipt for receipt in parent_wake_receipts(events, run, parent)
+    return next((receipt for receipt in parent_advance_receipts(events, run, parent)
                  if receipt.get("disposition") == "confirmed-archive" and receipt.get("checkoutReleased") is True), None)
 
 
@@ -355,7 +300,7 @@ def owner_decision_report(evidence):
             and saved.get("result", {}).get("destination") == "escalate"):
         return None
     events = evidence.get("events", {}).get(evidence.get("parent"), [])
-    for report in parent_wake_receipts(events, latest, evidence.get("parent")):
+    for report in parent_advance_receipts(events, latest, evidence.get("parent")):
         decision = report.get("decision", {})
         if (report.get("checkoutReleased") is False and decision.get("id") == revision["id"]
                 and decision.get("kind") == "scope" and decision.get("planRevision") is True and not decision.get("answer")):
@@ -370,7 +315,7 @@ def terminal_settlement_blocker(evidence, threads, parent_queue_empty):
     if not runs or not all(r.get("status") in ("completed", "failed", "cancelled") for r in runs):
         return False
     latest = max(runs, key=lambda r:r.get("createdAt", 0))
-    if latest.get("notificationOutcome") != "sent" or not threads:
+    if not threads:
         return False
     for thread in threads:
         if (thread.get("status") not in ("idle", "error") or thread.get("queuedWork") != "none"
@@ -378,26 +323,16 @@ def terminal_settlement_blocker(evidence, threads, parent_queue_empty):
                 or any(thread.get("activity", {}).get(key, 1) != 0 for key in (
                     "activeBackgroundAgentCount", "activeBackgroundCommandCount", "activeWorkflowCount"))):
             return False
-    receipts = parent_wake_receipts(evidence.get("events", {}).get(evidence.get("parent"), []), latest,
+    receipts = parent_advance_receipts(evidence.get("events", {}).get(evidence.get("parent"), []), latest,
                                     evidence.get("parent"))
     if receipts and receipts[-1].get("disposition") == "pending" and receipts[-1].get("settlement") and not receipts[-1].get("settling"):
         return True
     # A nonzero advance is also an observed refusal. Downstream artifacts cannot
     # exist on this path and must not turn its known outcome into a timeout.
     events = evidence.get("events", {}).get(evidence.get("parent"), [])
-    handling = completion_handling(events, [latest], evidence.get("parent")).get(latest["id"])
-    if not handling or not handling["end"]:
-        return False
-    wake, ended = handling["start"], handling["end"]
-    for event in events:
-        item = event.get("data", {}).get("item", {})
-        if (event.get("type") == "item/completed" and item.get("type") == "commandExecution" and
-            event.get("scope", {}).get("turnId") == wake.get("scope", {}).get("turnId") and
-            _event_before(handling["accepted"], event) and _event_before(event, ended) and
-            re.search(r"\bbb\s+openspec-loop\s+advance\s+[\"'\\]*" + re.escape(latest["id"]) + r"\b", item.get("command", "")) and
-            isinstance(item.get("exitCode"), int) and item["exitCode"] != 0):
-            return True
-    return False
+    return any(isinstance(event["data"]["item"].get("exitCode"), int)
+               and event["data"]["item"]["exitCode"] != 0
+               for event in parent_advance_events(events, latest, evidence.get("parent")))
 
 
 def intake_refused(events):
@@ -440,9 +375,7 @@ def assess(evidence):
     calls = sorted(evidence.get("calls", []), key=lambda c: (
         run_order.get(c.get("runId"), len(runs)), c.get("callIndex", c.get("startedAt", c.get("createdAt", 0)))))
     fault = evidence.get("fault", [])
-    handling_by_run = completion_handling(parent_events, runs, parent)
-    interventions = classify_interventions(events_by_thread, parent=parent, notice_ids=[
-        binding["notice"]["data"]["requestId"] for binding in handling_by_run.values()])
+    interventions = classify_interventions(events_by_thread, parent=parent)
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -539,40 +472,16 @@ def assess(evidence):
                                            for _, cmd in commands))
     check("noParentAnswerResumeOrDirectDispatch", not any(re.search(
         r"\bbb\s+(?:openspec-loop\s+(?:answer|resume)|workflows\s+run)\b|bb_workflow_run", cmd) for _, cmd in commands))
-    chains, advances, completion_proof, handling_turns = [], [], [], set()
+    completion_proof = []
     for index, run in enumerate(runs):
-        handling = handling_by_run.get(run["id"])
-        wake, ended = (handling["start"], handling["end"]) if handling else (None, None)
-        if wake:
-            handling_turns.add(wake.get("scope", {}).get("turnId"))
-        chain = bool(handling and ended) and run.get("notificationOutcome") == "sent"
-        if chain:
-            chain = _before(run.get("finishedAt"), _time(handling["notice"]))
-        if index + 1 < len(runs):
-            created = runs[index + 1].get("createdAt")
-            chain = chain and isinstance(created, (int, float)) and _time(handling["accepted"]) <= created < _time(ended)
-        chains.append(bool(chain))
-        advances.append(any(advances_run(cmd, run["id"])
-                            and handling and ended and event.get("scope", {}).get("turnId") == wake.get("scope", {}).get("turnId")
-                            and _event_before(handling["accepted"], event) and _event_before(event, ended)
-                            and event.get("data", {}).get("item", {}).get("exitCode", 0) == 0
-                            and not event.get("data", {}).get("item", {}).get("error")
-                            for event, cmd in commands))
-        completion_proof.append({"ordinal": index + 1, "inputAccepted": bool(handling and handling["explicit"]),
-            "delivery": "steer" if handling and handling["steered"] else "wake" if handling else "unavailable",
-            "advanceAfterAcceptance": advances[-1], "successorAfterAcceptance": bool(chain) if index + 1 < len(runs) else None})
-    starts = _turns(parent_events, "started")
-    first_end = next((event for event in _turns(parent_events, "completed")
-                      if starts and event.get("scope", {}).get("turnId") == starts[0].get("scope", {}).get("turnId")), None)
-    first_handling = handling_by_run.get(runs[0]["id"]) if runs else None
-    check("initialYieldThenGenuineWake", bool(first_end and first_handling and not first_handling["steered"])
-          and _before(_time(first_end), runs[0].get("finishedAt"), _time(first_handling["notice"]), _time(first_handling["start"])), complete)
-    check("everyParentWakeFromCompletion", bool(starts) and all(
-        event.get("scope", {}).get("turnId") in handling_turns and any(
-            end.get("scope", {}).get("turnId") == starts[index - 1].get("scope", {}).get("turnId") and _event_before(end, event)
-            for end in _turns(parent_events, "completed")) for index, event in enumerate(starts) if index), complete)
-    check("completionDrivenSuccessors", len(chains) == len(expected) and all(chains), complete)
-    check("parentAdvancesEachExactCompletedRun", len(advances) == len(expected) and all(advances), complete)
+        advanced = any(event["data"]["item"].get("exitCode", 0) == 0
+                       and not event["data"]["item"].get("error")
+                       for event in parent_advance_events(parent_events, run, parent))
+        completion_proof.append({"ordinal": index + 1, "delivery": "unavailable", "advanceObserved": advanced})
+    if runs:
+        check("completionNoticeAttribution", False, False)
+    check("parentAdvancesEachExactCompletedRun", len(completion_proof) == len(expected)
+          and all(proof["advanceObserved"] for proof in completion_proof), complete)
     selections = []
     native_threads = [parent, *[c.get("childThreadId") for c in calls if c.get("phase") == "Verify"]]
     for index, thread in enumerate(native_threads):

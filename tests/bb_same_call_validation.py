@@ -1,5 +1,5 @@
 """Packaged invalid-to-valid phase result in one deterministic BB worker turn."""
-from bb_live_probe import fixture_notice
+from bb_scripted_delivery import fixture_notice
 from bb_scripted_delivery import notice_evidence
 from bb_scripted_revision import saved_acceptance
 from bb_test_instance import fixture_events, until

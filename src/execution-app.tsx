@@ -59,7 +59,7 @@ const cancellationLabels: Record<NonNullable<LoopRunView["cancellation"]>, strin
 };
 
 const outcomeLabels: Record<NonNullable<LoopRunView["outcome"]>, string> = {
-  next: "Proceed",
+  next: "Next phase requested",
   iterate: "Needs another pass",
   escalate: "Needs owner attention",
 };

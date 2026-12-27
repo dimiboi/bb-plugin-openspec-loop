@@ -33,6 +33,7 @@ import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
 import { completedWithoutDispatch, currentExecution, executionView, workerMetadata, type PhaseExecution } from "./execution-record.ts";
+import { savedLaterPermission } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { phaseExecution } from "./phase-execution.ts";
 
@@ -156,8 +157,9 @@ function outstandingRechecks(r: Handoff): Rechecks {
 
 const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision.answer;
 
-function decisionBlockingAttempt(r: Handoff) {
-  if (r.interrupted?.hold) return r.interrupted.hold;
+function decisionBlockingAttempt(r: Handoff, clearingBaseline?: string) {
+  const hold = r.interrupted?.hold;
+  if (hold && hold.id !== clearingBaseline) return hold;
   const decision = r.decision;
   if (decision && (!decision.answer ||
     !r.args.answers?.some(answer => answer.id === decision.id && answer.answer === decision.answer)))
@@ -227,12 +229,6 @@ function currentAcceptance(r: Handoff, runId: string) {
   const candidates = r.acceptances?.filter(entry => !entry.superseded && entry.run === runId &&
     entry.attempt === e.attempt && entry.call === e.call && entry.phase === e.phase && entry.child === e.attachment!.workerId);
   if (candidates?.length === 1 && acceptanceKey(candidates[0]) === acceptanceKey(latest)) return candidates[0];
-}
-
-function laterPermission(r: Handoff, runId: string) {
-  const blocker = r.acceptances?.find(entry => entry.superseded && entry.run === runId &&
-    entry.blocker?.kind === "permission" && entry.blocker.interactionId)?.blocker;
-  if (blocker?.kind === "permission") return blocker;
 }
 
 type SettledAttempt = { attempt: PhaseExecution; permissionWindow?: PermissionWindow };
@@ -761,7 +757,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         sameWorkspace: previous === undefined ? null : previous === fingerprint, ...(blocker && { stopReason: blocker }) };
     });
     const blocker = direct.acceptance?.blocker;
-    const stopReason = permission ?? laterPermission(r, attempt.id) ?? (blocker?.kind === "permission" ? blocker
+    const stopReason = permission ?? savedLaterPermission(r, attempt) ?? (blocker?.kind === "permission" ? blocker
       : direct.current && r.beginRefusal ? { kind: "clearance" as const, evidence: r.beginRefusal.error }
       : direct.completion?.kind === "failed" ? { kind: "failed-call" as const, evidence: direct.completion.error }
       : blocker ?? (asVerdict(direct.acceptance?.result)?.destination === "escalate"
@@ -1402,14 +1398,21 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     let hold: Pick<OwnerDecision, "question" | "evidence"> | undefined;
     const grant = lastCall && r.writerEvidence.grants.find(w => w.run === e.id &&
       w.call === lastCall.id && w.child === lastCall.childThreadId);
-    const predecessor = lastCall?.phase === "Revise" && !grant && chain[1]?.attempt.id === e.predecessor
-      ? currentAcceptance(r, chain[1].attempt.id) : undefined;
+    const interruptedAttempt = open?.hold ? chain.find(({ attempt }) => attempt.call === open.call)?.attempt : e;
+    const prior = interruptedAttempt?.phase === "Revise" && !(open?.hold ? open.grant : grant)
+      ? chain.find(({ attempt }) => attempt.id === interruptedAttempt.predecessor) : undefined;
+    const predecessor = prior && currentAcceptance(r, prior.attempt.id);
     const checkpointFingerprint = predecessor?.phase === "Review" && !predecessor.stop &&
-        permitsCheckerFinding(predecessor.blocker) && !chain[1]?.permissionWindow?.permission &&
+        permitsCheckerFinding(predecessor.blocker) && !prior?.permissionWindow?.permission &&
         asVerdict(predecessor.result)?.destination === "iterate"
       ? predecessor.fingerprint : undefined;
     const checkedInputs = resumeInputs && resumeInputs.full === checkpointFingerprint ? resumeInputs : undefined;
-    if (fresh && lastCall) {
+    if (open?.hold) {
+      const trusted = checkedInputs ?? open.before ?? open.trusted;
+      if (!resumeInputs || (resumeInputs.full !== trusted?.full &&
+          resumeInputs.full !== r.decisionSources?.[open.hold.id]?.adoption?.fingerprint))
+        throw new Error("Adopt the exact inspected fingerprint for decision " + open.hold.id + " or restore the trusted inputs.");
+    } else if (fresh && lastCall) {
       const phase = lastCall.phase as Interrupted["phase"];
       const own = r.clearance?.call === lastCall.id ? (r.clearance.original ?? r.clearance.before) : undefined;
       const revise = phase === "Revise";
@@ -1435,13 +1438,6 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           hold = { question: "The interrupted Revise left edits outside the planning artifacts. Should the change continue with them?",
             evidence: "Implementation or canonical specs differ from before the interrupted Revise." };
       }
-    } else if (open?.hold) {
-      const live = resumeInputs;
-      const trusted = checkedInputs ?? open.before ?? open.trusted;
-      if (!live || (live.full !== trusted?.full && live.full !== r.decisionSources?.[open.hold.id]?.adoption?.fingerprint))
-        throw new Error("Adopt the exact inspected fingerprint for decision " + open.hold.id + " or restore the trusted inputs.");
-      const { hold: _resolved, ...rest } = open;
-      interrupted = { ...rest, trusted: rest.trusted ?? live, ...(rest.phase === "Revise" && { before: live }) };
     }
     if (hold && interrupted) {
       const decision = { id: randomUUID(), ...hold, planRevision: false,
@@ -1554,7 +1550,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const parsed = verdict.parse(acceptance.result);
     checkVerdict(e.phase, parsed);
     const target = transition(e.phase, parsed.destination);
-    if (acceptance.stop || laterPermission(r, runId) || target === "escalate")
+    if (acceptance.stop || savedLaterPermission(r, e) || target === "escalate")
       return report(r, undefined, true);
     if (acceptance.blocker && !(target === "Revise" && acceptance.blocker.kind === "native-review")) return report(r, undefined, true);
     const revision = pendingRevision(r);
@@ -1687,7 +1683,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const opts = options(r);
     const source = r.skills[stage as SkillPhase];
     if (stage in phaseSkills && !source) throw new Error("Missing installed skill selection for " + stage);
-    const blockedDecision = decisionBlockingAttempt(r);
+    const hold = r.interrupted?.hold;
+    const baseline = action === "begin" && hold && r.args.interrupted?.hold?.id === hold.id &&
+        r.submission?.reason === "resume" && r.submission.resumeFingerprint
+      ? { decision: hold.id, fingerprint: r.submission.resumeFingerprint } : undefined;
+    const blockedDecision = decisionBlockingAttempt(r, baseline?.decision);
     if (blockedDecision && (action === "begin" || action === "opened"))
       throw new Error("Owner decision or independent plan review pending: " + blockedDecision.id + ". " + blockedDecision.evidence);
     if (action === "begin") {
@@ -1716,6 +1716,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         await checkProcesses(r);
       }
       const before = await host.call("snapshot", r.workspace, opts);
+      if (baseline && before.full !== baseline.fingerprint)
+        throw new Error("The interrupted baseline changed after resume. Inspect the owner decision " + baseline.decision + ".");
       if (firstDirectVerify) verifyRetryInputs(r, before, r.args.verifyCheckpoint?.fingerprint);
       if (
         stage === "Review" &&
@@ -1799,13 +1801,17 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         if (before.full !== r.clearance.before.full && !r.intent)
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
-        records.update(r, (v) => {
+        records.clearance(r, { runId: direct.id, workerId: thread, ...final.dispatch }, (v) => {
           const grants = v.writerEvidence.grants;
           if (!grants.some(w => w.run === v.boundRunId && w.call === call.id && w.child === thread))
             grants.push({ run: v.boundRunId!, attempt: v.args.attempt, call: call.id, child: thread, phase: stage });
-          currentExecution(v)!.startedAt ??= final.dispatch.startedAt;
           const { requestId, turnId } = final.dispatch;
           v.clearance = { child: thread, phase: stage, call: call.id, before, dispatch: { requestId, turnId } };
+          if (baseline) {
+            const { hold: _resolved, ...interrupted } = v.interrupted!;
+            v.interrupted = { ...interrupted, trusted: interrupted.trusted ?? before,
+              ...(interrupted.phase === "Revise" && { before }) };
+          }
           delete v.beginRefusal;
           if (approved) v.approved ??= approved;
         });
@@ -1824,7 +1830,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         skill: source,
         findings: review?.findings ?? [],
         ...(review && { requirements: review.requirements }),
-        ...(r.interrupted && { interrupted: r.interrupted }),
+        ...(current.interrupted && { interrupted: current.interrupted }),
         workspace: r.workspace,
         ...(stage === "Archive" && { nextAction: archiveNextAction(r) }),
       };

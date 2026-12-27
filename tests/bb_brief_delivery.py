@@ -64,7 +64,7 @@ def run_guidance_control(instance, report, timeout=180):
             if row.get("action") == "guidance-observed" and row.get("runId") == run
             and row.get("role") == "phase-worker"), None), timeout)
         check("phaseWorkerOmitsParentGuidance", child.get("instructionsPresent") is False)
-        from bb_live_probe import fixture_notice
+        from bb_scripted_delivery import fixture_notice
         until(lambda: any(fixture_notice(row, run) for row in instance.thread_events(parent)), timeout)
         attempts = instance.loop_attempts(parent, launched["handoff"])
         check("oneDeterministicReview", len(attempts) == 1 and attempts[0]["runId"] == run
