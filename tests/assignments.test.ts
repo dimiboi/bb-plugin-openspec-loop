@@ -10,6 +10,17 @@ function assignment(args: Pick<Submission, "entry"> & Partial<Submission>) {
     phaseByEntry[args.entry]);
 }
 
+for (const entry of ["review", "revise"] as const) {
+  test(`${phaseByEntry[entry]} assignment carries prepared scope and reporting guidance`, () => {
+    const prompt = assignment({ entry });
+    assert.match(prompt, /check the plan against its agreed outcome, constraints and acceptance criteria/);
+    assert.match(prompt, /Use the recorded owner answers in order\. The latest authorized direction governs where it changes the brief or an earlier answer/);
+    assert.match(prompt, /Preserve unaffected criteria/);
+    assert.match(prompt, /Cite the affected artifact path and section and paraphrase/);
+    assert.match(prompt, /Omit the raw brief and verbatim excerpts from results \(including reasons, findings and checks\), decision requests and their evidence, and diagnostics/);
+  });
+}
+
 test("only Apply dispatched with outstanding Verify findings receives repair instructions", async t => {
   const f = harness(t);
   const { handoff } = (await f.api.start("parent", request))!;

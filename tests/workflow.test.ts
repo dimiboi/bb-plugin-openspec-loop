@@ -122,17 +122,7 @@ test("prepared Review and Revise receive the original brief across reload and or
   const proposal = { path: "proposal.md", content: "# Greeting\nDefault the greeting to Amber.\n" };
   let plan = { defaultGreeting: "Amber", showsTimeInUtc: false };
   f.hooks.approvedPlan = () => [proposal];
-  f.hooks.beforeSpawn = input => {
-    withoutBrief(input);
-    const { prompt } = input;
-    if (/^(Review|Revise) /.test(prompt)) {
-      assert.match(prompt, /check the plan against its agreed outcome, constraints and acceptance criteria/);
-      assert.match(prompt, /Use the recorded owner answers in order. The latest authorized direction governs/);
-      assert.match(prompt, /Preserve unaffected criteria/);
-      assert.match(prompt, /Cite the affected artifact path and section and paraphrase/);
-      assert.match(prompt, /Omit the raw brief and verbatim excerpts from results \(including reasons, findings and checks\), decision requests and their evidence, and diagnostics/);
-    }
-  };
+  f.hooks.beforeSpawn = withoutBrief;
   const preparation = await f.api.prepare("parent", request, brief, true);
   assert.ok(preparation && "brief" in preparation);
   assert.equal(preparation.brief, brief);
