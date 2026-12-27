@@ -29,12 +29,14 @@ def valid_evidence():
     parent, c1, c2 = "thr_fixture_parent", "thr_fixture_first", "thr_fixture_second"
     first, second = "loop_fixture_first", "loop_fixture_second"
     wake = "turn-fixture-2"
+    advance = {"type": "commandExecution", "id": "fixture-advance",
+               "command": "bb openspec-loop advance " + first + " --json"}
     events = {parent: [event("client/turn/requested", 1, source="spawn", initiator="user"),
                        event("turn/started", 10), event("turn/completed", 30, status="completed"),
                        notice(), event("turn/started", 60, wake),
                        event("turn/input/accepted", 61, wake, clientRequestId="fixture-notice-" + first),
-                       event("item/started", 62, wake, item={"type": "commandExecution",
-                             "command": "bb openspec-loop advance " + first + " --json"}),
+                       event("item/started", 62, wake, item={**advance, "status": "pending"}),
+                       event("item/completed", 80, wake, item={**advance, "status": "completed", "exitCode": 0}),
                        event("turn/completed", 90, wake, status="completed")],
               c1: [event("client/turn/requested", 21), event("turn/started", 22),
                    event("turn/completed", 39, status="completed")],
@@ -115,7 +117,9 @@ class EvidenceTests(unittest.TestCase):
                 observed = valid_evidence()
                 rows = observed["events"][observed["parent"]]
                 if defect == "echo":
-                    rows[6]["data"]["item"]["command"] = "echo '" + rows[6]["data"]["item"]["command"] + "'"
+                    for row in rows[6:8]:
+                        item = row["data"]["item"]
+                        item["command"] = "echo '" + item["command"] + "'"
                 elif defect == "duplicate-acceptance":
                     duplicate = copy.deepcopy(rows[5])
                     duplicate.update(createdAt=61.5, seq=61.5)
@@ -131,6 +135,42 @@ class EvidenceTests(unittest.TestCase):
         for dispatched_at in (45, 91):
             self.assert_loses_evidence("dispatchInsideExactAdvance",
                                       lambda e: e["attempts"][1].update(dispatchedAt=dispatched_at))
+
+    def test_second_dispatch_requires_the_matching_command_end(self):
+        assertion = "dispatchInsideExactAdvance"
+        evidence = valid_evidence()
+        self.assertIs(assess(evidence)["assertions"][assertion], True)
+        rows = evidence["events"][evidence["parent"]]
+        start, end = rows[-3:-1]
+        with self.subTest(defect="completed-before-dispatch"):
+            rows[-2] = {**end, "createdAt": 66, "seq": 66}
+            self.assertIs(assess(evidence)["assertions"][assertion], False)
+
+        wrong_item = {**end["data"]["item"], "id": "fixture-other-item"}
+        for defect, window in (
+                ("missing-start", [end]),
+                ("missing-end", [start]),
+                ("wrong-item", [start, {**end, "data": {"item": wrong_item}}]),
+                ("other-turn", [start, {**end, "scope": {"turnId": "turn-fixture-1"}}]),
+                ("duplicate", [start, end, {**end, "createdAt": 82, "seq": 82}]),
+                ("same-time", [start, {**end, "createdAt": 70, "seq": 70}])):
+            with self.subTest(defect=defect):
+                rows[6:-1] = window
+                result = assess(evidence)
+                self.assertIsNone(result["assertions"][assertion])
+                self.assertIn(assertion, result["missingEvidence"])
+
+    def test_exact_advance_start_must_be_unique_across_worker_completion(self):
+        assertion = "dispatchInsideExactAdvance"
+        evidence = valid_evidence()
+        rows = evidence["events"][evidence["parent"]]
+        evidence["attempts"][0]["completion"]["at"] = 64
+        start = rows[-3]
+        earlier = {**start, "createdAt": 62, "seq": 62}
+        start.update(createdAt=67, seq=67)
+        self.assertIs(assess(evidence)["assertions"][assertion], True)
+        rows.insert(-3, earlier)
+        self.assertIsNone(assess(evidence)["assertions"][assertion])
 
     def test_wrong_parent_and_reused_child_are_detected(self):
         self.assert_loses_evidence("sameParent", lambda e: e["attempts"][1].update(ownerThreadId="thr_fixture_other"))
@@ -174,7 +214,8 @@ class EvidenceTests(unittest.TestCase):
 
     def test_structured_access_requires_the_unique_exact_failed_turn(self):
         for evidence_kind in ("exact", "empty-metadata", "null-metadata", "other-turn", "ambiguous", "other-cause",
-                              "cause-before-request", "start-before-request", "cause-before-acceptance"):
+                              "cause-before-request", "start-before-request", "cause-before-acceptance",
+                              "contradictory-terminal", "duplicate-terminal", "saved-terminal-time-mismatch"):
             with self.subTest(evidence=evidence_kind):
                 observed = valid_evidence()
                 worker = observed["events"]["thr_fixture_first"]
@@ -198,6 +239,11 @@ class EvidenceTests(unittest.TestCase):
                     failure.update(seq=35, createdAt=35)
                 observed["attempts"][0]["completion"] = {"kind": "failed", "at": 39,
                     "requestId": "fixture-worker-request", "turnId": "turn-fixture-1"}
+                if evidence_kind in ("contradictory-terminal", "duplicate-terminal"):
+                    status = "completed" if evidence_kind == "contradictory-terminal" else "failed"
+                    worker.append(event("turn/completed", 40, status=status))
+                if evidence_kind == "saved-terminal-time-mismatch":
+                    observed["attempts"][0]["completion"]["at"] = 40
                 result = assess(observed)
                 self.assertEqual("providerAccess" in result["missingEvidence"], evidence_kind == "exact")
                 self.assertEqual("providerAccessAttribution" in result["missingEvidence"],

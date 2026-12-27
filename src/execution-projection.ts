@@ -8,6 +8,7 @@ export function currentExecution(r: Handoff) {
 export function savedLaterPermission(r: Handoff, e: PhaseExecution) {
   const workerId = e.attachment?.workerId;
   if (!workerId) return;
+  if (e.latePermission?.worker === workerId && e.latePermission.call === e.call) return e.latePermission;
   const blocker = r.acceptances?.find(entry =>
     entry.superseded && entry.run === e.id && entry.attempt === e.attempt &&
     entry.call === e.call && entry.phase === e.phase && entry.child === workerId &&

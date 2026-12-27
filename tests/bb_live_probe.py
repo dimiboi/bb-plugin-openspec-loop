@@ -132,7 +132,8 @@ def provider_access(events_by_thread, parent, completions):
         errors = [event for event in events if event.get("type") in
                   ("provider/error", "system/error", "client/turn/rejected")
                   and event.get("data", {}).get("willRetry") is not True]
-        for end in _turns(events, "completed"):
+        ends = _turns(events, "completed")
+        for end in ends:
             if end.get("data", {}).get("status") != "failed":
                 continue
             turn = end.get("scope", {}).get("turnId")
@@ -148,17 +149,21 @@ def provider_access(events_by_thread, parent, completions):
             requests = [event for event in events if request_id and event.get("type") == "client/turn/requested"
                         and event.get("data", {}).get("requestId") == request_id]
             starts = [event for event in _turns(events, "started") if event.get("scope", {}).get("turnId") == turn]
+            turn_ends = [event for event in ends if event.get("scope", {}).get("turnId") == turn]
             saved = completions.get(thread, {})
-            if (len(causes) != 1 or len(requests) != 1 or len(starts) != 1
+            ended_at = _time(end)
+            matches_saved = (type(saved.get("at")) in (int, float) and
+                             (saved.get("kind"), saved.get("requestId"), saved.get("turnId"), saved.get("at"))
+                             == ("failed", request_id, turn, ended_at))
+            if (len(causes) != 1 or len(requests) != 1 or len(starts) != 1 or len(turn_ends) != 1
                     or not _event_before(requests[0], starts[0])
                     or not _event_before(starts[0], accepted[0])
                     or not _event_before(accepted[0], causes[0])
-                    or (thread != parent and (saved.get("kind"), saved.get("requestId"), saved.get("turnId"))
-                        != ("failed", request_id, turn))):
+                    or (thread != parent and not matches_saved)):
                 unknown = True
                 continue
             info = causes[0].get("data", {}).get("errorInfo")
-            if info is None:
+            if not isinstance(info, dict):
                 unknown = True
                 continue
             if (info.get("category") == "unauthorized" or info.get("httpStatusCode") in (401, 403)
@@ -167,6 +172,42 @@ def provider_access(events_by_thread, parent, completions):
             unknown |= info.get("category") in (None, "unknown")
         unknown |= bool(errors)
     return None if unknown else False
+
+
+def _dispatch_inside_advance(events, run_id, finished_at, dispatched_at):
+    from bb_live_revision import advances_run
+
+    if not all(isinstance(value, (int, float)) for value in (finished_at, dispatched_at)):
+        return None
+    items = [(event, event.get("scope", {}).get("turnId"), event.get("data", {}).get("item", {}))
+             for event in events if event.get("type") in ("item/started", "item/completed")]
+    keys = {(turn, item.get("id")) for _, turn, item in items
+            if item.get("type") == "commandExecution" and advances_run(item.get("command", ""), run_id)}
+    if not keys:
+        return False
+    if len(keys) != 1:
+        return None
+    turn, item_id = keys.pop()
+    if not turn or not isinstance(item_id, str) or not item_id:
+        return None
+    lifecycle = [event for event, scope, item in items if scope == turn and item.get("id") == item_id]
+    starts = [event for event in lifecycle if event["type"] == "item/started"]
+    ends = [event for event in lifecycle if event["type"] == "item/completed"]
+    turn_ends = [event for event in _turns(events, "completed") if event.get("scope", {}).get("turnId") == turn]
+    if len(starts) != 1 or len(ends) != 1 or len(turn_ends) != 1:
+        return None
+    start, end = starts[0], ends[0]
+    command = start["data"]["item"]
+    terminal = end["data"]["item"]
+    if (command.get("type") != "commandExecution" or terminal.get("type") != "commandExecution"
+            or terminal.get("command") != command.get("command")
+            or terminal.get("status") not in ("completed", "failed", "interrupted")
+            or _time(start) is None or _time(end) is None
+            or not _event_before(start, end) or not _event_before(end, turn_ends[0])):
+        return None
+    if dispatched_at in (_time(start), _time(end)):
+        return None
+    return _before(finished_at, _time(start), dispatched_at, _time(end))
 
 
 def assess(evidence):
@@ -221,16 +262,9 @@ def assess(evidence):
         check("barrierAfterYield", _before(_time(end), evidence.get("barrierReleasedAt"), first_finished))
         # The pinned BB send receipt has no link to the request ID.
         check("completionNoticeAttribution", False, False)
-        from bb_live_revision import advances_run
-        actions = [event for event in events if event.get("type") == "item/started"
-                   and event.get("data", {}).get("item", {}).get("type") == "commandExecution"
-                   and advances_run(event["data"]["item"].get("command", ""), first["runId"])
-                   and _before(first_finished, _time(event))]
-        dispatch = second.get("dispatchedAt")
-        check("dispatchInsideExactAdvance", len(actions) == 1 and isinstance(dispatch, (int, float))
-              and _time(actions[0]) <= dispatch and any(
-                  event.get("scope", {}).get("turnId") == actions[0].get("scope", {}).get("turnId")
-                  and _before(dispatch, _time(event)) for event in completed))
+        inside = (_dispatch_inside_advance(events, first["runId"], first_finished, second.get("dispatchedAt"))
+                  if evidence.get("eventsComplete") is True else None)
+        check("dispatchInsideExactAdvance", inside, inside is not None)
         check("completionSendRecorded", first.get("notice", {}).get("state") == "sent",
               first.get("notice") is not None)
     elif not evidence.get("eventsComplete"):

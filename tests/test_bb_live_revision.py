@@ -221,6 +221,25 @@ class EvidenceTests(unittest.TestCase):
         self.assert_loses_evidence("noUnexpectedThreads", lambda e: e.update(threadCount=9))
         self.assert_loses_evidence("appliedPermission-0", lambda e: e["events"][e["parent"]][0]["data"]["execution"].update(permissionMode="auto"))
 
+    def test_conflicting_worker_terminals_leave_provider_refusal_unknown(self):
+        evidence = valid_evidence()
+        call = evidence["calls"][0]
+        rows = evidence["events"][call["childThreadId"]]
+        request = "fixture-worker-request"
+        rows[0]["data"]["requestId"] = request
+        rows[2:] = [event("turn/input/accepted", 15, clientRequestId=request),
+                    event("provider/error", 20, errorInfo={"httpStatusCode": 403}),
+                    event("turn/completed", 30, status="failed")]
+        call["attemptEvidence"] = {"completion": {"kind": "failed", "at": 30,
+            "requestId": request, "turnId": "turn-fixture-1"}}
+        self.assertIn("providerAccess", assess(evidence)["missingEvidence"])
+
+        rows.append(event("turn/completed", 31, status="completed"))
+        result = assess(evidence)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertNotIn("providerAccess", result["missingEvidence"])
+        self.assertIn("providerAccessAttribution", result["missingEvidence"])
+
     def test_parent_confirmation_must_come_from_successful_advance(self):
         evidence = valid_evidence()
         parent = evidence["events"][evidence["parent"]]
@@ -265,6 +284,64 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
         threads[0]["activity"]["activeBackgroundCommandCount"] = 1
         self.assertFalse(terminal_settlement_blocker(evidence, threads, True))
+
+    def test_later_archive_release_supersedes_the_prior_advance_refusal(self):
+        evidence = valid_evidence()
+        parent, archive = evidence["parent"], evidence["runs"][-1]
+        rows = evidence["events"][parent]
+        threads = [{"id": parent, "status": "idle", "queuedWork": "none", "hasPendingInteraction": False,
+                    "activity": {"activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activeWorkflowCount": 0}}]
+        previous_end = next(row for row in rows if row["type"] == "turn/completed" and row["createdAt"] == 320)
+        previous_end.update(createdAt=337, seq=337)
+        turn = previous_end["scope"]["turnId"]
+        release = rows[-2]
+        refusal = command(release["data"]["item"]["command"], 335, turn)
+        item = refusal["data"]["item"]
+        start = event("item/started", 333, turn, item={**item, "status": "pending"})
+        item.update(exitCode=1, aggregatedOutput='{"error":"Fixture advance refused"}')
+        start["data"]["item"].pop("exitCode")
+        rows.extend([start, refusal])
+        rows.remove(release)
+        rows.sort(key=lambda row: row["seq"])
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        refusals = public_outcome_evidence(evidence)["parentRefusals"]
+        self.assertEqual(len(refusals), 1)
+        rows.insert(-1, release)
+        release_item = release["data"]["item"]
+        output = release_item["aggregatedOutput"]
+        release_item["aggregatedOutput"] = json.dumps({"runId": "loop_fixture_other", **evidence["final"]})
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        release_item["aggregatedOutput"] = output + "\n" + json.dumps({"runId": archive["id"],
+            "disposition": "pending", "checkoutReleased": False})
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        release_item["aggregatedOutput"] = output
+        duplicate = copy.deepcopy(release)
+        duplicate.update(createdAt=361, seq=361)
+        duplicate["data"]["item"].update(exitCode=1, aggregatedOutput="{}")
+        rows.insert(-1, duplicate)
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        rows.remove(duplicate)
+
+        release_item["aggregatedOutput"] = json.dumps({"runId": archive["id"], "disposition": "pending",
+            "checkoutReleased": False, "settling": {"run": archive["id"], "since": archive["finishedAt"]}})
+        self.assertFalse(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        self.assertEqual(public_outcome_evidence(evidence)["parentRefusals"], refusals)
+        release_item["aggregatedOutput"] = output
+
+        self.assertIs(parent_archive_receipt(rows, archive, parent)["checkoutReleased"], True)
+        self.assertEqual(public_outcome_evidence(evidence)["parentRefusals"], refusals)
+        evidence["terminalBlocker"] = terminal_settlement_blocker(evidence, threads, True)
+        self.assertEqual(assess(evidence)["status"], "inconclusive")
+
+        later = command(release_item["command"], 370, release["scope"]["turnId"])
+        later["data"]["item"].update(aggregatedOutput=json.dumps({"runId": archive["id"],
+            "disposition": "pending", "checkoutReleased": False, "settlement": "Unresolved worker settlement"}))
+        rows.insert(-1, later)
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
 
     def test_verification_timing_uses_accepted_loop_timestamp(self):
         evidence = valid_evidence()

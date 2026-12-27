@@ -469,7 +469,8 @@ test("a second BB request on the current worker refuses writer clearance", async
   assert.deepEqual(current(f, id).writerEvidence.grants, apply.writerEvidence.grants);
 
   delete f.hooks.events;
-  assert.ok("clearance" in await phaseCall(f, call.childThreadId!, input));
+  await assert.rejects(phaseCall({ ...f, api: f.reload() }, worker, input), /conflicting BB dispatch evidence/i);
+  assert.deepEqual(current(f, id).writerEvidence.grants, apply.writerEvidence.grants);
 });
 
 test("an earlier worker on an unknown call refuses writer clearance", async t => {
@@ -850,6 +851,51 @@ test("an ungranted Revise uses only a matching Review iterate checkpoint", async
   });
 });
 
+test("a second ungranted Revise uses its own Review iterate checkpoint", async t => {
+  for (const change of ["matching", "plan", "implementation"] as const) await t.test(change, async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    const iterate = { ...accepted, destination: "iterate",
+      findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] };
+    await runPhase(f, handoff, iterate);
+    await advanceTo(f, handoff, "revise");
+    f.publish(handoff, "Revise").calls[0].status = "failed";
+    await f.reload().resume("parent", handoff);
+    const previous = current(f, handoff).interrupted;
+    assert.ok(previous && !previous.hold);
+
+    const older = f.snapshots.value;
+    const checkpoint = { ...older, full: "fixture-second-review", plan: "fixture-second-plan" };
+    f.snapshots.value = checkpoint;
+    await runPhase(f, handoff, iterate);
+    const second = await advanceTo(f, handoff, "revise");
+    f.publish(handoff, "Revise").calls[0].status = "failed";
+    if (change !== "matching") {
+      f.snapshots.value = change === "plan"
+        ? { ...checkpoint, full: "fixture-unreviewed-plan", plan: "fixture-unreviewed-plan" }
+        : { ...checkpoint, full: "fixture-unreviewed-code", implementation: "fixture-unreviewed-code" };
+      await assert.rejects(f.reload().resume("parent", handoff), /pending baseline/i);
+      const saved = current(f, handoff);
+      assert.equal(saved.args.attempt, second.args.attempt);
+      assert.equal(saved.interrupted?.call, currentExecution(second)?.call);
+      assert.ok(saved.interrupted?.hold);
+      await assert.rejects(f.reload().resume("parent", handoff), /adopt/i);
+      f.snapshots.value = older;
+      await assert.rejects(f.reload().resume("parent", handoff), /adopt/i);
+      assert.equal(current(f, handoff).interrupted?.hold?.id, saved.interrupted.hold.id);
+      assert.equal(f.dispatches.length, 4);
+      f.snapshots.value = checkpoint;
+    }
+    await f.reload().resume("parent", handoff);
+    await runPhase(f, handoff);
+    const saved = current(f, handoff);
+    assert.equal(saved.interrupted?.hold, undefined);
+    assert.equal(saved.interrupted?.before?.full, checkpoint.full);
+    assert.equal(saved.clearance?.before.full, checkpoint.full);
+    assert.equal(f.dispatches.length, 5);
+  });
+});
+
 test("first clearance requires the adopted baseline after resume reserves the Review", async t => {
   for (const move of [true, false]) await t.test(move ? "inputs moved before spawn" : "inputs matched", async t => {
     const f = harness(t);
@@ -926,7 +972,9 @@ test("queued clearance tolerates only concurrent matching dispatch evidence", as
       f.hooks.review = async () => {
         assert.equal((await inspect()).execution.startedAt, 2);
         const observed = current(f, handoff);
-        assert.deepEqual(currentExecution(observed)?.dispatch, { requestId: "spawn", turnId: "spawn-turn", startedAt: 2 });
+        assert.deepEqual(currentExecution(observed)?.dispatch, {
+          requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: call.childThreadId + "-session",
+        });
         assert.equal(observed.writerEvidence.grants.length, 0);
         return { findings: [], requirements: [] };
       };
@@ -954,24 +1002,23 @@ test("queued clearance tolerates only concurrent matching dispatch evidence", as
       };
     }
     const begin = () => phaseCall(f, call.childThreadId, { action: "begin", handoff, attempt, phase: "Review" });
-    if (control === "matching" || control === "uncontended") {
+    const eligible = control === "matching" || control === "uncontended";
+    if (eligible) {
       assert.ok("clearance" in await begin());
       const saved = current(f, handoff);
       assert.equal(saved.writerEvidence.grants.length, 1);
       assert.equal(saved.clearance?.call, call.id);
-      assert.deepEqual(currentExecution(saved)?.dispatch, { requestId: "spawn", turnId: "spawn-turn", startedAt: 2 });
     } else {
       await assert.rejects(begin(), /evidence changed concurrently/i);
       const saved = current(f, handoff);
       assert.equal(saved.clearance, undefined);
       assert.equal(saved.writerEvidence.grants.length, 0);
-      assert.deepEqual(currentExecution(saved)?.dispatch, {
-        requestId: control === "different request" ? "fixture-conflicting-request" : "spawn",
-        turnId: control === "different turn" ? "fixture-conflicting-turn" : "spawn-turn",
-        startedAt: control === "different start" ? 3 : 2,
-      });
+      assert.equal(currentExecution(saved)?.dispatchObservation?.kind, control === "terminal" ? "observed" : "conflict");
       assert.equal(currentExecution(saved)?.completion?.kind, control === "terminal" ? "completed" : undefined);
     }
+    assert.deepEqual(currentExecution(current(f, handoff))?.dispatch, {
+      requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: call.childThreadId + "-session",
+    });
   });
 });
 

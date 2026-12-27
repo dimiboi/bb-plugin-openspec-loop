@@ -223,6 +223,8 @@ const reasonLabels: Record<CloseoutRow["reason"], string> = {
   "submission-unproven": "Worker attachment unverified",
   "launch-rejected": "Worker launch rejected",
   "owner-stopped": "Stopped by you",
+  "baseline-adopted": "Baseline adopted, awaiting resume",
+  "baseline-awaiting-clearance": "Baseline adopted, awaiting clearance",
   delivery: "Checkout held for delivery",
   preparation: "Held for plan preparation",
 };

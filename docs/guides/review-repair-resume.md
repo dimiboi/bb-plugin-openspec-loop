@@ -65,7 +65,7 @@ If a reservation expired before dispatch, use ordinary resume for a reservation 
 
 ### After an interrupted writer
 
-When Review, Revise or Apply (including repair) ended without an accepted outcome, resume carries forward the interruption and its last trusted inputs. Keep the existing edits and checked tasks available for inspection. If Revise ended before a write grant and the workspace still matches the exact Review finding that led to it, Loop can use that checkpoint. If trusted inputs are missing or interrupted Revise left changes outside its authority, Loop can hold for a separate baseline decision.
+When Review, Revise or Apply (including repair) ended without an accepted outcome, resume carries forward the interruption and its last trusted inputs. Keep the existing edits and checked tasks available for inspection. For each Revise that ends before a write grant, Loop compares the full workspace fingerprint with the exact accepted Review predecessor of that attempt. Changed or unproved inputs, including planning-only changes, keep the baseline held. An interrupted writer's out-of-scope edits can also require a separate baseline decision.
 
 Read exact owner status and inspect the edits associated with `interruptedBaseline.candidateFingerprint`. Use the current `attempt` and `interruptedBaseline.decisionId`. With explicit human direction to adopt those exact edits, run the adoption command.
 
@@ -73,7 +73,7 @@ Read exact owner status and inspect the edits associated with `interruptedBaseli
 bb openspec-loop answer <handoff> <attempt> <decision> --adopt <fingerprint> [--answer <explanation>] --json
 ```
 
-The optional explanation is recorded as evidence. Loop checks the fingerprint at adoption, ordinary resume and the first clearance of the resumed attempt. If the inputs changed before that clearance, the decision remains available for inspection and the worker receives no grant. Inspect the new candidate before obtaining fresh authorization. The owner can leave the hold pending or restore the exact trusted inputs and resume once the usual checks pass. Adoption still requires fresh independent Review and Verify.
+The optional explanation is recorded as evidence. Loop checks the fingerprint at adoption, ordinary resume and the first clearance of the resumed attempt. The closeout card distinguishes a saved adoption awaiting resume or clearance from a pending decision. If the inputs changed before clearance, the decision remains available for inspection and the worker receives no grant. Inspect the new candidate before obtaining fresh authorization. The owner can leave the hold pending or restore the exact trusted inputs and resume once the usual checks pass. Adoption still requires fresh independent Review and Verify.
 
 Fresh Review compares the live plan and partial work against the trusted inputs and write grants. The checker records checked tasks it cannot verify as evidence for Apply. Apply inspects the existing diff and verifies or redoes partial work before relying on it. Independent Verify then checks the result. If another interruption occurs while that work is still untrusted, Loop carries the original trusted inputs forward across resumes.
 

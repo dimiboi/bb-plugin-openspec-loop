@@ -493,9 +493,9 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   function currentPhase(expected: Record, proof: LiveDispatch) {
     const r = get(expected.id);
     if (!matchesPhaseDispatch(expected, proof) || !matchesPhaseDispatch(r, proof)) throw evidenceChanged(expected);
-    const dispatch = currentExecution(r)!.dispatch;
+    const { dispatch, dispatchObservation } = currentExecution(r)!;
     // Both observations agree with the fresh proof. Compare the remaining handoff inputs normally.
-    const executions = expected.executions?.map(e => e.id === proof.runId ? { ...e, dispatch } : e);
+    const executions = expected.executions?.map(e => e.id === proof.runId ? { ...e, dispatch, dispatchObservation } : e);
     return current({ ...expected, executions }, r);
   }
 
@@ -514,10 +514,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     return writeChecked(() => current(expected), fn);
   }
   function updatePhase<T>(expected: Record, proof: LiveDispatch, fn: (r: Record) => T) {
-    return writeChecked(() => currentPhase(expected, proof), r => {
-      currentExecution(r)!.dispatch = proof.target.identity;
-      return fn(r);
-    });
+    return writeChecked(() => currentPhase(expected, proof), fn);
   }
 
   // Release and resolve advance a counter that deleting handoffs never lowers.

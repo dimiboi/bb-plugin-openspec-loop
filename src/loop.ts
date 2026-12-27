@@ -28,12 +28,13 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { checkDeletedWorkerTerminals, checkDispatches, deniedBeforeExecution, recheckDeclines, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
-import { dispatchEvidence, hasDispatchActivity } from "./execution-evidence.ts";
+import { dispatchEvidence } from "./execution-evidence.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
-import { completedWithoutDispatch, currentExecution, executionView, preservesDispatch, workerMetadata, type PhaseExecution } from "./execution-record.ts";
+import { completedWithoutDispatch, confirmsOriginal, currentExecution, executionView, sameLiveDispatch,
+  workerMetadata, type PhaseExecution } from "./execution-record.ts";
 import { savedLaterPermission } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { phaseExecution } from "./phase-execution.ts";
@@ -84,7 +85,8 @@ export function supportedBbVersion(version: string | undefined) {
   return diff >= 0;
 }
 const settlingWindow = 10 * 60_000;
-type PermissionWindow = { id: string; turnId: string; startedAt: number; finishedAt?: number; permission?: PermissionBlocker };
+type NativePermission = { blocker: PermissionBlocker; denied: boolean };
+type PermissionWindow = { id: string; turnId: string; startedAt: number; finishedAt?: number; permission?: NativePermission };
 type VerdictLike = {
   destination?: unknown; findings?: unknown; checks?: unknown; reason?: unknown;
 };
@@ -697,7 +699,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     return permissionFromEvents(call, worker, await workerEvents(bb.sdk, worker));
   }
   function permissionFromEvents(call: PermissionWindow, worker: string,
-    events: Awaited<ReturnType<typeof workerEvents>>): PermissionBlocker | undefined {
+    events: Awaited<ReturnType<typeof workerEvents>>): NativePermission | undefined {
     const interactions = new Map<string, { status: string; denied: boolean }>();
     for (const event of events) {
       if (event.createdAt < call.startedAt || event.createdAt > (call.finishedAt ?? Infinity) ||
@@ -711,10 +713,28 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
     for (const [id, { status, denied }] of interactions)
       if (denied || status === "pending" || status === "resolving")
-        return { kind: "permission", interactionId: id, worker, call: call.id,
+        return { denied, blocker: { kind: "permission", interactionId: id, worker, call: call.id,
           evidence: "BB permission " + (denied ? "denied" : status) + " at interaction " + id +
-          " in worker " + worker + " for call " + call.id + ". Use the original BB interaction or applicable policy." };
+          " in worker " + worker + " for call " + call.id + ". Use the original BB interaction or applicable policy." } };
   }
+
+  function reportAdvancePermission(r: Handoff, attempt: PhaseExecution, { blocker, denied }: NativePermission) {
+    if (denied) {
+      records.updateExecution(attempt.id, (_row, current) => {
+        if (current.latePermission || current.call !== blocker.call || current.attachment?.workerId !== blocker.worker ||
+            !current.completion || !isDeepStrictEqual(current.completion, attempt.completion)) return false;
+        current.latePermission = blocker;
+        return true;
+      });
+    }
+    return report(records.get(r.id), undefined, false, attempt.id, blocker);
+  }
+
+  function reportSettledDenial(r: Handoff, settled: SettledAttempt) {
+    const permission = settled.permissionWindow?.permission;
+    if (permission?.denied) return reportAdvancePermission(r, settled.attempt, permission);
+  }
+
   async function report(r: Handoff, failure?: unknown, inspectSettlement = false, runId?: string, permission?: PermissionBlocker) {
     const attempt = r.executions?.find(e => e.id === runId) ?? currentExecution(r);
     if (!attempt) throw new Error("Missing retained Loop attempt for " + r.id);
@@ -728,7 +748,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (inspectSettlement && direct.current && !r.closed && attempt.completion && !r.intent) {
       try {
         const chain = await releaseProof(r);
-        permission = chain[0].permissionWindow?.permission;
+        permission = chain[0].permissionWindow?.permission?.blocker;
         if (failedVerify(r, attempt)) {
           const checkpoint = await strictVerifyCheckpoint(r, chain, await resumeIdentity(r), outstandingRechecks(r));
           records.current(r);
@@ -758,7 +778,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         sameWorkspace: previous === undefined ? null : previous === fingerprint, ...(blocker && { stopReason: blocker }) };
     });
     const blocker = direct.acceptance?.blocker;
-    const stopReason = permission ?? savedLaterPermission(r, attempt) ?? (blocker?.kind === "permission" ? blocker
+    const stopReason = savedLaterPermission(r, attempt) ?? permission ?? (blocker?.kind === "permission" ? blocker
       : direct.current && r.beginRefusal ? { kind: "clearance" as const, evidence: r.beginRefusal.error }
       : direct.completion?.kind === "failed" ? { kind: "failed-call" as const, evidence: direct.completion.error }
       : blocker ?? (asVerdict(direct.acceptance?.result)?.destination === "escalate"
@@ -1093,11 +1113,12 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     await checkBackgroundTasks(workerId);
     const events = await checkCommands(r, workerId);
     const dispatch = dispatchEvidence(events, bb.pluginId, e);
-    if (!preservesDispatch(e.dispatch, dispatch?.observed))
+    if (dispatch.problem) throw new Error(dispatch.problem);
+    if (!confirmsOriginal(e.dispatch, dispatch.original))
       throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
     const queuedCancellation = e.completion.kind === "cancelled" && e.completion.queueId && !e.dispatch &&
-      e.completion.queueId === e.attachment?.queueId && !hasDispatchActivity(events);
-    if (!queuedCancellation && (!dispatch?.completion || dispatch.completion.requestId !== e.completion.requestId ||
+      e.completion.queueId === e.attachment?.queueId && !dispatch.observation;
+    if (!queuedCancellation && (!dispatch.completion || dispatch.completion.requestId !== e.completion.requestId ||
         dispatch.completion.turnId !== e.completion.turnId || dispatch.completion.kind !== e.completion.kind ||
         dispatch.completion.at !== e.completion.at))
       throw new Error("Missing or conflicting terminal outcome for the original BB request");
@@ -1114,8 +1135,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (!isDeepStrictEqual(tail, events.at(-1))) throw new Error("BB dispatch events changed during the worker recheck");
     if (checked) await recheckDeclines(bb.sdk, checked.declines);
     await checkTerminals(workerId);
-    if (dispatch?.completion && dispatch.observed.turnId !== undefined) {
-      const { turnId, startedAt } = dispatch.observed;
+    if (dispatch.completion && dispatch.original?.turnId !== undefined) {
+      const { turnId, startedAt } = dispatch.original;
       const call = { id: e.call, turnId, startedAt, finishedAt: dispatch.completion.at };
       return { ...call, permission: permissionFromEvents(call, workerId, events) };
     }
@@ -1349,7 +1370,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const nextPhase = advancing?.entry;
     let r = records.owner(owner, id);
     let e = currentExecution(r);
-    if (advancing && (e?.id !== advancing.runId || r.ownerStopped)) return report(r);
+    if (advancing && (e?.id !== advancing.runId || r.ownerStopped || savedLaterPermission(r, e))) return report(r);
     if (id.startsWith("loop_") && id !== e?.id) return report(r);
     if (r.closed && !verifyOnly) return report(r);
     if (!e || r.closed || r.intent) {
@@ -1377,6 +1398,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new Error("Cannot resume handoff " + r.id + ": " + error +
         (e.completion?.providerCause ? "\nProvider cause: " + e.completion.providerCause : "") + heldClaims(r), { cause: error });
     });
+    const denied = advancing && reportSettledDenial(r, chain[0]);
+    if (denied) return denied;
     const identity = await resumeIdentity(r);
     const rechecks = outstandingRechecks(r);
     let checkpoint: VerifyCheckpoint | undefined;
@@ -1405,14 +1428,14 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const prior = interruptedAttempt?.phase === "Revise" && !(open?.hold ? open.grant : grant)
       ? chain.find(({ attempt }) => attempt.id === interruptedAttempt.predecessor) : undefined;
     const predecessor = prior && currentAcceptance(r, prior.attempt.id);
-    const checkpointFingerprint = predecessor?.phase === "Review" && !predecessor.stop &&
-        permitsCheckerFinding(predecessor.blocker) && !prior?.permissionWindow?.permission &&
-        asVerdict(predecessor.result)?.destination === "iterate"
+    const reviewIterate = predecessor?.phase === "Review" && asVerdict(predecessor.result)?.destination === "iterate";
+    const checkpointFingerprint = reviewIterate && !predecessor.stop &&
+        permitsCheckerFinding(predecessor.blocker) && !prior?.permissionWindow?.permission
       ? predecessor.fingerprint : undefined;
     const checkedInputs = resumeInputs && resumeInputs.full === checkpointFingerprint ? resumeInputs : undefined;
     if (open?.hold) {
-      const trusted = checkedInputs ?? open.before ?? open.trusted;
-      if (!resumeInputs || (resumeInputs.full !== trusted?.full &&
+      const restore = reviewIterate ? checkpointFingerprint : (open.before ?? open.trusted)?.full;
+      if (!resumeInputs || (resumeInputs.full !== restore &&
           resumeInputs.full !== r.decisionSources?.[open.hold.id]?.adoption?.fingerprint))
         throw new Error("Adopt the exact inspected fingerprint for decision " + open.hold.id + " or restore the trusted inputs.");
     } else if (fresh && lastCall) {
@@ -1420,12 +1443,12 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       const own = r.clearance?.call === lastCall.id ? (r.clearance.original ?? r.clearance.before) : undefined;
       const revise = phase === "Revise";
       const trusted = open?.trusted ?? own ?? checkedInputs ?? r.applied ?? r.reviewed;
-      const before = !revise ? undefined : open?.phase === "Revise" ? open.before : own ?? checkedInputs;
+      const before = !revise ? undefined : reviewIterate ? checkedInputs : open?.phase === "Revise" ? open.before : own;
       interrupted = { phase, call: lastCall.id,
         ...(lastCall.childThreadId && { worker: lastCall.childThreadId }),
         ...(grant && { grant }),
         ...(trusted && { trusted }), ...(before && { before }) };
-      if (revise && checkpointFingerprint && !grant && !checkedInputs && !open)
+      if (revise && reviewIterate && !checkedInputs)
         hold = { question: "Should the change continue from the inspected inputs?",
           evidence: "The inputs differ from the accepted Review before the interrupted Revise received a grant." };
       else if (!trusted && phase !== "Review")
@@ -1471,7 +1494,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if ((await host.call("snapshot", r.workspace, options(r))).full !== accepted.fingerprint)
         throw new Error("Inputs changed after the accepted phase. Use ordinary resume for a fresh independent check.");
       const permission = await nativePermission(call, accepted.child);
-      if (permission) return report(r, undefined, false, advancing.runId, permission);
+      if (permission) return reportAdvancePermission(r, chain[0].attempt, permission);
     }
     if (open?.hold && (await host.call("snapshot", r.workspace, options(r))).full !== resumeInputs?.full)
       throw new EvidenceConflict("Interrupted inputs changed before resume. Inspect the current fingerprint first.");
@@ -1559,7 +1582,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const revision = pendingRevision(r);
     if (revision && !(revision.answer && r.args.revisionId === revision.id && r.revisedDecision === revision.id &&
         (target === "Review" || target === "Revise"))) return report(r, undefined, true);
-    try { await releaseProof(r); } catch (error) { return report(records.get(r.id), error); }
+    let settled: SettledAttempt;
+    try { [settled] = await releaseProof(r); } catch (error) { return report(records.get(r.id), error); }
+    const denied = reportSettledDenial(r, settled);
+    if (denied) return denied;
     const current = records.get(r.id);
     if (current.ownerStopped || current.closed || currentExecution(current)?.id !== runId || decisionBlockingAttempt(current))
       return report(current);
@@ -1686,7 +1712,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const { attempt: direct, call, proof } = await live(r, thread, input, bound);
     const recheckDispatch = async () => {
       const final = await live(r, thread, input);
-      if (!preservesDispatch(proof.target.identity, final.proof.target.identity))
+      if (!sameLiveDispatch(proof, final.proof))
         throw new Error("BB dispatch evidence changed during " + action + ".");
       return final;
     };
@@ -1800,7 +1826,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         throw new Error("Inputs changed during " + stage + " clearance.");
       if (predecessorCall && predecessor) {
         const permission = await nativePermission(predecessorCall, predecessor.child);
-        if (permission) throw new Error(permission.evidence);
+        if (permission) throw new Error(permission.blocker.evidence);
       }
       const evidence = stage === "Archive" ? clearanceEvidence(r, before)
         : clearanceEvidence(r, before, outstandingRechecks(r));
@@ -1934,7 +1960,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       }
     }
     const permission = await nativePermission(call, thread);
-    if (permission) observation = permission;
+    if (permission) observation = permission.blocker;
     const drift = stage === "Apply" && !blockedDecision ? scopeChange(r, after) : undefined;
     let requestedDecision: Pick<OwnerDecision, "kind" | "question" | "evidence" | "consequence" | "planRevision"> | undefined;
     if (blockedDecision && !permission) {
@@ -1980,7 +2006,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (!permission) {
       const latePermission = await nativePermission(final.call, thread);
       if (latePermission) {
-        observation = latePermission;
+        observation = latePermission.blocker;
         requestedDecision = undefined;
         assessed = undefined;
       }

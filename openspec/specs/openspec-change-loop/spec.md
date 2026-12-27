@@ -1593,7 +1593,14 @@ Loop SHALL show a card above the composer of a parent thread that owns at least 
   4. an archive hold;
   5. a held or rejected launch;
   6. stopped by the owner;
-  7. the checkout held for delivery
+  7. a saved baseline adoption awaiting resume or resumed clearance;
+  8. the checkout held for delivery
+
+#### Scenario: The owner adopts an inspected interrupted baseline
+
+- **WHEN** the owning parent records a valid adoption of the inspected inputs
+- **THEN** the card shows the saved adoption awaiting resume, and after dispatch it shows the resumed attempt awaiting clearance while the adoption still governs that attempt
+- **AND** a new unresolved owner hold takes precedence, and the card uses only saved typed facts throughout
 
 #### Scenario: A preparation holds the checkout
 - **GIVEN** the parent owns an active preparation that is neither released nor promoted to a handoff
@@ -2240,6 +2247,8 @@ Loop status and the originating parent's completion report SHALL identify the ex
 - **WHEN** an attributable native denial is visible before result acceptance, arrives after acceptance but before advance, or ends the turn without a result
 - **THEN** advance, exact status and the parent report agree on the typed permission blocker, retaining the exact worker and available interaction ID and native remedy
 - **AND** a later saved permission blocker appears in the attempt panel alongside the previously accepted outcome, with diagnostic details available through exact owner status
+- **AND** when advance first observes the denial after acceptance, Loop retains it on the exact blocked attempt without a result replay and through a later eligible resume
+- **AND** the attempt panel exposes only the typed permission blocker, while historical exact owner status retains the original interaction details
 - **AND** the blocker never creates an answerable Loop scope decision or erases a saved judgment
 
 #### Scenario: Failure classification is independent of diagnostic prose
@@ -2562,6 +2571,13 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 - **THEN** Loop uses that trusted checkpoint and ordinary settled resume without asking the owner to adopt a baseline
 - **AND** changed or unproved inputs retain the applicable hold
 
+#### Scenario: Another Revise ends before clearance after a fresh Review
+
+- **GIVEN** a prior interruption remains recorded and a later Review iterate led to the current Revise, which ended before receiving a grant
+- **WHEN** the owner requests ordinary resume
+- **THEN** Loop checks the full live input fingerprint against the current Revise attempt's exact accepted Review predecessor
+- **AND** matching inputs allow ordinary settled resume, while changed or unproved inputs retain a baseline hold and create no successor, including when only planning inputs changed
+
 ### Requirement: Current evidence governs live phase actions and Stop
 
 Loop SHALL require fresh proof for clearance, new result acceptance, native Archive authorization and Stop cancellation. Loop SHALL check the latest durable facts that govern each action when recording its grant, acceptance, intent or cancellation claim. It SHALL preserve contradictory evidence across reload and stale observations. Compatible progress on the same target SHALL allow an otherwise eligible action to proceed.
@@ -2574,18 +2590,26 @@ Loop SHALL require fresh proof for clearance, new result acceptance, native Arch
 - **AND** the conflict survives a later save of the older clean observation, even if the original request and turn still match
 - **AND** an explicit owner Stop remains saved and the applicable claims stay held
 
+#### Scenario: Contradictory activity is visible in an incomplete dispatch history
+
+- **GIVEN** clearance, new result acceptance, Archive authorization or owner or panel Stop has read fresh proof of its exact target
+- **WHEN** a concurrent observer records a partial dispatch observation that positively contradicts that proof, including when the original request is absent or the history cannot establish a unique dispatch
+- **THEN** the same dispatch eligibility check at each commit uses the latest durable observation and refuses the stale action
+- **AND** stale or empty reads and reload preserve the conflict. Loop records no grant, acceptance, invocation authorization, intent, native PID, archive hold or cancellation claim for the refused action and sends no BB cancellation
+- **AND** an explicit owner Stop stays saved, including when the queued message disappears, and historical settlement still requires its own proof
+
 #### Scenario: A concurrent observation confirms the original dispatch
 
 - **GIVEN** a worker action or Stop has fresh proof of the original live turn and its other gates pass
-- **WHEN** an overlapping inspection records a matching request alone or the matching accepted start for that turn before the action commits
+- **WHEN** an overlapping inspection records compatible partial facts for that dispatch before the action commits, including a matching request alone or matching turn facts without the original request
 - **THEN** Loop preserves the compatible facts, grants clearance once, accepts the new result once, authorizes the one Archive invocation or claims and sends the eligible cancellation, as applicable
 - **AND** an unrelated notice or cleanup receipt leaves eligibility intact
 
 #### Scenario: Evidence for a live action is incomplete
 
-- **WHEN** a caller can identify the original request but cannot prove the exact original live turn required for the action
+- **WHEN** a fresh read is empty or partial and cannot prove the exact live turn required for the action
 - **THEN** Loop grants no clearance, accepts no new result, authorizes no native invocation and sends no active-turn cancellation
-- **AND** a status projection or a saved matching request identity supplies no missing authority
+- **AND** status can record dispatch evidence and supplies no missing authority for the action
 
 #### Scenario: A queued Stop target changes before cancellation
 

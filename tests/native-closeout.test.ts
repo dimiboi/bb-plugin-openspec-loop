@@ -35,14 +35,17 @@ function archiveProof(records: Store, record: Handoff, before: Evidence): LiveDi
     reserveAttempt(r, "Archive", { reason: "start" });
     const e = currentExecution(r)!;
     const workerId = "child";
-    const identity = { requestId: "spawn", turnId: "spawn-turn", startedAt: 2 };
+    const identity = { requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: "child-session" };
     e.dispatchedAt = 1;
     e.acknowledgedWorker = workerId;
     e.attachment = { workerId, at: 1 };
     e.dispatch = identity;
     bind(r, e.id);
     r.clearance = { before, phase: "Archive", call: e.call, child: workerId };
-    return { runId: e.id, workerId, target: { kind: "live", identity } };
+    return { runId: e.id, workerId, target: { kind: "live", identity, observation: { kind: "observed", facts: {
+      ...identity, requested: 1, started: 2, accepted: 3, original: true,
+      identifiedStart: true, identifiedAcceptance: true,
+    } } } };
   });
 }
 

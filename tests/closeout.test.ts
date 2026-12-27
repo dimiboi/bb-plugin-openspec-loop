@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { closeoutRows } from "../src/closeout.ts";
 import { currentExecution } from "../src/execution-record.ts";
 import { openHandoffs, type Record } from "../src/handoffs.ts";
-import { harness, request, target, workspace } from "./fixtures/workflow-harness.ts";
+import { advanceTo, harness, request, runPhase, target, workspace } from "./fixtures/workflow-harness.ts";
 
 type Fixture = ReturnType<typeof harness>;
 const brief = "agreed brief";
@@ -124,13 +124,42 @@ test("an answered decision is not shown as waiting for the owner", t => {
   assert.equal(only(held(f, "answered")).reason, "delivery");
 });
 
-test("a private interrupted-baseline hold projects as a decision", t => {
+test("a new interrupted-baseline hold projects as a decision despite an earlier adoption", t => {
   const f = harness(t);
   const saved = handoff(f, "interrupted-owner", r => {
     r.interrupted = { phase: "Apply", call: "fixture-call", hold: { ...question } };
+    r.decisionSources = { "fixture-earlier-hold": {
+      interruptedWriter: { phase: "Revise", call: "fixture-earlier-call" },
+      adoption: { fingerprint: "fixture-previously-adopted" },
+    } };
   });
   assert.deepEqual(only(held(f, "interrupted-owner")), { kind: "handoff", id: saved.id, change: saved.request.change,
     reason: "decision" });
+});
+
+test("the card distinguishes adopted inputs from a resumed Review awaiting clearance", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, { destination: "iterate", reason: "Plan incomplete",
+    findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] });
+  await advanceTo(f, handoff, "revise");
+  const revise = await runPhase(f, handoff);
+  f.snapshots.value = { ...f.snapshots.value, implementation: "partial implementation", full: "fixture-adopted" };
+  revise.h.calls[0].status = "failed";
+  await assert.rejects(f.api.resume("parent", handoff), /pending baseline/i);
+  const status = (await f.api.status("parent", handoff))!;
+  const hold = status.interruptedBaseline!;
+  const reason = () => only(f.reload().closeout("parent").rows).reason;
+  assert.equal(reason(), "decision");
+  await f.api.adopt("parent", handoff, status.attempt, hold.decisionId, hold.candidateFingerprint);
+  const adopted = reason();
+  await f.reload().resume("parent", handoff);
+  const awaitingClearance = reason();
+  await runPhase(f, handoff);
+  assert.equal(reason(), "delivery");
+  assert.deepEqual({ adopted, awaitingClearance }, {
+    adopted: "baseline-adopted", awaitingClearance: "baseline-awaiting-clearance",
+  });
 });
 
 test("the card reasons agree with the status disposition", async t => {

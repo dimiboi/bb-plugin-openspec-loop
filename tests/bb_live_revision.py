@@ -4,6 +4,7 @@ The driver observes; the native parent alone starts and advances Loop. Controlle
 fault workers are deterministic. Verify uses the exact economical native child.
 Imports, assessment, and unit tests launch no paid agents.
 """
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -260,32 +261,48 @@ def parent_advance_events(events, run, parent):
     """Observe exact commands in the parent history independently of wake-up."""
     if parent is None or run.get("originThreadId") != parent:
         return []
-    return [event for event in events if event.get("type") == "item/completed"
-            and event.get("data", {}).get("item", {}).get("type") == "commandExecution"
-            and advances_run(event["data"]["item"].get("command", ""), run["id"])
+    commands = [(event, event.get("scope", {}).get("turnId"), item.get("id"), item)
+                for event in events if event.get("type") == "item/completed"
+                and (item := event.get("data", {}).get("item", {})).get("type") == "commandExecution"]
+    completions = Counter((turn, item_id) for _, turn, item_id, _ in commands)
+    return [event for event, turn, item_id, item in commands if turn and item_id
+            and completions[turn, item_id] == 1 and advances_run(item.get("command", ""), run["id"])
             and _before(run.get("finishedAt"), _time(event))]
+
+
+def _advance_succeeded(item):
+    exit_code = item.get("exitCode")
+    return item.get("status") == "completed" and type(exit_code) is int and exit_code == 0 and not item.get("error")
 
 
 def successful_parent_advance_commands(events, run, parent):
     for event in parent_advance_events(events, run, parent):
         item = event["data"]["item"]
-        exit_code = item.get("exitCode")
-        if item.get("status") == "completed" and type(exit_code) is int and exit_code == 0 and not item.get("error"):
+        if _advance_succeeded(item):
             yield item
 
 
+def _advance_receipt(item, run_id):
+    receipts = [receipt for receipt in _objects(item.get("aggregatedOutput"))
+                if receipt.get("runId") == run_id and "disposition" in receipt]
+    if len(receipts) != 1:
+        return None
+    receipt = receipts[0]
+    return receipt if isinstance(receipt["disposition"], str) and type(receipt.get("checkoutReleased")) is bool else None
+
+
 def parent_advance_receipts(events, run, parent):
-    receipts = []
-    for item in successful_parent_advance_commands(events, run, parent):
-        for receipt in _objects(item.get("aggregatedOutput")):
-            if receipt.get("runId") == run["id"] and "disposition" in receipt:
-                receipts.append(receipt)
-    return receipts
+    return [receipt for item in successful_parent_advance_commands(events, run, parent)
+            if (receipt := _advance_receipt(item, run["id"])) is not None]
+
+
+def _released_archive(receipt):
+    return receipt.get("disposition") == "confirmed-archive" and receipt.get("checkoutReleased") is True
 
 
 def parent_archive_receipt(events, run, parent):
     return next((receipt for receipt in parent_advance_receipts(events, run, parent)
-                 if receipt.get("disposition") == "confirmed-archive" and receipt.get("checkoutReleased") is True), None)
+                 if _released_archive(receipt)), None)
 
 
 def owner_decision_report(evidence):
@@ -328,16 +345,21 @@ def terminal_settlement_blocker(evidence, threads, parent_queue_empty):
                 or any(thread.get("activity", {}).get(key, 1) != 0 for key in (
                     "activeBackgroundAgentCount", "activeBackgroundCommandCount", "activeWorkflowCount"))):
             return False
-    receipts = parent_advance_receipts(evidence.get("events", {}).get(evidence.get("parent"), []), latest,
-                                    evidence.get("parent"))
-    if receipts and receipts[-1].get("disposition") == "pending" and receipts[-1].get("settlement") and not receipts[-1].get("settling"):
-        return True
-    # A nonzero advance is also an observed refusal. Downstream artifacts cannot
-    # exist on this path and must not turn its known outcome into a timeout.
-    events = evidence.get("events", {}).get(evidence.get("parent"), [])
-    return any(isinstance(event["data"]["item"].get("exitCode"), int)
-               and event["data"]["item"]["exitCode"] != 0
-               for event in parent_advance_events(events, latest, evidence.get("parent")))
+    parent = evidence.get("parent")
+    events = evidence.get("events", {}).get(parent, [])
+    # BB supplies parent events in ascending sequence order. The latest exact
+    # exit or receipt determines the current blocker.
+    for event in reversed(parent_advance_events(events, latest, parent)):
+        item = event["data"]["item"]
+        exit_code = item.get("exitCode")
+        if type(exit_code) is int and exit_code != 0 and item.get("status") in ("completed", "failed"):
+            return True
+        receipt = _advance_receipt(item, latest["id"]) if _advance_succeeded(item) else None
+        if receipt is not None:
+            settlement = receipt.get("settlement")
+            return (receipt["disposition"] == "pending" and receipt["checkoutReleased"] is False
+                    and isinstance(settlement, str) and bool(settlement) and not receipt.get("settling"))
+    return False
 
 
 def intake_refused(events):

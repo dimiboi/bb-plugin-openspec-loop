@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Answer, Record as Handoff } from "./handoffs.ts";
+import { isDeepStrictEqual } from "node:util";
+import type { Answer, PermissionBlocker, Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
 import { assignmentTitle, phaseAssignment } from "./assignment.ts";
 import { currentExecution, savedLaterPermission } from "./execution-projection.ts";
@@ -10,16 +11,54 @@ export interface DispatchIdentity {
   requestId: string;
   turnId: string;
   startedAt: number;
+  providerSession: string;
 }
 
-export type DispatchObservation = (
-  { requestId: string; turnId?: never; startedAt?: never } | DispatchIdentity
-) & { competing?: true };
+export type OriginalDispatch =
+  { requestId: string; turnId?: never; startedAt?: never; providerSession?: never } | DispatchIdentity;
+
+export interface DispatchFacts extends Partial<DispatchIdentity> {
+  original?: boolean;
+  requested?: number;
+  started?: number;
+  accepted?: number;
+  completed?: number;
+  rejected?: number;
+  identifiedStart?: true;
+  identifiedAcceptance?: true;
+  identifiedCompletion?: true;
+}
+
+export type DispatchObservation = { kind: "observed"; facts: DispatchFacts } | { kind: "conflict" };
+
+// Missing facts add nothing. Event positions identify the same witness across reads.
+export function mergeDispatch(saved: DispatchObservation | undefined, observed: DispatchObservation | undefined): DispatchObservation | undefined {
+  if (!saved || !observed) return observed ?? saved;
+  if (saved.kind === "conflict" || observed.kind === "conflict") return { kind: "conflict" };
+  const facts = { ...saved.facts };
+  for (const key of Object.keys(observed.facts) as (keyof DispatchFacts)[]) {
+    const value = observed.facts[key];
+    if (value === undefined) continue;
+    if (facts[key] !== undefined && facts[key] !== value) return { kind: "conflict" };
+    Object.assign(facts, { [key]: value });
+  }
+  const { requested, started, accepted, completed, rejected } = facts;
+  const ordered = [requested, started, accepted, completed].filter(value => value !== undefined);
+  if (ordered.some((seq, i) => i > 0 && seq <= ordered[i - 1]) ||
+      (rejected !== undefined && (ordered.length > Number(requested !== undefined) ||
+        (requested !== undefined && rejected <= requested)))) return { kind: "conflict" };
+  return { kind: "observed", facts };
+}
+
+function liveObservation(observation: DispatchObservation | undefined) {
+  return observation?.kind === "observed" && observation.facts.original !== false &&
+    observation.facts.completed === undefined && observation.facts.rejected === undefined;
+}
 
 export type LiveDispatch = {
   runId: string;
   workerId: string;
-  target: { kind: "live"; identity: DispatchIdentity };
+  target: { kind: "live"; identity: DispatchIdentity; observation: Extract<DispatchObservation, { kind: "observed" }> };
 };
 export type InspectedDispatch = LiveDispatch | {
   runId: string;
@@ -27,28 +66,32 @@ export type InspectedDispatch = LiveDispatch | {
   target: { kind: "queued"; queueId: string };
 };
 
-export function preservesDispatch(previous: DispatchObservation | undefined, observed: DispatchObservation | undefined) {
+export function confirmsOriginal(previous: OriginalDispatch | undefined, observed: OriginalDispatch | undefined) {
   if (!previous) return true;
   if (!observed || previous.requestId !== observed.requestId) return false;
   return previous.turnId === undefined ||
-    (previous.turnId === observed.turnId && previous.startedAt === observed.startedAt);
+    (previous.turnId === observed.turnId && previous.startedAt === observed.startedAt && previous.providerSession === observed.providerSession);
 }
 
-export function mergeDispatch(saved: DispatchObservation | undefined, observed: DispatchObservation | undefined) {
-  if (!saved || !observed) return observed ?? saved;
-  const extendsSaved = preservesDispatch(saved, observed);
-  const progress = extendsSaved ? observed : saved;
-  // A shorter observation cannot erase progress or disqualifying activity already recorded.
-  return saved.competing || observed.competing || (!extendsSaved && !preservesDispatch(observed, saved))
-    ? { ...progress, competing: true as const }
-    : progress;
+export function recordDispatch(e: PhaseExecution, observation: DispatchObservation | undefined, original?: OriginalDispatch) {
+  const merged = mergeDispatch(e.dispatchObservation, observation);
+  const confirmed = original && confirmsOriginal(e.dispatch, original) ? original : e.dispatch;
+  if (isDeepStrictEqual(e.dispatchObservation, merged) && isDeepStrictEqual(e.dispatch, confirmed)) return false;
+  e.dispatchObservation = merged;
+  e.dispatch = confirmed;
+  return true;
+}
+
+export function sameLiveDispatch(before: LiveDispatch, after: LiveDispatch) {
+  return before.runId === after.runId && before.workerId === after.workerId &&
+    liveObservation(mergeDispatch(before.target.observation, after.target.observation));
 }
 
 export function matchesDispatchTarget(e: PhaseExecution, { runId, workerId, target }: InspectedDispatch) {
   if (e.id !== runId || e.attachment?.workerId !== workerId || e.completion || e.workerArchivedAt != null)
     return false;
-  return target.kind === "queued" ? target.queueId === e.attachment.queueId && !e.dispatch
-    : !e.dispatch?.competing && preservesDispatch(e.dispatch, target.identity);
+  return target.kind === "queued" ? target.queueId === e.attachment.queueId && !e.dispatchObservation
+    : liveObservation(mergeDispatch(e.dispatchObservation, target.observation));
 }
 
 export interface PhaseExecution {
@@ -67,7 +110,9 @@ export interface PhaseExecution {
   // The direct SDK reply and verified attachment are separate facts.
   acknowledgedWorker?: string;
   attachment?: { workerId: string; at: number; queueId?: string };
-  dispatch?: DispatchObservation;
+  // The original attribution anchors historical settlement and progress reporting.
+  dispatch?: OriginalDispatch;
+  dispatchObservation?: DispatchObservation;
   workerArchivedAt?: number;
   diagnostic?: string;
   launchHeld?: true;
@@ -80,6 +125,7 @@ export interface PhaseExecution {
     error?: string;
     providerCause?: string;
   };
+  latePermission?: PermissionBlocker;
   cancellation?: { workerId: string; at: number; source: "external" | "owner" | "abandoned";
     state: "requested" | "acknowledged" | "uncertain"; error?: string; claim?: { token: string; until: number } };
   deletionProof?: { workerId: string; checkedAt: number };
@@ -125,7 +171,8 @@ export function executionView(r: Handoff, e: PhaseExecution) {
   const attachment = e.attachment;
   const workerId = attachment?.workerId;
   const startedAt = e.dispatch?.startedAt;
-  const queued = !!attachment?.queueId && !e.dispatch;
+  const queueUnproven = !!attachment?.queueId && !e.dispatch;
+  const queued = queueUnproven && !e.dispatchObservation;
   const expiredDispatch = current && e.dispatchedAt !== undefined && (r.submission?.leaseUntil ?? Infinity) <= Date.now();
   const held = !workerId && (e.launchHeld || expiredDispatch || (current && (r.closed || r.ownerStopped)));
   const state: ExecutionState = e.completion?.kind ?? (e.cancellation ? "cancelling" :
@@ -133,7 +180,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     startedAt !== undefined ? "running" : queued ? "queued" : workerId ? "attached" :
     e.dispatchedAt !== undefined ? "dispatching" : "reserved");
   const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.cancellation;
-  const evidenceGap = e.cancellation && queued && !e.completion ? "queue-cancellation-unproven" : undefined;
+  const evidenceGap = e.cancellation && queueUnproven && !e.completion ? "queue-cancellation-unproven" : undefined;
   const acceptance = r.acceptances?.filter(a => !a.superseded && a.run === e.id && a.attempt === e.attempt &&
     a.call === e.call && a.phase === e.phase && a.child === workerId).at(-1);
   const { claim, ...cancellation } = e.cancellation ?? {} as NonNullable<PhaseExecution["cancellation"]>;
@@ -141,7 +188,8 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     runId: e.id, handoffId: r.id, phase: e.phase, title: e.title, attempt: e.attempt, callId: e.call, predecessor: e.predecessor,
     ownerThreadId: r.owner, change: r.request.change, reservedAt: e.reservedAt, dispatchedAt: e.dispatchedAt,
     current, state, active: active && state !== "held" && state !== "archived",
-    canStop: active && r.boundRunId === e.id && !e.dispatch?.competing && (state === "queued" || state === "running"),
+    canStop: active && r.boundRunId === e.id && (state === "queued" ||
+      (state === "running" && e.dispatch?.turnId !== undefined && liveObservation(e.dispatchObservation))),
     workerId, attachedAt: attachment?.at, startedAt, workerArchivedAt: e.workerArchivedAt,
     evidenceGap,
     diagnostic: evidenceGap ? "Awaiting exact BB cancellation or dispatch evidence for the original queued message."
