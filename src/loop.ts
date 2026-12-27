@@ -1754,15 +1754,16 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         });
       }
       const current = records.get(r.id);
+      const needsPlan = stage === "Review" || stage === "Revise";
+      const preparation = needsPlan ? records.preparation(r.id) : undefined;
       return {
         clearance: true,
         phase: stage,
         ...evidence,
         instruction: "The accepted list contains the original outcomes. The evidence map identifies the latest outcome per phase. Resolve outcome references to acceptanceId when present, otherwise to call." +
           (stage === "Archive" ? "" : " Rechecks identify outstanding checker findings and repairs. For decisions and revisions, fromRequest points to an accepted request, fromBlocker points to an observed blocker, and fromReview points to an accepted Review outcome. A linked answer can carry an independent BB error directly. A finding records drift observed outside an accepted outcome. Use the recorded owner answers in order."),
-        ...(stage !== "Archive" && {
-          ...(current.approved && (stage === "Review" || stage === "Revise") && { approved: current.approved }),
-        }),
+        ...(needsPlan && current.approved && { approved: current.approved }),
+        ...(preparation?.promoted && { brief: preparation.brief }),
         skill: source,
         findings: review?.findings ?? [],
         ...(review && { requirements: review.requirements }),

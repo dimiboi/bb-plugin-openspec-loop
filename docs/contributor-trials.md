@@ -18,7 +18,9 @@ sh tests/pinned-node.sh python3 tests/review-integration.py --case conflict
 sh tests/pinned-node.sh python3 tests/review-integration.py --case stop
 ```
 
-Review checks the worker’s environment, selection, permission inheritance and the exact completion notice. The Archive cases drop the helper reply and verify one invocation, the disposition and whether settlement permits release. All cases check service shutdown, closed ports and scratch removal.
+The Review case checks a direct named start for the worker’s environment, selection, inherited permissions and exact completion notice. It then promotes a preparation whose plan omits one criterion. The deterministic worker supplies a located finding and requests authority to change a different criterion twice. The case records and resumes both decisions, restarting the disposable BB server and host daemon after the first answer. It checks the original brief, ordered answers, the repaired plan and the evolved evidence through first Apply clearance. It checks actual BB dispatch input, clearance, diagnostics and delivery reports for the brief boundary and preservation of the worker’s paraphrased evidence.
+
+The Archive cases drop the helper reply and verify one invocation, the disposition and whether settlement permits release. All cases check service and worker shutdown, closed ports and scratch removal.
 
 ## Packaged delivery matrix
 

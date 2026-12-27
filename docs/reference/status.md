@@ -10,6 +10,8 @@ Without an ID, a lone active preparation returns its receipt. In the remaining c
 
 A preparation receipt includes `preparation: true`, `id`, `change`, `request`, `brief`, `workspace`, `owner`, `projectId`, `environmentId`, `hostId`, `reservedAt` and `planIdentity` (which can be null before scaffolding). `workspace` includes the pinned `checkout`, `planningRoot`, `changeDir` and any `store`. The booleans `released` and `checkoutReleased` reflect release. When present, `releasedAt` records its time, `staleRelease` records why another intake released this preparation and `automatic` lists stale releases that cleared the way for this preparation. Look up a released preparation by ID. After promotion that same ID looks up the handoff.
 
+The owning parent can read the original brief in its preparation receipt. After promotion, Loop supplies the stored brief through successful Review and Revise [clearance](phases.md) only. Delivery status, launch arguments and Loop's diagnostics omit text from the preparation. Status preserves accepted result text and decision evidence as submitted, so workers use paraphrases and artifact locations when reporting about scope.
+
 ## Delivery fields
 
 An omitted key is absent from JSON. A nullable key can be present as JSON `null`. The `report` function defines delivery fields. [Implementation](../../src/loop.ts)

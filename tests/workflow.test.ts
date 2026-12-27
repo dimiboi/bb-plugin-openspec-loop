@@ -104,6 +104,203 @@ test("Review iterate runs Revise and re-checks; Revise next returns to Review", 
   await advanceTo(f, id, "apply");
 });
 
+test("prepared Review and Revise receive the original brief across reload and ordered scope answers", async t => {
+  const f = harness(t);
+  const brief = 'Delivery agreement "alpine"\n- Show a UTC timestamp beside the greeting.\n- Default the greeting to "Amber".\n';
+  function withoutBrief(value: unknown) {
+    const serialized = JSON.stringify(value);
+    for (const line of brief.trimEnd().split("\n"))
+      assert.ok(!serialized?.includes(JSON.stringify(line).slice(1, -1)), "unexpected brief text");
+  }
+  async function refused(action: () => Promise<unknown>, reason: RegExp) {
+    await assert.rejects(action, (error: Error) => {
+      withoutBrief(error.message);
+      assert.match(error.message, reason);
+      return true;
+    });
+  }
+  const proposal = { path: "proposal.md", content: "# Greeting\nDefault the greeting to Amber.\n" };
+  let plan = { defaultGreeting: "Amber", showsTimeInUtc: false };
+  f.hooks.approvedPlan = () => [proposal];
+  f.hooks.beforeSpawn = input => {
+    withoutBrief(input);
+    const { prompt } = input;
+    if (/^(Review|Revise) /.test(prompt)) {
+      assert.match(prompt, /check the plan against its agreed outcome, constraints and acceptance criteria/);
+      assert.match(prompt, /Use the recorded owner answers in order. The latest authorized direction governs/);
+      assert.match(prompt, /Preserve unaffected criteria/);
+      assert.match(prompt, /Cite the affected artifact path and section and paraphrase/);
+      assert.match(prompt, /Omit the raw brief and verbatim excerpts from results \(including reasons, findings and checks\), decision requests and their evidence, and diagnostics/);
+    }
+  };
+  const preparation = await f.api.prepare("parent", request, brief, true);
+  assert.ok(preparation && "brief" in preparation);
+  assert.equal(preparation.brief, brief);
+  assert.equal(f.api.preparationStatus("parent", preparation.id)?.brief, brief);
+  assert.throws(() => f.api.preparationStatus("sibling", preparation.id), error => {
+    withoutBrief(String(error));
+    return /owning parent/.test(String(error));
+  });
+  f.hooks.afterSpawn = async () => {
+    delete f.hooks.afterSpawn;
+    const pending = await f.api.status("parent", preparation.id, false);
+    assert.ok(pending);
+    assert.equal(pending.execution.workerId, undefined);
+    withoutBrief(pending);
+    const worker = f.publish(preparation.id, "Review").calls[0].childThreadId;
+    await refused(() => phaseCall(f, worker, { handoff: preparation.id, attempt: pending.attempt,
+      phase: "Review", action: "begin" }), /Wait read-only.*bound Loop submission/);
+    assert.equal(current(f, preparation.id).clearance, undefined);
+  };
+  const launch = (await f.api.start("parent", request))!;
+  assert.ok(launch.execution.workerId, launch.submissionDiagnostic);
+  withoutBrief(launch);
+  const id = launch.handoff;
+  assert.equal(id, preparation.id);
+  assert.equal(f.api.preparationStatus("parent", id), null);
+  f.api = f.reload();
+
+  const finding = {
+    ...iterateOutcome, reason: "The plan leaves out the time display.",
+    findings: [{ location: "proposal.md#Greeting", evidence: "The proposal specifies only the greeting default.",
+      expected: "Specify a time display in UTC." }],
+  };
+  const decision = {
+    kind: "scope" as const, question: "Which greeting default should the plan specify?",
+    evidence: "proposal.md#Greeting specifies a default while the product choice is unsettled.",
+    consequence: "The default changes and needs independent review.", planRevision: true,
+  };
+  const answers: { id: string; answer: string }[] = [];
+  const reporting: { attempt: string; result: typeof finding | typeof escalateOutcome; requested?: typeof decision }[] = [];
+
+  async function begin(phase: "Review" | "Revise" | "Apply") {
+    const r = current(f, id);
+    const call = f.publish(id, phase).calls[0];
+    const input = { handoff: id, attempt: r.args.attempt, phase };
+    if (!r.latest) {
+      await refused(() => phaseCall(f, "thr_fixture_sibling", { ...input, action: "begin" }), /verified Loop attachment/);
+      f.hooks.snapshot = () => ({ ...f.snapshots.value, plan: "drifted" });
+      await refused(() => phaseCall(f, call.childThreadId, { ...input, action: "begin" }), /changed since admission/);
+      delete f.hooks.snapshot;
+      const report = await f.api.status("parent", id, false);
+      assert.match(report?.beginRefusal?.error ?? "", /changed since admission/);
+      withoutBrief(report);
+    }
+    const response = await phaseCall(f, call.childThreadId, { ...input, action: "begin" });
+    assert.ok("clearance" in response && response.clearance, phase + " clearance");
+    const { brief: delivered, ...rest } = response;
+    withoutBrief(rest);
+    if (phase !== "Apply") {
+      assert.equal(delivered, brief, phase + " must receive the original brief");
+      assert.deepEqual(response.approved, [proposal]);
+    } else {
+      assert.ok(!Object.hasOwn(response, "brief"));
+    }
+    for (const { attempt, result, requested } of reporting) {
+      assert.deepEqual(response.accepted.filter(entry => entry.attempt === attempt)
+        .map(entry => ({ result: entry.result, requested: entry.requested })), [{ result, requested }]);
+    }
+    assert.deepEqual(response.answers?.map(({ id, answer }) => ({ id, answer })), answers);
+    if (phase !== "Review") {
+      const opened = await phaseCall(f, call.childThreadId, { ...input, action: "opened" });
+      withoutBrief(opened);
+    }
+    return { call, input, response };
+  }
+
+  type PhaseCall = Awaited<ReturnType<typeof begin>>;
+  async function submit({ call, input }: PhaseCall, result: typeof finding | typeof escalateOutcome | typeof nextOutcome,
+    requested?: typeof decision) {
+    const response = await phaseCall(f, call.childThreadId, { ...input, action: "result", result, decision: requested });
+    withoutBrief(response);
+    assert.deepEqual(response, { accepted: true });
+    if (result.destination !== "next") {
+      const report = await f.api.status("parent", id, false);
+      withoutBrief(report);
+      assert.deepEqual(report?.latest?.result, result);
+      assert.deepEqual(report?.execution.acceptance?.result, result);
+      assert.deepEqual(report?.execution.acceptance?.requested, requested);
+      reporting.push({ attempt: input.attempt, result, requested });
+    }
+  }
+  async function settle({ call }: PhaseCall) {
+    call.status = "succeeded";
+    await f.api.execution.settled({
+      outcome: "completed", thread: await f.bb.sdk.threads.get({ threadId: call.childThreadId }), lastAssistantText: null,
+    });
+  }
+  async function answerAndResume(call: PhaseCall, answer: string) {
+    await submit(call, escalateOutcome, decision);
+    const saved = current(f, id);
+    assert.ok(saved.decision);
+    const decisionId = saved.decision.id;
+    assert.throws(() => f.api.answer("thr_fixture_sibling", id, call.input.attempt, decisionId, answer), /owning parent/);
+    assert.throws(() => f.api.answer("parent", id, "stale-attempt", decisionId, answer), /Stale owner decision/);
+    withoutBrief(f.api.answer("parent", id, call.input.attempt, decisionId, answer));
+    answers.push({ id: saved.decision.id, answer });
+    f.api = f.reload();
+    const repeatBegin = () => phaseCall(f, call.call.childThreadId, { ...call.input, action: "begin" });
+    await refused(repeatBegin, /decision.*pending/i);
+    withoutBrief(await f.api.status("parent", id, false));
+    await refused(() => f.api.resume("parent", id), /running|settle|active/i);
+    await settle(call);
+    const count = f.dispatches.length;
+    withoutBrief(await f.api.advance("parent", saved.boundRunId!));
+    assert.equal(f.dispatches.length, count);
+    withoutBrief(await f.api.resume("parent", id));
+    assert.equal(current(f, id).args.entry, "revise");
+    await refused(repeatBegin, /current, bound Loop submission/);
+    assert.throws(() => f.api.answer("parent", id, call.input.attempt, decisionId, answer), /Stale owner decision/);
+  }
+  function revisePlan(revision: PhaseCall, showsTimeInUtc: boolean) {
+    const direction = revision.response.answers?.at(-1)?.answer;
+    const defaultGreeting = direction?.match(/^Use (\w+) for the default\.$/)?.[1];
+    assert.ok(defaultGreeting);
+    plan = { defaultGreeting, showsTimeInUtc };
+    const full = JSON.stringify(plan);
+    f.snapshots.value = { ...f.snapshots.value, full, plan: full, meaning: full };
+  }
+
+  const initial = await begin("Review");
+  assert.equal(plan.showsTimeInUtc, false);
+  await submit(initial, finding);
+  await settle(initial);
+  await advanceTo(f, id, "revise");
+  await answerAndResume(await begin("Revise"), "Use Birch for the default.");
+
+  const firstRevision = await begin("Revise");
+  revisePlan(firstRevision, false);
+  assert.deepEqual(plan, { defaultGreeting: "Birch", showsTimeInUtc: false });
+  await submit(firstRevision, nextOutcome);
+  await settle(firstRevision);
+  await advanceTo(f, id, "review");
+  await answerAndResume(await begin("Review"), "Use Cedar for the default.");
+
+  const secondRevision = await begin("Revise");
+  revisePlan(secondRevision, true);
+  await submit(secondRevision, nextOutcome);
+  await settle(secondRevision);
+  await advanceTo(f, id, "review");
+  const cleanReview = await begin("Review");
+  assert.deepEqual(plan, { defaultGreeting: "Cedar", showsTimeInUtc: true });
+  await submit(cleanReview, nextOutcome);
+  await settle(cleanReview);
+  await advanceTo(f, id, "apply");
+  await begin("Apply");
+});
+
+test("direct named Review clears without a preparation or a brief", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  assert.equal(f.store.preparation(handoff), undefined);
+  const { childThreadId } = f.publish(handoff, "Review").calls[0];
+  const response = await phaseCall(f, childThreadId, {
+    handoff, attempt: current(f, handoff).args.attempt, phase: "Review", action: "begin",
+  });
+  assert.ok("clearance" in response && response.clearance);
+  assert.ok(!Object.hasOwn(response, "brief"));
+});
+
 test("native Review findings allow checker repair but still veto a clean result", async t => {
   const f = harness(t);
   const id = (await f.api.start("parent", request))!.handoff;

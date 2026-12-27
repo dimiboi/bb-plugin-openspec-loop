@@ -13,6 +13,10 @@ const reviewDirectionParts = [
 
 const beginInstructions = "Call openspec_loop_phase begin with handoff, attempt and phase. Obtain clearance before accessing the change. Wait read-only if pending. Successful begin supplies the pinned workspace, selected skill, prior accepted outcomes, owner answers and any pending revision. Resolve outcome references to acceptanceId when present, otherwise to call in accepted.";
 
+const preparedScopeInstructions = "When begin supplies an original brief, check the plan against its agreed outcome, constraints and acceptance criteria. " +
+  "Use the recorded owner answers in order. The latest authorized direction governs where it changes the brief or an earlier answer. Preserve unaffected criteria. " +
+  "Cite the affected artifact path and section and paraphrase only the applicable scope. Omit the raw brief and verbatim excerpts from results (including reasons, findings and checks), decision requests and their evidence, and diagnostics.";
+
 const finishInstructions = "Never end a turn before calling openspec_loop_phase with your result. Split a command that cannot finish within the foreground limit into smaller foreground commands, or wait for it inside this same call. Stop a command you cannot wait for, then return escalate naming it. If the phase result returns a correction, follow it and submit again in this same call.";
 
 const resultInstructions = "Submit your complete reason, findings and checks with openspec_loop_phase result and destination next, iterate or escalate. Use next to advance to the fixed next phase, iterate only from Review or Verify to send findings to the fixed corrective phase and be checked again, and escalate to end the run for the parent. Only with escalate, you may include a decision with kind routine, scope or permission, question, evidence, consequence and planRevision. Only kind scope may set planRevision: true. Loop records the result itself";
@@ -59,6 +63,7 @@ export function phaseAssignment(args: Submission, phase: Phase) {
   return [
     phase + " " + args.change,
     directions[phase],
+    (phase === "Review" || phase === "Revise") && preparedScopeInstructions,
     phase === "Apply" && args.rechecks?.Verify && repairGuidance,
     args.interrupted && phase === "Review" &&
       "Compare the live plan, task checkboxes and implementation diff against interrupted.trusted and the write grant in clearance. Return next only for understood, in-scope effects. Return escalate for uncertain or unauthorized effects.",
