@@ -38,6 +38,8 @@ const openButtonClass =
 const stateLabels: Record<LoopRunView["state"], string> = {
   reserved: "Reserved",
   dispatching: "Dispatching",
+  queued: "Queued",
+  attached: "Attached",
   running: "Running",
   held: "Held",
   cancelling: "Cancelling",
@@ -56,9 +58,20 @@ const cancellationLabels: Record<NonNullable<LoopRunView["cancellation"]>, strin
   uncertain: "BB stop acknowledgement unavailable.",
 };
 
-function runTitle(run: LoopRunView) {
-  return `${run.phase}: ${run.change}`;
-}
+const outcomeLabels: Record<NonNullable<LoopRunView["outcome"]>, string> = {
+  next: "Next phase requested",
+  iterate: "Needs another pass",
+  escalate: "Needs owner attention",
+};
+
+const blockerLabels: Record<NonNullable<LoopRunView["blocker"]>, string> = {
+  "native-review": "OpenSpec review blocked",
+  "native-archive": "OpenSpec archive blocked",
+  decision: "Owner decision required",
+  revision: "Plan revision required",
+  permission: "BB permission blocked",
+  "checker-progress": "Checker stopped",
+};
 
 function runActivityState(run: LoopRunView): ActivityRowState {
   if (run.state === "failed" || run.state === "rejected") return "failed";
@@ -94,7 +107,8 @@ function RunDuration({ run }: { run: LoopRunView }) {
     return () => window.clearInterval(interval);
   }, [ticking]);
   if (run.startedAt === null || (!ticking && run.finishedAt === null)) return null;
-  return <span className="shrink-0 text-2xs tabular-nums text-subtle-foreground">{formatDuration(run.startedAt, run.finishedAt ?? now)}</span>;
+  return <span className="shrink-0 text-2xs tabular-nums text-subtle-foreground"
+    title="Elapsed time since the BB turn started">{formatDuration(run.startedAt, run.finishedAt ?? now)}</span>;
 }
 
 function buildProgress(run: LoopRunView): WorkflowProgressSnapshot {
@@ -102,15 +116,15 @@ function buildProgress(run: LoopRunView): WorkflowProgressSnapshot {
   const agentState: WorkflowProgressAgentState =
     run.state === "completed" ? "done" :
     run.state === "failed" ? "failed" :
-    run.state === "cancelled" ? "cancelled" :
-    run.state === "running" || run.state === "cancelling" ? "running" : "queued";
+    run.state === "cancelled" || run.state === "interrupted" ? "cancelled" :
+    run.state === "running" || run.state === "cancelling" && run.startedAt !== null ? "running" : "queued";
   return {
     phases: [{ index: 1, title: run.phase }],
     agents: run.workerId === null ? [] : [{
       id: run.workerId,
       actionable: true,
       index: 1,
-      label: runTitle(run),
+      label: run.title,
       state: agentState,
       model,
       attempt: 1,
@@ -133,6 +147,14 @@ function RunProgress({ run }: { run: LoopRunView }) {
       {run.cancellation && (
         <p role="status" className="px-2 py-1 text-xs text-muted-foreground">{cancellationLabels[run.cancellation]}</p>
       )}
+      {run.outcome && <p className="px-2 py-1 text-xs text-muted-foreground">Loop result · {outcomeLabels[run.outcome]}</p>}
+      {run.blocker && <p className="px-2 py-1 text-xs text-muted-foreground">{blockerLabels[run.blocker]}</p>}
+      {run.closeout && (run.closeout.archiveConfirmed || run.closeout.checkoutReleased) && (
+        <div className="space-y-1 px-2 py-1 text-xs text-muted-foreground">
+          {run.closeout.archiveConfirmed && <p>Archive confirmed</p>}
+          <p>{run.closeout.checkoutReleased ? "Checkout released" : "Checkout held"}</p>
+        </div>
+      )}
       <WorkflowProgress
         progress={buildProgress(run)}
         settled={!run.active && run.state !== "cancelling"}
@@ -146,6 +168,7 @@ function RunProgress({ run }: { run: LoopRunView }) {
 }
 
 function RunStrip({ run, className }: { run: LoopRunView; className?: string }) {
+  if (!run.active && run.state !== "completed" && run.state !== "failed") return null;
   return (
     <WorkflowPhaseStrip
       progress={buildProgress(run)}
@@ -186,7 +209,7 @@ function useOpenRun(run: LoopRunView) {
   const panel = experimental_useAppPanel();
   return () => panel.openTab({
     tab: { id: loopRunTabId, context: { kind: "thread" }, availability: "action" },
-    title: runTitle(run),
+    title: run.title,
     params: { runId: run.runId },
   });
 }
@@ -197,8 +220,8 @@ function RunSummary({ run }: { run: LoopRunView }) {
     <>
       <ActivityRowIcon state={activity} name="Workflow" className="size-3.5 shrink-0" />
       <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-        <ActivityRowText state={activity} className="min-w-0 truncate no-underline" title={runTitle(run)}>
-          {runTitle(run)}
+        <ActivityRowText state={activity} className="min-w-0 truncate no-underline" title={run.title}>
+          {run.title}
         </ActivityRowText>
         <RunDuration run={run} />
       </span>
@@ -227,7 +250,7 @@ function RunDisclosure({ run, preview, children }: { run: LoopRunView; preview?:
           id={toggleId}
           aria-expanded={expanded}
           aria-controls={bodyId}
-          aria-label={`OpenSpec Loop: ${runTitle(run)}`}
+          aria-label={`OpenSpec Loop: ${run.title}`}
           onClick={focus.onTriggerClick}
           className={cn(preview ? activityRowClass(runActivityState(run), headerButtonClass) : headerButtonClass,
             PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS)}
@@ -237,7 +260,7 @@ function RunDisclosure({ run, preview, children }: { run: LoopRunView; preview?:
           <PromptStackChevron isExpanded={expanded} />
         </button>
         {!preview && (
-          <button type="button" className={openButtonClass} aria-label={`Open ${runTitle(run)} in side panel`} onClick={openRun}>
+          <button type="button" className={openButtonClass} aria-label={`Open ${run.title} in side panel`} onClick={openRun}>
             <Icon name="ArrowRight" className="size-3.5" aria-hidden />
           </button>
         )}
@@ -258,7 +281,6 @@ function RunDisclosure({ run, preview, children }: { run: LoopRunView; preview?:
             {preview && (
               <div className="flex flex-wrap gap-x-2 px-2 text-2xs text-subtle-foreground">
                 <code className="break-all">{run.runId}</code>
-                {run.resultAvailable && <span>Loop result accepted</span>}
               </div>
             )}
           </div>
@@ -267,7 +289,7 @@ function RunDisclosure({ run, preview, children }: { run: LoopRunView; preview?:
               <PromptStackCollapseRow
                 buttonRef={focus.collapseRef}
                 controlsId={bodyId}
-                label={`Collapse ${runTitle(run)}`}
+                label={`Collapse ${run.title}`}
                 onCollapse={focus.onCollapseClick}
               />
             </div>
@@ -376,7 +398,7 @@ function PanelLoaded({ threadId, runId }: { threadId: string; runId: string }) {
       const outcome = await stopRun.mutate({ ownerThreadId: threadId, runId, workerId });
       if (!outcome.cancellationRecorded) setStopError("This worker is no longer eligible for panel Stop.");
     } catch {
-      setStopError("Could not confirm the Stop request. Inspect the saved run state.");
+      setStopError("Could not confirm the Stop request.");
     } finally {
       await query.refetch();
       setStopping(false);
@@ -387,7 +409,7 @@ function PanelLoaded({ threadId, runId }: { threadId: string; runId: string }) {
     <div className="flex h-full min-h-0 flex-col bg-border" aria-label="OpenSpec Loop run details">
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="flex items-start gap-2">
-          <h2 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{runTitle(run)}</h2>
+          <h2 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{run.title}</h2>
           <RunState run={run} />
         </div>
         <div className="mt-2 flex items-center gap-2">
@@ -396,7 +418,8 @@ function PanelLoaded({ threadId, runId }: { threadId: string; runId: string }) {
         <RunStrip run={run} className="mt-3" />
         {stopError && (
           <p role="alert" className="mt-3 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-destructive-text">
-            {stopError}
+            {stopError} This panel shows saved state. In the owning parent, run{" "}
+            <code className="break-all">bb openspec-loop status {runId} --json</code> for current evidence.
           </p>
         )}
         {query.error && <div className="mt-3"><RefreshWarning /></div>}
@@ -423,8 +446,6 @@ function PanelLoaded({ threadId, runId }: { threadId: string; runId: string }) {
               </button>
             )}
           </dd>
-          <dt className="text-subtle-foreground">Loop result</dt>
-          <dd className="text-right">{run.resultAvailable ? "Accepted" : "—"}</dd>
         </dl>
       </div>
       {run.canStop && workerId !== null && (

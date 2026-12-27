@@ -1,12 +1,13 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { executionView } from "./execution-record.ts";
 import type { phaseExecution } from "./phase-execution.ts";
-import { loopUiRpcContract, publicLaunchDiagnostics, type LoopRunView } from "./ui-contract.ts";
+import { loopUiRpcContract, publicLaunchDiagnostics, runOutcome, type LoopRunView } from "./ui-contract.ts";
 
 type ExecutionView = ReturnType<typeof executionView>;
 
 function publicDiagnostic(run: ExecutionView): string | null {
   // SDK and provider errors can contain private inputs. The parent CLI has the exact diagnostics.
+  if (run.evidenceGap === "queue-cancellation-unproven") return run.diagnostic ?? null;
   switch (run.state) {
     case "held":
     case "rejected": return publicLaunchDiagnostics[run.state];
@@ -16,22 +17,26 @@ function publicDiagnostic(run: ExecutionView): string | null {
         : "BB recorded a failure for this execution. The owning parent can inspect Loop status.";
     case "reserved":
       return run.diagnostic ? publicLaunchDiagnostics.reserved : null;
+    case "archived":
+      return "BB archived the worker. Loop is awaiting exact completion evidence.";
     default: return null;
   }
 }
 
 function runView(run: ExecutionView): LoopRunView {
-  const { runId, change, phase, state, active, canStop, reservedAt, selection } = run;
+  const { runId, change, phase, title, state, active, canStop, reservedAt, selection } = run;
   const { provider, model, reasoningLevel } = selection;
   return {
-    runId, change, phase, state, active, canStop, reservedAt,
+    runId, change, phase, title, state, active, canStop, reservedAt,
     workerId: run.workerId ?? null,
-    startedAt: run.attachedAt ?? null,
+    startedAt: run.startedAt ?? null,
     finishedAt: run.completion?.at ?? null,
     selection: { provider, model, reasoningLevel },
     diagnostic: publicDiagnostic(run),
     cancellation: run.cancellation?.state ?? null,
-    resultAvailable: !!run.acceptance,
+    outcome: runOutcome.safeParse(run.acceptance?.result).data?.destination ?? null,
+    blocker: run.blocker ?? null,
+    closeout: run.closeout ?? null,
   };
 }
 

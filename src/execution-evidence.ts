@@ -1,13 +1,28 @@
 // Adapted from BB Workflows (BB 0.52.0), service.ts. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { promptDigest, type PhaseExecution } from "./execution-record.ts";
-import { failureCause, workerLifecycle } from "./worker-settlement.ts";
+import { mergeDispatch, promptDigest, type DispatchFacts, type DispatchIdentity, type DispatchObservation,
+  type LiveDispatch, type OriginalDispatch, type PhaseExecution } from "./execution-record.ts";
+import { failureCause } from "./worker-settlement.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Event = Awaited<ReturnType<Sdk["threads"]["events"]["list"]>>[number];
 type Requested = Extract<Event, { type: "client/turn/requested" }>;
-const types = ["client/turn/requested", "client/turn/rejected", "turn/started", "turn/input/accepted",
-  "turn/completed", "provider/error"] as const;
+interface DispatchEvidence {
+  observation?: DispatchObservation;
+  original?: OriginalDispatch;
+  completion?: PhaseExecution["completion"];
+  problem?: string;
+}
+
+export function liveDispatch({ observation }: DispatchEvidence): LiveDispatch["target"] | undefined {
+  if (observation?.kind !== "observed" || observation.facts.completed !== undefined || observation.facts.rejected !== undefined)
+    return;
+  const identity = turnIdentity(observation.facts);
+  if (identity) return { kind: "live", identity, observation };
+}
+const dispatchTypes = ["client/thread/start", "client/turn/start", "client/turn/requested", "client/turn/rejected",
+  "turn/started", "turn/input/accepted", "turn/completed"] as const;
+const types = [...dispatchTypes, "provider/error"] as const;
 
 export async function executionEvents(sdk: Sdk, threadId: string) {
   const events: Event[] = [];
@@ -38,62 +53,113 @@ export function matchesExecution(options: { model: string; permissionMode: strin
     options.permissionMode === e.permissionMode;
 }
 
-export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExecution) {
-  const requests = events.filter(event => event.type === "client/turn/requested");
-  const roots = requests.filter(({ data }) => data.source === "spawn" && data.target.kind === "thread-start" &&
-    data.originPluginId === pluginId && data.retryOfRequestId === undefined && data.retryAttempt === undefined);
-  if (!roots.length) {
-    if (e.attachment?.requestId) throw new Error("BB no longer has the attached spawn request " + e.attachment.requestId);
-    return undefined;
+function spawnRequest({ data }: Requested, pluginId: string) {
+  return data.source === "spawn" && data.target.kind === "thread-start" &&
+    data.originPluginId === pluginId && data.retryOfRequestId === undefined && data.retryAttempt === undefined;
+}
+
+function originalRequest(event: Requested, pluginId: string, e: PhaseExecution) {
+  if (!spawnRequest(event, pluginId)) return false;
+  const { input, execution } = event.data;
+  const inputProof = input.length ? exactInput(input, e.promptDigest) : undefined;
+  const executionProof = execution?.model && execution.reasoningLevel && execution.permissionMode && e.permissionMode
+    ? matchesExecution(execution, e) : undefined;
+  if (inputProof === false || executionProof === false) return false;
+  if (inputProof && executionProof) return true;
+}
+
+function eventFacts(event: Event, pluginId: string, e: PhaseExecution): DispatchFacts | undefined {
+  const turn = event.scope.kind === "turn" ? { turnId: event.scope.turnId } : {};
+  switch (event.type) {
+    case "client/thread/start":
+    case "client/turn/start":
+      return {};
+    case "client/turn/requested": {
+      const { requestId } = event.data;
+      const original = originalRequest(event, pluginId, e);
+      return { requested: event.seq, ...(requestId && { requestId, ...(original !== undefined && { original }) }) };
+    }
+    case "client/turn/rejected": {
+      const { requestId } = event.data;
+      return { ...turn, rejected: event.seq, ...(requestId && { requestId }) };
+    }
+    case "turn/started":
+    case "turn/input/accepted":
+    case "turn/completed": {
+      const providerSession = event.data.providerThreadId;
+      const identified = !!turn.turnId && !!providerSession;
+      const identity = { ...turn, ...(providerSession && { providerSession }) };
+      if (event.type === "turn/started")
+        return { ...identity, started: event.seq, startedAt: event.createdAt, ...(identified && { identifiedStart: true }) };
+      if (event.type === "turn/completed")
+        return { ...identity, completed: event.seq, ...(identified && { identifiedCompletion: true }) };
+      const requestId = event.data.clientRequestId;
+      return { ...identity, accepted: event.seq, ...(requestId && {
+        requestId, ...(identified && { identifiedAcceptance: true }),
+      }) };
+    }
   }
+}
+
+function observe(events: Event[], pluginId: string, e: PhaseExecution) {
+  let observation: DispatchObservation | undefined;
+  for (const event of events) {
+    const facts = eventFacts(event, pluginId, e);
+    if (facts) observation = mergeDispatch(observation, { kind: "observed", facts });
+  }
+  return observation;
+}
+
+function turnIdentity(facts: DispatchFacts): DispatchIdentity | undefined {
+  const { requestId, turnId, startedAt, providerSession } = facts;
+  if (facts.original && requestId && turnId && startedAt !== undefined && providerSession &&
+      facts.identifiedStart && facts.identifiedAcceptance)
+    return { requestId, turnId, startedAt, providerSession };
+}
+
+// Historical attribution selects the original request's lifecycle, even in a worker with later dispatches.
+function originalEvents(events: Event[], pluginId: string) {
+  const roots = events.filter((event): event is Requested => event.type === "client/turn/requested" && spawnRequest(event, pluginId));
+  if (roots.length !== 1) return [];
   const [request] = roots;
   const { requestId } = request.data;
-  if (roots.length !== 1 || !requestId || (e.attachment?.requestId && requestId !== e.attachment.requestId) || requests.filter(row => row.data.requestId === requestId).length !== 1 ||
-      !exactInput(request.data.input, e.promptDigest) || !matchesExecution(request.data.execution, e))
-    throw new Error("Missing or conflicting BB spawn request for Loop run " + e.id);
-  const accepts = events.filter(event => event.type === "turn/input/accepted")
-    .filter(event => event.data.clientRequestId === requestId);
-  const rejections = events.filter(event => event.type === "client/turn/rejected")
-    .filter(event => event.data.requestId === requestId);
-  if (accepts.length > 1 || rejections.length > 1 || (accepts.length && rejections.length))
-    throw new Error("Conflicting BB dispatch outcome for request " + requestId);
-  const [rejection] = rejections;
-  if (rejection) {
-    if (rejection.seq <= request.seq) throw new Error("BB dispatch rejection precedes its request " + requestId);
+  const outcomes = events.filter(event =>
+    (event.type === "turn/input/accepted" && event.data.clientRequestId === requestId) ||
+    (event.type === "client/turn/rejected" && event.data.requestId === requestId));
+  const turnIds = new Set(outcomes.flatMap(event => event.type === "turn/input/accepted" && event.scope.kind === "turn"
+    ? [event.scope.turnId] : []));
+  return [...outcomes, ...events.filter(event =>
+    (event.type === "client/turn/requested" && event.data.requestId === requestId) ||
+    ((event.type === "turn/started" || event.type === "turn/completed") && event.scope.kind === "turn" && turnIds.has(event.scope.turnId)))];
+}
+
+export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExecution): DispatchEvidence {
+  const observation = observe(events, pluginId, e);
+  const own = observation?.kind === "conflict" ? observe(originalEvents(events, pluginId), pluginId, e) : observation;
+  const problem = own?.kind === "conflict" ? "Missing or conflicting BB dispatch evidence for Loop run " + e.id : undefined;
+  if (own?.kind !== "observed" || !own.facts.original || !own.facts.requestId) return { observation, problem };
+  const { requestId, rejected, completed, identifiedCompletion } = own.facts;
+  const original: OriginalDispatch = turnIdentity(own.facts) ?? { requestId };
+  const rejection = events.find(event => event.type === "client/turn/rejected" && event.seq === rejected);
+  if (rejection?.type === "client/turn/rejected") {
     const completion: PhaseExecution["completion"] = { kind: "failed", requestId, at: rejection.createdAt,
       error: rejection.data.message, ...(rejection.scope.kind === "turn" && { turnId: rejection.scope.turnId }) };
-    return { requestId, completion };
+    return { observation, original, completion };
   }
-  const [acceptance] = accepts;
-  if (!acceptance) return { requestId };
-  if (acceptance.scope.kind !== "turn" || acceptance.seq <= request.seq)
-    throw new Error("Missing or conflicting BB turn for request " + requestId);
-  const { turnId } = acceptance.scope;
-  const turn = events.filter(event => event.scope.kind === "turn" && event.scope.turnId === turnId);
-  const starts = turn.filter(event => event.type === "turn/started");
-  const ends = turn.filter(event => event.type === "turn/completed");
-  const [start] = starts;
-  const [end] = ends;
-  if (starts.length !== 1 || ends.length > 1 || start.seq <= request.seq || start.seq >= acceptance.seq ||
-      start.data.providerThreadId !== acceptance.data.providerThreadId || (end && (end.seq <= acceptance.seq ||
-        end.data.providerThreadId !== acceptance.data.providerThreadId)))
-    throw new Error("Conflicting BB turn lifecycle " + turnId + " for request " + requestId);
-  if (!end) {
-    const onlyDispatch = requests.length === 1 && turn.filter(event => event.type === "turn/input/accepted").length === 1;
-    return { requestId, live: onlyDispatch ? { requestId, turnId, startedAt: start.createdAt } : undefined };
-  }
+  const end = events.find(event => event.type === "turn/completed" && event.seq === completed);
+  if (!original.turnId || !identifiedCompletion || end?.type !== "turn/completed") return { observation, original };
+  const { turnId } = original;
   const completion: NonNullable<PhaseExecution["completion"]> = { kind: end.data.status, at: end.createdAt, requestId, turnId };
   if (end.data.status === "failed") {
     completion.error = end.data.error?.message ?? "BB worker turn failed.";
-    const turnAccepts = turn.filter(event => event.type === "turn/input/accepted");
-    if (turnAccepts.length === 1) {
-      const evidence = [request, ...turn.filter(event => event !== request && event.seq > request.seq && event.seq <= end.seq)];
-      const failed = workerLifecycle(evidence).get(requestId)?.turn;
-      if (failed?.outcome && failed.providerErrors.length === 1) {
-        const cause = failureCause(failed, end.createdAt);
-        if (cause) completion.providerCause = cause;
-      }
+    const turn = events.filter(event => event.scope.kind === "turn" && event.scope.turnId === turnId);
+    if (turn.filter(event => event.type === "turn/input/accepted").length === 1) {
+      const { requested } = own.facts;
+      const errors = turn.filter(event => event.type === "provider/error").filter(event =>
+        event.data.willRetry !== true && requested !== undefined && event.seq > requested && event.seq <= end.seq);
+      const cause = failureCause(errors, end.createdAt, original.providerSession);
+      if (cause) completion.providerCause = cause;
     }
   }
-  return { requestId, completion, startedAt: start.createdAt };
+  return { observation, original, completion };
 }

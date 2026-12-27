@@ -64,8 +64,8 @@ def run_guidance_control(instance, report, timeout=180):
             if row.get("action") == "guidance-observed" and row.get("runId") == run
             and row.get("role") == "phase-worker"), None), timeout)
         check("phaseWorkerOmitsParentGuidance", child.get("instructionsPresent") is False)
-        from bb_live_probe import _notice
-        until(lambda: any(_notice(row, run) for row in instance.thread_events(parent)), timeout)
+        from bb_scripted_delivery import fixture_notice
+        until(lambda: any(fixture_notice(row, run) for row in instance.thread_events(parent)), timeout)
         attempts = instance.loop_attempts(parent, launched["handoff"])
         check("oneDeterministicReview", len(attempts) == 1 and attempts[0]["runId"] == run
               and attempts[0]["selection"]["provider"] == "acp-loop-fixture"
@@ -378,7 +378,7 @@ class NativeBriefDelivery:
             for receipt, _ in receipts)
         runs = sorted(evidence.get("runs", []), key=lambda row: row.get("createdAt", 0))
         receipt_times = []
-        archive_report = parent_archive_receipt(rows, runs[-1]["id"], evidence.get("strictNoticeBindings", False)) if runs else None
+        archive_report = parent_archive_receipt(rows, runs[-1], parent) if runs else None
         if archive_report:
             for event in rows:
                 item = event.get("data", {}).get("item", {})

@@ -50,5 +50,7 @@ test("interrupted work requires scope review and inspection before writing", () 
 test("Archive reports a helper failure through the phase tool and ends the call", () => {
   const prompt = assignment({ entry: "archive" });
   assert.match(prompt, /helper fails.*openspec_loop_phase result.*escalate.*diagnostic.*exit code or signal/);
-  assert.match(prompt, /without observing or launching the helper again/);
+  assert.match(prompt, /at most once/);
+  assert.match(prompt, /end-call.*end the turn/i);
+  assert.doesNotMatch(prompt, /openspec_loop_phase observe/);
 });

@@ -40,7 +40,8 @@ An omitted key is absent from JSON. A nullable key can be present as JSON `null`
 | `acceptedRounds` | Saved rounds with phase, attempt, worker, call, destination, finding locations and any stop reason. Use `acceptanceId` for a later submission under the same call. `sameWorkspace` compares successive fingerprints for the same checker and is null without a comparable round. | Always, possibly empty | No |
 | `latest` | Latest saved phase acceptance with phase, attempt, worker (`child`), call, fingerprint and result. Compare its attempt with the reported run’s attempt. An older run lookup can show a newer handoff acceptance here. | When accepted | No |
 | `stopReason` | Typed stop and supporting evidence. See [Phase outcome and stop reasons](#phase-outcome-and-stop-reasons). | When available | No |
-| `decision` | Scoped owner decision, including its answer when recorded. | When recorded | No |
+| `decision` | Scoped owner decision, including its answer when recorded. Exact current status gives an interrupted-baseline hold precedence over an earlier scope decision. | When recorded | No |
+| `interruptedBaseline` | Exact owner inspection of an interrupted baseline hold. Includes `decisionId`, current `candidateFingerprint`, and `adoptedFingerprint` when an adoption is recorded. | On exact current inspection while the hold exists | No |
 | `active` | Pinned path of the active change directory, even after it moves. | Always | No |
 | `archive` | Archive destination reserved by the intent. Before authorization a changed date can refresh the assessment only when every other verified input matches. The destination is fixed once the intent exists. | When an intent exists | No |
 | `lastAction` | Last action recorded by the archive intent. | When an intent exists | No |
@@ -73,12 +74,16 @@ The report’s `execution` describes the exact run. Its `predecessor` is the pre
 | `reserved` | The run ID exists and dispatch has not begun. A launch check can leave a diagnostic on this reservation. |
 | `dispatching` | Dispatch was recorded and verified worker attachment is pending. |
 | `held` | Launch cannot be proved for the workerless attempt or the handoff stopped before attachment. Read the recorded diagnostic or quarantine when present. |
-| `running` | The worker attached and execution has no recorded terminal result. |
+| `queued` | Loop attached the original queued first message and has yet to observe an accepted dispatch. |
+| `attached` | The worker attachment is verified and Loop has yet to observe a turn start. |
+| `running` | The original turn started. `startedAt` supplies the observed start time. |
 | `cancelling` | Cancellation was recorded and execution has no recorded terminal result. |
-| `completed`, `failed`, `interrupted`, `cancelled`, `archived`, `deleted` | Recorded terminal fact for the execution or its worker. Read `completion` for the time, exact error, attributed provider cause and any request, turn or queue ID. |
+| `archived` | BB archived the worker thread and Loop still lacks an exact terminal outcome. Later BB evidence can establish the original outcome. |
+| `completed`, `failed`, `interrupted`, `cancelled` | Recorded execution outcome. Read `completion` for the time, exact error, attributed provider cause and any request, turn or queue ID. |
+| `deleted` | The worker was deleted before Loop saved an exact outcome. Checkout release requires the separate deleted-worker teardown proof. |
 | `rejected` | Loop proved rejection before worker creation. `failedDispatch` is true in the delivery report. |
 
-`execution.acceptance` is the saved result for this exact run and call, when accepted. `execution.notice` records the parent wake-up outcome and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
+`execution.acceptance` is the saved result for this exact run and call, when accepted. `execution.notice` records Loop's notice delivery state and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
 
 ## Settling
 
@@ -92,7 +97,7 @@ Use `execution.acceptance.result` for this run’s phase outcome and `outcome.ch
 
 | `stopReason.kind` | Meaning |
 | --- | --- |
-| `permission` | Native permission blocker. |
+| `permission` | Native permission blocker. Use the original worker and BB interaction when available. A denial first observed at advance remains on that run after resume, alongside any accepted outcome. The attempt panel shows the blocker kind. Use exact owner status for interaction details. |
 | `clearance` | Loop refused `begin` and recorded the error. |
 | `failed-call` | BB recorded an error for the execution. Check its state for a rejected launch or a failed worker. |
 | `escalated` | Loop saved an `escalate` result for the parent. |
@@ -118,6 +123,10 @@ Read `execution.diagnostic` for an unproven launch. Uncertain dispatch retains t
 
 `execution.cancellation` identifies the exact `workerId`, request time `at` and `source` (`owner`, `external` or `abandoned`). Its `state` is `requested`, `acknowledged` or `uncertain`. A bounded `leaseUntil` protects an outstanding request. An error can accompany uncertainty. After the claim ends, `retry` appears when BB still proves the original worker turn is active and eligible for an explicit owner Stop. An acknowledgement records BB's reply. Read `execution.completion` and check settlement separately. Owner stop stays in force until an eligible resume.
 
+Stop rechecks the exact queued message or original active turn before claiming cancellation. A positive contradiction in saved evidence blocks cancellation and native Archive authorization even when BB's event history is incomplete. A queued target that starts during the check also blocks cancellation. BB Stop acts on the whole worker thread, and activity can change after dispatch. See the [current evidence requirement](../../openspec/specs/openspec-change-loop/spec.md#requirement-current-evidence-governs-live-phase-actions-and-stop).
+
+When `execution.evidenceGap` is `queue-cancellation-unproven`, Loop lacks the exact cancellation or dispatch witness for the original queued message. Queue disappearance and thread archival cannot fill this gap. Inspect the exact attempt and keep the checkout held.
+
 ## Transition precedence
 
 For a terminal bound run with an archive intent, `advance` can reconcile disk and settlement even after stop or cancellation. A closed or quarantined handoff returns its saved report. Without an intent, an owner stop, cancellation, pending decision, missing or blocked acceptance, or escalation prevents a successor reservation. An accepted Review finding can still route to Revise when native assessment reports plan defects. Successor clearance rechecks predecessor identity, settlement and the input fingerprint.
@@ -132,9 +141,10 @@ The card above the owning parent's composer reads saved records. For each handof
 4. Archive hold
 5. Worker attachment unverified or launch rejected
 6. Owner stopped
-7. Checkout held for delivery
+7. Baseline adopted and awaiting resume or resumed clearance
+8. Checkout held for delivery
 
-A preparation shows as held for plan preparation. The card refreshes on saved changes and is hidden when there are no open records. Use the CLI for controls and live settlement checks.
+A preparation shows as held for plan preparation. The card refreshes on saved changes and is hidden when there are no open records. The card and its RPC expose selectors, change names and typed hold reasons. Use exact owner status for questions, result details and inspection differences, and use the owning parent's CLI for controls.
 
 ## Launch gate
 

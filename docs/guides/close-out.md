@@ -16,11 +16,11 @@ In the [owning parent](../concepts.md#terms), run `bb openspec-loop status <hand
 
 Clean Verify pins the implementation, staged evidence, active artifacts, config and canonical spec inventory. Loop checks task completion because native `--yes` accepts incomplete tasks. It runs an isolated archive to establish the expected post-archive inventory. The live gate checks freshness and destination, persists the [intent and hold](../concepts.md#terms), and gives the worker authority for one foreground `openspec archive <change> --yes --json`. A peer closeout can invalidate the assessment. Registered-store archive uses a private registry entry for the verified physical store.
 
-The Archive worker follows the cleared action, `run-helper` or `observe`. The helper stages a private copy of the binary returned by the host lookup, checks for standalone OpenSpec 2.3.0 or later, and checks the copy's digest before execution. See the [runtime requirements](../../README.md#requirements). If execution is blocked on the temporary filesystem, use `TMPDIR` on an executable filesystem. Follow the installer command when the diagnostic identifies an unsupported executable. Preserve a helper failure's exact diagnostic and any exit code or signal in the report, including if closeout later confirms the archive.
+The Archive worker follows the cleared action. With `run-helper`, it runs the foreground helper once and ends its turn on success. With `end-call`, it ends immediately because an intent already exists. The helper stages a private copy of the binary returned by the host lookup, checks for standalone OpenSpec 2.3.0 or later, and checks the copy's digest locally before execution. See the [runtime requirements](../../README.md#requirements). If execution is blocked on the temporary filesystem, use `TMPDIR` on an executable filesystem. Follow the installer command when the diagnostic identifies an unsupported executable. Preserve a helper failure's exact diagnostic and any exit code or signal in the report, including if closeout later confirms the archive.
 
 If the date changes before authorization, Loop can refresh the assessment. The verified snapshot, checks, plan, main specs, expected result, time zone and planning root must still match. If the refreshed assessment differs beyond its ID and destination, obtain a fresh clean Verify. Once authorized, the recorded destination stays pinned. Loop records the archive process ID and available start time and boot identity. A different parseable start time or different boot identity proves a reused PID belongs to another process. A live PID with insufficient identity evidence remains a blocker. See [Interrupted native archive reconciliation](../../openspec/specs/openspec-change-loop/spec.md#requirement-interrupted-native-archive-reconciliation).
 
-The worker's observation is followed by a fresh disk check in the owning parent's closeout after full writer settlement. A stopped or cancelled run, or a lost helper response after the move, can still yield confirmed archive through that check. Closeout of an existing intent uses the saved destination and invokes no further archive command.
+The owning parent's closeout checks the disk after full writer settlement. A stopped or cancelled run, or a lost helper response after the move, can still yield confirmed archive through that check. The proof establishes the observed state under Loop's ownership and settlement checks. The bytes alone cannot identify who invoked the command. Closeout of an existing intent uses the saved destination and invokes no further archive command.
 
 - For `confirmed-archive`, the active path is absent, archived artifacts match Verify and main specs match the expected inventory. Report `outcome.archive`, `outcome.checks` and `outcome.gitStatus`. Final settlement can delay `checkoutReleased` even after confirmation.
 - For `inspection`, report `inspectionReason`, all of `inspection.differences`, the affected paths and the last known action. The checkout and spec root remain held. If `settlement` is absent, proceed to owner inspection.
@@ -35,7 +35,7 @@ A missing worker witness, conflicting execution identity or incomplete process i
 
 ## Resolve an inspection
 
-Inspect the active and archive paths, affected specs, differences and last action in the report. If the owner explicitly accepts that exact disk state, take the intent ID from `inspection.intentId` and the digest from `inspection.observation`.
+Inspect the active and archive paths, affected specs, differences and last action in the report. If the human explicitly accepts that exact disk state, the owning parent uses the intent ID from `inspection.intentId` and the digest from `inspection.observation`. Loop records the exact parent action and trusts the parent to convey the human's direction.
 
 ```text
 bb openspec-loop resolve <handoff> <intent> --observation <digest> --json
@@ -51,7 +51,7 @@ bb openspec-loop close <handoff-or-run> --json
 
 Use this on explicit owner instruction to move on from a handoff before archive intent. Close applies to a settled attached run or a proved rejection before spawn. Loop still checks the full ancestry, worker inventory and processes. A rejected launch remains held if another archive intent protects the same physical planning root. A dirty checkout or unanswered decision can remain. Report any evidence gap or live-work blocker and keep the claim held. An existing intent follows [inspection and resolution](#resolve-an-inspection).
 
-To abandon a never-bound initial reservation with no execution evidence or predecessor, use the exact handoff ID and current attempt on explicit owner instruction.
+To abandon a never-bound initial reservation with no execution evidence or predecessor, use the exact handoff ID and current attempt on explicit human instruction.
 
 ```text
 bb openspec-loop close <handoff> --abandon-unbound <attempt> --json

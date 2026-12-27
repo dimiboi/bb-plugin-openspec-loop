@@ -48,8 +48,8 @@ OPERATIONS = {
     "native-archive", "archive-release", "checkout-reuse", "predecessor-hold",
     "dispatch-expiry", "permission-request", "parent-progress", "parent-follow-up",
 }
-TRACE_ACTIONS = {"cleared", "live-archive", "observation", "waiting", "parent-receipt",
-                 "loop-phase-notice", "assignment-checked", "early-observe", "overlapping-advances",
+TRACE_ACTIONS = {"cleared", "live-archive", "waiting", "parent-receipt",
+                 "loop-phase-notice", "assignment-checked", "retired-observe-rejected", "overlapping-advances",
                  "permission-response"}
 OPERATIONS.update("wait-" + action for action in TRACE_ACTIONS)
 
@@ -760,7 +760,7 @@ def stale_release(delivery, completed, before):
 
 def closeout_case(delivery, case):
     root = delivery.root
-    (root / "pause-observe").touch()
+    (root / "pause-after-helper").touch()
     if case == "content":
         (root / "drop-response").touch()
     archive = delivery.through(delivery.start(), ("Apply", "Verify", "Archive"))
@@ -778,13 +778,12 @@ def closeout_case(delivery, case):
         changed.chmod(changed.stat().st_mode ^ 0o100)
         expected, actual = format(original, "o"), format(changed.stat().st_mode, "o")
     before = inventory(delivery.checkout)
-    (root / "pause-observe").unlink()
+    (root / "pause-after-helper").unlink()
     result = archive_done(delivery, archive)
     reason = f"{changed} expected {case} {expected}, observed {actual}"
     assert result["disposition"] == "inspection" and result["inspection"]["differences"] == [reason], result
     assert result["inspectionReason"] == reason and not result["checkoutReleased"] and not result.get("outcome")
-    if case == "mode":
-        assert delivery.event("observation")["outcome"]["observed"] is True
+    assert not result["execution"].get("acceptance")
     for op in ("resume", "status"):
         repeat = delivery.cli(op, delivery.handoff)
         assert repeat["runId"] == result["runId"] and repeat["inspection"]["differences"] == [reason]
@@ -868,11 +867,14 @@ def archive_dispatch(delivery, control):
             assert not delivery.saved()[0].get("closed") and delivery.preview(delivery.cli("status", run)) == view
         else:
             assert delivery.preview(delivery.cli("status", run)) == view
+            assert view["closeout"] == {"archiveConfirmed": False, "checkoutReleased": False}
             closed = delivery.cli("close", run)
             assert closed["disposition"] == "owner-closed" and closed["checkoutReleased"], closed
             assert closed["ownerClosure"]["child"] is None
             assert closed["ownerClosure"]["reason"] == rejected["execution"]["completion"]["error"]
-            assert delivery.preview(delivery.cli("status", run)) == view
+            assert delivery.preview(delivery.cli("status", run)) == {
+                **view, "closeout": {"archiveConfirmed": False, "checkoutReleased": True},
+            }
             delivery.progress["checkoutReleased"] = True
         assert len(delivery.spawns()) == 3
     assert not delivery.native() and inventory(delivery.checkout) == before
@@ -883,7 +885,8 @@ def fresh_case(delivery, initial):
     root, owner = delivery.root, delivery.owner
     review_id = initial["runId"]
     receipt = delivery.event("parent-receipt", command="start", runId=review_id)
-    assert receipt["preview"] == initial["previewDirective"] and "BB will wake this thread" in receipt["report"]
+    assert receipt["preview"] == initial["previewDirective"]
+    assert "completion notice" in receipt["report"] and f"bb openspec-loop advance {review_id} --json" in receipt["report"]
     delivery.event("cleared", stage="Review", runId=review_id)
     assert delivery.bb("thread", "show", owner)["thread"]["status"] == "idle"
     delivery.worker(delivery.cli("status", review_id), "Review", None, terminal=False)
@@ -911,7 +914,7 @@ def fresh_case(delivery, initial):
     expected, = [attempt for attempt in delivery.instance.loop_attempts(owner, delivery.handoff)
                  if attempt["runId"] == archive]
     deadline = time.monotonic() + 75
-    (root / "pause-observe").unlink()
+    (root / "pause-after-helper").unlink()
     genuine = delivery.event("loop-phase-notice", phase="Archive", runId=archive, thread=owner, deadline=deadline)
     final = archive_closeout(lambda end: bounded_cli(delivery.cli, end, "advance", archive),
                             expected, deadline, first=genuine["receipt"])
@@ -932,10 +935,9 @@ def fresh_case(delivery, initial):
                               e["action"] != "waiting"]
             assert worker_actions[:2] == ["cleared", "opened"]
         previous = row["id"]
-    early = delivery.event("early-observe")
-    assert "requires a recorded archive intent" in early["reason"]
-    assert early["nextAction"]["kind"] == "run-helper"
-    assert delivery.event("observation")["outcome"]["accepted"]
+    delivery.event("retired-observe-rejected", runId=archive)
+    assert delivery.event("cleared", stage="Archive", runId=archive)["nextAction"]["kind"] == "run-helper"
+    assert not final["execution"].get("acceptance")
     # Replayed notice is injected at the parent and cannot authorize a second command.
     delivery.bb("thread", "tell", owner, f"OpenSpec Loop Archive run {archive} ended (completed).")
     delivery.bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s")
@@ -1196,8 +1198,8 @@ def run(root, case, control, progress, cleanup=None):
                 model_case(instance, progress)
                 return
             if case == "fresh":
-                for flag in ("packaged-matrix", "direct-delivery", "pause-first", "pause-observe",
-                             "early-observe", "check-assignment-delivery", "overlap-advance"):
+                for flag in ("packaged-matrix", "direct-delivery", "pause-first", "pause-after-helper",
+                             "check-retired-observe", "check-assignment-delivery", "overlap-advance"):
                     (root / flag).touch()
                 ctx = parent(instance, prompt="LOOP_FIXTURE_START")
                 delivery = Delivery(instance, progress, ctx)

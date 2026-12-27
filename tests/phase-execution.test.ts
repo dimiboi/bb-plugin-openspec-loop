@@ -6,9 +6,10 @@ import { loopCommand } from "../src/cli.ts";
 import { closeoutContract } from "../src/closeout.ts";
 import { registerExecutionUi } from "../src/execution-ui.ts";
 import { directiveRunId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelRunId } from "../src/ui-contract.ts";
-import { currentExecution, reserveExecution } from "../src/execution-record.ts";
+import { currentExecution, mergeDispatch, reserveExecution, type DispatchObservation } from "../src/execution-record.ts";
 import { phaseInput } from "../src/loop.ts";
-import { harness, lifecycleEvents, request, target } from "./fixtures/workflow-harness.ts";
+import { checkDispatches } from "../src/worker-settlement.ts";
+import { advanceTo, harness, lifecycleEvents, phaseCall, request, runPhase, target } from "./fixtures/workflow-harness.ts";
 
 const workerId = "thr_fixture_review";
 const conflictingId = "thr_fixture_other";
@@ -25,6 +26,52 @@ function deferred() {
   const promise = new Promise<void>(resolve => { done = resolve; });
   return { promise, done };
 }
+
+function afterDispatchRead(f: { bb: BbPluginApi }, threadId: string, read: number, after: () => Promise<unknown>) {
+  const events = f.bb.sdk.threads.events;
+  const list = events.list;
+  events.list = async input => {
+    const rows = await list(input);
+    if (input.threadId === threadId && input.types?.includes("client/turn/requested") && --read === 0)
+      await after();
+    return rows;
+  };
+}
+
+const competingHistories = ["competing start", "second input on the original turn"] as const;
+const liveRefusal = /exact accepted BB spawn turn|conflicting BB dispatch evidence|evidence changed concurrently/;
+
+function competingEvents(thread: string, originalTurn: Events[number]["scope"], history: typeof competingHistories[number], offset = 0) {
+  const [request, start, input] = lifecycleEvents(thread, "fixture-competing", "completed", offset);
+  if (history === "competing start") return [{ ...start, seq: offset + 1 }];
+  Object.assign(input.scope, originalTurn);
+  return [request, { ...input, seq: offset + 2 }];
+}
+
+function contradictoryProviderSession(events: Events) {
+  const rows = structuredClone(events);
+  Object.assign(rows[2].data, { providerThreadId: "fixture-other-provider-session" });
+  return rows;
+}
+
+test("partial dispatch facts converge without clearing a contradiction", () => {
+  const start: DispatchObservation = { kind: "observed", facts: {
+    turnId: "fixture-turn", providerSession: "fixture-session", started: 2, startedAt: 2,
+  } };
+  const acceptance: DispatchObservation = { kind: "observed", facts: {
+    requestId: "fixture-request", turnId: "fixture-turn", accepted: 3,
+  } };
+  const otherSession: DispatchObservation = { kind: "observed", facts: {
+    providerSession: "fixture-other-session", accepted: 3,
+  } };
+  const compatible = mergeDispatch(start, acceptance);
+  assert.deepEqual(compatible, mergeDispatch(acceptance, start));
+  assert.deepEqual(mergeDispatch(compatible, undefined), compatible);
+  const conflict = mergeDispatch(compatible, otherSession);
+  assert.deepEqual(conflict, { kind: "conflict" });
+  assert.deepEqual(conflict, mergeDispatch(start, mergeDispatch(otherSession, acceptance)));
+  assert.deepEqual(mergeDispatch(conflict, compatible), conflict);
+});
 
 function fixture(t: TestContext) {
   const f = harness(t);
@@ -45,6 +92,8 @@ function fixture(t: TestContext) {
   const defaultExecution = sdk.defaultExecutionOptions;
   const controls = {
     reply: async () => {},
+    inventory: async () => {},
+    queue: async () => {},
     notice: async () => {},
     stop: async () => {},
     archive: async () => {},
@@ -110,6 +159,7 @@ function fixture(t: TestContext) {
       assert.equal(projectId, target.projectId);
       assert.equal(includeHidden, true);
       assert.equal("archived" in filters, false);
+      await controls.inventory();
       return Promise.all([...children.keys()].slice(offset, offset + limit).map(async threadId => ({
         ...(await sdk.get({ threadId })), hasPendingInteraction: false, queuedWork: queue.get(threadId)?.length ? "queued" : "none",
         activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0 },
@@ -122,7 +172,11 @@ function fixture(t: TestContext) {
         (!types || types.includes(e.type)));
       return (order === "desc" ? rows.reverse() : rows).slice(0, Number(limit));
     } },
-    queue: { list: async ({ threadId }: { threadId: string }) => queue.get(threadId) ?? [] },
+    queue: { list: async ({ threadId }: { threadId: string }) => {
+      const entries = queue.get(threadId) ?? [];
+      await controls.queue();
+      return entries;
+    } },
     send: async (input: Send) => { notices.push(input); await controls.notice(); },
     stop: async ({ threadId }: { threadId: string }) => { stopped.push(threadId); await controls.stop(); },
     archive: async ({ threadId }: { threadId: string }) => {
@@ -218,18 +272,19 @@ test("saved active and exact historical views follow verified attachment and acc
   assert.equal(attached.state, "running");
   assert.equal(attached.workerId, workerId);
   assert.equal(attached.canStop, true);
-  assert.equal(attached.resultAvailable, false);
+  assert.equal(attached.outcome, null);
+  assert.equal(attached.startedAt, 2);
 
   await f.begin();
   await f.result();
-  assert.equal((await ui.details(runId!))?.resultAvailable, true);
+  assert.equal((await ui.details(runId!))?.outcome, "next");
   f.finish(workerId);
   await f.settle(workerId);
   const reloadedUi = uiClient(f.reload());
   const historical = (await reloadedUi.details(runId!))!;
   assert.equal(historical.state, "completed");
   assert.equal(historical.workerId, workerId);
-  assert.equal(historical.resultAvailable, true);
+  assert.equal(historical.outcome, "next");
   assert.equal(historical.canStop, false);
   assert.deepEqual(await reloadedUi.active(), []);
   assert.ok(f.invalidated.some(tags => tags.includes(ownerExecutionsTag(parentId)) && tags.includes(executionTag(runId!))));
@@ -288,7 +343,7 @@ test("workerless rejection and hold both keep their receipt and expose only scop
     const card = closeoutContract.closeout.output.parse(await readCloseout(
       closeoutContract.closeout.input.parse({ threadId: parentId })));
     assert.deepEqual(card.rows, [{ kind: "handoff", id: receipt.handoff, change: request.change,
-      reason: state === "rejected" ? "launch-rejected" : "submission-unproven", detail: run.diagnostic }]);
+      reason: state === "rejected" ? "launch-rejected" : "submission-unproven" }]);
     assert.doesNotMatch(JSON.stringify(card), /fixture@example.invalid/);
     const status = await loopCommand(reloaded)(["status", receipt.runId, "--json"], { threadId: parentId } as PluginCliContext);
     assert.equal(status.exitCode, 0);
@@ -587,7 +642,7 @@ test("launch snapshots the inherited selection and reuses an exact environment b
   assert.equal(e.attempt, started.attempt);
   assert.equal(e.call, started.execution.callId);
   assert.equal(e.attachment?.workerId, workerId);
-  assert.equal(e.attachment?.requestId, "spawn");
+  assert.equal(e.dispatch?.requestId, "spawn");
   assert.deepEqual(e.selection, reviewModel);
   assert.equal(f.spawned[0].parentNotifications, "off");
   assert.equal(f.spawned[0].title, "Review: feature");
@@ -604,7 +659,9 @@ test("launch snapshots the inherited selection and reuses an exact environment b
   assert.equal(f.saved().writerEvidence.grants.length, 0);
   const clearance = await f.begin();
   assert.ok("clearance" in clearance && clearance.clearance);
-  assert.deepEqual(f.saved().clearance?.dispatch, { requestId: "spawn", turnId: "spawn-turn" });
+  assert.deepEqual(currentExecution(f.saved())?.dispatch, {
+    requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: workerId + "-session",
+  });
   assert.equal((await f.result()).accepted, true);
   f.finish(workerId);
   await f.settle(workerId);
@@ -855,22 +912,310 @@ test("completion before attachment or missed during restart emits one exact noti
 });
 
 test("a structured terminal provider error only supplies a cause for the exact failed turn", async t => {
-  for (const control of ["exact", "ambiguous", "unrelated"]) await t.test(control, async t => {
+  const controls = ["exact", "matching-session", "other-session", "ambiguous", "blank-candidate", "unrelated"];
+  for (const control of controls) await t.test(control, async t => {
     const f = fixture(t);
     const started = (await f.api.start(parentId, request))!;
     const error = { detail: "Model quota was exhausted", errorInfo: { category: "rate_limit", httpStatusCode: 429,
       providerCode: "quota" } };
-    const errors = control === "ambiguous" ? [error, { ...error, detail: "A different terminal failure" }] : [error];
+    const errors = control === "ambiguous" ? [error, { ...error, detail: "A different terminal failure" }]
+      : control === "blank-candidate" ? [error, { detail: "" }] : [error];
     f.finish(workerId, "failed", errors);
+    const rows = f.events.get(workerId)!;
+    if (control === "matching-session" || control === "other-session")
+      Object.assign(rows[3].data, { providerThreadId: control === "matching-session" ? workerId + "-session" : "fixture-other-session" });
     if (control === "unrelated") {
-      const rows = f.events.get(workerId)!;
       rows[3] = { ...rows[3], scope: { kind: "turn", turnId: "unrelated" } };
     }
     await f.settle(workerId, "failed");
     const view = f.api.execution.details({ ownerThreadId: parentId, runId: started.runId! })!;
     assert.equal(view.state, "failed");
+    assert.equal(view.completion?.requestId, "spawn");
+    assert.equal(view.completion?.turnId, "spawn-turn");
     assert.match(view.completion?.error ?? "", /worker turn failed/);
-    assert.equal(view.completion?.providerCause, control === "exact" ? "Model quota was exhausted (rate_limit, HTTP 429, quota)" : undefined);
+    const attributable = control === "exact" || control === "matching-session";
+    assert.equal(view.completion?.providerCause, attributable ? "Model quota was exhausted (rate_limit, HTTP 429, quota)" : undefined);
+    if (control === "other-session") {
+      const status = await f.reload().status(parentId, started.runId);
+      assert.match(status?.settlement ?? "", /Conflicting provider session/);
+    }
+  });
+});
+
+test("only the original start and acceptance can supply live authority", async t => {
+  for (const action of ["begin", "result"] as const) for (const control of ["start", "acceptance"] as const)
+    await t.test(`${action} / foreign ${control}`, async t => {
+      const f = fixture(t);
+      await f.api.start(parentId, request);
+      if (action === "result") await f.begin();
+      const original = f.events.get(workerId)!;
+      const foreign = lifecycleEvents(workerId, "foreign", "completed", original.length)[control === "start" ? 1 : 2];
+      f.events.set(workerId, [...original, { ...foreign, seq: original.length + 1 }]);
+      const execute = action === "begin" ? f.begin : f.result;
+      await assert.rejects(execute, liveRefusal);
+      f.events.set(workerId, original);
+      await assert.rejects(execute, liveRefusal);
+      assert.equal(f.saved().writerEvidence.grants.length, Number(action === "result"));
+      assert.equal(f.saved().latest, undefined);
+    });
+});
+
+test("an acceptance missing its request link cannot supply fresh clearance", async t => {
+  const f = fixture(t);
+  const { runId } = (await f.api.start(parentId, request))!;
+  const original = f.events.get(workerId)!;
+  const incomplete = structuredClone(original);
+  Object.assign(incomplete[2].data, { clientRequestId: undefined });
+  f.events.set(workerId, incomplete);
+  await f.reload().status(parentId, runId);
+  await assert.rejects(() => f.begin(), liveRefusal);
+  assert.equal(f.saved().writerEvidence.grants.length, 0);
+  f.events.set(workerId, original);
+  await f.begin();
+  assert.equal(f.saved().writerEvidence.grants.length, 1);
+});
+
+test("live Review actions use current dispatch evidence at commit", async t => {
+  for (const action of ["begin", "result", "stop"] as const) {
+    for (const history of ["unchanged", "request only", ...competingHistories] as const) await t.test(`${action} / ${history}`, async t => {
+      const f = fixture(t);
+      const { runId } = (await f.api.start(parentId, request))!;
+      const original = f.events.get(workerId)!;
+      if (action === "result") await f.begin();
+      const grants = f.saved().writerEvidence.grants.length;
+      const run = () => action === "begin" ? f.begin() : action === "result" ? f.result() : f.api.stop(parentId, runId);
+      let inspected = false;
+      if (history === "request only") f.events.set(workerId, original.slice(0, 1));
+      else if (history !== "unchanged") {
+        afterDispatchRead(f, workerId, action === "stop" ? 1 : 2, async () => {
+          f.events.set(workerId, [...original, ...competingEvents(workerId, original[2].scope, history, original.length)]);
+          await f.reload().status(parentId, runId);
+          inspected = true;
+        });
+      }
+      const eligible = history === "unchanged";
+      if (action === "stop" || eligible) await run();
+      else await assert.rejects(run, liveRefusal);
+      assert.equal(inspected, history !== "unchanged" && history !== "request only");
+      assert.equal(f.saved().writerEvidence.grants.length, grants + Number(action === "begin" && eligible));
+      assert.equal(f.saved().latest?.phase, action === "result" && eligible ? "Review" : undefined);
+      assert.deepEqual(f.stopped, action === "stop" && eligible ? [workerId] : []);
+      assert.equal(currentExecution(f.saved())?.cancellation?.state, action === "stop" && eligible ? "acknowledged" : undefined);
+      assert.equal(f.saved().ownerStopped === true, action === "stop");
+    });
+  }
+});
+
+test("an older status read preserves a competing dispatch and later exact completion", async t => {
+  for (const history of [...competingHistories, "provider contradiction without request"] as const) await t.test(history, async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    const original = f.events.get(workerId)!;
+    const sparse = history === "provider contradiction without request";
+    const competing = sparse ? contradictoryProviderSession(original).slice(1)
+      : competingEvents(workerId, original[2].scope, history, original.length);
+    let inspected = false;
+    afterDispatchRead(f, workerId, 1, async () => {
+      f.events.set(workerId, sparse ? competing : [...original, ...competing]);
+      await f.reload().status(parentId, runId);
+      inspected = true;
+    });
+    await f.reload().status(parentId, runId);
+    assert.equal(inspected, true);
+
+    f.events.set(workerId, original);
+    await assert.rejects(phaseCall({ ...f, api: f.reload() }, workerId, {
+      action: "begin", phase: "Review", handoff: f.saved().id, attempt: f.saved().args.attempt,
+    }), liveRefusal);
+    assert.equal(f.saved().writerEvidence.grants.length, 0);
+
+    f.finish(workerId);
+    const completed = f.events.get(workerId)!;
+    if (sparse) {
+      const otherSession = structuredClone(completed);
+      for (const event of otherSession.slice(1)) Object.assign(event.data, { providerThreadId: "fixture-other-provider-session" });
+      f.events.set(workerId, otherSession);
+      await f.settle(workerId);
+      assert.equal(currentExecution(f.saved())?.completion, undefined);
+      f.events.set(workerId, completed);
+    } else {
+      const seq = original.length + competing.length + 1;
+      f.events.set(workerId, [...original, ...competing, { ...completed.at(-1)!, seq, createdAt: seq }]);
+    }
+    await f.settle(workerId);
+    const terminal = f.reload().execution.details({ ownerThreadId: parentId, runId: runId! });
+    assert.equal(terminal?.completion?.kind, "completed");
+    assert.equal(terminal?.completion?.turnId, "spawn-turn");
+    assert.equal(terminal?.acceptance, undefined);
+  });
+});
+
+test("sparse session observations fence Review grants and results", async t => {
+  for (const action of ["begin", "result"] as const) for (const conflict of [false, true]) {
+    await t.test(`${action} / ${conflict ? "conflicting" : "matching"}`, async t => {
+      const f = fixture(t);
+      const { runId } = (await f.api.start(parentId, request))!;
+      const original = f.events.get(workerId)!;
+      if (action === "result") await f.begin();
+      const grants = f.saved().writerEvidence.grants.length;
+      let inspected = false;
+      afterDispatchRead(f, workerId, 2, async () => {
+        f.events.set(workerId, (conflict ? contradictoryProviderSession(original) : original).slice(1));
+        if (action === "begin") await f.reload().status(parentId, runId);
+        else await f.settle(workerId);
+        f.events.set(workerId, original);
+        await f.reload().status(parentId, runId);
+        inspected = true;
+      });
+      const execute = action === "begin" ? f.begin : f.result;
+      if (conflict) await assert.rejects(execute, liveRefusal);
+      else await execute();
+      assert.equal(inspected, true);
+      assert.equal(f.saved().writerEvidence.grants.length, grants + Number(!conflict && action === "begin"));
+      assert.equal(f.saved().acceptances?.length ?? 0, Number(!conflict && action === "result"));
+      assert.equal(currentExecution(f.saved())?.completion, undefined);
+      assert.deepEqual(f.notices, []);
+      assert.deepEqual(f.archived, []);
+    });
+  }
+});
+
+test("native Archive can authorize only with the same unique live dispatch", async t => {
+  const histories = ["matching start", "matching request", "missing start", "request only", ...competingHistories,
+    "partial competing start", "duplicate acceptance", "matching sessions without request", "provider contradiction without request"] as const;
+  for (const history of histories) await t.test(history, async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start(parentId, request))!;
+    const clean = { destination: "next", reason: "Accepted", checks: ["fixture checks"] };
+    await runPhase(f, handoff, clean);
+    for (const phase of ["apply", "verify"]) {
+      await advanceTo(f, handoff, phase);
+      await runPhase(f, handoff, clean);
+    }
+    await advanceTo(f, handoff, "archive");
+    const { h, r, thread } = await runPhase(f, handoff);
+    const authorize = () => phaseCall(f, thread, { handoff, attempt: r.args.attempt,
+      action: "authorize", phase: "Archive", pid: 4321 });
+    const eligible = history === "matching start" || history === "matching request" || history === "missing start" ||
+      history === "matching sessions without request";
+    let inspected = false;
+    if (history === "request only") {
+      f.hooks.rewriteEvents = ({ threadId, rows }) => threadId === thread ? rows.slice(0, 1) : rows;
+    } else {
+      f.hooks.processIdentity = async () => {
+        if (history === "matching request" || history === "partial competing start" || history === "duplicate acceptance" ||
+            history === "provider contradiction without request" || history === "matching sessions without request" || history === "missing start") {
+          f.hooks.rewriteEvents = ({ threadId, rows }) => {
+            if (threadId !== thread) return rows;
+            if (history === "matching request") return rows.slice(0, 1);
+            if (history === "missing start") return [rows[0], rows[2]];
+            if (history === "duplicate acceptance") return [...rows, { ...rows[2], seq: 4, createdAt: 4 }];
+            if (history === "matching sessions without request") return rows.slice(1);
+            if (history === "provider contradiction without request") return contradictoryProviderSession(rows).slice(1);
+            const foreign = lifecycleEvents(thread, "fixture-other")[1];
+            return [rows[0], { ...foreign, seq: 4, createdAt: 4 }];
+          };
+        } else if (history !== "matching start") {
+          f.hooks.events = worker => worker === thread ? competingEvents(thread, lifecycleEvents(thread)[2].scope, history) : [];
+        }
+        await f.reload().status(parentId, h.run.id);
+        delete f.hooks.rewriteEvents;
+        delete f.hooks.events;
+        if (!eligible) await f.reload().status(parentId, h.run.id);
+        inspected = true;
+        return {};
+      };
+    }
+    if (eligible) assert.ok("invocation" in await authorize());
+    else await assert.rejects(authorize(), liveRefusal);
+    assert.equal(inspected, history !== "request only");
+    const saved = f.store.get(handoff);
+    assert.equal(!!saved.intent, eligible);
+    assert.equal(saved.nativePid, eligible ? 4321 : undefined);
+    assert.equal(f.store.archiveHold(saved.hostId, saved.workspace.planningRoot)?.handoff, eligible ? handoff : undefined);
+  });
+});
+
+test("settlement still attributes an exact completed retry independently of live authority", async t => {
+  const f = fixture(t);
+  await f.api.start(parentId, request);
+  f.finish(workerId, "failed");
+  const original = f.events.get(workerId)!;
+  const retry = lifecycleEvents(workerId, "retry", "completed", original.length);
+  Object.assign(retry[0].data, { source: "retry", retryOfRequestId: "spawn", retryAttempt: 2 });
+  const proof = await checkDispatches(f.bb.sdk, workerId, [...original, ...retry] as never, f.bb.pluginId);
+  assert.deepEqual(proof, { declines: [], possibleContinuation: true });
+});
+
+test("worker archival and terminal evidence can arrive in either order", async t => {
+  for (const archiveFirst of [true, false]) await t.test(archiveFirst ? "archive first" : "terminal first", async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    await f.begin();
+    await f.result();
+    f.children.get(workerId)!.archivedAt = 2;
+    const reloaded = f.reload();
+    if (archiveFirst) {
+      f.children.get(workerId)!.status = "idle";
+      await f.settle(workerId, "archived");
+      const saved = await reloaded.status(parentId, runId);
+      assert.equal(saved?.execution?.completion, undefined);
+      assert.equal(saved?.execution?.workerArchivedAt, 2);
+      assert.equal(f.notices.length, 0);
+      assert.equal((await reloaded.advance(parentId, runId)).runId, runId);
+      await assert.rejects(reloaded.close(parentId, runId), /Missing exact terminal dispatch/);
+      assert.equal(f.saved().closed, undefined);
+      const active = f.events.get(workerId)!;
+      f.finish(workerId);
+      const terminal = f.events.get(workerId)!;
+      terminal.push({ ...terminal.at(-1)!, seq: terminal.length + 1 });
+      await f.settle(workerId);
+      assert.equal((await reloaded.status(parentId, runId))?.execution?.completion, undefined);
+      f.events.set(workerId, active);
+    }
+    f.finish(workerId);
+    const saved = await reloaded.status(parentId, runId);
+    assert.equal(saved?.execution?.completion?.kind, "completed");
+    await f.settle(workerId, "archived");
+    assert.equal(f.notices.length, 1);
+    assert.equal((await reloaded.advance(parentId, runId)).phase, "Apply");
+  });
+});
+
+test("owner Stop uses individual evidence during an inventory outage", async t => {
+  for (const control of ["active", "queued", "unproven"] as const) await t.test(control, async t => {
+    const f = fixture(t);
+    f.controls.inventory = async () => { throw new Error("Inventory unavailable"); };
+    if (control !== "active") f.controls.reply = async () => {
+      f.events.delete(workerId);
+      if (control === "queued") {
+        f.queue.set(workerId, [{ id: "fixture-queue", threadId: workerId, originPluginId: f.bb.pluginId,
+          payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
+          permissionMode, content: [{ type: "text", text: f.spawned[0].prompt, mentions: [] }] }]);
+        f.children.get(workerId)!.status = "pending";
+      }
+    };
+    const started = (await f.api.start(parentId, request))!;
+    assert.equal(started.execution.workerId, undefined);
+    const reloaded = f.reload();
+    await Promise.all([f.api.stop(parentId, started.runId), reloaded.stop(parentId, started.runId)]);
+    assert.deepEqual(f.stopped, control === "unproven" ? [] : [workerId]);
+    assert.equal(f.saved().ownerStopped, true);
+    assert.equal(f.saved().boundRunId, undefined);
+    assert.equal(f.saved().writerEvidence.grants.length, 0);
+    if (control === "queued") {
+      const [entry] = f.queue.get(workerId)!;
+      f.queue.delete(workerId);
+      f.children.get(workerId)!.status = "idle";
+      const view = await reloaded.status(parentId, started.runId);
+      assert.equal(view?.execution?.evidenceGap, "queue-cancellation-unproven");
+      assert.equal(view?.execution?.completion, undefined);
+      assert.equal(f.saved().closed, undefined);
+      await f.api.execution.settled({
+        thread: await f.bb.sdk.threads.get({ threadId: workerId }), outcome: "cancelled", entry,
+      } as never);
+      assert.equal((await reloaded.status(parentId, started.runId))?.execution?.completion?.kind, "cancelled");
+    }
   });
 });
 
@@ -920,7 +1265,7 @@ test("Loop offers the direct phase tool only to its own seeded worker origin", (
 });
 
 
-test("queued cancellation requires the exact attached first message", async t => {
+async function queuedFixture(t: TestContext) {
   const f = fixture(t);
   const queued = { id: "queued-fixture", threadId: workerId, originPluginId: f.bb.pluginId,
     payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
@@ -932,22 +1277,33 @@ test("queued cancellation requires the exact attached first message", async t =>
     f.children.get(workerId)!.status = "pending";
   };
   const started = (await f.api.start(parentId, request))!;
+  return { f, queued, started };
+}
+
+test("queued cancellation requires the exact attached first message", async t => {
+  const { f, queued, started } = await queuedFixture(t);
   const thread = await f.bb.sdk.threads.get({ threadId: workerId });
   const run = { ownerThreadId: parentId, runId: started.runId! };
+  const projection = await uiClient(f.api).details(started.runId);
+  assert.equal(projection?.state, "queued");
+  assert.equal(projection?.startedAt, null);
+  assert.equal(projection?.canStop, true);
   assert.equal(f.api.execution.details(run)?.workerId, workerId);
   assert.equal(currentExecution(f.saved())?.attachment?.queueId, queued.id);
   f.queue.set(workerId, [{ ...queued, id: "another-queue-row" }]);
   assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: false });
   assert.deepEqual(f.stopped, []);
   f.queue.set(workerId, [queued]);
-  f.events.set(workerId, lifecycleEvents(workerId, "another-turn").slice(0, -1));
-  assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: false });
-  f.events.delete(workerId);
   assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: true });
   assert.deepEqual(f.stopped, [workerId]);
   f.queue.delete(workerId);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: { ...queued, id: "another-queue-row" } } as never);
   assert.equal(f.api.execution.details(run)?.completion, undefined);
+  const foreignAcceptance = lifecycleEvents(workerId, "another-turn")[2];
+  f.events.set(workerId, [{ ...foreignAcceptance, seq: 1 }]);
+  await f.api.execution.settled({ thread, outcome: "cancelled", entry: queued } as never);
+  assert.equal(f.api.execution.details(run)?.completion, undefined);
+  f.events.delete(workerId);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: queued } as never);
   assert.equal(f.api.execution.details(run)?.completion?.queueId, queued.id);
   assert.equal(f.api.execution.details(run)?.state, "cancelled");
@@ -956,23 +1312,151 @@ test("queued cancellation requires the exact attached first message", async t =>
   assert.equal(f.saved().writerEvidence.grants.length, 0);
 });
 
-test("reload can finish an exact saved acknowledgement after evidence becomes available", async t => {
-  const f = fixture(t);
-  let original: Events = [];
-  f.controls.reply = async () => {
-    original = f.events.get(workerId)!;
+test("queued Stop remembers activity seen before or after its queue read", async t => {
+  for (const afterQueue of [false, true]) await t.test(afterQueue ? "after queue" : "before queue", async t => {
+    const { f, started } = await queuedFixture(t);
+    const observe = async () => { f.events.set(workerId, lifecycleEvents(workerId, "another-turn").slice(0, 2)); };
+    if (afterQueue) f.controls.queue = observe;
+    else await observe();
+    assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: false });
+    f.controls.queue = async () => {};
     f.events.delete(workerId);
-  };
-  const first = (await f.api.start(parentId, request))!;
-  assert.equal(first.state, "held");
-  assert.equal(currentExecution(f.saved())?.acknowledgedWorker, workerId);
-  assert.equal(first.execution.workerId, undefined);
-  f.events.set(workerId, original);
-  const restored = await f.reload().status(parentId, first.runId);
-  assert.equal(restored?.runId, first.runId);
-  assert.equal(restored?.execution.workerId, workerId);
-  assert.equal(restored?.state, "running");
-  assert.equal(f.spawned.length, 1);
+    assert.deepEqual(await uiClient(f.reload()).stop(started.runId), { cancellationRecorded: false });
+    assert.equal(currentExecution(f.saved())?.cancellation, undefined);
+    assert.deepEqual(f.stopped, []);
+  });
+});
+
+test("concurrent status can confirm an inspected turn and invalidate an inspected queue or turn", async t => {
+  const controls = [
+    ["begin", "request only"], ["begin", "matching start"],
+    ["stop", "request only"], ["stop", "matching start"], ["stop", "different turn"],
+    ["queued stop", "matching start"], ["queued stop", "unchanged"],
+  ] as const;
+  for (const [action, progress] of controls) await t.test(`${action} / ${progress}`, async t => {
+    const f = fixture(t);
+    let original: Events = [];
+    f.controls.reply = async () => {
+      const spawned = f.spawned[0];
+      original = f.events.get(workerId)!;
+      f.events.delete(workerId);
+      f.queue.set(workerId, [{ id: "fixture-queue", threadId: workerId, originPluginId: f.bb.pluginId,
+        payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
+        permissionMode, content: [{ type: "text", text: spawned.prompt, mentions: [] }] }]);
+      f.children.get(workerId)!.status = "pending";
+    };
+    const started = (await f.api.start(parentId, request))!;
+    assert.equal(currentExecution(f.saved())?.dispatch, undefined);
+    if (action !== "queued stop") {
+      f.events.set(workerId, original);
+      f.queue.delete(workerId);
+      f.children.get(workerId)!.status = "active";
+    }
+    let inspected: ReturnType<typeof f.saved> | undefined;
+    if (progress !== "unchanged") {
+      afterDispatchRead(f, workerId, action === "queued stop" ? 2 : 1, async () => {
+        const observed = progress === "request only" ? original.slice(0, 1) : structuredClone(original);
+        if (progress === "different turn")
+          for (const { scope } of observed) if (scope.kind === "turn") Object.assign(scope, { turnId: "fixture-other-turn" });
+        f.events.set(workerId, observed);
+        f.queue.delete(workerId);
+        f.children.get(workerId)!.status = "active";
+        await f.reload().status(parentId, started.runId);
+        inspected = f.saved();
+        f.events.set(workerId, original);
+      });
+    }
+    if (action === "begin") {
+      assert.ok("clearance" in await f.begin());
+      assert.equal(f.saved().writerEvidence.grants.length, 1);
+    } else {
+      await f.api.stop(parentId, started.runId);
+      const eligible = action === "queued stop" ? progress === "unchanged" : progress !== "different turn";
+      assert.deepEqual(f.stopped, eligible ? [workerId] : []);
+      assert.equal(currentExecution(f.saved())?.cancellation?.state, eligible ? "acknowledged" : undefined);
+      assert.equal(f.saved().ownerStopped, true);
+    }
+    if (progress !== "unchanged") {
+      assert.ok(inspected);
+      const observed = currentExecution(inspected)?.dispatch;
+      assert.equal(observed?.requestId, "spawn");
+      assert.equal(observed?.turnId,
+        progress === "request only" ? undefined : progress === "different turn" ? "fixture-other-turn" : "spawn-turn");
+      assert.equal(inspected.writerEvidence.grants.length, 0);
+    }
+  });
+});
+
+test("owner and panel Stop respect partial dispatch evidence committed by status", async t => {
+  const cases = [[false, "compatible"], [false, "competing start"], [false, "provider contradiction"],
+    [true, "compatible"], [true, "competing start"]] as const;
+  for (const actor of ["owner", "panel"] as const) for (const [queued, history] of cases) {
+    await t.test(`${actor} / ${queued ? "queued" : "live"} / ${history}`, async t => {
+      const f = fixture(t);
+      let original: Events = [];
+      f.controls.reply = async () => {
+        original = f.events.get(workerId)!;
+        if (!queued) return;
+        f.events.delete(workerId);
+        f.queue.set(workerId, [{ id: "fixture-queue", threadId: workerId, originPluginId: f.bb.pluginId,
+          payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
+          permissionMode, content: [{ type: "text", text: f.spawned[0].prompt, mentions: [] }] }]);
+        f.children.get(workerId)!.status = "pending";
+      };
+      const { runId } = (await f.api.start(parentId, request))!;
+      const competing = history !== "compatible";
+      let inspected = false;
+      afterDispatchRead(f, workerId, queued ? 2 : 1, async () => {
+        if (!queued) {
+          const foreign = lifecycleEvents(workerId, "fixture-other")[1];
+          const observed = history === "provider contradiction" ? contradictoryProviderSession(original).slice(1)
+            : competing ? [original[0], { ...foreign, seq: 4, createdAt: 4 }] : original.slice(1);
+          f.events.set(workerId, observed);
+        } else if (competing) {
+          f.events.set(workerId, [original[1]]);
+          f.queue.delete(workerId);
+          f.children.get(workerId)!.status = "starting";
+        }
+        await f.reload().status(parentId, runId);
+        if (!queued) {
+          f.events.set(workerId, original);
+          await f.reload().status(parentId, runId);
+        }
+        inspected = true;
+      });
+      if (actor === "owner") await f.api.stop(parentId, runId);
+      else await uiClient(f.api).stop(runId);
+      assert.equal(inspected, true);
+      assert.equal(f.saved().ownerStopped === true, actor === "owner");
+      assert.equal(currentExecution(f.saved())?.cancellation?.state, competing ? undefined : "acknowledged");
+      assert.deepEqual(f.stopped, competing ? [] : [workerId]);
+    });
+  }
+});
+
+test("reload can finish an exact saved acknowledgement after evidence becomes available", async t => {
+  for (const conflict of [false, true]) await t.test(conflict ? "contradictory partial evidence" : "compatible partial evidence", async t => {
+    const f = fixture(t);
+    let original: Events = [];
+    f.controls.reply = async () => {
+      original = f.events.get(workerId)!;
+      f.events.set(workerId, (conflict ? contradictoryProviderSession(original) : original).slice(1));
+    };
+    const first = (await f.api.start(parentId, request))!;
+    assert.equal(first.state, "held");
+    assert.equal(currentExecution(f.saved())?.acknowledgedWorker, workerId);
+    assert.equal(f.saved().boundRunId, undefined);
+    assert.equal(first.execution.workerId, undefined);
+    f.events.set(workerId, original);
+    const restored = await f.reload().status(parentId, first.runId);
+    assert.equal(restored?.runId, first.runId);
+    assert.equal(restored?.execution.workerId, workerId);
+    assert.equal(f.saved().boundRunId, first.runId);
+    if (conflict) await assert.rejects(() => f.begin(), liveRefusal);
+    else await f.begin();
+    assert.equal(f.saved().writerEvidence.grants.length, Number(!conflict));
+    assert.equal(f.spawned.length, 1);
+  });
 });
 
 test("a late verified attachment restores quarantine proof while explicit resume controls the successor", async t => {
@@ -1020,6 +1504,91 @@ test("clearance rechecks hidden worker inventory and retains native permission d
   assert.equal(acceptance?.blocker?.kind, "permission");
   assert.match(acceptance!.blocker!.evidence, /BB permission denied.*fixture-denial/);
   assert.equal(acceptance?.stop, true);
+});
+
+test("saved progress projects the exact native permission blocker after a result replay", async t => {
+  const f = fixture(t);
+  const { runId } = (await f.api.start(parentId, request))!;
+  await f.begin();
+  await f.result();
+  const ui = uiClient(f.reload());
+  const before = await ui.details(runId);
+  assert.equal(before?.outcome, "next");
+  assert.equal(before?.blocker, null);
+  const rows = f.events.get(workerId)!;
+  rows.push({ ...rows.at(-1)!, seq: 4, createdAt: 4, type: "system/permissionGrant/lifecycle",
+    data: { interactionId: "fixture-private-denial", status: "resolved", resolution: { decision: "deny" } } as never });
+  assert.deepEqual(await f.result(), { accepted: true });
+  assert.equal((await f.reload().status(parentId, runId))?.stopReason?.kind, "permission");
+  const after = await ui.details(runId);
+  assert.equal(after?.outcome, "next");
+  assert.equal(after?.blocker, "permission");
+  assert.doesNotMatch(JSON.stringify(after), /fixture-private-denial|Use the original BB interaction/);
+});
+
+test("a native denial discovered at advance is retained on its exact attempt without result replay", async t => {
+  for (const timing of ["first proof", "second proof", "final read", "predecessor worker"] as const) await t.test(timing, async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start(parentId, request))!;
+    const clean = { destination: "next", reason: "Accepted", checks: ["fixture checks"] };
+    const review = await runPhase(f, handoff, clean);
+    await advanceTo(f, handoff, "apply");
+    const apply = await runPhase(f, handoff, clean);
+    const runId = apply.h.run.id;
+    const ui = uiClient(f.reload());
+    assert.equal((await ui.details(runId))?.blocker, null);
+    const exact = timing !== "predecessor worker";
+    let visible = timing === "first proof" || !exact;
+    let observed = false;
+    f.hooks.events = thread => {
+      if (!visible || thread !== (exact ? apply.thread : review.thread)) return [];
+      observed = true;
+      return [{
+        id: "fixture-denial", seq: 1, threadId: thread, type: "system/permissionGrant/lifecycle", createdAt: 3,
+        scope: lifecycleEvents(thread)[1].scope,
+        data: { interactionId: "fixture-private-denial", status: "resolved", resolution: { decision: "deny" } },
+      }];
+    };
+    if (timing === "second proof") f.hooks.openspec = () => {
+      visible = true;
+      return { path: "/fixture/openspec" };
+    };
+    if (timing === "second proof" || timing === "final read") f.hooks.snapshot = () => {
+      visible = timing === "final read";
+      return f.snapshots.value;
+    };
+    const advanced = await f.reload().advance(parentId, runId);
+    assert.equal(observed, true);
+    delete f.hooks.openspec;
+    delete f.hooks.snapshot;
+    delete f.hooks.events;
+    const blocker = advanced.stopReason;
+    const observedPanel = await ui.details(runId);
+    if (exact) {
+      assert.equal(advanced.runId, runId);
+      assert.equal(f.dispatches.length, 2);
+      assert.equal(blocker?.kind, "permission");
+      assert.ok(blocker && "interactionId" in blocker);
+      assert.equal(blocker.interactionId, "fixture-private-denial");
+      assert.equal(blocker.worker, apply.thread);
+      assert.equal(blocker.call, apply.h.calls[0].id);
+      await f.reload().resume(parentId, handoff);
+    } else {
+      assert.equal(advanced.phase, "Verify");
+      assert.equal(blocker, undefined);
+    }
+    assert.equal(f.dispatches.length, 3);
+    const historical = (await f.reload().status(parentId, runId))!;
+    assert.equal(historical.execution.current, false);
+    assert.deepEqual(historical.execution.acceptance?.result, { ...clean, findings: [] });
+    assert.deepEqual({ stopReason: historical.stopReason, blocker: observedPanel?.blocker },
+      { stopReason: exact ? blocker : undefined, blocker: exact ? "permission" : null });
+    assert.equal(f.store.get(handoff).acceptances?.filter(entry => entry.run === runId && !entry.superseded).length, 1);
+    const panel = await ui.details(runId);
+    assert.equal(panel?.outcome, "next");
+    assert.equal(panel?.blocker, exact ? "permission" : null);
+    assert.doesNotMatch(JSON.stringify(panel), /fixture-private-denial|Use the original BB interaction/);
+  });
 });
 
 

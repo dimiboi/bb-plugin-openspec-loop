@@ -14,14 +14,14 @@ const worker = "thr_fixture_worker";
 const earlyId = "loop_12345678-4321-4321-8321-123456789abc";
 const laterId = "loop_12345678-4321-4321-8321-123456789abd";
 const completed: LoopRunView = {
-  runId: earlyId, change: "feature", phase: "Review", state: "completed", active: false, canStop: false,
-  workerId: worker, reservedAt: 1, startedAt: 2, finishedAt: 1002, resultAvailable: true,
+  runId: earlyId, change: "feature", phase: "Review", title: "Review: feature", state: "completed", active: false, canStop: false,
+  workerId: worker, reservedAt: 1, startedAt: 2, finishedAt: 1002, outcome: "next", blocker: null, closeout: null,
   selection: { provider: "codex", model: "fixture-model", reasoningLevel: "medium" },
   diagnostic: null, cancellation: null,
 };
 const running: LoopRunView = {
   ...completed, runId: laterId, active: true, canStop: true, state: "running",
-  startedAt: Date.now(), finishedAt: null, resultAvailable: false,
+  startedAt: Date.now(), finishedAt: null, outcome: null,
 };
 
 test("the registered Loop surfaces render their exact attempt, worker and Stop eligibility", async t => {
@@ -106,25 +106,45 @@ test("the registered Loop surfaces render their exact attempt, worker and Stop e
   const panel = (runId: string) => render(tabs[0].component, { threadId: owner, params: { runId } });
 
   assert.match(preview(earlyId), new RegExp(earlyId));
-  assert.match(preview(earlyId), /Complete.*Loop result accepted/s);
+  assert.match(preview(earlyId), /Complete.*Loop result.*Next phase requested/s);
+  assert.match(preview(earlyId), /Elapsed time since the BB turn started/);
   assert.doesNotMatch(preview(earlyId), new RegExp(laterId));
   assert.match(panel(earlyId), /Open worker thread thr_fixture_worker/);
   assert.doesNotMatch(panel(earlyId), /Stop worker/);
   assert.match(panel(laterId), /Stop worker/);
   assert.match(render(banners[0].component), /Active OpenSpec Loop runs.*Running/s);
   assert.match(render(banners[1].component), /feature/);
+  assert.match(render(banners[1].component), /bb openspec-loop status fixture --json/);
   assert.doesNotMatch(render(banners[1].component), /<button/);
   assert.match(preview(earlyId, "thr_fixture_foreign"), /unavailable in this thread/);
   for (const [state, label] of [
     ["dispatching", "Dispatching"], ["held", "Held"], ["rejected", "Rejected before launch"],
   ] as const) {
     runs.set(earlyId, {
-      ...completed, state, workerId: null, startedAt: null, resultAvailable: false,
+      ...completed, state, workerId: null, startedAt: null, outcome: null,
       diagnostic: state === "held" ? "Attachment is unverified." : null,
     });
     assert.match(preview(earlyId), new RegExp(label));
     const details = panel(earlyId);
     assert.doesNotMatch(details, /Stop worker|Open worker thread|thr_fixture_worker/);
+  }
+  for (const [state, label] of [["queued", "Queued"], ["attached", "Attached"]] as const) {
+    runs.set(earlyId, { ...running, runId: earlyId, title: "Repair: feature", phase: "Apply", state,
+      startedAt: null, canStop: state === "queued" });
+    const details = panel(earlyId);
+    assert.match(details, new RegExp(`Repair: feature.*${label}`, "s"));
+    assert.doesNotMatch(details, /Elapsed time since/);
+    if (state === "queued") assert.match(details, /Stop worker/);
+    else assert.doesNotMatch(details, /Stop worker/);
+  }
+  runs.set(earlyId, { ...completed, state: "interrupted", outcome: "escalate", blocker: "permission" });
+  const interrupted = panel(earlyId);
+  assert.match(interrupted, /Interrupted.*Needs owner attention.*BB permission blocked/s);
+  assert.doesNotMatch(interrupted, /bg-success\/60/);
+  for (const checkoutReleased of [false, true]) {
+    runs.set(earlyId, { ...completed, title: "Archive: feature", phase: "Archive", outcome: null,
+      closeout: { archiveConfirmed: true, checkoutReleased } });
+    assert.match(panel(earlyId), checkoutReleased ? /Archive confirmed.*Checkout released/s : /Archive confirmed.*Checkout held/s);
   }
   const count = reads.length;
   assert.match(preview("wfr_other"), /valid run attribute/);

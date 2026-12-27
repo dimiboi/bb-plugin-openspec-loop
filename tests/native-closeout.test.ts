@@ -9,14 +9,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
-import { sameAssessment } from "../src/host-contract.ts";
+import { sameAssessment, type Evidence } from "../src/host-contract.ts";
 import { archiveDestination, checkGate, prepareIntent, reconcile, reviewPlan, assessNative } from "../src/native-closeout.ts";
 import { loop } from "../src/loop.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { currentExecution, executionPrompt, workerMetadata } from "../src/execution-record.ts";
-import { reserveAttempt } from "../src/handoffs.ts";
+import { currentExecution, executionPrompt, workerMetadata, type LiveDispatch } from "../src/execution-record.ts";
+import { bind, openHandoffs, reserveAttempt, type Record as Handoff, type Store } from "../src/handoffs.ts";
 import { fixturePhaseModels, lifecycleEvents } from "./fixtures/workflow-harness.ts";
-import { openHandoffs } from "../src/handoffs.ts";
 import { digest, mainSpecDigest, readTree, snapshot } from "../src/host-evidence.ts";
 import { command } from "../src/host-workspace.ts";
 import { workspaceEvidence } from "../src/evidence-reader.ts";
@@ -28,6 +27,28 @@ const requirement = (name: string) =>
   name +
   "\nThe application SHALL show the greeting on request.\n\n#### Scenario: Read greeting\n- **WHEN** requested\n- **THEN** a greeting appears\n";
 const greetingSpec = join("greeting", "spec.md");
+
+function archiveProof(records: Store, record: Handoff, before: Evidence): LiveDispatch {
+  return records.update(record, r => {
+    r.args.entry = "archive";
+    r.executions = [];
+    reserveAttempt(r, "Archive", { reason: "start" });
+    const e = currentExecution(r)!;
+    const workerId = "child";
+    const identity = { requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: "child-session" };
+    e.dispatchedAt = 1;
+    e.acknowledgedWorker = workerId;
+    e.attachment = { workerId, at: 1 };
+    e.dispatch = identity;
+    bind(r, e.id);
+    r.clearance = { before, phase: "Archive", call: e.call, child: workerId };
+    return { runId: e.id, workerId, target: { kind: "live", identity, observation: { kind: "observed", facts: {
+      ...identity, requested: 1, started: 2, accepted: 3, original: true,
+      identifiedStart: true, identifiedAcceptance: true,
+    } } } };
+  });
+}
+
 async function fixture(t: TestContext, store = false, populated = true, existingGreeting = false, prepare = prepareIntent) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "loop-fixture-")));
   t.after(() => rm(root, { force: true, recursive: true }));
@@ -90,9 +111,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     skills: {},
   };
   const { record } = records.create(target, { change }, fixturePhaseModels);
-  records.update(record, (r) => {
-    r.clearance = { before: evidence, phase: "Archive", call: "call", child: "child" };
-  });
+  const proof = archiveProof(records, record, evidence);
   let count = 0;
   const launch = (
     intercept?: (args: string[], environment: NodeJS.ProcessEnv) => void,
@@ -107,7 +126,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
       intent,
       (args: string[], cwd: string, environment: NodeJS.ProcessEnv) => {
         finalGate?.();
-        records.reserve(records.get(record.id), intent, 123, 0);
+        records.reserve(records.get(record.id), proof, intent, 123, 0);
         count++;
         return run(args, cwd, environment);
       },
@@ -128,6 +147,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     db,
     records,
     id: record.id,
+    proof,
     launch,
     count: () => count,
   };
@@ -161,7 +181,8 @@ function settledLoop(
     e.permissionMode = "accept-edits";
     e.dispatchedAt = 1;
     e.acknowledgedWorker = "child";
-    e.attachment = { workerId: "child", requestId: "spawn", at: 1 };
+    e.attachment = { workerId: "child", at: 1 };
+    e.dispatch = { requestId: "spawn" };
     e.completion = { kind: "completed", requestId: "spawn", turnId: "spawn-turn", at: 4 };
     row.boundRunId = e.id;
     row.clearance = { ...row.clearance!, call: e.call };
@@ -809,7 +830,8 @@ test("partial multi-spec write holds the physical root across reload and peer in
     skills: {},
   };
   const peer = f.records.create(peerTarget, { change: "peer-change" }, fixturePhaseModels).record;
-  f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
+  const peerProof = archiveProof(f.records, peer, f.evidence);
+  f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0);
   // Stop after the first complete native capability write, before the next file or the move.
   const copy = join(f.root, "reference");
   await cp(f.workspace.planningRoot, copy, { recursive: true });
@@ -834,6 +856,7 @@ test("partial multi-spec write holds the physical root across reload and peer in
     () =>
       reopened.reserve(
         reopened.get(peer.id),
+        peerProof,
         { ...f.intent, id: "peer-intent", workspace: peer.workspace },
         456,
         0,
@@ -855,8 +878,8 @@ test("closed gates refuse unchecked tasks, missing checks, collision and duplica
   await writeFile(tasks, "- [x] Show greeting\n");
   await mkdir(f.intent.destination, { recursive: true });
   await assert.rejects(checkGate(f.intent), /already exists/);
-  f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
-  assert.throws(() => f.records.reserve(f.records.get(f.id), f.intent, 123, 0), /already/);
+  f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0);
+  assert.throws(() => f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0), /already/);
   assert.equal(f.count(), 0);
 });
 
@@ -962,7 +985,7 @@ test("scratch native inventory includes additions, retirement and unaffected byt
 });
 test("contradictory paths and missing verified evidence remain in place until exact owner resolution", async (t) => {
   const f = await fixture(t);
-  f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
+  f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0);
   await mkdir(dirname(f.intent.destination));
   await cp(f.workspace.changeDir, f.intent.destination, { recursive: true });
   const initial = await readTree(f.workspace.planningRoot);
@@ -1187,7 +1210,7 @@ test("standalone archive remains fenced across launcher interruption", {
         await realpath(staged);
         assert.ok(running(pid));
         if (boundary !== "before authorization") {
-          f.records.reserve(f.records.get(f.id), f.intent, pid, 0);
+          f.records.reserve(f.records.get(f.id), f.proof, f.intent, pid, 0);
           f.records.update(f.records.get(f.id), r => { r.boundRunId = "terminal"; });
         }
         if (boundary === "after release") {

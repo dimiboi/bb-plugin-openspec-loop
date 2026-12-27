@@ -112,7 +112,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       },
       threads: {
         spawn,
-        send: async () => {},
+        send: async (input: unknown) => { await hooks.send?.(input); },
         stop: async ({ threadId }: { threadId: string }) => {
           await hooks.stop?.(threadId);
           const call = published.get(workers.get(threadId)?.runId ?? "")?.calls.find(c => c.childThreadId === threadId);

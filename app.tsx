@@ -223,6 +223,8 @@ const reasonLabels: Record<CloseoutRow["reason"], string> = {
   "submission-unproven": "Worker attachment unverified",
   "launch-rejected": "Worker launch rejected",
   "owner-stopped": "Stopped by you",
+  "baseline-adopted": "Baseline adopted, awaiting resume",
+  "baseline-awaiting-clearance": "Baseline adopted, awaiting clearance",
   delivery: "Checkout held for delivery",
   preparation: "Held for plan preparation",
 };
@@ -246,7 +248,9 @@ function CloseoutBanner() {
           <li key={row.id}>
             <span className="font-medium">{row.change}</span>
             {" · "}{reasonLabels[row.reason]}
-            {row.detail ? <div className="text-muted-foreground">{row.detail}</div> : null}
+            <div className="text-muted-foreground">
+              In this parent, run <code className="break-all">bb openspec-loop status {row.id} --json</code>
+            </div>
           </li>
         ))}
       </ul>

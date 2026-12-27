@@ -43,11 +43,11 @@ For example, a Verify worker that found a failing acceptance test could submit t
 }
 ```
 
-Run commands in the foreground and wait for them before reporting. If Loop returns a result correction, address it and resubmit in the same worker call.
+Run commands in the foreground and wait for them before reporting. If Loop returns a validation correction before acceptance, address it and resubmit in the same worker call. The first accepted result is authoritative for that call. Repeating it preserves the checker round, findings and stop. A changed submission cannot replace the accepted judgment.
 
 ## Code-owned gates
 
-- Loop checks the caller against the bound run, call, worker and phase. Before granting clearance, it checks the saved attachment, BB origin and exact dispatch evidence. Another worker linked to the attempt, missing or conflicting evidence, or an unexplained additional dispatch blocks clearance. The saved begin refusal identifies the worker and any known run or call.
+- Loop checks the caller against the bound run, call, worker and phase. Clearance, result intake and native authorization require a unique live original request, start and acceptance. An unexplained extra start or accepted input blocks authority even when its request event is missing. A concurrent status read can record the dispatch start. Clearance independently proves the request ID, turn ID and start time and requires them to agree. Complete project inventory and predecessor settlement still apply at clearance. The saved begin refusal identifies the worker and any known run or call.
 - Review and Verify must leave their checked snapshots unchanged. Loop checks the accepted fingerprints again before a successor can use them.
 - To advance from Review to Apply, native strict validation and the isolated archive assessment must pass. If the assessment finds plan defects, a Review `iterate` can route to Revise. If Loop cannot reassess the plan, the run stops.
 - Observed drift in the plan or relevant main specs can require an owner decision, followed by Revise and fresh Review. A pending owner decision or native permission blocks continuation.
@@ -60,10 +60,10 @@ The owning parent runs `bb openspec-loop advance <completed-run-id> --json` on e
 
 ## Archive actions
 
-- For `run-helper`, use Node to run the installed skill's sibling `archive.mjs` in the foreground with `nextAction.handoff` and `nextAction.attempt`, in that order. On success, call `observe`. On failure, return `escalate` with the exact available diagnostic and exit code or signal in `reason`, then end the call.
-- For `observe`, call `observe` directly. Follow any corrective `nextAction` returned by an early observation in the same call.
+- For `run-helper`, use Node to run the installed skill's sibling `archive.mjs` once in the foreground with `nextAction.handoff` and `nextAction.attempt`, in that order. On success, end the call. On failure, return `escalate` with the exact available diagnostic and exit code or signal in `reason`, then end the call.
+- For `end-call`, end the turn immediately. The existing archive intent governs closeout.
 
-End the turn after a successful observation. Loop saves the evidence and the owning parent checks `status` or runs `advance` for fresh observation and closeout after settlement. See the [Loop skill](../../skills/openspec-loop/SKILL.md) for the helper procedure.
+After settlement, the owning parent checks `status` or runs `advance` to observe the disk and determine closeout. Only that proof can confirm a successful archive. See the [Loop skill](../../skills/openspec-loop/SKILL.md) for the helper procedure.
 
 ## Removed automatic behavior
 

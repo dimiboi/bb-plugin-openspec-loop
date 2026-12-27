@@ -19,39 +19,30 @@ CHILD = {**PARENT, "reasoningLevel": "low"}
 PHASES = ("Review", "Apply")
 
 
-def _notice(event, run_id=None):
-    data = event.get("data", {})
-    inputs = data.get("input", [])
-    run = re.escape(run_id) if run_id else r"loop_[\w-]+"
-    pattern = rf"^OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run {run} ended \(\w+\)\."
-    return (event.get("type") == "client/turn/requested"
-            and data.get("originPluginId") == "openspec-loop"
-            and len(inputs) == 1
-            and inputs[0].get("visibility") == "agent-only"
-            and inputs[0].get("type") == "text"
-            and bool(re.match(pattern, inputs[0].get("text", ""))))
-
-
-def classify_interventions(events_by_thread):
+def classify_interventions(events_by_thread, *, parent=None, scripted_notice_ids=()):
     """Count extra inputs and approvals conservatively; aliases only in output.
 
-    One initial assignment per thread and authenticated workflow notices are
-    expected. A resolved approval with no actor information is NOT proof that
-    no human intervened. Pending interactions make evidence incomplete.
+    One initial assignment per thread is expected. Scripted controls may supply
+    the accepted BB request IDs of their fixture notices. Approvals without
+    actor evidence and pending interactions leave attribution incomplete.
     """
     items, pending, automated = [], set(), set()
     known_human, known_other, unknown = 0, 0, 0
-    for index, events in enumerate(events_by_thread.values()):
-        role = "parent" if index == 0 else "child-" + str(index)
+    for index, (thread, events) in enumerate(events_by_thread.items()):
+        is_parent = (index == 0 if parent is None else thread == parent)
+        role = "parent" if is_parent else "child-" + str(index)
         seen, initial = set(), False
         for event in events:
             data = event.get("data", {})
             if event.get("type") == "client/turn/requested":
                 if not initial:
                     initial = True
-                elif role != "parent" or not _notice(event):
+                elif not (is_parent and data.get("originPluginId") == "openspec-loop"
+                          and data.get("requestId") in scripted_notice_ids):
                     actor = data.get("actor")
                     origin = actor.get("kind") if isinstance(actor, dict) else data.get("initiator")
+                    if data.get("originPluginId") == "openspec-loop":
+                        origin = None
                     if origin in ("user", "human"):
                         origin = "human"
                         known_human += 1
@@ -124,22 +115,99 @@ def _usage(events_by_thread):
             "byRole": roles, "unavailableRoles": missing, "cost": "unavailable"}
 
 
-def _access_problem(events_by_thread):
-    # Native turn_context can exist before an authentication/model rejection.
-    # Look only at error-bearing records and retain a fixed reason, never text.
-    pattern = re.compile(r"authentication|unauthorized|invalid.api.key|not logged in|"
-                         r"does not have access|do not have access|not have access|"
-                         r"model.{0,100}(?:unavailable|not found|not supported|does not exist)|"
-                         r"(?:401|403)\b", re.I)
-    for events in events_by_thread.values():
-        for event in events:
-            if event.get("type") not in ("provider/error", "system/error", "client/turn/rejected", "turn/completed"):
+def _event_before(first, second):
+    if not first or not second:
+        return False
+    a, b = first.get("seq"), second.get("seq")
+    if isinstance(a, int) and isinstance(b, int):
+        first_time, second_time = _time(first), _time(second)
+        return a < b and (first_time <= second_time if first_time is not None and second_time is not None else True)
+    return _before(_time(first), _time(second))
+
+
+def provider_access(events_by_thread, parent, completions):
+    """Return a proven access refusal, no observed refusal, or unknown (None)."""
+    unknown = False
+    for thread, events in events_by_thread.items():
+        errors = [event for event in events if event.get("type") in
+                  ("provider/error", "system/error", "client/turn/rejected")
+                  and event.get("data", {}).get("willRetry") is not True]
+        ends = _turns(events, "completed")
+        for end in ends:
+            if end.get("data", {}).get("status") != "failed":
                 continue
-            data = event.get("data", {})
-            error = data.get("error") or data.get("errorInfo") or data.get("message") or data.get("reason")
-            if error and pattern.search(json.dumps(error)):
+            turn = end.get("scope", {}).get("turnId")
+            causes = [event for event in errors if turn and event.get("scope", {}).get("turnId") == turn
+                      and _event_before(event, end)]
+            for event in causes:
+                errors.remove(event)
+            if not causes and "error" not in end.get("data", {}):
+                continue
+            accepted = [event for event in _turns(events, "input/accepted") if turn
+                        and event.get("scope", {}).get("turnId") == turn and _event_before(event, end)]
+            request_id = accepted[0]["data"].get("clientRequestId") if len(accepted) == 1 else None
+            requests = [event for event in events if request_id and event.get("type") == "client/turn/requested"
+                        and event.get("data", {}).get("requestId") == request_id]
+            starts = [event for event in _turns(events, "started") if event.get("scope", {}).get("turnId") == turn]
+            turn_ends = [event for event in ends if event.get("scope", {}).get("turnId") == turn]
+            saved = completions.get(thread, {})
+            ended_at = _time(end)
+            matches_saved = (type(saved.get("at")) in (int, float) and
+                             (saved.get("kind"), saved.get("requestId"), saved.get("turnId"), saved.get("at"))
+                             == ("failed", request_id, turn, ended_at))
+            if (len(causes) != 1 or len(requests) != 1 or len(starts) != 1 or len(turn_ends) != 1
+                    or not _event_before(requests[0], starts[0])
+                    or not _event_before(starts[0], accepted[0])
+                    or not _event_before(accepted[0], causes[0])
+                    or (thread != parent and not matches_saved)):
+                unknown = True
+                continue
+            info = causes[0].get("data", {}).get("errorInfo")
+            if not isinstance(info, dict):
+                unknown = True
+                continue
+            if (info.get("category") == "unauthorized" or info.get("httpStatusCode") in (401, 403)
+                    or info.get("providerCode") in ("model_not_found", "model_unavailable")):
                 return True
-    return False
+            unknown |= info.get("category") in (None, "unknown")
+        unknown |= bool(errors)
+    return None if unknown else False
+
+
+def _dispatch_inside_advance(events, run_id, finished_at, dispatched_at):
+    from bb_live_revision import advances_run
+
+    if not all(isinstance(value, (int, float)) for value in (finished_at, dispatched_at)):
+        return None
+    items = [(event, event.get("scope", {}).get("turnId"), event.get("data", {}).get("item", {}))
+             for event in events if event.get("type") in ("item/started", "item/completed")]
+    keys = {(turn, item.get("id")) for _, turn, item in items
+            if item.get("type") == "commandExecution" and advances_run(item.get("command", ""), run_id)}
+    if not keys:
+        return False
+    if len(keys) != 1:
+        return None
+    turn, item_id = keys.pop()
+    if not turn or not isinstance(item_id, str) or not item_id:
+        return None
+    lifecycle = [event for event, scope, item in items if scope == turn and item.get("id") == item_id]
+    starts = [event for event in lifecycle if event["type"] == "item/started"]
+    ends = [event for event in lifecycle if event["type"] == "item/completed"]
+    turn_ends = [event for event in _turns(events, "completed") if event.get("scope", {}).get("turnId") == turn]
+    if len(starts) != 1 or len(ends) != 1 or len(turn_ends) != 1:
+        return None
+    start, end = starts[0], ends[0]
+    command = start["data"]["item"]
+    terminal = end["data"]["item"]
+    if (command.get("type") != "commandExecution" or terminal.get("type") != "commandExecution"
+            or terminal.get("command") != command.get("command")
+            or terminal.get("status") not in ("completed", "failed", "interrupted")
+            or _time(start) is None or _time(end) is None
+            or not _event_before(start, end) or not _event_before(end, turn_ends[0])):
+        return None
+    if dispatched_at in (_time(start), _time(end)):
+        return None
+    return _before(finished_at, _time(start), dispatched_at, _time(end))
 
 
 def assess(evidence):
@@ -149,7 +217,7 @@ def assess(evidence):
     events = events_by_thread.get(parent, [])
     attempts = evidence.get("attempts", [])
     completed, started = _turns(events, "completed"), _turns(events, "started")
-    interventions = classify_interventions(events_by_thread)
+    interventions = classify_interventions(events_by_thread, parent=parent)
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -169,7 +237,6 @@ def assess(evidence):
     check("noDriverNudge", not evidence.get("driverNudges"))
     check("noUnexpectedThreads", evidence.get("threadCount") == 3, evidence.get("threadCount") is not None)
     if len(attempts) == 2:
-        from bb_live_revision import advances_run, handling_turn, _event_before
         first, second = attempts
         children = [a.get("workerId") for a in attempts]
         check("exactAttemptChain", [a.get("phase") for a in attempts] == list(PHASES)
@@ -185,34 +252,20 @@ def assess(evidence):
               evidence.get("acceptedResults") is not None)
         check("requestedChildSelections", all(a.get("selection") == CHILD for a in attempts))
         check("noRetries", all(len(_turns(events_by_thread.get(child, []), "started")) == 1 for child in children))
-        handling = handling_turn(events, first["runId"], strict=True)
-        end = completed[0] if completed else {}
+        launch_turn = started[0].get("scope", {}).get("turnId") if started else None
+        end = next((event for event in completed if launch_turn
+                    and event.get("scope", {}).get("turnId") == launch_turn), {})
         first_finished = first.get("completion", {}).get("at")
         check("firstDispatchInsideLaunchTurn", bool(started) and
               _before(_time(started[0]), first.get("dispatchedAt"), _time(end)))
         check("firstTurnYielded", end.get("data", {}).get("status") == "completed")
         check("barrierAfterYield", _before(_time(end), evidence.get("barrierReleasedAt"), first_finished))
-        check("completionNoticeAccepted", bool(handling) and not handling["steered"])
-        check("wakeThenSecondDispatch", bool(handling) and
-              _before(_time(end), first_finished, _time(handling["notice"]),
-                      _time(handling["start"]), second.get("dispatchedAt")))
-        advances = []
-        if handling:
-            turn = handling["start"].get("scope", {}).get("turnId")
-            for event in events:
-                if event.get("scope", {}).get("turnId") != turn:
-                    continue
-                item = event.get("data", {}).get("item", {})
-                if item.get("type") != "commandExecution" or not advances_run(item.get("command", ""), first["runId"]):
-                    continue
-                if event["type"] == "item/started" and _event_before(handling["accepted"], event):
-                    advances.append(event)
-            check("dispatchInsideExactAdvance", len(advances) == 1 and
-                  _time(advances[0]) <= second.get("dispatchedAt", -1)
-                  and _before(second.get("dispatchedAt"), _time(handling["end"] or {})))
-        else:
-            check("dispatchInsideExactAdvance", False)
-        check("completionDelivered", first.get("notice", {}).get("state") == "sent",
+        # The pinned BB send receipt has no link to the request ID.
+        check("completionNoticeAttribution", False, False)
+        inside = (_dispatch_inside_advance(events, first["runId"], first_finished, second.get("dispatchedAt"))
+                  if evidence.get("eventsComplete") is True else None)
+        check("dispatchInsideExactAdvance", inside, inside is not None)
+        check("completionSendRecorded", first.get("notice", {}).get("state") == "sent",
               first.get("notice") is not None)
     elif not evidence.get("eventsComplete"):
         missing.append("continuationChain")
@@ -233,16 +286,19 @@ def assess(evidence):
                                         for v in values]})
     if not events_by_thread:
         missing.append("effectiveSelections")
-    access_problem = _access_problem(events_by_thread)
+    access_problem = provider_access(events_by_thread, parent, {
+        attempt.get("workerId"): attempt.get("completion", {}) for attempt in attempts})
     if access_problem:
         missing.append("providerAccess")
+    elif access_problem is None:
+        missing.append("providerAccessAttribution")
     failed = any(value is False for value in assertions.values())
     status = "blocked" if access_problem else "inconclusive" if missing else "failed" if failed else "passed"
     return {"status": status, "outcome": "continued" if status == "passed" else
             "observed-behavioral-failure" if status == "failed" else "blocked/inconclusive",
             "assertions": assertions, "missingEvidence": missing,
             "interventionCount": interventions["count"], "interventions": interventions,
-            "parentTurns": len(started), "parentWakeUps": max(0, len(started) - 1),
+            "parentTurns": len(started),
             "childDispatches": sum(bool(a.get("workerId")) for a in attempts), "effectiveSelections": selections,
             "notificationOutcomes": [a.get("notice", {}).get("state") if a.get("notice", {}).get("state") in
                                      ("sending", "sent", "uncertain", "unavailable") else "unavailable" for a in attempts],

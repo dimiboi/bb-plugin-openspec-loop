@@ -397,15 +397,13 @@ When creating a worker, Loop SHALL set its title to the assigned one-word action
 
 #### Scenario: Inspect an earlier archive attempt
 
-- **WHEN** the workflow dispatches an Archive worker specifically to observe an earlier attempt for `return-after-workflow-handoff`
-- **THEN** its title is `Inspect: return-after-workflow-handoff` and the assignment performs zero new native archive invocations
-- **WHEN** the owner resumes a bound handoff with a recorded archive intent and Loop reconciles through owner status
-- **THEN** no new worker appears
+- **WHEN** the owning parent resumes a bound handoff with a recorded archive intent
+- **THEN** it reconciles through owner status without a new worker or native archive invocation
 - **AND** `Confirmed archive` and `Owner inspection` remain outcomes of closeout
 
 ### Requirement: Native verified archive
 
-Loop SHALL authorize native OpenSpec to merge deltas and archive the named change in one live command only after all tracked tasks are complete and independent Verify has cleared current inputs. Before invocation it SHALL record the verification checks, verified inputs, expected archive path and expected main-spec result. Loop SHALL run the standalone OpenSpec binary resolved by the BB host from a private copy whose digest it records before the authorized process runs it.
+Loop SHALL authorize native OpenSpec to merge deltas and archive the named change in one live command only after all tracked tasks are complete and independent Verify has cleared current inputs. Before invocation it SHALL record the verification checks, verified inputs, expected archive path and expected main-spec result. Loop SHALL run the standalone OpenSpec binary resolved by the BB host from a private copy whose digest the helper verifies before the authorized process runs it.
 
 #### Scenario: Successful native closeout
 
@@ -435,7 +433,7 @@ Loop SHALL authorize native OpenSpec to merge deltas and archive the named chang
 - **WHEN** the Archive worker runs on macOS or Linux and all native archive gates pass
 - **THEN** the helper uses the OpenSpec binary path the BB host resolved, regardless of the worker's own PATH
 - **AND** Loop records the archive intent, planning-root hold and PID of the process that will run OpenSpec before it can modify specs or move the change
-- **AND** the recorded process runs the exact authorized command once from the private copy whose digest was recorded
+- **AND** the recorded process runs the exact authorized command once from the private copy verified by the helper
 
 #### Scenario: A newer OpenSpec release is installed
 
@@ -540,21 +538,20 @@ Archive begin clearance SHALL supply exactly one explicit `nextAction` selected 
 - **AND** missing or different context, a stale attempt, or an unattached worker grants no helper authority, creates no intent and authorizes no native invocation
 
 #### Scenario: Fresh worker calls observe too early
-- **WHEN** the same cleared Archive worker calls `observe` before an intent exists
-- **THEN** Loop returns the same `run-helper` action and explains that observation requires a recorded intent
-- **AND** this response makes zero writes, preserves clearance and lets that worker continue in the same call
-- **AND** when the worker follows the correction on eligible inputs, Loop reports a confirmed archive from a settled matching observation after exactly one live native archive invocation
+- **WHEN** a caller attempts the retired worker `observe` action before an intent exists
+- **THEN** the tool rejects the unsupported action with no state change
+- **AND** an eligible Archive worker can follow its issued `run-helper` action, and a settled matching owner observation can confirm the result after exactly one live native archive invocation
 
 #### Scenario: Archive intent already exists
 - **WHEN** an Archive worker receives begin clearance with a recorded intent
-- **THEN** its sole next action is `observe`, and the worker issues zero additional native archive invocations
+- **THEN** its sole next action is to end the call, with zero native archive invocations and no worker acknowledgement of disk state
 - **AND** a live or uncertain earlier process prevents closeout confirmation and retains the hold until settlement can be established
 
 #### Scenario: Report the observed disposition
-- **WHEN** an Archive worker calls `observe` with a recorded intent after successful helper execution or on an observe-only assignment
-- **THEN** the worker ends its turn after the observation; Loop uses the saved observation and native proof
-- **AND** the owning parent's status and `advance` use fresh disk observation after writer settlement to determine the closeout disposition
-- **AND** a model-submitted Archive result can only report an escalation/block, never confirm a successful archive
+- **WHEN** the foreground helper returns success
+- **THEN** the worker ends the phase without submitting a worker observation or model success
+- **AND** the owning parent's status or advance determines closeout from writer settlement and native disk proof
+- **AND** an Archive result can report an escalation or blocker only
 
 #### Scenario: The Archive helper fails before intent
 - **WHEN** the helper exits nonzero before an archive intent is recorded
@@ -570,7 +567,7 @@ Archive begin clearance SHALL supply exactly one explicit `nextAction` selected 
 #### Scenario: The helper cannot report an exit
 - **WHEN** an Archive helper is interrupted and its exit is unknown
 - **THEN** Loop preserves available diagnostics and requires independent process settlement and native archive proof before confirmation
-- **AND** uncertainty retains the applicable holds and an existing intent permits observation only
+- **AND** uncertainty retains the applicable holds and an existing intent permits only owner-side closeout inspection
 
 ### Requirement: Durable owner-closed reporting
 
@@ -654,6 +651,18 @@ Only an open, unresolved and unconfirmed handoff SHALL be eligible for inspected
 - **WHEN** an inspected resolution races archive confirmation and confirmation commits first, or an owner repeats resolution for a closed handoff
 - **THEN** Loop preserves the winning disposition and evidence and performs no release through inspected resolution, even if disk matches the old observation again
 - **AND** an open confirmed archive keeps its exact hold until confirmed archive settlement releases it
+
+#### Scenario: Proof commits while independent bookkeeping arrives
+- **GIVEN** an eligible operation checks existing ownership, execution and any applicable disk proof before its transactional write
+- **WHEN** only a completion-notice or retired-worker cleanup receipt arrives before the write
+- **THEN** clearance, continuation, archive authorization, inspection, resolution and release use the newest durable record and retain both receipts and all checked evidence
+- **AND** a changed grant, worker, terminal result, acceptance, cancellation, owner stop, ownership, intent or competing observation still conflicts where its proof depends on that fact
+- **AND** quarantine checks remain in force and unrelated storage errors surface
+
+#### Scenario: Status records the same start that clearance proves
+- **WHEN** exact status records the original dispatch start while the first clearance checks its own dispatch and inputs
+- **THEN** the grant can commit only when clearance independently proves the same request ID, turn ID and start time
+- **AND** changed identity, incompatible start evidence, cancellation, terminal completion or any other proof conflict still blocks the grant
 
 ### Requirement: Supported BB runtime
 
@@ -1041,6 +1050,11 @@ Loop SHALL record begin refusal at its source. A refused worker SHALL stop witho
 - **THEN** the tool verifies the original worker, live dispatch and current attempt before granting phase access, recording results or authorizing native Archive
 - **AND** stale, conflicting or unavailable proof cannot establish authority from a copied prompt or metadata
 
+#### Scenario: Live evidence contains an unexplained additional start or acceptance
+- **WHEN** a worker presents the correct spawn and accepted input but the same worker's history contains another start or accepted input that does not belong to that single attributable turn, even without another request event
+- **THEN** Loop refuses begin, acceptance of a new result and native Archive authorization under the live gate
+- **AND** the ordinary unique original turn remains eligible when the other gates pass, and the settlement rules still account for exact completed retry lineage independently
+
 ### Requirement: Ownership during brief preparation
 The system SHALL durably reserve the owning parent, pinned host, implementation checkout and named change before a delivery parent writes planning files. A preparation SHALL confer planning authority only. It SHALL be distinct from an admitted workflow and SHALL respect active checkout, change and native archive claims.
 
@@ -1353,7 +1367,7 @@ Loop SHALL accept a model phase result only as an object with `destination` equa
 - **THEN** Loop returns a validation error to the same worker and records no result
 
 #### Scenario: Archive has no model destination to confirm success
-- **WHEN** an Archive worker runs its helper and calls `observe`
+- **WHEN** an Archive worker finishes running its helper or ends with an existing intent
 - **THEN** only Loop's native disk observation and settlement proof can confirm the archive
 - **AND** a model result from Archive can only report an escalation or block
 
@@ -1464,6 +1478,12 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **AND** changed inputs permit further repair within the existing limit of eight rounds per checker, even with identical findings
 - **AND** a valid `next` result with zero findings remains eligible on the same inputs
 
+#### Scenario: An answered routine decision is carried into clearance
+- **WHEN** an authorized parent resolves a routine decision within the agreed scope and the fresh eligible worker receives the saved answer
+- **THEN** clearance preserves its routine decision kind and separate source link, without presenting it as a plan revision
+- **AND** material scope changes and irreversible choices require explicit human direction conveyed by the owning parent, and BB handles native authority in its original interaction
+- **AND** Loop records the exact parent action and target, with no independent proof of human identity from that record
+
 ### Requirement: Verify-only owner action after a failed Verify
 
 For an open, bound handoff before archive with a failed live Verify and no accepted Verify verdict, owner status SHALL report the explicit Verify-only resume action supported by current evidence or the blocker that prevents it. Assessing the action SHALL preserve the handoff, claim, failure history and audit, and SHALL never submit work or accept risk.
@@ -1500,7 +1520,7 @@ The originating parent SHALL report each reserved attempt's run ID, phase, state
 #### Scenario: An active run is bound
 - **WHEN** start, advance or owner-authorized resume returns a Loop run that is queued or running with a verified attached worker
 - **THEN** the parent promptly reports the Loop run ID, execution status and observed phase, or says that the phase is pending when no phase is recorded
-- **AND** the parent explains that BB will wake the originating thread when this phase finishes and that the parent will report final archive and release status or the blocker shown by Loop
+- **AND** the parent explains the expected completion notice and how an already authorized delivery can continue from its exact terminal attempt if the notice is unavailable
 - **AND** the parent emits the Loop preview directive for that exact run once as a standalone line
 - **AND** by default the parent ends its turn without waiting for a phase or routinely polling while the phase continues independently
 
@@ -1544,13 +1564,24 @@ The originating parent SHALL report each reserved attempt's run ID, phase, state
 - **AND** a wake-up sent by Loop to the original parent carries the exact immutable execution ID and cannot authorize a successor by itself
 - **AND** when delivery is uncertain, saved completion remains inspectable and the owning parent can issue advance for that exact ID
 
+#### Scenario: An exact terminal attempt is discovered without a delivered notice
+- **WHEN** the owning parent inspects a terminal attempt during an authorized follow-through
+- **THEN** it can use advance for that exact ID under the normal gates
+- **AND** a one-off progress request stays passive and a missing notice causes no automatic resend or polling service
+
+#### Scenario: Archival becomes visible before exact terminal evidence
+- **WHEN** BB marks a worker thread archived before Loop can read the original terminal turn or matching queued cancellation
+- **THEN** archival alone records neither a terminal outcome nor settlement
+- **AND** when exact terminal evidence becomes available, callback or reload can record the first terminal outcome without overwriting a true terminal result or cancellation
+- **AND** that terminal evidence can trigger at most one completion notice, and full writer settlement still governs continuation and release
+
 ### Requirement: Open handoff closeout card
 Loop SHALL show a card above the composer of a parent thread that owns at least one open handoff or active preparation. The card SHALL list each one with its change name and a single reason it is held, using only saved records. Loop SHALL hide the card when the thread owns none.
 
 #### Scenario: An owner decision is pending
 - **GIVEN** the parent owns an open handoff with a recorded owner decision that has no answer
 - **WHEN** the parent thread's composer is shown
-- **THEN** the card lists that change as waiting for an owner decision and shows the decision's question
+- **THEN** the card lists that change as waiting for an owner decision with its typed hold reason
 
 #### Scenario: Hold reasons follow a fixed precedence
 - **GIVEN** an open handoff matches more than one hold reason
@@ -1558,11 +1589,18 @@ Loop SHALL show a card above the composer of a parent thread that owns at least 
 - **THEN** it shows the first reason that applies, in this order:
   1. a pending owner decision;
   2. archive confirmed while the checkout is still held for writer settlement;
-  3. inspection required, with the first recorded difference;
+  3. inspection required;
   4. an archive hold;
-  5. a held or rejected launch with its recorded reason;
+  5. a held or rejected launch;
   6. stopped by the owner;
-  7. the checkout held for delivery
+  7. a saved baseline adoption awaiting resume or resumed clearance;
+  8. the checkout held for delivery
+
+#### Scenario: The owner adopts an inspected interrupted baseline
+
+- **WHEN** the owning parent records a valid adoption of the inspected inputs
+- **THEN** the card shows the saved adoption awaiting resume, and after dispatch it shows the resumed attempt awaiting clearance while the adoption still governs that attempt
+- **AND** a new unresolved owner hold takes precedence, and the card uses only saved typed facts throughout
 
 #### Scenario: A preparation holds the checkout
 - **GIVEN** the parent owns an active preparation that is neither released nor promoted to a handoff
@@ -1576,8 +1614,14 @@ Loop SHALL show a card above the composer of a parent thread that owns at least 
 
 #### Scenario: A saved handoff has a quarantine or escalation
 - **WHEN** a saved record has quarantine or escalation state
-- **THEN** the card shows the applicable single hold reason and saved detail from its own fields
+- **THEN** the card shows the applicable single typed hold reason
 - **AND** it reads only saved records and offers no controls
+
+#### Scenario: A local client asks for passive closeout data
+- **WHEN** a client names a thread holding an open decision, escalation, inspection or quarantined delivery
+- **THEN** the card RPC includes the supported selectors, change name and typed reason only
+- **AND** it omits questions, result or blocker prose, inspection differences and raw diagnostics
+- **AND** the card directs the parent to exact status using the saved selector, and details remain available through the existing CLI context boundary
 
 ### Requirement: Pinned planning and implementation locations
 The loop SHALL operate on a pinned implementation checkout and a writable OpenSpec planning root using the built-in `spec-driven` schema contract, without asking a worker to declare or waive filesystem permissions.
@@ -1891,6 +1935,19 @@ Loop SHALL show one preview per reserved attempt, live progress above the owning
 - **THEN** it shows unavailable details or a validation error, with no substitution of a current attempt and no mutation
 - **AND** a local client that names a different parent has access to that parent's supported read data under BB's client RPC policy
 
+#### Scenario: Progress describes activity and outcome on the exact attempt
+- **WHEN** the original first message remains queued or the worker is attached without affirmative turn-start evidence
+- **THEN** the preview and panel distinguish queued or attached from running and measure running duration from the observed start
+- **AND** the view uses the assignment label, including Repair where applicable, and preserves eligible Stop for the exact queue
+- **WHEN** the execution settles
+- **THEN** the view shows the saved typed outcome or blocker alongside the BB state, separates Archive confirmation from checkout release and never styles interruption as successful completion
+
+#### Scenario: Panel Stop discovers newer execution evidence than its saved view
+- **WHEN** a saved view still offers Stop and fresh evidence makes cancellation ineligible
+- **THEN** Stop refuses without targeting another attempt or sending a cancellation
+- **AND** a queued first message is a valid target only if a fresh event read after the queue read still shows no dispatch activity
+- **AND** the view identifies the saved state and directs the parent to exact attempt status for current evidence
+
 ### Requirement: Panel Stop cancels only the current execution
 
 Loop SHALL treat UI Stop as external cancellation of the exact current active attempt and verified attached worker. It SHALL record that cancellation atomically with the eligibility check. UI lookups and Loop RPC SHALL confer neither owner command authority nor native Archive helper authority.
@@ -2186,6 +2243,19 @@ Loop status and the originating parent's completion report SHALL identify the ex
 - **AND** sameWorkspace describes whether comparable checker fingerprints match and is null when that comparison is unavailable
 - **AND** the display does not change routing, stored records or worker inputs, and a worker's reported location remains a claim
 
+#### Scenario: One exact permission interaction blocks continuation
+- **WHEN** an attributable native denial is visible before result acceptance, arrives after acceptance but before advance, or ends the turn without a result
+- **THEN** advance, exact status and the parent report agree on the typed permission blocker, retaining the exact worker and available interaction ID and native remedy
+- **AND** a later saved permission blocker appears in the attempt panel alongside the previously accepted outcome, with diagnostic details available through exact owner status
+- **AND** when advance first observes the denial after acceptance, Loop retains it on the exact blocked attempt without a result replay and through a later eligible resume
+- **AND** the attempt panel exposes only the typed permission blocker, while historical exact owner status retains the original interaction details
+- **AND** the blocker never creates an answerable Loop scope decision or erases a saved judgment
+
+#### Scenario: Failure classification is independent of diagnostic prose
+- **WHEN** an exact BB failed completion has empty or changed diagnostic text, with or without a saved escalation
+- **THEN** the report uses the completion kind for execution failure and independently preserves any saved outcome
+- **AND** it establishes uniqueness among eligible terminal provider events before formatting their messages, and an ambiguous source is omitted
+
 ### Requirement: Release of stale claims with a deleted parent
 
 On a conflicting start or preparation, Loop SHALL classify a handoff as stale only when its owning parent was deleted and the handoff is neither quarantined nor protected by archive intent. Loop SHALL release it only after the deleted-parent settlement proof passes. Only start or preparation SHALL release another parent's stale claim.
@@ -2264,9 +2334,13 @@ Loop SHALL run one phase per authorized attempt and SHALL choose the next assign
 - **AND** the worker assignment names only that fixed phase
 
 #### Scenario: Only the current acceptance for the exact call is used
-- **WHEN** a call has several saved acceptances, including superseded ones
-- **THEN** `advance` selects the current non-superseded acceptance matching the exact run, attempt, phase, call and child
-- **AND** it re-validates the selected result with `checkVerdict` and ignores older superseded entries
+- **WHEN** a worker submits a result that fails validation before acceptance
+- **THEN** the same live call can correct the result under the existing authority and validation gates
+- **WHEN** the worker repeats an accepted result for the exact call, including after a lost reply or during an overlapping submission
+- **THEN** Loop keeps one authoritative acceptance and returns the saved acknowledgement for an identical submission
+- **AND** a different submission for that call cannot supersede the verdict, create another checker round, clear its stop or overwrite its decision
+- **AND** any independently observed blocker or eligible process evidence remains available under its own gates and confers no continuation authority
+- **AND** advance revalidates the saved result and requires the exact run, attempt, phase, call and worker
 
 #### Scenario: The completed run is not the current binding
 - **WHEN** `advance` receives a run ID that does not match the handoff's exact reservation, owner, project, pinned environment, attempt and predecessor
@@ -2312,6 +2386,12 @@ Loop SHALL run one phase per authorized attempt and SHALL choose the next assign
 - **THEN** `advance`/status reconciles the intent from disk observation and settlement before considering any model payload
 - **AND** any saved escalation payload remains visible in the report
 
+#### Scenario: A stopped checker judgment is replayed after an unchanged repair
+- **GIVEN** Review follows Revise or Verify follows Repair on the same checked fingerprint
+- **WHEN** the fresh checker submits iterate and repeats the submission
+- **THEN** Loop counts that checker once, keeps the stop and findings, and reserves no repair or Archive through advance
+- **AND** the existing eight-round bound and eligibility of a fresh clean judgment apply
+
 ### Requirement: Structured BB failure evidence
 
 Loop SHALL use structured BB event fields, machine error codes and provider metadata when available. It SHALL recognize only documented supported BB diagnostic envelopes where a required machine field is absent, and SHALL keep the hold when the required evidence is unavailable.
@@ -2355,7 +2435,7 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 
 #### Scenario: Stop while work is active
 - **WHEN** the owner stops a run
-- **THEN** Loop records the owner stop and requests cancellation of its exact attached worker and the parent reports the recorded outcome
+- **THEN** Loop records the owner stop, then requests cancellation only for an individually verified original active turn or exact queued first message, and the parent reports the recorded outcome
 - **AND** the workspace remains claimed until all loop-owned work is confirmed quiescent, and an unresolved archive intent continues to protect the shared main-spec root during inspection
 
 #### Scenario: A worker or another parent attempts to control the run
@@ -2438,7 +2518,7 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 - **AND** a late binding is recorded for inspection and cancellation only, and only explicit eligible owner resume can restart delivery
 - **AND** while no worker is attached there is no worker target for cancellation, and a proved rejection needs no worker cancellation
 - **AND** Loop records a pending cancellation with an exclusive bounded claim tied to the exact attempt and worker before dispatch and records acknowledgement only when BB answers
-- **AND** a failed or uncertain cancellation leaves the owner stop in force with its diagnostic, and a later explicit eligible recheck can resend only to the same worker if BB independently establishes that it is still running
+- **AND** a failed or uncertain cancellation leaves the owner stop in force with its diagnostic, and any existing explicit owner recheck can target only the same worker with fresh proof that the original turn is still running
 - **AND** concurrent requests send at most once while the claim is active, an acknowledged cancellation is not resent, and a late response or stale read cannot replace or clear newer state
 - **AND** status reports the cancellation state and shows the retry command only for an eligible pending request without an active claim
 
@@ -2465,3 +2545,81 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 - **THEN** the CLI reports the actual response for that invocation with the current handoff status, without inferring settlement or replaying an older acknowledgement
 - **WHEN** the worker stop returns an error or the call does not answer
 - **THEN** the command reports the failed or uncertain cancellation and keeps the owner stop effective even when the server has no Node or BB CLI on its PATH
+
+#### Scenario: The exact Stop target can be verified during an inventory outage
+- **GIVEN** Loop has the original dispatch acknowledgement for an individually verifiable active or queued child
+- **WHEN** owner Stop cannot list the full project worker inventory
+- **THEN** Loop persists the stop and can attach the exact child for cancellation only and claim one cancellation of that worker, including when an eligible exact child is bound late
+- **AND** absent or conflicting individual proof yields no guessed target, and clearance, continuation and release still require their full proofs
+
+#### Scenario: The exact queued cancellation witness is unavailable
+- **WHEN** a stopped first message disappears from the queue and no matching durable BB cancellation fact or exact original dispatch outcome is available
+- **THEN** status names the missing witness and keeps the execution and settlement held
+- **AND** the owning parent reports the implicated attempt and uses exact status for inspection, and neither a different queue event, an acknowledgement, queue disappearance nor thread archival proves cancellation
+
+#### Scenario: An interrupted baseline is held for an explicit action
+- **GIVEN** settled interrupted work left outside-authority effects or lacks a trusted baseline that can be proved
+- **WHEN** the owning parent inspects the hold
+- **THEN** Loop identifies the exact handoff, attempt, decision and candidate workspace fingerprint
+- **AND** adopting those inputs requires an explicit affirmative action tied to that decision and fingerprint, with any free-text explanation recorded only as evidence
+- **AND** a different caller, generic answer, stale decision or changed fingerprint confers no adoption authority at the action or at resume
+- **AND** the resumed attempt must match the authorized fingerprint through its first clearance, and changed inputs leave the baseline decision inspectable with no grant
+- **AND** the parent can leave the hold pending or restore the exact trusted baseline and resume after the applicable proofs, and independent Review and Verify still govern delivery
+
+#### Scenario: A Revise attempt ended before receiving a grant
+- **WHEN** the exact accepted Review iterate predecessor still matches live inputs and the interrupted Revise had no grant
+- **THEN** Loop uses that trusted checkpoint and ordinary settled resume without asking the owner to adopt a baseline
+- **AND** changed or unproved inputs retain the applicable hold
+
+#### Scenario: Another Revise ends before clearance after a fresh Review
+
+- **GIVEN** a prior interruption remains recorded and a later Review iterate led to the current Revise, which ended before receiving a grant
+- **WHEN** the owner requests ordinary resume
+- **THEN** Loop checks the full live input fingerprint against the current Revise attempt's exact accepted Review predecessor
+- **AND** matching inputs allow ordinary settled resume, while changed or unproved inputs retain a baseline hold and create no successor, including when only planning inputs changed
+
+### Requirement: Current evidence governs live phase actions and Stop
+
+Loop SHALL require fresh proof for clearance, new result acceptance, native Archive authorization and Stop cancellation. Loop SHALL check the latest durable facts that govern each action when recording its grant, acceptance, intent or cancellation claim. It SHALL preserve contradictory evidence across reload and stale observations. Compatible progress on the same target SHALL allow an otherwise eligible action to proceed.
+
+#### Scenario: An overlapping inspection records competing activity
+
+- **GIVEN** a worker action or a Stop request has read proof of the unique original live turn
+- **WHEN** an overlapping inspection, including after reload, records a competing turn start or another request and accepted input on the same turn before the first action commits
+- **THEN** Loop grants no new clearance, accepts no new result, authorizes no native Archive invocation and sends no BB cancellation through the stale action
+- **AND** the conflict survives a later save of the older clean observation, even if the original request and turn still match
+- **AND** an explicit owner Stop remains saved and the applicable claims stay held
+
+#### Scenario: Contradictory activity is visible in an incomplete dispatch history
+
+- **GIVEN** clearance, new result acceptance, Archive authorization or owner or panel Stop has read fresh proof of its exact target
+- **WHEN** a concurrent observer records a partial dispatch observation that positively contradicts that proof, including when the original request is absent or the history cannot establish a unique dispatch
+- **THEN** the same dispatch eligibility check at each commit uses the latest durable observation and refuses the stale action
+- **AND** stale or empty reads and reload preserve the conflict. Loop records no grant, acceptance, invocation authorization, intent, native PID, archive hold or cancellation claim for the refused action and sends no BB cancellation
+- **AND** an explicit owner Stop stays saved, including when the queued message disappears, and historical settlement still requires its own proof
+
+#### Scenario: A concurrent observation confirms the original dispatch
+
+- **GIVEN** a worker action or Stop has fresh proof of the original live turn and its other gates pass
+- **WHEN** an overlapping inspection records compatible partial facts for that dispatch before the action commits, including a matching request alone or matching turn facts without the original request
+- **THEN** Loop preserves the compatible facts, grants clearance once, accepts the new result once, authorizes the one Archive invocation or claims and sends the eligible cancellation, as applicable
+- **AND** an unrelated notice or cleanup receipt leaves eligibility intact
+
+#### Scenario: Evidence for a live action is incomplete
+
+- **WHEN** a fresh read is empty or partial and cannot prove the exact live turn required for the action
+- **THEN** Loop grants no clearance, accepts no new result, authorizes no native invocation and sends no active-turn cancellation
+- **AND** status can record dispatch evidence and supplies no missing authority for the action
+
+#### Scenario: A queued Stop target changes before cancellation
+
+- **GIVEN** Stop is proving the exact queued first message and the queue proof was valid when read
+- **WHEN** a fresh BB read or a concurrent durable observation shows the original dispatch has begun before the cancellation claim
+- **THEN** that Stop sends no BB cancellation and does not switch to the now-active target
+- **AND** an explicit owner Stop remains saved, while an unchanged exact queue with complete proof remains eligible under the existing gates
+
+#### Scenario: BB activity changes beyond the local cancellation decision
+
+- **WHEN** Loop requests BB's thread-wide Stop after claiming a cancellation for a verified target
+- **THEN** Loop records the actual BB response for that claim and preserves the owner Stop when applicable
+- **AND** the response gives no guarantee that only the originally verified turn was affected and supplies no settlement proof

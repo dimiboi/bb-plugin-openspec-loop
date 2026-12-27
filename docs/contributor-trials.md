@@ -128,7 +128,7 @@ The `--live-brief-delivery` trial gives the agreed brief to the parent, observes
 
 To exercise the installed parent skill on a lost Apply reply, use `--live-revision` with local Codex login.
 
-The native Codex parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response after Apply requests a plan revision. The trial reports `blocked` at the unanswered owner decision. It checks Loop completion notices, parent commands, exact attempt ancestry, effective selections and interventions. Loop workers inherit the parent's `accept-edits` permission mode. Use the scripted cases to exercise owner answers and resumed delivery.
+The native Codex parent receives one request to deliver the prepared greeting change. Deterministic workers inject the lost response after Apply requests a plan revision. The trial can observe the unanswered owner gate in the exact parent advance receipt even when the wake-up evidence is inconclusive. It checks parent commands, exact attempt ancestry, effective selections and interventions. A successful advance requires a completed command for the exact run with an explicit zero exit code. Owner Archive confirmation also requires the matching confirmation and release receipt. Current settlement uses the latest attributable outcome and keeps earlier failures in the trial history. Loop workers inherit the parent's `accept-edits` permission mode. Use the scripted cases to exercise owner answers and resumed delivery.
 
 ### Completion notices
 
@@ -143,10 +143,24 @@ ended launch turn, BB completion notice, second dispatch by that parent, distinc
 children, effective model evidence and independently checked fixture outputs. A
 human tool approval in either parent or child counts as an intervention, including
 an approval with no follow-up message. Provider interaction events may establish
-an automatic resolution. Unresolved attribution is unknown. A catalog selection
-alone does not prove access or provider-effective reasoning. Missing events,
-provider access, usage or attribution must stay explicit. A behavioral failure is
-an observed result only after the required access and event evidence exists.
+an automatic resolution. Live notice attribution requires a structured link
+between the exact completion send and the accepted BB request. The current BB
+send evidence lacks that link, so otherwise complete records leave wake-up
+attribution and intervention count unknown. Loop origin, turn acceptance and an
+exact advance can be observed independently. To attribute a dispatch to that
+advance, pair the command start and completion by item on the same parent turn
+and check that the dispatch occurred within the command. An access refusal
+requires an ordered request, turn start, acceptance, structured error and a
+unique failed completion consistent with the recorded outcome. Contradictory
+terminal evidence leaves attribution unknown.
+Deterministic controls check the expected fixture payload after checking BB
+origin and acceptance. The persisted summaries omit raw events, diagnostics and
+private identifiers.
+
+A catalog selection alone does not prove access or provider-effective reasoning.
+Missing events, provider access, usage or attribution stay explicit. A behavioral
+failure is an observed result only after the required access and event evidence
+exists.
 
 ## Spec
 

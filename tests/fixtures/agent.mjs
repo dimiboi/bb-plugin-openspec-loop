@@ -38,11 +38,11 @@ const guidanceControl = () => {
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
-const completionFollowUp = "BB will wake this thread when this phase finishes. I’ll run advance and report the next fixed phase or the final archive and release status.";
 function loopLaunchReply(command, launch) {
   const { runId, phase, execution, previewDirective } = launch;
-  const report = `${runId} is ${execution.state} (${phase}). ${completionFollowUp}`;
   if (!execution.workerId || !execution.active) return JSON.stringify(launch);
+  const report = `${runId} is ${execution.state} (${phase}). Expect a BB completion notice. `
+    + `The owning parent uses bb openspec-loop advance ${runId} --json after completion.`;
   log("parent-receipt", { command, runId, phase, preview: previewDirective, report });
   return report + "\n\n" + previewDirective;
 }
@@ -65,7 +65,8 @@ async function turn(prompt, update, sessionId) {
       const skill = (await invoke("skill", "show", own.id)).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
-      if (![completionFollowUp, "End the turn after the receipt by default", "follow it through",
+      if (!["completion notice", "bb openspec-loop advance <completed-run-id> --json",
+        "End the turn after the receipt by default", "follow it through",
         "give one current progress report and end the turn", "explicitly asks for ongoing updates in chat",
         "send the first report as a user-visible assistant message before calling a wait tool",
         "When a status read shows a phase the owner asked to hear about, your next action is to send that report as a user-visible assistant message"].every(rule => skill.includes(rule)))
@@ -404,55 +405,48 @@ async function turn(prompt, update, sessionId) {
   if (stage === "Revise" && existsSync(join(root, "revise-drift-plan")))
     appendFileSync(join(workspace.changeDir, "design.md"), "\nUse the approved Hello greeting as the fixture output.\n");
   if (stage === "Archive") {
+    const action = clearance.nextAction;
+    if (action.kind === "end-call") return "";
+    if (action.kind !== "run-helper") throw Error("Unknown Archive action: " + action.kind);
     while (existsSync(join(root, "pause-before-helper"))) await delay(100);
     if (existsSync(join(root, "close-archive"))) {
       const blockedArchive = phase("result", { result: {
         destination: "escalate", reason: "Stopped before authorization", checks: [], findings: [] } });
       return { phaseResult: issuedResult(blockedArchive), stage, runId };
     }
-    let action = clearance.nextAction;
-    const observe = () => phase("observe");
-    if (existsSync(join(root, "early-observe"))) {
-      const correction = observe();
-      log("early-observe", correction);
-      action = correction.nextAction;
-    }
-    if (action.kind === "run-helper") {
-      const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
-      log("helper-launch", { handoff: action.handoff, attempt: action.attempt });
-      const drop = existsSync(join(root, "drop-response"));
+    if (existsSync(join(root, "check-retired-observe"))) {
       try {
-        execFileSync(
-          process.execPath,
-          [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
-          { encoding: "utf8", stdio: ["ignore", drop ? "ignore" : "pipe", "pipe"], env: { ...process.env,
-            NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
-          } },
-        );
+        phase("observe");
+        throw Error("The retired Archive action was accepted.");
       } catch (error) {
-        const status = error.signal ? "Archive helper signal " + error.signal
-          : error.status == null ? "Archive helper failed to start" : "Archive helper exit code " + error.status;
-        const evidence = [status, error.stdout, error.stderr].filter(Boolean).join("\n");
-        const reason = error.stdout || error.stderr ? evidence : evidence + "\n" + error.message;
-        const response = phase("result", { result: { destination: "escalate", reason, checks: [], findings: [] } });
-        return { phaseResult: issuedResult(response), stage, runId };
+        if (error.status !== 1 || !JSON.parse(JSON.parse(error.stdout).error)
+          .some(issue => issue.code === "invalid_value" && issue.path[0] === "action")) throw error;
+        log("retired-observe-rejected", { stage, runId });
       }
-      log("live-archive", { stage });
-      while (existsSync(join(root, "pause-observe"))) await delay(100);
-      if (drop) {
-        // The helper output was dropped and the worker cannot submit an observation.
-        log("archive-reply-dropped", { stage, runId });
-        return JSON.stringify({
-          kind: "blocked",
-          checks: [],
-          findings: [],
-          evidence: "Native invocation settled; confirmation response lost",
-        });
-      }
-    } else if (action.kind !== "observe") throw Error("Unknown Archive action: " + action.kind);
-    const outcome = observe();
-    log("observation", { outcome });
-    return JSON.stringify({ observed: outcome?.observed === true });
+    }
+    const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
+    log("helper-launch", { handoff: action.handoff, attempt: action.attempt });
+    const drop = existsSync(join(root, "drop-response"));
+    try {
+      execFileSync(
+        process.execPath,
+        [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
+        { encoding: "utf8", stdio: ["ignore", drop ? "ignore" : "pipe", "pipe"], env: { ...process.env,
+          NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
+        } },
+      );
+    } catch (error) {
+      const status = error.signal ? "Archive helper signal " + error.signal
+        : error.status == null ? "Archive helper failed to start" : "Archive helper exit code " + error.status;
+      const evidence = [status, error.stdout, error.stderr].filter(Boolean).join("\n");
+      const reason = error.stdout || error.stderr ? evidence : evidence + "\n" + error.message;
+      const response = phase("result", { result: { destination: "escalate", reason, checks: [], findings: [] } });
+      return { phaseResult: issuedResult(response), stage, runId };
+    }
+    log("live-archive", { stage });
+    while (existsSync(join(root, "pause-after-helper"))) await delay(100);
+    if (drop) log("archive-reply-dropped", { stage, runId });
+    return "";
   }
   let greetingChecks;
   if (stage === "Verify" && existsSync(join(root, "greeting-control"))) {
@@ -641,7 +635,7 @@ async function request(line) {
       for (let i = 0; i < 300 && existsSync(retentionProbe) && readFileSync(retentionProbe, "utf8") === "first"; i++)
         await delay(100);
     }
-    update({ sessionUpdate: "agent_message_chunk", content: text(probe ? reply.slice(1) : reply) });
+    if (reply) update({ sessionUpdate: "agent_message_chunk", content: text(probe ? reply.slice(1) : reply) });
     if (probe) {
       // Let the harness read the delta before the turn becomes eligible for BB pruning.
       for (let i = 0; i < 300 && existsSync(retentionProbe); i++) await delay(100);

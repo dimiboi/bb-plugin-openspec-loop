@@ -7,6 +7,8 @@ import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
 import Database from "better-sqlite3";
 
 import { currentExecution } from "../src/execution-record.ts";
+import { loopCommand } from "../src/cli.ts";
+import { isAbandoned } from "../src/handoffs.ts";
 import {
   advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase, target, workspace,
 } from "./fixtures/workflow-harness.ts";
@@ -100,16 +102,24 @@ test("the owning parent can start a fresh handoff with its old worker still in t
 test("sparse BB events settle when they retain the original request's acceptance", async t => {
   const { f, id, review } = await reviewed(t);
   let omitAcceptance = true;
+  let differentTurn = false;
   f.hooks.rewriteEvents = ({ threadId, rows }) => threadId === review.thread
     ? rows.filter(event => !omitAcceptance || event.type !== "turn/input/accepted")
-      .map(event => ({ ...event, seq: event.seq * 2 }))
+      .map(event => {
+        if (differentTurn && event.scope.kind === "turn") Object.assign(event.scope, { turnId: "fixture-conflicting-turn" });
+        return { ...event, seq: event.seq * 2 };
+      })
     : rows;
   const blocked = await f.api.advance("parent", review.h.run.id);
-  assert.match(blocked.settlement!, /call .* worker .*Missing or conflicting terminal outcome/);
+  assert.match(blocked.settlement!, /call .* worker .*Missing or conflicting BB dispatch evidence/);
   assert.equal(blocked.checkoutReleased, false);
   assert.equal(f.dispatches.length, 1);
-  await assert.rejects(f.api.close("parent", id), /Missing or conflicting terminal outcome/);
+  await assert.rejects(f.api.close("parent", id), /Missing or conflicting BB dispatch evidence/);
   omitAcceptance = false;
+  differentTurn = true;
+  await assert.rejects(f.api.close("parent", id), /Missing or conflicting BB dispatch evidence/);
+  assert.equal(current(f, id).closed, undefined);
+  differentTurn = false;
   await advanceTo(f, id, "apply");
 });
 
@@ -459,7 +469,8 @@ test("a second BB request on the current worker refuses writer clearance", async
   assert.deepEqual(current(f, id).writerEvidence.grants, apply.writerEvidence.grants);
 
   delete f.hooks.events;
-  assert.ok("clearance" in await phaseCall(f, call.childThreadId!, input));
+  await assert.rejects(phaseCall({ ...f, api: f.reload() }, worker, input), /conflicting BB dispatch evidence/i);
+  assert.deepEqual(current(f, id).writerEvidence.grants, apply.writerEvidence.grants);
 });
 
 test("an earlier worker on an unknown call refuses writer clearance", async t => {
@@ -727,6 +738,290 @@ test("an interrupted writer with a recorded grant remains untrusted through relo
   assert.equal(current(f, id).applied?.full, "partial-work");
 });
 
+test("an interrupted Revise requires explicit adoption of the inspected inputs", async t => {
+  for (const control of ["adopt", "restore", "changed before action", "changed before resume"] as const)
+    await t.test(control, async t => {
+      const f = harness(t);
+      const { handoff } = (await f.api.start("parent", request))!;
+      await runPhase(f, handoff, { ...accepted, destination: "iterate",
+        findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] });
+      await advanceTo(f, handoff, "revise");
+      const { h } = await runPhase(f, handoff);
+      const trusted = f.snapshots.value;
+      const candidate = { ...trusted, implementation: "partial implementation", full: "fixture-inspected" };
+      const moved = { ...candidate, implementation: "more partial work", full: "fixture-moved" };
+      f.snapshots.value = candidate;
+      h.calls[0].status = "failed";
+      await assert.rejects(f.api.resume("parent", handoff), /pending|adopt/i);
+      const held = (await f.reload().status("parent", handoff))!;
+      const decision = held.decision!.id;
+      const command = loopCommand(f.reload());
+      const answer = (args: string[], threadId = "parent") => command(
+        ["answer", handoff, held.attempt, decision, ...args, "--json"], { threadId } as never);
+      assert.equal((await answer(["--answer", "Reject the edits"])).exitCode, 1);
+      assert.equal((await answer(["--adopt", candidate.full], "another-parent")).exitCode, 1);
+      assert.equal(held.interruptedBaseline?.candidateFingerprint, candidate.full);
+      if (control === "changed before action") f.snapshots.value = moved;
+      if (control === "restore") {
+        f.snapshots.value = trusted;
+      } else {
+        assert.equal((await answer(["--adopt", candidate.full, "--answer", "Use the inspected edits"])).exitCode,
+          control === "changed before action" ? 1 : 0);
+        if (control === "changed before resume") f.snapshots.value = moved;
+      }
+      if (control.startsWith("changed")) {
+        await assert.rejects(f.reload().resume("parent", handoff), /adopt|fingerprint/i);
+        assert.equal(f.dispatches.length, 2);
+        const inspected = await f.reload().status("parent", handoff);
+        assert.equal(inspected?.interruptedBaseline?.candidateFingerprint, moved.full);
+        assert.equal((await answer(["--adopt", moved.full])).exitCode, 0);
+        await f.reload().resume("parent", handoff);
+        await runPhase(f, handoff);
+        assert.equal(current(f, handoff).interrupted?.before?.full, moved.full);
+      } else {
+        await f.reload().resume("parent", handoff);
+        await runPhase(f, handoff);
+        const resumed = current(f, handoff);
+        assert.equal(resumed.args.entry, "review");
+        assert.equal(resumed.interrupted?.trusted?.full, trusted.full);
+        assert.equal(resumed.interrupted?.before?.full, control === "restore" ? trusted.full : candidate.full);
+      }
+    });
+});
+
+test("exact owner status shows the interrupted Revise hold after an answered plan revision", async t => {
+  const f = harness(t);
+  const { handoff, attempt, runId } = (await f.api.start("parent", request))!;
+  const review = await runPhase(f, handoff);
+  await phaseCall(f, review.thread, {
+    handoff, attempt, phase: "Review", action: "result",
+    result: { ...accepted, destination: "escalate" },
+    decision: { kind: "scope", planRevision: true, question: "Revise the plan?",
+      evidence: "Acceptance criteria changed", consequence: "Review the revised plan independently" },
+  });
+  review.h.calls[0].status = "succeeded";
+  f.api.answer("parent", handoff, attempt, current(f, handoff).decision!.id, "Revise the plan.");
+  const answered = current(f, handoff).decision!;
+  await f.api.resume("parent", handoff);
+  const revise = await runPhase(f, handoff);
+  assert.equal(revise.stage, "Revise");
+  const candidate = { ...f.snapshots.value, implementation: "partial implementation", full: "fixture-inspected" };
+  f.snapshots.value = candidate;
+  revise.h.calls[0].status = "failed";
+  await assert.rejects(f.api.resume("parent", handoff), /pending baseline/i);
+
+  const reloaded = f.reload();
+  const status = (await reloaded.status("parent", revise.h.run.id))!;
+  const saved = current(f, handoff);
+  const hold = saved.interrupted?.hold;
+  assert.ok(hold?.question && hold.evidence && hold.consequence);
+  assert.equal(status.attempt, revise.r.args.attempt);
+  assert.deepEqual(status.interruptedBaseline, {
+    decisionId: hold.id, candidateFingerprint: candidate.full, adoptedFingerprint: undefined,
+  });
+  assert.deepEqual(status.decision, hold);
+  assert.deepEqual(saved.decision, answered);
+  assert.equal(saved.answers?.find(answer => answer.id === answered.id)?.answer, "Revise the plan.");
+  assert.deepEqual((await reloaded.status("parent", runId))?.decision, answered);
+  await assert.rejects(reloaded.resume("parent", handoff), /adopt/i);
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("an ungranted Revise uses only a matching Review iterate checkpoint", async t => {
+  for (const match of [true, false]) await t.test(match ? "matching" : "changed", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    await runPhase(f, handoff, { ...accepted, destination: "iterate",
+      findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] });
+    await advanceTo(f, handoff, "revise");
+    f.publish(handoff, "Revise").calls[0].status = "failed";
+    const checkpoint = f.snapshots.value;
+    if (!match) f.snapshots.value = { ...checkpoint, full: "fixture-unproved" };
+    if (!match) {
+      await assert.rejects(f.reload().resume("parent", handoff), /pending|adopt/i);
+      assert.equal(f.dispatches.length, 2);
+      f.snapshots.value = checkpoint;
+    }
+    await f.reload().resume("parent", handoff);
+    await runPhase(f, handoff);
+    const resumed = current(f, handoff);
+    assert.equal(resumed.args.entry, "review");
+    assert.equal(resumed.decision, undefined);
+    assert.equal(resumed.interrupted?.trusted?.full, f.snapshots.value.full);
+  });
+});
+
+test("a second ungranted Revise uses its own Review iterate checkpoint", async t => {
+  for (const change of ["matching", "plan", "implementation"] as const) await t.test(change, async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    const iterate = { ...accepted, destination: "iterate",
+      findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] };
+    await runPhase(f, handoff, iterate);
+    await advanceTo(f, handoff, "revise");
+    f.publish(handoff, "Revise").calls[0].status = "failed";
+    await f.reload().resume("parent", handoff);
+    const previous = current(f, handoff).interrupted;
+    assert.ok(previous && !previous.hold);
+
+    const older = f.snapshots.value;
+    const checkpoint = { ...older, full: "fixture-second-review", plan: "fixture-second-plan" };
+    f.snapshots.value = checkpoint;
+    await runPhase(f, handoff, iterate);
+    const second = await advanceTo(f, handoff, "revise");
+    f.publish(handoff, "Revise").calls[0].status = "failed";
+    if (change !== "matching") {
+      f.snapshots.value = change === "plan"
+        ? { ...checkpoint, full: "fixture-unreviewed-plan", plan: "fixture-unreviewed-plan" }
+        : { ...checkpoint, full: "fixture-unreviewed-code", implementation: "fixture-unreviewed-code" };
+      await assert.rejects(f.reload().resume("parent", handoff), /pending baseline/i);
+      const saved = current(f, handoff);
+      assert.equal(saved.args.attempt, second.args.attempt);
+      assert.equal(saved.interrupted?.call, currentExecution(second)?.call);
+      assert.ok(saved.interrupted?.hold);
+      await assert.rejects(f.reload().resume("parent", handoff), /adopt/i);
+      f.snapshots.value = older;
+      await assert.rejects(f.reload().resume("parent", handoff), /adopt/i);
+      assert.equal(current(f, handoff).interrupted?.hold?.id, saved.interrupted.hold.id);
+      assert.equal(f.dispatches.length, 4);
+      f.snapshots.value = checkpoint;
+    }
+    await f.reload().resume("parent", handoff);
+    await runPhase(f, handoff);
+    const saved = current(f, handoff);
+    assert.equal(saved.interrupted?.hold, undefined);
+    assert.equal(saved.interrupted?.before?.full, checkpoint.full);
+    assert.equal(saved.clearance?.before.full, checkpoint.full);
+    assert.equal(f.dispatches.length, 5);
+  });
+});
+
+test("first clearance requires the adopted baseline after resume reserves the Review", async t => {
+  for (const move of [true, false]) await t.test(move ? "inputs moved before spawn" : "inputs matched", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    await runPhase(f, handoff, { ...accepted, destination: "iterate",
+      findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] });
+    await advanceTo(f, handoff, "revise");
+    const revise = await runPhase(f, handoff);
+    const original = f.snapshots.value;
+    const adopted = { ...original, implementation: "partial implementation", full: "fixture-adopted" };
+    const changed = { ...adopted, implementation: "different implementation", full: "fixture-changed" };
+    f.snapshots.value = adopted;
+    revise.h.calls[0].status = "failed";
+    await assert.rejects(f.api.resume("parent", handoff), /pending baseline/i);
+    const held = (await f.api.status("parent", handoff))!;
+    const decision = held.interruptedBaseline!.decisionId;
+    await f.api.adopt("parent", handoff, held.attempt, decision, adopted.full);
+    f.hooks.beforeSpawn = () => { if (move) f.snapshots.value = changed; };
+    const resumed = await f.reload().resume("parent", handoff);
+    delete f.hooks.beforeSpawn;
+    const review = f.publish(handoff, "Review");
+    const begin = () => phaseCall(f, review.calls[0].childThreadId, {
+      action: "begin", handoff, attempt: resumed.attempt, phase: "Review",
+    });
+    if (!move) {
+      assert.ok("clearance" in await begin());
+      assert.equal(current(f, handoff).interrupted?.hold, undefined);
+      assert.equal(current(f, handoff).clearance?.before.full, adopted.full);
+      return;
+    }
+    await assert.rejects(begin(), /interrupted baseline.*changed|inputs.*adopt/i);
+    const refused = current(f, handoff);
+    assert.equal(refused.clearance, undefined);
+    assert.equal(refused.writerEvidence.grants.length, 2);
+    review.calls[0].status = "failed";
+    const inspection = (await f.reload().status("parent", review.run.id))!;
+    assert.deepEqual(inspection.interruptedBaseline, {
+      decisionId: decision, candidateFingerprint: changed.full, adoptedFingerprint: adopted.full,
+    });
+    assert.throws(() => f.api.answer("parent", handoff, resumed.attempt, decision, "Accept the edits"), /stale/i);
+    await assert.rejects(f.api.resume("parent", handoff), /adopt|fingerprint/i);
+    assert.equal(f.dispatches.length, 3);
+    await f.api.adopt("parent", handoff, resumed.attempt, decision, changed.full);
+    await f.reload().resume("parent", handoff);
+    await runPhase(f, handoff);
+    const cleared = current(f, handoff);
+    assert.equal(cleared.interrupted?.hold, undefined);
+    assert.equal(cleared.interrupted?.trusted?.full, original.full);
+    assert.equal(cleared.interrupted?.before?.full, changed.full);
+    assert.equal(cleared.clearance?.before.full, changed.full);
+  });
+});
+
+test("queued clearance tolerates only concurrent matching dispatch evidence", async t => {
+  const controls = ["matching", "different request", "different turn", "different start", "terminal", "uncontended"] as const;
+  for (const control of controls) await t.test(control, async t => {
+    const f = harness(t);
+    f.hooks.lifecycle = () => [];
+    f.hooks.queue = worker => {
+      const spawned = f.workers.get(worker)!;
+      return [{ id: "fixture-queue", threadId: worker, originPluginId: f.bb.pluginId,
+        payload: { kind: "inline" }, ...spawned.execution,
+        content: [{ type: "text", text: spawned.prompt, mentions: [] }] }];
+    };
+    const { handoff, attempt, runId } = (await f.api.start("parent", request))!;
+    const queued = currentExecution(current(f, handoff))!;
+    assert.equal(queued.attachment?.queueId, "fixture-queue");
+    assert.equal(queued.dispatch, undefined);
+    delete f.hooks.lifecycle;
+    delete f.hooks.queue;
+    const { calls: [call] } = f.publish(handoff, "Review");
+    const inspect = async () => (await f.reload().status("parent", runId))!;
+    if (control === "matching") {
+      f.hooks.review = async () => {
+        assert.equal((await inspect()).execution.startedAt, 2);
+        const observed = current(f, handoff);
+        assert.deepEqual(currentExecution(observed)?.dispatch, {
+          requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: call.childThreadId + "-session",
+        });
+        assert.equal(observed.writerEvidence.grants.length, 0);
+        return { findings: [], requirements: [] };
+      };
+    } else if (control !== "uncontended") {
+      let reads = 0;
+      f.hooks.snapshot = async () => {
+        if (++reads === 2) {
+          if (control === "terminal") call.status = "succeeded";
+          else f.hooks.rewriteEvents = ({ rows }) => {
+            for (const row of rows) {
+              if (control === "different request") {
+                if (row.type === "client/turn/requested") Object.assign(row.data, { requestId: "fixture-conflicting-request" });
+                if (row.type === "turn/input/accepted") Object.assign(row.data, { clientRequestId: "fixture-conflicting-request" });
+              } else if (control === "different turn" && row.scope.kind === "turn") {
+                Object.assign(row.scope, { turnId: "fixture-conflicting-turn" });
+              } else if (control === "different start" && row.type === "turn/started") {
+                row.createdAt = 3;
+              }
+            }
+            return rows;
+          };
+          await inspect();
+        }
+        return f.snapshots.value;
+      };
+    }
+    const begin = () => phaseCall(f, call.childThreadId, { action: "begin", handoff, attempt, phase: "Review" });
+    const eligible = control === "matching" || control === "uncontended";
+    if (eligible) {
+      assert.ok("clearance" in await begin());
+      const saved = current(f, handoff);
+      assert.equal(saved.writerEvidence.grants.length, 1);
+      assert.equal(saved.clearance?.call, call.id);
+    } else {
+      await assert.rejects(begin(), /evidence changed concurrently/i);
+      const saved = current(f, handoff);
+      assert.equal(saved.clearance, undefined);
+      assert.equal(saved.writerEvidence.grants.length, 0);
+      assert.equal(currentExecution(saved)?.dispatchObservation?.kind, control === "terminal" ? "observed" : "conflict");
+      assert.equal(currentExecution(saved)?.completion?.kind, control === "terminal" ? "completed" : undefined);
+    }
+    assert.deepEqual(currentExecution(current(f, handoff))?.dispatch, {
+      requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: call.childThreadId + "-session",
+    });
+  });
+});
+
 test("missing command exit holds advance and the claim until the same operation has an exit", async t => {
   const { f, id, review } = await reviewed(t);
   const { thread } = review;
@@ -955,11 +1250,184 @@ test("Verify-only requires a failed live Verify even after an accepted Apply wit
   }] : [];
   const blocked = await f.api.advance("parent", apply.h.run.id);
   assert.equal(blocked.stopReason?.kind, "permission");
+  assert.deepEqual((await f.reload().status("parent", apply.h.run.id))?.stopReason, blocked.stopReason);
   assert.equal(f.dispatches.length, 2);
   const before = current(f, id);
   await assert.rejects(f.reload().resume("parent", id, true), /failed live Verify/);
   assert.deepEqual(current(f, id), before);
   assert.equal(f.dispatches.length, 2);
+});
+
+test("exact status and advance classify a failed turn without a verdict by native denial", async t => {
+  for (const exact of [true, false]) await t.test(exact ? "exact turn" : "another turn", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    const { h, thread } = await runPhase(f, handoff);
+    const interactionId = "fixture-native-denial";
+    f.hooks.events = worker => worker === thread ? [{
+      id: interactionId, seq: 1, threadId: worker, type: "system/permissionGrant/lifecycle", createdAt: 3,
+      scope: lifecycleEvents(worker, exact ? "spawn" : "fixture-other")[1].scope,
+      data: { interactionId, status: "resolved", resolution: { decision: "deny" } },
+    }] : [];
+    h.calls[0].status = "failed";
+    const status = (await f.reload().status("parent", h.run.id))!;
+    const advanced = await f.api.advance("parent", h.run.id);
+    assert.equal(advanced.stopReason?.kind, exact ? "permission" : "failed-call");
+    if (advanced.stopReason.kind === "permission") assert.equal(advanced.stopReason.interactionId, interactionId);
+    assert.deepEqual(status.stopReason, advanced.stopReason);
+    assert.equal(f.dispatches.length, 1);
+  });
+});
+
+test("ordinary close preserves late receipts while proof-changing evidence still conflicts", async t => {
+  for (const change of ["receipts", "stop"] as const) await t.test(change, async t => {
+    const { f, id, review } = await reviewed(t);
+    let updated = false;
+    f.hooks.terminals = worker => {
+      if (!updated && worker === review.thread) {
+        updated = true;
+        if (change === "stop") f.store.stop("parent", id);
+        else f.store.updateExecution(review.h.run.id, (_row, execution) => {
+          execution.notice = { state: "sent", at: 123 };
+          execution.cleanup = { state: "archived", at: 456 };
+          return true;
+        });
+      }
+      return [];
+    };
+    if (change === "stop") {
+      await assert.rejects(f.api.close("parent", id), /evidence changed concurrently/i);
+      assert.equal(current(f, id).closed, undefined);
+      return;
+    }
+    const closed = await f.api.close("parent", id);
+    assert.equal(closed.checkoutReleased, true);
+    assert.deepEqual(closed.execution.notice, { state: "sent", at: 123 });
+    assert.deepEqual(closed.execution.cleanup, { state: "archived", at: 456 });
+  });
+});
+
+test("clearance and Archive observation retain independent execution receipts", async t => {
+  const { f, id, review } = await reviewed(t);
+  const apply = await advanceTo(f, id, "apply");
+  let updated = false;
+  f.hooks.snapshot = () => {
+    if (!updated) {
+      updated = true;
+      f.store.updateExecution(review.h.run.id, (_row, execution) => {
+        execution.cleanup = { state: "archived", at: 456 };
+        return true;
+      });
+    }
+    return f.snapshots.value;
+  };
+  await runPhase(f, id, accepted);
+  assert.equal(current(f, id).clearance?.call, currentExecution(apply)?.call);
+  assert.deepEqual(f.store.execution(review.h.run.id)?.attempt.cleanup, { state: "archived", at: 456 });
+  delete f.hooks.snapshot;
+  await advanceTo(f, id, "verify");
+  await runPhase(f, id, accepted);
+  await advanceTo(f, id, "archive");
+  const { h, thread, r } = await runPhase(f, id);
+  const intent = r.assessed!;
+  await phaseCall(f, thread, { action: "authorize", phase: "Archive", handoff: id, attempt: r.args.attempt, pid: 4321 });
+  h.calls[0].status = "succeeded";
+  f.db.exec(`CREATE TRIGGER fixture_store_failure BEFORE UPDATE ON workflow_handoffs
+    WHEN json_extract(NEW.body, '$.outcome.kind') = 'success'
+    BEGIN SELECT RAISE(FAIL, 'fixture storage failure'); END`);
+  f.hooks.observe = () => {
+    f.store.updateExecution(h.run.id, (_row, execution) => {
+      execution.notice = { state: "sent", at: 789 };
+      return true;
+    });
+    return { kind: "success", change: request.change, intentId: intent.id, checks: intent.checks, active: r.workspace.changeDir,
+      archive: intent.destination, specRoot: "/specs", differences: [], lastAction: intent.lastAction,
+      gitStatus: [], observation: "fixture-disk" };
+  };
+  await assert.rejects(f.reload().status("parent", h.run.id), /fixture storage failure/);
+  assert.equal(current(f, id).outcome, undefined);
+  f.db.exec("DROP TRIGGER fixture_store_failure");
+  const archived = (await f.reload().status("parent", h.run.id))!;
+  assert.equal(archived.disposition, "confirmed-archive");
+  assert.equal(archived.checkoutReleased, true);
+  assert.deepEqual(archived.execution.notice, { state: "sent", at: 789 });
+});
+
+test("advance uses the exact terminal event after a worker was already archived", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  const { h, r, thread } = await runPhase(f, handoff);
+  await phaseCall(f, thread, { action: "result", phase: "Review", handoff, attempt: r.args.attempt, result: accepted });
+  f.workers.get(thread)!.archived = true;
+  let notices = 0;
+  f.hooks.send = () => { notices++; throw new Error("fixture notice reply lost"); };
+  const worker = await f.bb.sdk.threads.get({ threadId: thread });
+  await f.api.execution.settled({ outcome: "archived", thread: worker });
+  const early = await f.reload().advance("parent", h.run.id);
+  assert.equal(early.execution.completion, undefined);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(notices, 0);
+  h.calls[0].status = "succeeded";
+  const settled = (await f.reload().status("parent", h.run.id))!;
+  assert.equal(settled.execution.completion?.kind, "completed");
+  assert.equal(settled.execution.notice?.state, "uncertain");
+  await f.api.execution.settled({ outcome: "archived", thread: worker });
+  const next = await f.reload().advance("parent", h.run.id);
+  assert.equal(next.phase, "Apply");
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(notices, 1);
+});
+
+test("owner Stop reaches an acknowledged active worker during an inventory outage", async t => {
+  const f = harness(t);
+  f.hooks.page = ({ listed }) => {
+    if (listed.length) throw new Error("fixture inventory unavailable");
+    return [];
+  };
+  const launch = (await f.api.start("parent", request))!;
+  assert.equal(launch.execution.workerId, undefined);
+  const stoppedWorkers: string[] = [];
+  f.hooks.stop = worker => { stoppedWorkers.push(worker); };
+  const stop = await f.api.stop("parent", launch.runId);
+  await f.reload().stop("parent", launch.runId);
+  assert.deepEqual(stoppedWorkers, [stop.execution.workerId]);
+  assert.equal(stop.execution.cancellation?.source, "owner");
+  assert.equal(current(f, launch.handoff).boundRunId, undefined);
+  assert.equal(stop.checkoutReleased, false);
+  await assert.rejects(f.api.close("parent", launch.handoff), /inventory/i);
+});
+
+test("failed execution classification survives empty and changed wording", async t => {
+  for (const [message, verdict] of [["", undefined], ["", "escalate"], ["Changed failure wording", "escalate"]] as const)
+    await t.test(JSON.stringify([message, verdict]), async t => {
+      const f = harness(t);
+      const { handoff } = (await f.api.start("parent", request))!;
+      const { h, thread, r } = await runPhase(f, handoff);
+      if (verdict) await phaseCall(f, thread, { action: "result", phase: "Review", handoff, attempt: r.args.attempt,
+        result: { ...accepted, destination: verdict } });
+      f.hooks.rewriteEvents = ({ threadId, rows }) => {
+        const terminal = threadId === thread && rows.find(event => event.type === "turn/completed");
+        if (terminal) Object.assign(terminal.data, { error: { message } });
+        return rows;
+      };
+      h.calls[0].status = "failed";
+      const status = (await f.reload().status("parent", h.run.id))!;
+      assert.equal(status.stopReason?.kind, "failed-call");
+      assert.equal(status.stopReason.evidence, message);
+      assert.equal(status.acceptedRounds.at(-1)?.destination, verdict);
+      assert.deepEqual((await f.api.advance("parent", h.run.id)).stopReason, status.stopReason);
+    });
+});
+
+test("initial abandonment is identified by its recorded closure kind", async t => {
+  const f = harness(t);
+  f.hooks.afterSpawn = () => { throw new Error("fixture spawn reply lost"); };
+  const started = (await f.api.start("parent", request))!;
+  const closed = await f.api.close("parent", started.handoff, started.attempt);
+  assert.equal(closed.ownerClosure?.kind, "abandoned-unbound");
+  const saved = current(f, started.handoff);
+  assert.ok(isAbandoned({ ...saved, ownerClosure: { ...saved.ownerClosure!, reason: "Changed wording" } }));
+  assert.equal(isAbandoned({ ...saved, ownerClosure: { ...saved.ownerClosure!, kind: "closed" } }), false);
 });
 
 test("owner Stop before dispatch keeps ordinary close and resume subject to predecessor settlement", async t => {

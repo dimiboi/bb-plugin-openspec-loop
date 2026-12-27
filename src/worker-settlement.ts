@@ -8,6 +8,7 @@ type Sdk = BbPluginApi["sdk"];
 type Event = Awaited<ReturnType<Sdk["threads"]["events"]["list"]>>[number];
 type Request = Extract<Event, { type: "client/turn/requested" }>;
 type Completion = Extract<Event, { type: "turn/completed" }>;
+type ProviderError = Extract<Event, { type: "provider/error" }>;
 type ItemCompletion = Extract<Event, { type: "item/completed" }>;
 type CommandEvent = (ItemCompletion | Extract<Event, { type: "item/started" }>) &
   { data: { item: Extract<ItemCompletion["data"]["item"], { type: "commandExecution" }> } };
@@ -17,8 +18,6 @@ type Turn = {
   outcome?: Completion;
   accepted: number;
   runtimeFailed?: boolean;
-  // Terminal provider errors with their structured metadata, in event order.
-  providerErrors: { cause: string; errorInfo?: { category?: unknown; httpStatusCode?: number | null; providerCode?: string | null } | null; createdAt: number }[];
 };
 // A started turn with no terminal outcome is still finishing, which differs from conflicting evidence.
 export class Settling extends Error {
@@ -169,6 +168,14 @@ export async function workerEvents(sdk: Sdk, threadId: string) {
   return events;
 }
 
+function providerSession(event: Event) {
+  return "providerThreadId" in event.data ? event.data.providerThreadId : undefined;
+}
+
+function providerSessionsAgree(known: string, observed: ReturnType<typeof providerSession>) {
+  return !known || !observed || known === observed;
+}
+
 export function workerLifecycle(events: Event[]) {
   const requests = new Map<string, Lifecycle>();
   const turns = new Map<string, Turn>();
@@ -187,16 +194,14 @@ export function workerLifecycle(events: Event[]) {
     }
     if (event.scope.kind !== "turn") continue;
     const turnId = event.scope.turnId;
-    const session = "providerThreadId" in event.data ? event.data.providerThreadId : undefined;
+    const session = providerSession(event);
     let turn = turns.get(turnId);
     if (!turn) {
-      turn = { session: "", accepted: 0, providerErrors: [] };
+      turn = { session: "", accepted: 0 };
       turns.set(turnId, turn);
     }
-    if (session) {
-      if (turn.session && turn.session !== session) throw new Error("Conflicting provider session for turn " + turnId);
-      turn.session = session;
-    }
+    if (!providerSessionsAgree(turn.session, session)) throw new Error("Conflicting provider session for turn " + turnId);
+    if (session) turn.session = session;
     if (event.type === "turn/started") {
       if (turn.start || turn.outcome) throw new Error("Conflicting start for turn " + turnId);
       turn.start = event.seq;
@@ -216,10 +221,6 @@ export function workerLifecycle(events: Event[]) {
       if (!turn.start || turn.outcome || !session || !["completed", "failed", "interrupted"].includes(event.data.status))
         throw new Error("Missing start or conflicting terminal outcome for turn " + turnId);
       turn.outcome = event;
-    }
-    if (event.type === "provider/error" && event.data.willRetry !== true) {
-      const cause = event.data.detail || event.data.message;
-      if (cause) turn.providerErrors.push({ cause, errorInfo: event.data.errorInfo, createdAt: event.createdAt });
     }
     if (event.type === "system/error") {
       if (event.data.code === "thread_command_failed") turn.runtimeFailed = true;
@@ -322,14 +323,16 @@ export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[
   return { declines, possibleContinuation };
 }
 
-export function failureCause(turn: Turn, finishedAt: number) {
-  const provider = turn.providerErrors.filter(error => error.createdAt <= finishedAt);
-  if (provider.length !== 1) return undefined;
-  const { cause, errorInfo } = provider[0];
+export function failureCause(errors: ProviderError[], finishedAt: number, session: string) {
+  const provider = errors.filter(error => error.createdAt <= finishedAt);
+  if (provider.length !== 1 || !providerSessionsAgree(session, providerSession(provider[0]))) return undefined;
+  const { detail, message, errorInfo } = provider[0].data;
+  const cause = detail || message;
   const facts = errorInfo ? [
     errorInfo.category,
     errorInfo.httpStatusCode == null ? null : "HTTP " + errorInfo.httpStatusCode,
     errorInfo.providerCode,
   ].filter((fact, index, list) => fact != null && list.indexOf(fact) === index) : [];
-  return cause + (facts.length ? " (" + facts.join(", ") + ")" : "");
+  const metadata = facts.join(", ");
+  return cause && metadata ? cause + " (" + metadata + ")" : cause || metadata || undefined;
 }

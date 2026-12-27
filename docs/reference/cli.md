@@ -13,7 +13,7 @@ bb openspec-loop advance <completed-run-id> [--json]
 bb openspec-loop close <handoff-or-run> [--abandon-unbound <attempt>] [--json]
 bb openspec-loop stop <handoff-or-run> [--json]
 bb openspec-loop resume <handoff-or-run> [--verify-only] [--json]
-bb openspec-loop answer <handoff> <attempt> <decision> --answer <text> [--json]
+bb openspec-loop answer <handoff> <attempt> <decision> (--answer <text> | --adopt <fingerprint> [--answer <explanation>]) [--json]
 bb openspec-loop resolve <handoff> <intent> --observation <digest> [--json]
 bb openspec-loop phase <operation-json> [--json]
 ```
@@ -45,8 +45,8 @@ See [Status JSON](status.md) and [Follow progress](../guides/follow-progress.md)
 
 | Command | Use and constraints |
 | --- | --- |
-| `stop` | Save an owner stop for the current attempt, retain the claim and request cancellation of the exact attached worker. Loop saves the stop even during a peer's archive hold. A cancellation failure still returns the report. Check `execution.cancellation` for the request outcome and any eligible retry command. Use status to inspect completion and settlement. |
-| `answer` | Record a nonblank answer for the exact handoff, current attempt and pending decision IDs. The receipt is `{ "accepted": true }`. Use `resume` after settlement to proceed with the answer. Native permission decisions use the original BB interaction or applicable policy. |
+| `stop` | Save an owner stop for the current attempt and retain the claim. Request cancellation when Loop can identify the exact active turn or queued first message, including during an inventory outage. Loop saves the stop even during a peer's archive hold. A cancellation failure still returns the report. Check `execution.cancellation` for the outcome and any eligible owner recheck. Use status to inspect completion and settlement. |
+| `answer` | Record an answer for the exact handoff, current attempt and pending decision IDs. For an interrupted baseline, `--adopt` explicitly accepts the inspected fingerprint and optional `--answer` records an explanation. The receipt is `{ "accepted": true }`. Use `resume` after settlement. Native permission decisions use the original BB interaction or applicable policy. |
 | `resume` | Resume after the current attempt and its predecessors settle. The eligible route starts a fresh Review, an owner-directed revision or a Verify from a matching Apply checkpoint. For an explicit direct Verify request, use `--verify-only` on an eligible bound handoff. Ordinary resume can also recover an expired unbound reservation or inspect a closed handoff or one with an archive intent. |
 | `close` | Close before archive intent after full settlement, including after a proved no-worker rejection. To abandon an initial unbound submission without execution evidence, use `--abandon-unbound` with the exact handoff ID and attempt. Repeating close returns the saved disposition. Closed handoffs are retained for 30 days. |
 | `resolve` | Accept an inspected open archive intent on the owner's instruction. Supply the exact handoff ID, intent ID and saved observation digest. Loop rechecks the disk observation and settlement before release. An exact replay returns the recorded resolution. |
@@ -57,4 +57,4 @@ See [Review, repair and resume](../guides/review-repair-resume.md) and [Close ou
 
 ## Worker command
 
-`phase` and the `openspec_loop_phase` tool are for assigned Loop workers. Pass one JSON object with `action`, `handoff`, `attempt` and `phase`. The available actions are `begin`, `opened`, `result`, `observe`, `archive-info` and `authorize`. The schema also accepts action-specific `result`, `decision`, `processes` and `pid` fields. See [Phases and outcomes](phases.md).
+`phase` and the `openspec_loop_phase` tool are for assigned Loop workers. Pass one JSON object with `action`, `handoff`, `attempt` and `phase`. The available actions are `begin`, `opened`, `result`, `archive-info` and `authorize`. The schema also accepts action-specific `result`, `decision`, `processes` and `pid` fields. See [Phases and outcomes](phases.md).

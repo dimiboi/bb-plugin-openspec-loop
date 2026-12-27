@@ -253,17 +253,17 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             phases=[e["stage"] for e in events if e["action"] == "cleared"])
         # Count each explicit answer/resume turn as an intervention, separately from
         # BB completion notices and the declared duplicate notice controls.
-        from bb_live_probe import classify_interventions, _notice
+        from bb_live_probe import classify_interventions
         children = set(worker_events)
         check("uniqueAttemptsCallsAndWorkers", all(len({r[key] for r in runs}) == len(runs)
               for key in ("attempt", "callId", "workerId")))
         evidence = {"parent": instance.thread_events(parent_id)}
         evidence.update({f"child-{i}": worker_events[child] for i, child in enumerate(sorted(children))})
-        from bb_scripted_delivery import notice_evidence
+        from bb_scripted_delivery import fixture_notice, fixture_notice_ids, notice_evidence
         genuine = evidence["parent"]
-        genuine_notices = sum(_notice(row) for row in genuine)
+        genuine_notices = sum(fixture_notice(row) for row in genuine)
         check("genuineCompletionNotices", genuine_notices == len(runs) and all(
-            sum(_notice(row, run["runId"]) for row in genuine) == 1
+            sum(fixture_notice(row, run["runId"]) for row in genuine) == 1
             and notice_evidence(genuine, run["runId"], None).get("accepted") == "observed" for run in runs))
         excluded, owner_inputs = 0, 0
         for role, rows in evidence.items():
@@ -271,7 +271,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             for row in rows:
                 data = row.get("data", {})
                 control = None
-                if role == "parent" and row.get("type") == "client/turn/requested" and not _notice(row):
+                if role == "parent" and row.get("type") == "client/turn/requested" and not fixture_notice(row):
                     texts = [part.get("text", "") for part in data.get("input", [])
                              if part.get("type") == "text"]
                     if any(text.startswith("LOOP_FIXTURE_INJECTED_NOTICE ") for text in texts):
@@ -288,7 +288,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
                 excluded += control == "replay"
                 owner_inputs += control == "answer"
             evidence[role] = kept
-        attribution = classify_interventions(evidence)
+        attribution = classify_interventions(evidence, scripted_notice_ids=fixture_notice_ids(genuine, [run["runId"] for run in runs]))
         complete = bool(children) and all(any(e.get("type") == "client/turn/requested" for e in rows)
             and any(e.get("type") == "turn/completed" for e in rows) for rows in evidence.values())
         count = attribution["count"] + owner_inputs if complete and isinstance(attribution["count"], int) else "unknown"

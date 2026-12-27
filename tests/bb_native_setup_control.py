@@ -31,7 +31,7 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
     _rpc(instance, 'savePreferences', {'projectId': instance.project_id, 'phases': ['Verify'],
                                      'selection': FIXTURE_SELECTION})
     instance.bb('plugin','enable' if retry_enabled else 'disable','provider-retry')
-    from bb_scripted_delivery import ScriptedDelivery
+    from bb_scripted_delivery import ScriptedDelivery, fixture_notice_ids
     driver = ScriptedDelivery(instance, report, timeout, fixture_events)
     parent = instance.bb('thread','spawn','--project',instance.project_id,'--environment',str(instance.checkout),
         '--machine',instance.machine['id'],'--provider','acp-loop-fixture','--model','fixture',
@@ -93,7 +93,8 @@ def run_control(instance, report, timeout=120, retry_enabled=True):
                   and any(part.get('text', '').startswith('LOOP_FIXTURE_SCOPE_REPLY ') for part in e.get('data', {}).get('input', []))]
         check('oneExplicitOwnerInput', len(inputs) == 1)
         check('zeroUnplannedInterventions', classify_interventions(
-            {**events, parent: [e for e in events[parent] if e not in inputs]})['count'] == 0)
+            {**events, parent: [e for e in events[parent] if e not in inputs]}, parent=parent,
+            scripted_notice_ids=fixture_notice_ids(events[parent], [run['id'] for run in runs]))['count'] == 0)
         control['scriptedOwnerAnswerInputs'] = len(inputs)
         observations = fixture_events(instance.root)
         accepted = [r for r in observations if r.get('action')=='accepted-revision']

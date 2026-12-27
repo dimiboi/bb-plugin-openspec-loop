@@ -41,13 +41,15 @@ bb openspec-loop answer <handoff> <attempt> <decision> --answer "<owner's answer
 bb openspec-loop stop <handoff-or-run> --json
 ```
 
-`answer` records the answer immediately. The current attempt stays blocked and Loop can retain later valid reports as evidence. Wait for settlement, then run `resume` to deliver the answer to a fresh attempt. Clearance supplies actual answers in recorded order. The latest authorized direction governs where it changes the brief or an earlier answer. A material plan revision goes through Revise and independent Review before Apply. Replaying a completion notice leaves the answer for explicit resume.
+`answer` records the answer immediately. The current attempt stays blocked and Loop can retain later valid reports as evidence. Wait for settlement, then run `resume` to deliver the answer to a fresh attempt. Clearance supplies answers in recorded order and preserves whether a request was routine or needed plan revision. The owning parent can answer routine questions within existing authority. It obtains explicit human direction for material scope or irreversible actions. Loop checks and records the exact parent action. The latest authorized direction governs where it changes the brief or an earlier answer. A material plan revision goes through Revise and independent Review before Apply. Replaying a completion notice leaves the answer for explicit resume.
 
-`stop` accepts the handoff or its current run ID. It saves the stop before requesting cancellation, including during a peer's archive hold. It retains the claim and blocks clearance and successor dispatch. Loop retains a late attachment for inspection and cancellation. Read `execution.cancellation` for the exact worker and request outcome.
+`stop` accepts the handoff or its current run ID. It saves the stop before requesting cancellation, including during a peer's archive hold. It retains the claim and blocks clearance and successor dispatch. If the full worker inventory is unavailable, an acknowledged child can still be stopped when Loop individually proves its exact active turn or queued first message. Loop can retain late attachment evidence for inspection and cancellation. Read `execution.cancellation` for the exact worker and request outcome.
 
 If Stop wins before dispatch, `execution.state` becomes `cancelled` with no worker ID or dispatch time. Explicit ordinary resume or close still requires all predecessors and processes to settle. If dispatch entered BB and its outcome is uncertain, the attempt stays held for inspection.
 
 If a cancellation is uncertain, run status. When status supplies `execution.cancellation.retry`, the owner can issue that command to retry Stop on the same worker. Loop checks that the original turn is still active and that the preceding request no longer holds the cancellation claim. Panel Stop also blocks normal continuation. An existing archive intent still follows the [closeout path](close-out.md#read-the-native-archive-outcome).
+
+`execution.evidenceGap: "queue-cancellation-unproven"` means Loop needs exact BB evidence for the original queued message. Queue disappearance, a Stop acknowledgement and worker archival can occur without proving what happened to that message. Keep the claim held and inspect the same attempt for exact cancellation or dispatch evidence.
 
 ## Resume ordinary work
 
@@ -63,7 +65,15 @@ If a reservation expired before dispatch, use ordinary resume for a reservation 
 
 ### After an interrupted writer
 
-When Review, Revise or Apply (including repair) ended without an accepted outcome, resume carries forward the interruption and its last trusted inputs. Keep the existing edits and checked tasks available for inspection. If trusted inputs are missing for an interrupted writer, or interrupted Revise left changes outside the plan, Loop can stop for an owner decision about the baseline. Resolve that decision before continuing.
+When Review, Revise or Apply (including repair) ended without an accepted outcome, resume carries forward the interruption and its last trusted inputs. Keep the existing edits and checked tasks available for inspection. For each Revise that ends before a write grant, Loop compares the full workspace fingerprint with the exact accepted Review predecessor of that attempt. Changed or unproved inputs, including planning-only changes, keep the baseline held. An interrupted writer's out-of-scope edits can also require a separate baseline decision.
+
+Read exact owner status and inspect the edits associated with `interruptedBaseline.candidateFingerprint`. Use the current `attempt` and `interruptedBaseline.decisionId`. With explicit human direction to adopt those exact edits, run the adoption command.
+
+```text
+bb openspec-loop answer <handoff> <attempt> <decision> --adopt <fingerprint> [--answer <explanation>] --json
+```
+
+The optional explanation is recorded as evidence. Loop checks the fingerprint at adoption, ordinary resume and the first clearance of the resumed attempt. The closeout card distinguishes a saved adoption awaiting resume or clearance from a pending decision. If the inputs changed before clearance, the decision remains available for inspection and the worker receives no grant. Inspect the new candidate before obtaining fresh authorization. The owner can leave the hold pending or restore the exact trusted inputs and resume once the usual checks pass. Adoption still requires fresh independent Review and Verify.
 
 Fresh Review compares the live plan and partial work against the trusted inputs and write grants. The checker records checked tasks it cannot verify as evidence for Apply. Apply inspects the existing diff and verifies or redoes partial work before relying on it. Independent Verify then checks the result. If another interruption occurs while that work is still untrusted, Loop carries the original trusted inputs forward across resumes.
 

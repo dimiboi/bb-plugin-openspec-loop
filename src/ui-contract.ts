@@ -15,14 +15,17 @@ export const loopRunTabId = "openspec-loop-run";
 const runIdSchema = z.string().regex(/^loop_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
 const threadIdSchema = z.string().min(1).max(128);
 const runState = z.enum([
-  "reserved", "dispatching", "running", "held", "cancelling",
+  "reserved", "dispatching", "queued", "attached", "running", "held", "cancelling",
   "completed", "failed", "interrupted", "cancelled", "archived", "deleted", "rejected",
 ]);
+
+export const runOutcome = z.object({ destination: z.enum(["next", "iterate", "escalate"]) });
 
 const runView = z.object({
   runId: runIdSchema,
   change: z.string(),
   phase: z.enum(phases),
+  title: z.string(),
   state: runState,
   active: z.boolean(),
   canStop: z.boolean(),
@@ -33,7 +36,9 @@ const runView = z.object({
   selection: z.object({ provider: z.string(), model: z.string(), reasoningLevel: z.string() }).strict(),
   diagnostic: z.string().nullable(),
   cancellation: z.enum(["requested", "acknowledged", "uncertain"]).nullable(),
-  resultAvailable: z.boolean(),
+  outcome: runOutcome.shape.destination.nullable(),
+  blocker: z.enum(["native-review", "native-archive", "decision", "revision", "permission", "checker-progress"]).nullable(),
+  closeout: z.object({ archiveConfirmed: z.boolean(), checkoutReleased: z.boolean() }).strict().nullable(),
 }).strict();
 
 const ownerLookup = z.object({ ownerThreadId: threadIdSchema }).strict();

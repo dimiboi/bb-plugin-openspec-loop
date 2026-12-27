@@ -19,7 +19,7 @@ def event(kind, when, turn="turn-fixture-1", **data):
 
 
 def notice(run="loop_fixture_first", when=50):
-    return event("client/turn/requested", when, originPluginId="openspec-loop",
+    return event("client/turn/requested", when, originPluginId="openspec-loop", source="tell",
                  requestId="fixture-notice-" + run, initiator="user",
                  input=[{"type": "text", "visibility": "agent-only",
                          "text": f"OpenSpec Loop Review run {run} ended (completed)."}])
@@ -29,12 +29,14 @@ def valid_evidence():
     parent, c1, c2 = "thr_fixture_parent", "thr_fixture_first", "thr_fixture_second"
     first, second = "loop_fixture_first", "loop_fixture_second"
     wake = "turn-fixture-2"
+    advance = {"type": "commandExecution", "id": "fixture-advance",
+               "command": "bb openspec-loop advance " + first + " --json"}
     events = {parent: [event("client/turn/requested", 1, source="spawn", initiator="user"),
                        event("turn/started", 10), event("turn/completed", 30, status="completed"),
                        notice(), event("turn/started", 60, wake),
                        event("turn/input/accepted", 61, wake, clientRequestId="fixture-notice-" + first),
-                       event("item/started", 62, wake, item={"type": "commandExecution",
-                             "command": "bb openspec-loop advance " + first + " --json"}),
+                       event("item/started", 62, wake, item={**advance, "status": "pending"}),
+                       event("item/completed", 80, wake, item={**advance, "status": "completed", "exitCode": 0}),
                        event("turn/completed", 90, wake, status="completed")],
               c1: [event("client/turn/requested", 21), event("turn/started", 22),
                    event("turn/completed", 39, status="completed")],
@@ -52,25 +54,24 @@ def valid_evidence():
 
 
 class EvidenceTests(unittest.TestCase):
-    def test_complete_chain_passes_without_raw_records(self):
+    def test_complete_execution_facts_leave_notice_attribution_unknown(self):
         result = assess(valid_evidence())
-        self.assertEqual(result["status"], "passed", result)
-        self.assertEqual(result["outcome"], "continued")
-        self.assertEqual(result["interventionCount"], 0)
+        self.assertEqual(result["status"], "inconclusive", result)
+        self.assertTrue(result["assertions"]["dispatchInsideExactAdvance"])
+        self.assertIsNone(result["assertions"]["completionNoticeAttribution"])
+        self.assertEqual(result["interventionCount"], "unknown")
         self.assertEqual(result["notificationOutcomes"], ["sent", "sent"])
         self.assertEqual(result["effectiveSelections"][1]["observed"], [CHILD])
         self.assertFalse(result["usage"]["available"])
         serialized = json.dumps(result)
-        for forbidden in ("thr_fixture", "loop_fixture", "input", "Hello", "createdAt"):
+        for forbidden in ("thr_fixture", "loop_fixture", "fixture-notice", '"input":', "Hello", "createdAt"):
             self.assertNotIn(forbidden, serialized)
 
-    def assert_rejected(self, change):
+    def assert_loses_evidence(self, assertion, change):
         evidence = valid_evidence()
+        self.assertIs(assess(evidence)["assertions"][assertion], True)
         change(evidence)
-        self.assertNotEqual(assess(evidence)["status"], "passed")
-
-    def test_missing_completion_cannot_pass(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]].pop(3))
+        self.assertIsNot(assess(evidence)["assertions"][assertion], True)
 
     def test_observed_no_second_dispatch_is_behavioral_failure(self):
         observed = valid_evidence()
@@ -78,6 +79,7 @@ class EvidenceTests(unittest.TestCase):
         observed["events"].pop("thr_fixture_second")
         observed["effective"].pop("thr_fixture_second")
         observed["threadCount"] = 2
+        del observed["events"][observed["parent"]][3:]
         result = assess(observed)
         self.assertEqual(result["status"], "failed", result)
         self.assertEqual(result["outcome"], "observed-behavioral-failure")
@@ -90,82 +92,181 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(assess(observed)["status"], "inconclusive")
 
 
-    def test_completion_from_another_run_cannot_pass(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]].__setitem__(3, notice("loop_fixture_other")))
+    def test_completion_wording_does_not_determine_attribution(self):
+        observed = valid_evidence()
+        request = observed["events"][observed["parent"]][3]
+        original = assess(observed)
+        request["data"]["input"][0]["text"] = "Changed notice wording"
+        self.assertEqual(assess(observed), original)
+        request["data"]["input"][0]["text"] = "OpenSpec Loop Verify run loop_fixture_other ended (completed)."
+        self.assertEqual(assess(observed), original)
 
-    def test_second_dispatch_before_wakeup_cannot_pass(self):
-        self.assert_rejected(lambda e: e["attempts"][1].update(dispatchedAt=45))
-
-    def test_second_dispatch_after_wake_turn_cannot_pass(self):
-        self.assert_rejected(lambda e: e["attempts"][1].update(dispatchedAt=91))
-
-    def test_wrong_parent_cannot_pass(self):
-        self.assert_rejected(lambda e: e["attempts"][1].update(ownerThreadId="thr_fixture_other"))
-
-    def test_reused_child_cannot_pass(self):
-        self.assert_rejected(lambda e: e["attempts"][1].update(workerId=e["attempts"][0]["workerId"]))
-
-    def test_notification_outcome_uses_loop_sent_state(self):
-        self.assertEqual(assess(valid_evidence())["status"], "passed")
-        self.assert_rejected(lambda e: e["attempts"][0].update(notice={"state": "sending"}))
-        self.assert_rejected(lambda e: e["attempts"][0].update(notice={"state": "unavailable"}))
-
-
-    def test_driver_nudge_cannot_pass(self):
-        self.assert_rejected(lambda e: e.update(driverNudges=1))
-        self.assert_rejected(lambda e: e["events"][e["parent"]].append(
-            event("client/turn/requested", 55, initiator="user", input=[{"type": "text", "text": "Continue"}])))
-
-    def test_spoofed_human_completion_cannot_pass(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]][3]["data"].update(originPluginId="workflows"))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][3]["data"]["input"][0].pop("visibility"))
-
-    def test_no_yield_or_premature_barrier_cannot_pass(self):
-        self.assert_rejected(lambda e: e.update(barrierReleasedAt=25))
-        self.assert_rejected(lambda e: e["events"][e["parent"]].pop(2))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][2]["data"].update(status="failed"))
-
-    def test_wrong_or_missing_effective_selections_cannot_pass(self):
-        self.assert_rejected(lambda e: e["effective"][e["parent"]][1].update(model="substitute"))
-        self.assert_rejected(lambda e: e["effective"]["thr_fixture_first"][0].update(reasoningLevel="medium"))
-        self.assert_rejected(lambda e: e["effective"]["thr_fixture_second"][0].update(provider="other"))
-        evidence = valid_evidence()
-        evidence["effective"].pop(evidence["parent"])
-        result = assess(evidence)
+    def test_unrelated_loop_origin_spawn_cannot_prove_notice_delivery(self):
+        observed = valid_evidence()
+        request = observed["events"][observed["parent"]][3]["data"]
+        request.update(source="spawn", target={"kind": "thread-start"})
+        request["input"][0]["text"] = "Unrelated plugin assignment"
+        result = assess(observed)
         self.assertEqual(result["status"], "inconclusive")
-        self.assertIn("effectiveSelection-0", result["missingEvidence"])
+        self.assertEqual(result["interventionCount"], "unknown")
+        self.assertTrue(result["assertions"]["dispatchInsideExactAdvance"])
 
-    def test_access_rejection_after_native_context_is_blocked_and_sanitized(self):
+    def test_notice_lookalike_or_ambiguous_request_is_unattributed(self):
+        for defect in ("echo", "duplicate-acceptance", "unaccepted"):
+            with self.subTest(defect=defect):
+                observed = valid_evidence()
+                rows = observed["events"][observed["parent"]]
+                if defect == "echo":
+                    for row in rows[6:8]:
+                        item = row["data"]["item"]
+                        item["command"] = "echo '" + item["command"] + "'"
+                elif defect == "duplicate-acceptance":
+                    duplicate = copy.deepcopy(rows[5])
+                    duplicate.update(createdAt=61.5, seq=61.5)
+                    rows.append(duplicate)
+                else:
+                    rows.pop(5)
+                result = assess(observed)
+                self.assertEqual(result["status"], "inconclusive")
+                self.assertEqual(result["interventionCount"], "unknown")
+                self.assertEqual(result["assertions"]["dispatchInsideExactAdvance"], defect != "echo")
+
+    def test_second_dispatch_must_be_inside_observed_exact_advance(self):
+        for dispatched_at in (45, 91):
+            self.assert_loses_evidence("dispatchInsideExactAdvance",
+                                      lambda e: e["attempts"][1].update(dispatchedAt=dispatched_at))
+
+    def test_second_dispatch_requires_the_matching_command_end(self):
+        assertion = "dispatchInsideExactAdvance"
+        evidence = valid_evidence()
+        self.assertIs(assess(evidence)["assertions"][assertion], True)
+        rows = evidence["events"][evidence["parent"]]
+        start, end = rows[-3:-1]
+        with self.subTest(defect="completed-before-dispatch"):
+            rows[-2] = {**end, "createdAt": 66, "seq": 66}
+            self.assertIs(assess(evidence)["assertions"][assertion], False)
+
+        wrong_item = {**end["data"]["item"], "id": "fixture-other-item"}
+        for defect, window in (
+                ("missing-start", [end]),
+                ("missing-end", [start]),
+                ("wrong-item", [start, {**end, "data": {"item": wrong_item}}]),
+                ("other-turn", [start, {**end, "scope": {"turnId": "turn-fixture-1"}}]),
+                ("duplicate", [start, end, {**end, "createdAt": 82, "seq": 82}]),
+                ("same-time", [start, {**end, "createdAt": 70, "seq": 70}])):
+            with self.subTest(defect=defect):
+                rows[6:-1] = window
+                result = assess(evidence)
+                self.assertIsNone(result["assertions"][assertion])
+                self.assertIn(assertion, result["missingEvidence"])
+
+    def test_exact_advance_start_must_be_unique_across_worker_completion(self):
+        assertion = "dispatchInsideExactAdvance"
+        evidence = valid_evidence()
+        rows = evidence["events"][evidence["parent"]]
+        evidence["attempts"][0]["completion"]["at"] = 64
+        start = rows[-3]
+        earlier = {**start, "createdAt": 62, "seq": 62}
+        start.update(createdAt=67, seq=67)
+        self.assertIs(assess(evidence)["assertions"][assertion], True)
+        rows.insert(-3, earlier)
+        self.assertIsNone(assess(evidence)["assertions"][assertion])
+
+    def test_wrong_parent_and_reused_child_are_detected(self):
+        self.assert_loses_evidence("sameParent", lambda e: e["attempts"][1].update(ownerThreadId="thr_fixture_other"))
+        self.assert_loses_evidence("distinctChildren", lambda e: e["attempts"][1].update(workerId=e["attempts"][0]["workerId"]))
+
+    def test_notification_outcome_uses_loop_send_state_only(self):
+        for state in ("sending", "unavailable"):
+            self.assert_loses_evidence("completionSendRecorded", lambda e: e["attempts"][0].update(notice={"state": state}))
+
+    def test_driver_nudge_and_human_input_stay_visible(self):
+        self.assert_loses_evidence("noDriverNudge", lambda e: e.update(driverNudges=1))
+        observed = valid_evidence()
+        rows = observed["events"][observed["parent"]]
+        rows.append(event("client/turn/requested", 55, initiator="user"))
+        self.assertEqual(assess(observed)["interventions"]["knownHumanCount"], 1)
+        rows[3]["data"]["originPluginId"] = "workflows"
+        self.assertEqual(assess(observed)["interventions"]["knownHumanCount"], 2)
+
+    def test_no_yield_or_premature_barrier_is_detected(self):
+        self.assert_loses_evidence("barrierAfterYield", lambda e: e.update(barrierReleasedAt=25))
+        self.assert_loses_evidence("firstTurnYielded", lambda e: e["events"][e["parent"]].pop(2))
+        self.assert_loses_evidence("firstTurnYielded", lambda e: e["events"][e["parent"]][2]["data"].update(status="failed"))
+
+    def test_wrong_or_missing_effective_selections_are_detected(self):
+        self.assert_loses_evidence("effectiveSelection-0", lambda e: e["effective"][e["parent"]][1].update(model="substitute"))
+        self.assert_loses_evidence("effectiveSelection-1", lambda e: e["effective"]["thr_fixture_first"][0].update(reasoningLevel="medium"))
+        self.assert_loses_evidence("effectiveSelection-2", lambda e: e["effective"]["thr_fixture_second"][0].update(provider="other"))
+        self.assert_loses_evidence("effectiveSelection-0", lambda e: e["effective"].pop(e["parent"]))
+
+    def test_error_prose_leaves_provider_access_unattributed(self):
         for error in ({"message": "401 Unauthorized: secret"},
                       {"message": "The model does not exist or you do not have access to it"}):
             observed = valid_evidence()
             observed["events"]["thr_fixture_first"].append(event("turn/completed", 133,
                 status="failed", error=error))
             result = assess(observed)
-            self.assertEqual(result["status"], "blocked")
-            self.assertEqual(result["outcome"], "blocked/inconclusive")
-            self.assertIn("providerAccess", result["missingEvidence"])
+            self.assertEqual(result["status"], "inconclusive")
+            self.assertIn("providerAccessAttribution", result["missingEvidence"])
+            self.assertNotIn("providerAccess", result["missingEvidence"])
             self.assertNotIn("secret", json.dumps(result))
 
+    def test_structured_access_requires_the_unique_exact_failed_turn(self):
+        for evidence_kind in ("exact", "empty-metadata", "null-metadata", "other-turn", "ambiguous", "other-cause",
+                              "cause-before-request", "start-before-request", "cause-before-acceptance",
+                              "contradictory-terminal", "duplicate-terminal", "saved-terminal-time-mismatch"):
+            with self.subTest(evidence=evidence_kind):
+                observed = valid_evidence()
+                worker = observed["events"]["thr_fixture_first"]
+                parsed = {"other-cause": {"category": "internal", "httpStatusCode": 500},
+                          "empty-metadata": {}, "null-metadata": None}.get(
+                              evidence_kind, {"category": "unauthorized", "httpStatusCode": 403})
+                worker[0]["data"]["requestId"] = "fixture-worker-request"
+                failure = event("provider/error", 37, "wrong-turn" if evidence_kind == "other-turn"
+                                else "turn-fixture-1", errorInfo=parsed, message="private diagnostic")
+                worker[2:] = [event("turn/input/accepted", 36, clientRequestId="fixture-worker-request"),
+                              failure, event("turn/completed", 39, status="failed",
+                                             error={"message": "arbitrary failure"})]
+                if evidence_kind == "ambiguous":
+                    worker.insert(3, {**failure, "seq": 38, "createdAt": 38, "data": {"message": ""}})
+                if evidence_kind == "cause-before-request":
+                    worker[1].update(seq=18, createdAt=18)
+                    failure.update(seq=20, createdAt=20)
+                if evidence_kind == "start-before-request":
+                    worker[1].update(seq=20, createdAt=20)
+                if evidence_kind == "cause-before-acceptance":
+                    failure.update(seq=35, createdAt=35)
+                observed["attempts"][0]["completion"] = {"kind": "failed", "at": 39,
+                    "requestId": "fixture-worker-request", "turnId": "turn-fixture-1"}
+                if evidence_kind in ("contradictory-terminal", "duplicate-terminal"):
+                    status = "completed" if evidence_kind == "contradictory-terminal" else "failed"
+                    worker.append(event("turn/completed", 40, status=status))
+                if evidence_kind == "saved-terminal-time-mismatch":
+                    observed["attempts"][0]["completion"]["at"] = 40
+                result = assess(observed)
+                self.assertEqual("providerAccess" in result["missingEvidence"], evidence_kind == "exact")
+                self.assertEqual("providerAccessAttribution" in result["missingEvidence"],
+                                 evidence_kind not in ("exact", "other-cause"))
+                self.assertNotIn("private diagnostic", json.dumps(result))
 
-    def test_history_preferences_alone_do_not_prove_effective_model(self):
-        self.assert_rejected(lambda e: e.update(effective={}))
 
-    def test_unavailable_event_history_and_result_cannot_pass(self):
-        self.assert_rejected(lambda e: e.update(eventsComplete=None))
-        self.assert_rejected(lambda e: e.update(fixtureResult=None))
-        self.assert_rejected(lambda e: e.update(fixtureResult=False))
-        self.assert_rejected(lambda e: e["attempts"][0].pop("notice"))
+    def test_unavailable_event_history_and_result_stay_visible(self):
+        self.assert_loses_evidence("effectiveSelection-0", lambda e: e.update(effective={}))
+        self.assert_loses_evidence("completeEventHistory", lambda e: e.update(eventsComplete=None))
+        self.assert_loses_evidence("fixtureResult", lambda e: e.update(fixtureResult=None))
+        self.assert_loses_evidence("fixtureResult", lambda e: e.update(fixtureResult=False))
+        self.assert_loses_evidence("completionSendRecorded", lambda e: e["attempts"][0].pop("notice"))
 
-    def test_extra_work_and_retries_cannot_pass(self):
-        self.assert_rejected(lambda e: e["attempts"].append(copy.deepcopy(e["attempts"][0])))
-        self.assert_rejected(lambda e: e.update(exactWorkerTurns=False))
-        self.assert_rejected(lambda e: e.update(threadCount=4))
-        self.assert_rejected(lambda e: e["events"]["thr_fixture_first"].append(event("turn/started", 110)))
+    def test_extra_work_and_retries_are_detected(self):
+        self.assert_loses_evidence("twoPhaseAttempts", lambda e: e["attempts"].append(copy.deepcopy(e["attempts"][0])))
+        self.assert_loses_evidence("exactWorkerTurns", lambda e: e.update(exactWorkerTurns=False))
+        self.assert_loses_evidence("noUnexpectedThreads", lambda e: e.update(threadCount=4))
+        self.assert_loses_evidence("noRetries", lambda e: e["events"]["thr_fixture_first"].append(event("turn/started", 110)))
 
-    def test_wrong_predecessor_and_provider_fallback_cannot_pass(self):
-        self.assert_rejected(lambda e: e["attempts"][1].update(predecessor="loop_fixture_other"))
-        self.assert_rejected(lambda e: e["events"]["thr_fixture_first"].append(event("provider/modelFallback", 16)))
+    def test_wrong_predecessor_and_provider_fallback_are_detected(self):
+        self.assert_loses_evidence("exactAttemptChain", lambda e: e["attempts"][1].update(predecessor="loop_fixture_other"))
+        self.assert_loses_evidence("noFallback", lambda e: e["events"]["thr_fixture_first"].append(event("provider/modelFallback", 16)))
 
     def test_human_and_unattributed_approvals_in_parent_or_children(self):
         for role in ("thr_fixture_parent", "thr_fixture_first", "thr_fixture_second"):
@@ -179,28 +280,27 @@ class EvidenceTests(unittest.TestCase):
                         "id": "fixture-approval", "status": "resolved", "origin": {"kind": "provider"},
                         "payload": {"kind": "approval"}, "resolution": resolution}))
                     result = assess(e)
-                    self.assertNotEqual(result["status"], "passed")
-                    self.assertEqual(result["interventionCount"], 1 if actor else "unknown")
-                    self.assertEqual(result["interventions"]["unknownCount"], 0 if actor else 1)
+                    self.assertEqual(result["interventionCount"], "unknown")
+                    self.assertEqual(result["interventions"]["knownHumanCount"], int(bool(actor)))
+                    self.assertEqual(result["interventions"]["unknownCount"], 1 if actor else 2)
 
     def test_additional_inputs_distinguish_human_driver_agent_and_unknown(self):
-        cases = [({"initiator": "user"}, 1, 1, 0),
-                 ({"initiator": "agent"}, 1, 0, 0),
-                 ({"initiator": "system"}, 1, 0, 0),
-                 ({"actor": {"kind": "driver"}}, 1, 0, 0),
-                 ({"actor": {"kind": "human"}}, 1, 1, 0),
-                 ({}, "unknown", 0, 1)]
-        for origin, count, humans, unknown in cases:
+        cases = [({"initiator": "user"}, 1, 0),
+                 ({"initiator": "agent"}, 0, 0),
+                 ({"initiator": "system"}, 0, 0),
+                 ({"actor": {"kind": "driver"}}, 0, 0),
+                 ({"actor": {"kind": "human"}}, 1, 0),
+                 ({}, 0, 1)]
+        for origin, humans, unknown in cases:
             with self.subTest(origin=origin):
                 observed = valid_evidence()
                 observed["events"][observed["parent"]].append(event("client/turn/requested", 140, **origin))
                 result = assess(observed)
                 attribution = result["interventions"]
-                self.assertEqual(attribution["count"], count)
+                self.assertEqual(attribution["count"], "unknown")
                 self.assertEqual(attribution["knownHumanCount"], humans)
-                self.assertEqual(attribution["unknownCount"], unknown)
+                self.assertEqual(attribution["unknownCount"], 1 + unknown)
                 self.assertEqual(attribution["knownInterventionCount"], 0 if unknown else 1)
-                self.assertEqual(result["status"], "inconclusive" if unknown else "failed")
 
 
     def test_approval_lifecycle_deduplicates_and_accounts_pending(self):
@@ -355,6 +455,9 @@ class BoundaryTests(unittest.TestCase):
             observed["events"][parent].extend([
                 notice("loop_fixture_second", 110),
                 event("turn/started", 120, "turn-fixture-3"),
+                event("turn/input/accepted", 122, "turn-fixture-3", clientRequestId="fixture-notice-loop_fixture_second"),
+                event("item/completed", 125, "turn-fixture-3", item={
+                    "type": "commandExecution", "command": "bb openspec-loop status loop_fixture_second --json"}),
                 event("turn/completed", 130, "turn-fixture-3", status="completed")])
             observed["effective"][parent].append(PARENT.copy())
             calls = []
@@ -382,7 +485,7 @@ class BoundaryTests(unittest.TestCase):
                     "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}):
                 report = {}
                 run_live(instance, report)
-            self.assertEqual(report["status"], "passed", report)
+            self.assertEqual(report["status"], "inconclusive", report)
             self.assertFalse(any(c[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run")) for c in calls))
             self.assertFalse(any(c[0] == "workflows" for c in calls))
             self.assertEqual(len([c for c in calls if c[:2] == ("thread", "stop")]), 3)
