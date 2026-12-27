@@ -813,6 +813,15 @@ test("only explicit resume can dispatch an expired untouched reservation after r
   await assert.rejects(reloaded.resume(parentId, started.runId!), /admitted plan or canonical specs changed/);
   assert.equal(f.spawned.length, 0);
   f.snapshots.value = previous;
+  f.hooks.providers = () => {
+    f.snapshots.value = { ...previous, mainSpecs: "changed during launch qualification" };
+    return [provider];
+  };
+  await assert.rejects(reloaded.resume(parentId, started.runId!), /admitted plan or canonical specs changed/);
+  assert.equal(f.spawned.length, 0);
+  f.hooks.providers = () => [provider];
+  // Implementation edits do not change the inputs for the initial independent Review.
+  f.snapshots.value = { ...previous, implementation: "owner edits", full: "owner edits" };
   assert.equal((await reloaded.resume(parentId, started.runId!))?.runId, started.runId);
   assert.equal(f.spawned.length, 1);
   assert.equal(f.saved().boundRunId, started.runId);
@@ -854,6 +863,20 @@ test("recovery of an expired ordinary resume rechecks the exact workspace inputs
   assert.equal(f.spawned.length, 1);
   f.hooks.providers = () => [provider];
   f.snapshots.value = qualified;
+  for (const move of ["parent", "host"]) {
+    f.hooks.snapshot = () => {
+      if (move === "parent") f.hooks.thread = id => id === parentId ? { environmentId: "moved" } : {};
+      else f.hooks.environment = () => ({ hostId: "moved" });
+      return qualified;
+    };
+    const held = await reloaded.resume(parentId, reserved.runId);
+    assert.equal(held.state, "reserved");
+    assert.match(held.submissionDiagnostic!, /no longer in the pinned project and environment|now runs on another host/);
+    assert.equal(f.spawned.length, 1);
+    delete f.hooks.thread;
+    delete f.hooks.environment;
+  }
+  delete f.hooks.snapshot;
   const recovered = await reloaded.resume(parentId, reserved.runId);
   assert.equal(recovered.runId, reserved.runId);
   assert.equal(recovered.execution.predecessor, started.runId);

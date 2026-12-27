@@ -156,7 +156,7 @@ function settledLoop(
   const r = f.records.update(before, row => {
     row.args.entry = "archive";
     row.executions = [];
-    reserveAttempt(row, "Archive", "start");
+    reserveAttempt(row, "Archive", { reason: "start" });
     const e = currentExecution(row)!;
     e.permissionMode = "accept-edits";
     e.dispatchedAt = 1;

@@ -53,7 +53,9 @@ bb openspec-loop resume <handoff-or-run> --json
 
 Run this on the owner's instruction after the current attempt and its predecessors settle. Loop checks the pinned change and saved phase choices. A retired choice or incompatible inherited permission mode can block launch. A proved rejection before spawn leaves a workerless run with its exact diagnostic and predecessor. An eligible resume reserves a fresh run. When dispatch is uncertain, inspect the same run and keep the checkout held.
 
-Ordinary resume can start Verify from an eligible Apply checkpoint, send an answered material revision to Revise, or start a fresh Review with the recorded answers and outstanding findings. To recover an expired ordinary resume reservation that never entered dispatch, the workspace must still match the inputs that qualified that reservation. This includes any permitted edits already present when Loop reserved the run. A mismatch keeps the reservation held. The receipt for a closed handoff returns its recorded disposition. An existing archive intent follows [closeout inspection](close-out.md#read-the-native-archive-outcome).
+Ordinary resume can start Verify from an eligible Apply checkpoint, send an answered material revision to Revise, or start a fresh Review with the recorded answers and outstanding findings. The receipt for a closed handoff returns its recorded disposition. An existing archive intent follows [closeout inspection](close-out.md#read-the-native-archive-outcome).
+
+If a reservation expired before dispatch, use ordinary resume for a reservation made by start or advance. For a reservation made by resume, repeat the original form. An ordinary resume that selected Verify still uses ordinary resume. Loop rechecks the reserved inputs and any predecessor after checking the worker selection. It then confirms the owner and pinned environment before claiming dispatch. The inputs may include permitted edits already present when Loop qualified the reservation. A mismatch keeps the same reservation held.
 
 ### After an interrupted writer
 
@@ -63,7 +65,7 @@ Fresh Review compares the live plan and partial work against the trusted inputs 
 
 ## Recover a failed Verify
 
-If the attempt is still reserved, inspect `execution.state` and `execution.diagnostic` first. The matching resume form can launch an expired reservation that never entered dispatch.
+If the attempt is still reserved, inspect `execution.state` and `execution.diagnostic` first. Use `--verify-only` to recover an expired reservation only if its original command used that flag.
 
 For an open, bound handoff with a failed live Verify before archive intent, check the [Verify-only advice](../reference/status.md#verify-only-owner-action) in status.
 

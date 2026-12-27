@@ -179,12 +179,12 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       if (currentExecution(saved)?.completion?.kind === "rejected") await notify(e.id);
       return;
     }
+    if (beforeDispatch) await beforeDispatch();
     const changed = await checks.launchGate(r);
     if (changed) {
       records.submission(r, v => { currentExecution(v)!.diagnostic = changed; });
       return;
     }
-    if (beforeDispatch) await beforeDispatch();
     const dispatching = records.dispatch(r, expired, permissionMode);
     if (!dispatching) return;
     let child;

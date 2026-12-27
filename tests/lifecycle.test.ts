@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
 import Database from "better-sqlite3";
 
+import { currentExecution } from "../src/execution-record.ts";
 import {
   advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase, target, workspace,
 } from "./fixtures/workflow-harness.ts";
@@ -957,6 +958,88 @@ test("Verify-only resume refuses drift from the saved Apply checkpoint before di
   await assert.rejects(f.reload().resume("parent", id, true), /Checkout differs from the accepted Apply checkpoint/);
   assert.deepEqual(current(f, id), before);
   assert.equal(f.dispatches.length, 3);
+});
+
+test("recovery of an expired Verify reservation uses the original resume form", async t => {
+  for (const verifyOnly of [false, true]) await t.test(verifyOnly ? "Verify-only" : "ordinary", async t => {
+    const { f, id } = await reviewed(t);
+    await advanceTo(f, id, "apply");
+    await runPhase(f, id, accepted);
+    await advanceTo(f, id, "verify");
+    const verify = await runPhase(f, id);
+    verify.h.calls[0].status = "failed";
+    await f.api.status("parent", id);
+
+    f.hooks.environment = () => ({ status: "provisioning" });
+    const reserved = await f.api.resume("parent", id, verifyOnly);
+    assert.equal(reserved.state, "reserved");
+    assert.equal(reserved.execution.phase, "Verify");
+    assert.equal(reserved.execution.predecessor, verify.h.run.id);
+    const checkpoint = current(f, id).args.verifyCheckpoint;
+    assert.ok(checkpoint);
+    const liveReplay = await f.reload().resume("parent", reserved.runId, !verifyOnly);
+    assert.equal(liveReplay.runId, reserved.runId);
+    assert.equal(liveReplay.state, "reserved");
+    assert.equal(f.dispatches.length, 3);
+    f.expireLease(id);
+    delete f.hooks.environment;
+    const reloaded = f.reload();
+
+    await assert.rejects(reloaded.resume("parent", reserved.runId, !verifyOnly), /same resume form/);
+    assert.equal(f.dispatches.length, 3);
+    const qualified = f.snapshots.value;
+    f.hooks.providers = () => {
+      f.snapshots.value = { ...qualified, full: "drift during launch qualification", implementation: "changed code" };
+    };
+    await assert.rejects(reloaded.resume("parent", reserved.runId, verifyOnly), /Checkout differs from the accepted Apply checkpoint/);
+    assert.equal(f.dispatches.length, 3);
+    assert.equal(currentExecution(current(f, id))!.dispatchedAt, undefined);
+    f.snapshots.value = qualified;
+
+    f.hooks.providers = () => {
+      f.hooks.queue = worker => worker === verify.thread ? [{ id: "fixture-queued-work" }] : [];
+    };
+    await assert.rejects(reloaded.resume("parent", reserved.runId, verifyOnly), /queued work or retry/);
+    assert.equal(f.dispatches.length, 3);
+    delete f.hooks.providers;
+    delete f.hooks.queue;
+
+    const resumed = await reloaded.resume("parent", reserved.runId, verifyOnly);
+    assert.equal(resumed.runId, reserved.runId);
+    assert.equal(resumed.execution.phase, "Verify");
+    assert.equal(resumed.execution.predecessor, verify.h.run.id);
+    assert.deepEqual(current(f, id).args.verifyCheckpoint, checkpoint);
+    assert.equal(f.dispatches.length, 4);
+  });
+});
+
+test("recovery of an expired advance reservation rechecks accepted inputs after launch qualification", async t => {
+  const { f, id, review } = await reviewed(t);
+  f.hooks.environment = () => ({ status: "provisioning" });
+  const reserved = await f.api.advance("parent", review.h.run.id);
+  assert.equal(reserved.state, "reserved");
+  assert.equal(reserved.execution.phase, "Apply");
+  f.expireLease(id);
+  delete f.hooks.environment;
+  const reloaded = f.reload();
+  assert.equal((await reloaded.advance("parent", review.h.run.id)).runId, reserved.runId);
+  await assert.rejects(reloaded.resume("parent", reserved.runId, true), /same resume form/);
+  assert.equal(f.dispatches.length, 1);
+
+  const qualified = f.snapshots.value;
+  f.hooks.providers = () => {
+    f.snapshots.value = { ...qualified, full: "drift during launch qualification" };
+  };
+  await assert.rejects(reloaded.resume("parent", reserved.runId), /inputs changed after the accepted phase/i);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(currentExecution(current(f, id))!.dispatchedAt, undefined);
+  delete f.hooks.providers;
+  f.snapshots.value = qualified;
+
+  const resumed = await reloaded.resume("parent", reserved.runId);
+  assert.equal(resumed.runId, reserved.runId);
+  assert.equal(resumed.execution.predecessor, review.h.run.id);
+  assert.equal(f.dispatches.length, 2);
 });
 
 test("Verify-only retry requires the current Apply acceptance before dispatch and clearance", async t => {

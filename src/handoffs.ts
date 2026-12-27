@@ -129,20 +129,19 @@ export interface Submission {
   intent?: string;
 }
 // The durable journal of one launch. Only the transaction that moves `reserved` to `dispatching` may send.
-interface SubmissionJournal {
+type Reservation = { reason: "start" | "advance" } |
+  { reason: "resume"; resumeForm: "ordinary" | "verify-only"; resumeFingerprint?: string };
+type SubmissionJournal = Reservation & {
   version: 1;
   state: "reserved" | "dispatching" | "acknowledged" | "bound";
-  reason: "start" | "resume" | "advance";
   leaseUntil: number;
-  resumeFingerprint?: string;
-}
+};
 // How long the reserving invocation alone may dispatch.
 const reservationLease = 60_000;
-export function reserveAttempt(r: Record, phase: Phase, reason: SubmissionJournal["reason"], resumeFingerprint?: string) {
+export function reserveAttempt(r: Record, phase: Phase, reservation: Reservation) {
   const attempt = reserveExecution(r, phase);
   (r.executions ??= []).push(attempt);
-  r.submission = { version: 1, state: "reserved", reason, leaseUntil: Date.now() + reservationLease,
-    ...(resumeFingerprint !== undefined && { resumeFingerprint }) };
+  r.submission = { ...reservation, version: 1, state: "reserved", leaseUntil: Date.now() + reservationLease };
 }
 
 export function bind(v: Record, runId: string) {
@@ -437,7 +436,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           entry: "review",
         },
       };
-      reserveAttempt(r, "Review", "start");
+      reserveAttempt(r, "Review", { reason: "start" });
       save(r);
       if (pending) savePreparation({ ...pending, promoted: true });
       return { record: r, submit: true };

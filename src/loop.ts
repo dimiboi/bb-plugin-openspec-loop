@@ -30,7 +30,7 @@ import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
-import { currentExecution, executionPrompt, executionView, promptDigest, workerMetadata, type PhaseExecution } from "./execution-record.ts";
+import { currentExecution, executionView, workerMetadata, type PhaseExecution } from "./execution-record.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { phaseExecution } from "./phase-execution.ts";
 
@@ -350,31 +350,37 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       return "The owning parent or pinned environment cannot be checked: " + String(error instanceof Error ? error.message : error) + ". Nothing is dispatched.";
     }
   }
-  async function completeUnbound(r: Handoff) {
+  async function completeUnbound(r: Handoff, verifyOnly: boolean) {
     const e = currentExecution(r);
     const j = r.submission;
     if (!e || !j || j.state !== "reserved" || j.leaseUntil > Date.now() || e.dispatchedAt || e.completion ||
         r.ownerStopped || r.closed || r.intent) return;
+    const form = j.reason === "resume" ? j.resumeForm : "ordinary";
+    if (form !== (verifyOnly ? "verify-only" : "ordinary"))
+      throw new Error("Use the same resume form as the reserved Loop attempt.");
     await qualifySubmission(r);
     await host.call("openspec", {}, options(r));
     const fail = (why: string) => new Error("Cannot complete the reserved submission for handoff " + r.id + ": " + why + heldClaims(r));
-    if (e.promptDigest !== promptDigest(executionPrompt(r, e))) throw fail("the phase assignment changed.");
-    if (await resumeIdentity(r) !== r.admitted.identity) throw fail("the pinned change directory is missing or changed.");
-    if (e.predecessor) await releaseProof(r, e.predecessor);
-    if (j.reason === "resume" && !r.args.verifyCheckpoint) {
-      return launch(r, true, async () => {
+    return launch(r, true, async () => {
+      const identity = await resumeIdentity(r);
+      if (identity !== r.admitted.identity) throw fail("the pinned change directory is missing or changed.");
+      const chain = e.predecessor ? await releaseProof(r, e.predecessor) : [];
+      if (r.args.verifyCheckpoint) {
+        const checkpoint = await strictVerifyCheckpoint(r, chain, identity, outstandingRechecks(r));
+        if (!isDeepStrictEqual(checkpoint, r.args.verifyCheckpoint))
+          throw fail("BB predecessor evidence differs from the reserved Verify checkpoint.");
+        return;
+      }
+      const current = await host.call("snapshot", r.workspace, options(r));
+      if (j.reason === "start" && (current.plan !== r.admitted.plan || current.mainSpecs !== r.admitted.mainSpecs))
+        throw fail("the admitted plan or canonical specs changed.");
+      if (j.reason === "advance" && current.full !== r.latest?.fingerprint)
+        throw fail("inputs changed after the accepted phase.");
+      if (j.reason === "resume") {
         if (j.resumeFingerprint === undefined) throw fail("the reserved resume input fingerprint is unavailable.");
-        const current = await host.call("snapshot", r.workspace, options(r));
         if (current.full !== j.resumeFingerprint) throw fail("inputs changed since the resume was reserved.");
-      });
-    }
-    const current = await host.call("snapshot", r.workspace, options(r));
-    if (j.reason === "start" && (current.plan !== r.admitted.plan || current.mainSpecs !== r.admitted.mainSpecs))
-      throw fail("the admitted plan or canonical specs changed.");
-    if (j.reason === "advance" && current.full !== r.latest?.fingerprint)
-      throw fail("inputs changed after the accepted phase.");
-    if (r.args.verifyCheckpoint) verifyRetryInputs(r, current, r.args.verifyCheckpoint.fingerprint);
-    return launch(r, true);
+      }
+    });
   }
   async function identifyStart(owner: string, request: Partial<Request>) {
     const parent = await bb.sdk.threads.get({ threadId: owner });
@@ -1295,11 +1301,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (verifyOnly) throw new Error("Verify-only resume requires an open handoff without an archive intent.");
       return (await status(owner, id))!;
     }
-    if (!e.completion && !e.dispatchedAt) {
-      if (verifyOnly !== !!r.args.verifyCheckpoint)
-        throw new Error("Use the same resume form as the reserved Loop attempt.");
-      return (await completeUnbound(r)) ?? report(records.get(r.id));
-    }
+    if (!e.completion && !e.dispatchedAt)
+      return (await completeUnbound(r, verifyOnly)) ?? report(records.get(r.id));
     if (!e.completion) {
       await execution.inspect(e.id);
       r = records.owner(owner, id);
@@ -1459,7 +1462,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           delete v.assessed;
           delete v.checks;
         }
-        reserveAttempt(v, phaseByEntry[entry], advancing ? "advance" : "resume", resumeInputs?.full);
+        reserveAttempt(v, phaseByEntry[entry], advancing ? { reason: "advance" } : {
+          reason: "resume", resumeForm: verifyOnly ? "verify-only" : "ordinary",
+          ...(resumeInputs && { resumeFingerprint: resumeInputs.full }),
+        });
         return v;
       });
     } catch (error) {
