@@ -867,11 +867,14 @@ def archive_dispatch(delivery, control):
             assert not delivery.saved()[0].get("closed") and delivery.preview(delivery.cli("status", run)) == view
         else:
             assert delivery.preview(delivery.cli("status", run)) == view
+            assert view["closeout"] == {"archiveConfirmed": False, "checkoutReleased": False}
             closed = delivery.cli("close", run)
             assert closed["disposition"] == "owner-closed" and closed["checkoutReleased"], closed
             assert closed["ownerClosure"]["child"] is None
             assert closed["ownerClosure"]["reason"] == rejected["execution"]["completion"]["error"]
-            assert delivery.preview(delivery.cli("status", run)) == view
+            assert delivery.preview(delivery.cli("status", run)) == {
+                **view, "closeout": {"archiveConfirmed": False, "checkoutReleased": True},
+            }
             delivery.progress["checkoutReleased"] = True
         assert len(delivery.spawns()) == 3
     assert not delivery.native() and inventory(delivery.checkout) == before
@@ -882,7 +885,8 @@ def fresh_case(delivery, initial):
     root, owner = delivery.root, delivery.owner
     review_id = initial["runId"]
     receipt = delivery.event("parent-receipt", command="start", runId=review_id)
-    assert receipt["preview"] == initial["previewDirective"] and "BB will wake this thread" in receipt["report"]
+    assert receipt["preview"] == initial["previewDirective"]
+    assert "completion notice" in receipt["report"] and f"bb openspec-loop advance {review_id} --json" in receipt["report"]
     delivery.event("cleared", stage="Review", runId=review_id)
     assert delivery.bb("thread", "show", owner)["thread"]["status"] == "idle"
     delivery.worker(delivery.cli("status", review_id), "Review", None, terminal=False)

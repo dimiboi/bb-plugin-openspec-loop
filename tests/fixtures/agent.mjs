@@ -38,11 +38,11 @@ const guidanceControl = () => {
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
-const completionFollowUp = "BB will wake this thread when this phase finishes. I’ll run advance and report the next fixed phase or the final archive and release status.";
 function loopLaunchReply(command, launch) {
   const { runId, phase, execution, previewDirective } = launch;
-  const report = `${runId} is ${execution.state} (${phase}). ${completionFollowUp}`;
   if (!execution.workerId || !execution.active) return JSON.stringify(launch);
+  const report = `${runId} is ${execution.state} (${phase}). Expect a BB completion notice. `
+    + `The owning parent uses bb openspec-loop advance ${runId} --json after completion.`;
   log("parent-receipt", { command, runId, phase, preview: previewDirective, report });
   return report + "\n\n" + previewDirective;
 }
@@ -65,7 +65,8 @@ async function turn(prompt, update, sessionId) {
       const skill = (await invoke("skill", "show", own.id)).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
-      if (![completionFollowUp, "End the turn after the receipt by default", "follow it through",
+      if (!["completion notice", "bb openspec-loop advance <completed-run-id> --json",
+        "End the turn after the receipt by default", "follow it through",
         "give one current progress report and end the turn", "explicitly asks for ongoing updates in chat",
         "send the first report as a user-visible assistant message before calling a wait tool",
         "When a status read shows a phase the owner asked to hear about, your next action is to send that report as a user-visible assistant message"].every(rule => skill.includes(rule)))
