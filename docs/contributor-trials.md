@@ -143,10 +143,19 @@ ended launch turn, BB completion notice, second dispatch by that parent, distinc
 children, effective model evidence and independently checked fixture outputs. A
 human tool approval in either parent or child counts as an intervention, including
 an approval with no follow-up message. Provider interaction events may establish
-an automatic resolution. Unresolved attribution is unknown. A catalog selection
-alone does not prove access or provider-effective reasoning. Missing events,
-provider access, usage or attribution must stay explicit. A behavioral failure is
-an observed result only after the required access and event evidence exists.
+an automatic resolution. The assessor attributes a completion input using BB's
+Loop origin, the matching request and accepted turn, and an observed exact
+Loop command for the completed attempt in that turn. Message wording bears no
+authority. An access refusal requires structured provider error evidence on the
+identified failed turn. Missing or ambiguous links leave attribution unknown.
+Deterministic controls can also check the expected fixture payload after checking
+BB origin and acceptance. The persisted summaries omit raw events, diagnostics
+and private identifiers.
+
+A catalog selection alone does not prove access or provider-effective reasoning.
+Missing events, provider access, usage or attribution stay explicit. A behavioral
+failure is an observed result only after the required access and event evidence
+exists.
 
 ## Spec
 

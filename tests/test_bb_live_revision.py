@@ -84,7 +84,7 @@ def valid_evidence(*, revision=False):
                 row["data"]["execution"] = {"permissionMode": PERMISSION_MODE}
     return dict(parent=parent, events=events, runs=runs, calls=calls, eventsComplete=True, threadCount=len(events),
         effective=effective, fixtureResult=True, archiveArtifacts=True, exactWorkerTurns=True, acceptances=acceptances,
-        final=final, fault=fault, strictNoticeBindings=True, revisionProbe=revision)
+        final=final, fault=fault, revisionProbe=revision)
 
 
 def coalesced_evidence():
@@ -105,7 +105,6 @@ def coalesced_evidence():
         rows.extend([incoming,accepted,executed])
     observed['events'][parent]=sorted(rows,key=lambda row:row['seq'])
     observed['effective'][parent]=[PARENT.copy() for _ in range(2)]
-    observed['strictNoticeBindings']=True
     return observed
 
 
@@ -209,7 +208,7 @@ class EvidenceTests(unittest.TestCase):
         evidence = valid_evidence()
         parent = evidence["events"][evidence["parent"]]
         run = evidence["runs"][-1]["id"]
-        self.assertIsNotNone(parent_archive_receipt(parent, run, strict=True))
+        self.assertIsNotNone(parent_archive_receipt(parent, evidence["runs"][-1], evidence["parent"]))
         self.assert_rejected(lambda e: e["events"][e["parent"]][-2]["data"]["item"].pop("aggregatedOutput"))
         self.assert_rejected(lambda e: e["events"][e["parent"]][-2]["data"]["item"].update(
             command="bb openspec-loop status " + run))
@@ -337,16 +336,26 @@ class BoundaryTests(unittest.TestCase):
                 if args[:3] != ("thread", "queue", "send"):
                     self.fail(f"Unexpected driver command {args[:2]}")
 
-            instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project", machine={"id": "fixture-machine"},
-                bb=bb, thread_events=lambda t: observed["events"][t])
+            parent_reads = 0
+            def thread_events(thread):
+                nonlocal parent_reads
+                rows = observed["events"][thread]
+                if thread == observed["parent"]:
+                    parent_reads += 1
+                    if parent_reads == 1:
+                        return rows[:-2]
+                return rows
+
+            instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project",
+                machine={"id": "fixture-machine"}, bb=bb, thread_events=thread_events)
             with patch("bb_live_revision.native_phase_rows", return_value=(observed["runs"], observed["calls"])), patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
                 "bb_live_revision.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                 "bb_trial.fixture_events", return_value=observed["fault"]), patch(
                 "bb_live_revision.capture_acceptances", return_value=observed["acceptances"]), patch(
-                "bb_trial_evidence.phase_observation"), patch(
-                "bb_live_revision.time.sleep", side_effect=AssertionError("Unexpected polling past owner gate")):
+                "bb_trial_evidence.phase_observation"), patch("bb_live_revision.time.sleep") as waits:
                 report = {}
                 run_live_revision(instance, report, timeout=3)
+            waits.assert_called_once_with(.25)
             self.assertEqual(report["status"], "blocked", report)
             self.assertEqual(report["live"]["stopReason"], "owner-decision-required")
             self.assertEqual(sum(c[:3] == ("thread", "queue", "send") for c in calls), 1)

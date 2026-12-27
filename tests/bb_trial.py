@@ -197,7 +197,9 @@ def collect_scripted(instance, report):
         summary["bbEventCounts"] = {role: len(rows) for role, rows in events.items()}
         # Shared classifier is also used by the live completion probe.
         from bb_live_probe import classify_interventions
-        attribution = classify_interventions(events)
+        from bb_scripted_delivery import fixture_notice_ids
+        notices = fixture_notice_ids(events["parent"], [call["runId"] for call in calls])
+        attribution = classify_interventions(events, notice_ids=notices)
         summary["interventions"] = attribution
         summary["interventionCount"] = attribution["count"]
         complete = (len(threads) == len(calls) + 1 and len(calls) == 4

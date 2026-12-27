@@ -246,7 +246,9 @@ function CloseoutBanner() {
           <li key={row.id}>
             <span className="font-medium">{row.change}</span>
             {" · "}{reasonLabels[row.reason]}
-            {row.detail ? <div className="text-muted-foreground">{row.detail}</div> : null}
+            <div className="text-muted-foreground">
+              In this parent, run <code className="break-all">bb openspec-loop status {row.id} --json</code>
+            </div>
           </li>
         ))}
       </ul>

@@ -8,7 +8,8 @@ import { registerExecutionUi } from "../src/execution-ui.ts";
 import { directiveRunId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelRunId } from "../src/ui-contract.ts";
 import { currentExecution, reserveExecution } from "../src/execution-record.ts";
 import { phaseInput } from "../src/loop.ts";
-import { harness, lifecycleEvents, request, target } from "./fixtures/workflow-harness.ts";
+import { checkDispatches } from "../src/worker-settlement.ts";
+import { advanceTo, harness, lifecycleEvents, phaseCall, request, runPhase, target } from "./fixtures/workflow-harness.ts";
 
 const workerId = "thr_fixture_review";
 const conflictingId = "thr_fixture_other";
@@ -45,6 +46,7 @@ function fixture(t: TestContext) {
   const defaultExecution = sdk.defaultExecutionOptions;
   const controls = {
     reply: async () => {},
+    inventory: async () => {},
     notice: async () => {},
     stop: async () => {},
     archive: async () => {},
@@ -110,6 +112,7 @@ function fixture(t: TestContext) {
       assert.equal(projectId, target.projectId);
       assert.equal(includeHidden, true);
       assert.equal("archived" in filters, false);
+      await controls.inventory();
       return Promise.all([...children.keys()].slice(offset, offset + limit).map(async threadId => ({
         ...(await sdk.get({ threadId })), hasPendingInteraction: false, queuedWork: queue.get(threadId)?.length ? "queued" : "none",
         activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0 },
@@ -218,18 +221,19 @@ test("saved active and exact historical views follow verified attachment and acc
   assert.equal(attached.state, "running");
   assert.equal(attached.workerId, workerId);
   assert.equal(attached.canStop, true);
-  assert.equal(attached.resultAvailable, false);
+  assert.equal(attached.outcome, null);
+  assert.equal(attached.startedAt, 2);
 
   await f.begin();
   await f.result();
-  assert.equal((await ui.details(runId!))?.resultAvailable, true);
+  assert.equal((await ui.details(runId!))?.outcome, "next");
   f.finish(workerId);
   await f.settle(workerId);
   const reloadedUi = uiClient(f.reload());
   const historical = (await reloadedUi.details(runId!))!;
   assert.equal(historical.state, "completed");
   assert.equal(historical.workerId, workerId);
-  assert.equal(historical.resultAvailable, true);
+  assert.equal(historical.outcome, "next");
   assert.equal(historical.canStop, false);
   assert.deepEqual(await reloadedUi.active(), []);
   assert.ok(f.invalidated.some(tags => tags.includes(ownerExecutionsTag(parentId)) && tags.includes(executionTag(runId!))));
@@ -288,7 +292,7 @@ test("workerless rejection and hold both keep their receipt and expose only scop
     const card = closeoutContract.closeout.output.parse(await readCloseout(
       closeoutContract.closeout.input.parse({ threadId: parentId })));
     assert.deepEqual(card.rows, [{ kind: "handoff", id: receipt.handoff, change: request.change,
-      reason: state === "rejected" ? "launch-rejected" : "submission-unproven", detail: run.diagnostic }]);
+      reason: state === "rejected" ? "launch-rejected" : "submission-unproven" }]);
     assert.doesNotMatch(JSON.stringify(card), /fixture@example.invalid/);
     const status = await loopCommand(reloaded)(["status", receipt.runId, "--json"], { threadId: parentId } as PluginCliContext);
     assert.equal(status.exitCode, 0);
@@ -604,7 +608,8 @@ test("launch snapshots the inherited selection and reuses an exact environment b
   assert.equal(f.saved().writerEvidence.grants.length, 0);
   const clearance = await f.begin();
   assert.ok("clearance" in clearance && clearance.clearance);
-  assert.deepEqual(f.saved().clearance?.dispatch, { requestId: "spawn", turnId: "spawn-turn" });
+  assert.equal(f.saved().clearance?.dispatch?.requestId, "spawn");
+  assert.equal(f.saved().clearance?.dispatch?.turnId, "spawn-turn");
   assert.equal((await f.result()).accepted, true);
   f.finish(workerId);
   await f.settle(workerId);
@@ -855,12 +860,13 @@ test("completion before attachment or missed during restart emits one exact noti
 });
 
 test("a structured terminal provider error only supplies a cause for the exact failed turn", async t => {
-  for (const control of ["exact", "ambiguous", "unrelated"]) await t.test(control, async t => {
+  for (const control of ["exact", "ambiguous", "blank-candidate", "unrelated"]) await t.test(control, async t => {
     const f = fixture(t);
     const started = (await f.api.start(parentId, request))!;
     const error = { detail: "Model quota was exhausted", errorInfo: { category: "rate_limit", httpStatusCode: 429,
       providerCode: "quota" } };
-    const errors = control === "ambiguous" ? [error, { ...error, detail: "A different terminal failure" }] : [error];
+    const errors = control === "ambiguous" ? [error, { ...error, detail: "A different terminal failure" }]
+      : control === "blank-candidate" ? [error, { detail: "" }] : [error];
     f.finish(workerId, "failed", errors);
     if (control === "unrelated") {
       const rows = f.events.get(workerId)!;
@@ -871,6 +877,137 @@ test("a structured terminal provider error only supplies a cause for the exact f
     assert.equal(view.state, "failed");
     assert.match(view.completion?.error ?? "", /worker turn failed/);
     assert.equal(view.completion?.providerCause, control === "exact" ? "Model quota was exhausted (rate_limit, HTTP 429, quota)" : undefined);
+  });
+});
+
+test("only the original start and acceptance can supply live authority", async t => {
+  for (const control of ["start", "acceptance", "ordinary"] as const) await t.test(control, async t => {
+    const f = fixture(t);
+    await f.api.start(parentId, request);
+    const original = f.events.get(workerId)!;
+    const foreign = lifecycleEvents(workerId, "foreign", "completed", original.length)[control === "start" ? 1 : 2];
+    if (control !== "ordinary") {
+      f.events.set(workerId, [...original, { ...foreign, seq: original.length + 1 }]);
+      await assert.rejects(f.begin(), /exact accepted BB spawn turn/);
+      assert.equal(f.saved().writerEvidence.grants.length, 0);
+    }
+    f.events.set(workerId, original);
+    await f.begin();
+    if (control !== "ordinary") {
+      f.events.set(workerId, [...original, { ...foreign, seq: original.length + 1 }]);
+      await assert.rejects(f.result(), /exact accepted BB spawn turn/);
+      assert.equal(f.saved().latest, undefined);
+    }
+    f.events.set(workerId, original);
+    await f.result();
+    assert.equal(f.saved().latest?.phase, "Review");
+  });
+});
+
+test("native Archive can authorize only with the same unique live dispatch", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start(parentId, request))!;
+  const clean = { destination: "next", reason: "Accepted", checks: ["fixture checks"] };
+  await runPhase(f, handoff, clean);
+  for (const phase of ["apply", "verify"]) {
+    await advanceTo(f, handoff, phase);
+    await runPhase(f, handoff, clean);
+  }
+  await advanceTo(f, handoff, "archive");
+  const archive = await runPhase(f, handoff);
+  const authorize = () => phaseCall(f, archive.thread, { handoff, attempt: archive.r.args.attempt,
+    action: "authorize", phase: "Archive", pid: 4321 });
+  for (const index of [1, 2]) {
+    const event = lifecycleEvents(archive.thread, "foreign")[index];
+    f.hooks.events = thread => thread === archive.thread ? [{ ...event, seq: 1 }] : [];
+    await assert.rejects(authorize(), /exact accepted BB spawn turn/);
+    assert.equal(f.store.get(handoff).intent, undefined);
+  }
+  delete f.hooks.events;
+  await authorize();
+  assert.ok(f.store.get(handoff).intent);
+});
+
+test("settlement still attributes an exact completed retry independently of live authority", async t => {
+  const f = fixture(t);
+  await f.api.start(parentId, request);
+  f.finish(workerId, "failed");
+  const original = f.events.get(workerId)!;
+  const retry = lifecycleEvents(workerId, "retry", "completed", original.length);
+  Object.assign(retry[0].data, { source: "retry", retryOfRequestId: "spawn", retryAttempt: 2 });
+  const proof = await checkDispatches(f.bb.sdk, workerId, [...original, ...retry] as never, f.bb.pluginId);
+  assert.deepEqual(proof, { declines: [], possibleContinuation: true });
+});
+
+test("worker archival and terminal evidence can arrive in either order", async t => {
+  for (const archiveFirst of [true, false]) await t.test(archiveFirst ? "archive first" : "terminal first", async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    await f.begin();
+    await f.result();
+    f.children.get(workerId)!.archivedAt = 2;
+    const reloaded = f.reload();
+    if (archiveFirst) {
+      f.children.get(workerId)!.status = "idle";
+      await f.settle(workerId, "archived");
+      const saved = await reloaded.status(parentId, runId);
+      assert.equal(saved?.execution?.completion, undefined);
+      assert.equal(saved?.execution?.workerArchivedAt, 2);
+      assert.equal(f.notices.length, 0);
+      assert.equal((await reloaded.advance(parentId, runId)).runId, runId);
+      await assert.rejects(reloaded.close(parentId, runId), /Missing exact terminal dispatch/);
+      assert.equal(f.saved().closed, undefined);
+      const active = f.events.get(workerId)!;
+      f.finish(workerId);
+      const terminal = f.events.get(workerId)!;
+      terminal.push({ ...terminal.at(-1)!, seq: terminal.length + 1 });
+      await f.settle(workerId);
+      assert.equal((await reloaded.status(parentId, runId))?.execution?.completion, undefined);
+      f.events.set(workerId, active);
+    }
+    f.finish(workerId);
+    const saved = await reloaded.status(parentId, runId);
+    assert.equal(saved?.execution?.completion?.kind, "completed");
+    await f.settle(workerId, "archived");
+    assert.equal(f.notices.length, 1);
+    assert.equal((await reloaded.advance(parentId, runId)).phase, "Apply");
+  });
+});
+
+test("owner Stop uses individual evidence during an inventory outage", async t => {
+  for (const control of ["active", "queued", "unproven"] as const) await t.test(control, async t => {
+    const f = fixture(t);
+    f.controls.inventory = async () => { throw new Error("Inventory unavailable"); };
+    if (control !== "active") f.controls.reply = async () => {
+      f.events.delete(workerId);
+      if (control === "queued") {
+        f.queue.set(workerId, [{ id: "fixture-queue", threadId: workerId, originPluginId: f.bb.pluginId,
+          payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
+          permissionMode, content: [{ type: "text", text: f.spawned[0].prompt, mentions: [] }] }]);
+        f.children.get(workerId)!.status = "pending";
+      }
+    };
+    const started = (await f.api.start(parentId, request))!;
+    assert.equal(started.execution.workerId, undefined);
+    const reloaded = f.reload();
+    await Promise.all([f.api.stop(parentId, started.runId), reloaded.stop(parentId, started.runId)]);
+    assert.deepEqual(f.stopped, control === "unproven" ? [] : [workerId]);
+    assert.equal(f.saved().ownerStopped, true);
+    assert.equal(f.saved().boundRunId, undefined);
+    assert.equal(f.saved().writerEvidence.grants.length, 0);
+    if (control === "queued") {
+      const [entry] = f.queue.get(workerId)!;
+      f.queue.delete(workerId);
+      f.children.get(workerId)!.status = "idle";
+      const view = await reloaded.status(parentId, started.runId);
+      assert.equal(view?.execution?.evidenceGap, "queue-cancellation-unproven");
+      assert.equal(view?.execution?.completion, undefined);
+      assert.equal(f.saved().closed, undefined);
+      await f.api.execution.settled({
+        thread: await f.bb.sdk.threads.get({ threadId: workerId }), outcome: "cancelled", entry,
+      } as never);
+      assert.equal((await reloaded.status(parentId, started.runId))?.execution?.completion?.kind, "cancelled");
+    }
   });
 });
 
@@ -934,6 +1071,10 @@ test("queued cancellation requires the exact attached first message", async t =>
   const started = (await f.api.start(parentId, request))!;
   const thread = await f.bb.sdk.threads.get({ threadId: workerId });
   const run = { ownerThreadId: parentId, runId: started.runId! };
+  const projection = await uiClient(f.api).details(started.runId);
+  assert.equal(projection?.state, "queued");
+  assert.equal(projection?.startedAt, null);
+  assert.equal(projection?.canStop, true);
   assert.equal(f.api.execution.details(run)?.workerId, workerId);
   assert.equal(currentExecution(f.saved())?.attachment?.queueId, queued.id);
   f.queue.set(workerId, [{ ...queued, id: "another-queue-row" }]);
@@ -948,6 +1089,11 @@ test("queued cancellation requires the exact attached first message", async t =>
   f.queue.delete(workerId);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: { ...queued, id: "another-queue-row" } } as never);
   assert.equal(f.api.execution.details(run)?.completion, undefined);
+  const foreignAcceptance = lifecycleEvents(workerId, "another-turn")[2];
+  f.events.set(workerId, [{ ...foreignAcceptance, seq: 1 }]);
+  await f.api.execution.settled({ thread, outcome: "cancelled", entry: queued } as never);
+  assert.equal(f.api.execution.details(run)?.completion, undefined);
+  f.events.delete(workerId);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: queued } as never);
   assert.equal(f.api.execution.details(run)?.completion?.queueId, queued.id);
   assert.equal(f.api.execution.details(run)?.state, "cancelled");

@@ -6,8 +6,14 @@ import { failureCause, workerLifecycle } from "./worker-settlement.ts";
 type Sdk = BbPluginApi["sdk"];
 type Event = Awaited<ReturnType<Sdk["threads"]["events"]["list"]>>[number];
 type Requested = Extract<Event, { type: "client/turn/requested" }>;
-const types = ["client/turn/requested", "client/turn/rejected", "turn/started", "turn/input/accepted",
-  "turn/completed", "provider/error"] as const;
+const dispatchTypes = ["client/thread/start", "client/turn/start", "client/turn/requested", "client/turn/rejected",
+  "turn/started", "turn/input/accepted", "turn/completed"] as const;
+const dispatchActivity = new Set<Event["type"]>(dispatchTypes);
+const types = [...dispatchTypes, "provider/error"] as const;
+
+export function hasDispatchActivity(events: Event[]) {
+  return events.some(event => dispatchActivity.has(event.type));
+}
 
 export async function executionEvents(sdk: Sdk, threadId: string) {
   const events: Event[] = [];
@@ -79,8 +85,17 @@ export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExec
         end.data.providerThreadId !== acceptance.data.providerThreadId)))
     throw new Error("Conflicting BB turn lifecycle " + turnId + " for request " + requestId);
   if (!end) {
-    const onlyDispatch = requests.length === 1 && turn.filter(event => event.type === "turn/input/accepted").length === 1;
-    return { requestId, live: onlyDispatch ? { requestId, turnId, startedAt: start.createdAt } : undefined };
+    const onlyDispatch = requests.length === 1 && events.every(event => {
+      switch (event.type) {
+        case "turn/started": return event === start;
+        case "turn/input/accepted": return event === acceptance;
+        case "client/turn/rejected":
+        case "turn/completed": return false;
+        default: return true;
+      }
+    });
+    const startedAt = start.createdAt;
+    return { requestId, startedAt, live: onlyDispatch ? { requestId, turnId, startedAt } : undefined };
   }
   const completion: NonNullable<PhaseExecution["completion"]> = { kind: end.data.status, at: end.createdAt, requestId, turnId };
   if (end.data.status === "failed") {
@@ -89,7 +104,7 @@ export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExec
     if (turnAccepts.length === 1) {
       const evidence = [request, ...turn.filter(event => event !== request && event.seq > request.seq && event.seq <= end.seq)];
       const failed = workerLifecycle(evidence).get(requestId)?.turn;
-      if (failed?.outcome && failed.providerErrors.length === 1) {
+      if (failed?.outcome) {
         const cause = failureCause(failed, end.createdAt);
         if (cause) completion.providerCause = cause;
       }

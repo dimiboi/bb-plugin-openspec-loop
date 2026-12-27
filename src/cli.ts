@@ -13,7 +13,7 @@ const usages = {
   stop: "<handoff-or-run>",
   resume: "<handoff-or-run> [--verify-only]",
   advance: "<completed-run-id>",
-  answer: "<handoff> <attempt> <decision> --answer <text>",
+  answer: "<handoff> <attempt> <decision> (--answer <text> | --adopt <fingerprint> [--answer <explanation>])",
   resolve: "<handoff> <intent> --observation <digest>",
   phase: "<operation-json>",
 };
@@ -45,6 +45,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           store: { type: "string" },
           checkout: { type: "string" },
           answer: { type: "string" },
+          adopt: { type: "string" },
           observation: { type: "string" },
           "abandon-unbound": { type: "string" },
           "verify-only": { type: "boolean" },
@@ -54,6 +55,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
       if (command !== "prepare" && (v.brief !== undefined || v["existing-plan"] !== undefined)) throw new Error(help);
       if (command !== "close" && v["abandon-unbound"] !== undefined) throw new Error(help);
       if (command !== "resume" && v["verify-only"] !== undefined) throw new Error(help);
+      if (command !== "answer" && v.adopt !== undefined) throw new Error(help);
       let result;
       switch (command) {
         case "prepare":
@@ -94,8 +96,9 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           result = await api.advance(owner, id);
           break;
         case "answer":
-          if (positionals.length !== 3 || !v.answer?.trim()) throw new Error(help);
-          result = api.answer(owner, id, attempt, decision, v.answer);
+          if (positionals.length !== 3 || !(v.adopt?.trim() || v.answer?.trim())) throw new Error(help);
+          result = v.adopt === undefined ? api.answer(owner, id, attempt, decision, v.answer!)
+            : await api.adopt(owner, id, attempt, decision, v.adopt, v.answer);
           break;
         case "resolve":
           if (positionals.length !== 2 || !v.observation) throw new Error(help);

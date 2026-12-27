@@ -6,8 +6,8 @@ import subprocess
 import time
 from urllib.error import URLError
 
-from bb_live_probe import _notice
-from bb_live_revision import handling_turn
+from bb_live_probe import fixture_notice
+from bb_live_revision import accepted_notice
 from bb_test_instance import fixture_event_prefix
 
 
@@ -30,11 +30,11 @@ def presence(value):
 
 
 def notice_evidence(events, run, digest):
-    requested = [e for e in events if _notice(e, run)]
+    requested = [e for e in events if fixture_notice(e, run)]
     evidence = {"notice": presence(requested)}
     if any(not e["data"].get("requestId") for e in requested):
         return evidence
-    handling = handling_turn(events, run, strict=True)
+    handling = accepted_notice(events, requested[0]) if len(requested) == 1 else None
     evidence["accepted"] = presence(handling)
     if handling:
         turn = handling["start"]["scope"]["turnId"]
@@ -52,6 +52,15 @@ def notice_evidence(events, run, digest):
                      for e in messages if isinstance(e["data"]["item"].get("text"), str)):
                 evidence["reply"] = "observed"
     return evidence
+
+
+def fixture_notice_ids(events, runs):
+    ids = set()
+    for run in runs:
+        requests = [event for event in events if fixture_notice(event, run)]
+        if len(requests) == 1 and accepted_notice(events, requests[0]):
+            ids.add(requests[0]["data"]["requestId"])
+    return ids
 
 
 class ScriptedDelivery:

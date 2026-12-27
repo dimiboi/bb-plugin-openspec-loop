@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Answer, Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
-import { phaseAssignment } from "./assignment.ts";
+import { assignmentTitle, phaseAssignment } from "./assignment.ts";
 import type { WorkerPreference } from "./phase-preferences.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
@@ -10,6 +10,7 @@ export interface PhaseExecution {
   attempt: string;
   call: string;
   phase: Phase;
+  title: string;
   predecessor: string | null;
   reservedAt: number;
   selection: WorkerPreference;
@@ -20,10 +21,12 @@ export interface PhaseExecution {
   // The direct SDK reply and verified attachment are separate facts.
   acknowledgedWorker?: string;
   attachment?: { workerId: string; at: number; requestId?: string; queueId?: string };
+  startedAt?: number;
+  workerArchivedAt?: number;
   diagnostic?: string;
   launchHeld?: true;
   completion?: {
-    kind: "completed" | "failed" | "interrupted" | "cancelled" | "archived" | "deleted" | "rejected";
+    kind: "completed" | "failed" | "interrupted" | "cancelled" | "deleted" | "rejected";
     at: number;
     requestId?: string;
     turnId?: string;
@@ -41,7 +44,7 @@ export interface PhaseExecution {
 export function reserveExecution(r: Handoff, phase: Phase): PhaseExecution {
   const identity = { id: "loop_" + randomUUID(), attempt: r.args.attempt, call: randomUUID(), phase,
     predecessor: r.predecessor, reservedAt: r.reservedAt, selection: r.args.phaseModels[phase], answers: r.args.answers ?? [] };
-  return { ...identity, promptDigest: promptDigest(executionPrompt(r, identity)) };
+  return { ...identity, title: assignmentTitle(r.args, phase), promptDigest: promptDigest(executionPrompt(r, identity)) };
 }
 
 export function promptDigest(prompt: string) {
@@ -71,27 +74,36 @@ export function workerMetadata(r: Handoff, e: PhaseExecution) {
 }
 
 type ExecutionState = NonNullable<PhaseExecution["completion"]>["kind"] |
-  "cancelling" | "held" | "running" | "dispatching" | "reserved";
+  "archived" | "cancelling" | "held" | "running" | "attached" | "queued" | "dispatching" | "reserved";
 
 export function executionView(r: Handoff, e: PhaseExecution) {
   const current = currentExecution(r)?.id === e.id;
   const attachment = e.attachment;
   const workerId = attachment?.workerId;
+  const queued = !!attachment?.queueId && !attachment.requestId && e.startedAt === undefined;
   const expiredDispatch = current && e.dispatchedAt !== undefined && (r.submission?.leaseUntil ?? Infinity) <= Date.now();
   const held = !workerId && (e.launchHeld || expiredDispatch || (current && (r.closed || r.ownerStopped)));
-  const state: ExecutionState = e.completion?.kind ?? (e.cancellation ? "cancelling" : held ? "held" :
-    workerId ? "running" : e.dispatchedAt !== undefined ? "dispatching" : "reserved");
+  const state: ExecutionState = e.completion?.kind ?? (e.cancellation ? "cancelling" :
+    e.workerArchivedAt !== undefined ? "archived" : held ? "held" :
+    e.startedAt !== undefined ? "running" : queued ? "queued" : workerId ? "attached" :
+    e.dispatchedAt !== undefined ? "dispatching" : "reserved");
   const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.cancellation;
+  const evidenceGap = e.cancellation && queued && !e.completion ? "queue-cancellation-unproven" : undefined;
   const acceptance = r.acceptances?.filter(a => !a.superseded && a.run === e.id && a.attempt === e.attempt &&
     a.call === e.call && a.phase === e.phase && a.child === workerId).at(-1);
   const { claim, ...cancellation } = e.cancellation ?? {} as NonNullable<PhaseExecution["cancellation"]>;
   return {
-    runId: e.id, handoffId: r.id, phase: e.phase, attempt: e.attempt, callId: e.call, predecessor: e.predecessor,
+    runId: e.id, handoffId: r.id, phase: e.phase, title: e.title, attempt: e.attempt, callId: e.call, predecessor: e.predecessor,
     ownerThreadId: r.owner, change: r.request.change, reservedAt: e.reservedAt, dispatchedAt: e.dispatchedAt,
-    current, state, active: active && state !== "held", canStop: active && !!workerId,
-    workerId, attachedAt: attachment?.at,
-    diagnostic: e.diagnostic ?? (held && expiredDispatch ? "Exact BB spawn evidence is unavailable. The attempt stays held." : undefined),
+    current, state, active: active && state !== "held" && state !== "archived",
+    canStop: active && r.boundRunId === e.id && (state === "queued" || state === "running"),
+    workerId, attachedAt: attachment?.at, startedAt: e.startedAt, workerArchivedAt: e.workerArchivedAt,
+    evidenceGap,
+    diagnostic: evidenceGap ? "Awaiting exact BB cancellation or dispatch evidence for the original queued message."
+      : e.diagnostic ?? (held && expiredDispatch ? "Exact BB spawn evidence is unavailable. The attempt stays held." : undefined),
     completion: e.completion,
+    closeout: current && e.phase === "Archive" ?
+      { archiveConfirmed: !!r.outcome, checkoutReleased: r.closed === true } : undefined,
     cancellation: e.cancellation && { ...cancellation, ...(claim && { leaseUntil: claim.until }) },
     notice: e.notice, cleanup: e.cleanup, acceptance,
     selection: e.selection, permissionMode: e.permissionMode,

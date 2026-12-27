@@ -232,8 +232,9 @@ def direct_delivery(instance, context, case):
     (root / "direct-delivery").touch()
     (root / "defer-archive-inspection").touch()
     (root / "drop-response").touch()
+    (root / "check-retired-observe").touch()
     if case in ("conflict", "stop"):
-        (root / "pause-observe").touch()
+        (root / "pause-after-helper").touch()
     receipt = bb("openspec-loop", "start", "show-greeting", context=context)
     handoff = receipt["handoff"]
     live = lambda: any(row.get("action") == "live-archive" for row in fixture_events(root))
@@ -248,9 +249,8 @@ def direct_delivery(instance, context, case):
                  if attempt["phase"] == "Archive"]
     archive = expected["runId"]
     deadline = time.monotonic() + 45
-    (root / "pause-observe").unlink(missing_ok=True)
-    # A live worker is a hard blocker. Observe the worker's terminal BB turn
-    # before the first explicit resume of the already recorded native intent.
+    (root / "pause-after-helper").unlink(missing_ok=True)
+    # Wait for the worker's exact terminal BB turn before inspecting the intent.
     def archive_ended():
         time_left(deadline)
         rows = instance.thread_events(expected["workerId"], deadline)
@@ -262,13 +262,13 @@ def direct_delivery(instance, context, case):
 
     until(archive_ended, timeout=time_left(deadline))
 
-    def resume(end):
-        return bounded_cli(bb, end, "openspec-loop", "resume", archive, context=context)
+    def owner_status(end):
+        return bounded_cli(bb, end, "openspec-loop", "status", archive, context=context)
 
-    status = archive_closeout(resume, expected, deadline)
+    status = archive_closeout(owner_status, expected, deadline)
     assert status["disposition"] == ("inspection" if case == "conflict" else "confirmed-archive"), status
     assert status["checkoutReleased"] == (case != "conflict"), status
-    repeated = archive_closeout(resume, status["execution"], deadline)
+    repeated = archive_closeout(owner_status, status["execution"], deadline)
     assert repeated["runId"] == status["runId"] and repeated["disposition"] == status["disposition"], repeated
     database = root / "instance/plugins/openspec-loop/data.db"
     with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
@@ -296,7 +296,10 @@ def direct_delivery(instance, context, case):
         assert dispatch["requestId"] == execution["completion"]["requestId"]
         predecessor = run_id
     assert predecessor == status["runId"]
-    assert not any(row["action"] == "observation" for row in trace)
+    retired, = [row for row in trace if row["action"] == "retired-observe-rejected"]
+    assert retired["runId"] == status["runId"]
+    assert not any(row["action"] == "phase-result-submitted" and row.get("stage") == "Archive" for row in trace)
+    assert not status["execution"].get("acceptance")
     if case != "stop":
         dropped, = [row for row in trace if row["action"] == "archive-reply-dropped"]
         assert dropped["runId"] == status["runId"]

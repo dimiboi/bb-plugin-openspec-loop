@@ -1,5 +1,5 @@
 """Packaged invalid-to-valid phase result in one deterministic BB worker turn."""
-from bb_live_probe import _notice
+from bb_live_probe import fixture_notice
 from bb_scripted_delivery import notice_evidence
 from bb_scripted_revision import saved_acceptance
 from bb_test_instance import fixture_events, until
@@ -26,7 +26,7 @@ def run_validation(instance, report, timeout):
     bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s")
     launch = bb("openspec-loop", "start", "show-greeting", context={"BB_THREAD_ID": owner})
     run = launch["runId"]
-    history = until(lambda: (events if any(_notice(row, run) for row in events) else None)
+    history = until(lambda: (events if any(fixture_notice(row, run) for row in events) else None)
                     if (events := instance.thread_events(owner)) else None, timeout)
     bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s")
     history = instance.thread_events(owner)

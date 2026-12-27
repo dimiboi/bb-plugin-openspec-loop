@@ -8,13 +8,14 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from shlex import split as shell_split
 import sqlite3
 import subprocess
 import time
 
-from bb_live_probe import (CHILD, PARENT, _access_problem, _before, _notice, _time,
-                           _turns, _usage, classify_interventions,
-                           effective_selections, preflight)
+from bb_live_probe import (CHILD, PARENT, _before, _event_before, _time, _turns, _usage,
+                           classify_interventions, effective_selections, loop_notice_request,
+                           preflight, provider_access)
 from bb_test_instance import NODE
 
 FIXTURE_SELECTION = {"provider": "acp-loop-fixture", "model": "fixture", "reasoningLevel": "medium"}
@@ -243,54 +244,75 @@ def public_outcome_evidence(evidence):
     return {"workers": proof, "parentRefusals": list(dict.fromkeys(parent_refusals))}
 
 
-def _event_before(first, second):
-    if not first or not second:
+def accepted_notice(events, notice):
+    """Match one original BB request and acceptance to its actual turn."""
+    request = notice.get("data", {}).get("requestId")
+    if not request or sum(event.get("type") == "client/turn/requested"
+                          and event.get("data", {}).get("requestId") == request for event in events) != 1:
+        return None
+    accepts = [event for event in _turns(events, "input/accepted") if
+               event.get("data", {}).get("clientRequestId") == request]
+    if len(accepts) != 1:
+        return None
+    accepted, = accepts
+    turn = accepted.get("scope", {}).get("turnId")
+    starts = [event for event in _turns(events, "started") if turn and event.get("scope", {}).get("turnId") == turn]
+    ends = [event for event in _turns(events, "completed") if turn and event.get("scope", {}).get("turnId") == turn]
+    if (len(starts) != 1 or len(ends) > 1 or not _event_before(notice, accepted)
+            or not _event_before(starts[0], accepted) or (ends and not _event_before(accepted, ends[0]))):
+        return None
+    return {"notice": notice, "accepted": accepted, "start": starts[0], "end": ends[0] if ends else None,
+            "steered": _event_before(starts[0], notice), "explicit": True}
+
+
+def loop_action(command, run_id, controls):
+    try:
+        args = shell_split(command)
+        if (len(args) == 3 and Path(args[0]).name in ("sh", "bash", "zsh")
+                and args[1] in ("-c", "-lc")):
+            args = shell_split(args[2])
+    except ValueError:
         return False
-    a, b = first.get("seq"), second.get("seq")
-    if isinstance(a, int) and isinstance(b, int):
-        first_time, second_time = _time(first), _time(second)
-        return a < b and (first_time <= second_time if first_time is not None and second_time is not None else True)
-    return _before(_time(first), _time(second))
-
-
-def handling_turn(events, run_id, strict=False):
-    """Bind an authenticated completion to its accepted request's actual turn.
-
-    A fast phase can deliver a steer inside an already active turn. That input
-    must be accepted before advance, even though its containing turn began earlier.
-    """
-    for notice in (event for event in events if _notice(event, run_id)):
-        request = notice.get("data", {}).get("requestId")
-        accepted = next((event for event in events if request and event.get("type") == "turn/input/accepted"
-                         and event.get("data", {}).get("clientRequestId") == request), None)
-        if accepted:
-            turn_id = accepted.get("scope", {}).get("turnId") or accepted.get("data", {}).get("scope", {}).get("turnId")
-            start = next((event for event in _turns(events, "started")
-                          if turn_id and event.get("scope", {}).get("turnId") == turn_id), None)
-            if not start or not _event_before(notice, accepted) or not _event_before(start, accepted):
-                continue
-        elif strict or request:
-            continue
-        else:
-            # Minimal synthetic evidence used by historical harness tests.
-            start = next((event for event in _turns(events, "started") if _event_before(notice, event)), None)
-            accepted = start
-        if not start:
-            continue
-        ended = next((event for event in _turns(events, "completed")
-                      if event.get("scope", {}).get("turnId") == start.get("scope", {}).get("turnId")), None)
-        return {"notice": notice, "accepted": accepted, "start": start, "end": ended,
-                "steered": _event_before(start, notice), "explicit": bool(request)}
-    return None
+    return (len(args) in (4, 5) and Path(args[0]).name == "bb" and args[1] == "openspec-loop"
+            and args[2] in controls and args[3] == run_id and args[4:] in ([], ["--json"]))
 
 
 def advances_run(command, run_id):
-    return bool(re.search(r"""\bbb\s+openspec-loop\s+advance\s+["'\\]*""" + re.escape(run_id)
-                          + r"""(?=[\s"'\\]|$)""", command))
+    return loop_action(command, run_id, ("advance",))
 
 
-def parent_wake_receipts(events, run_id, strict=False):
-    handling = handling_turn(events, run_id, strict)
+def completion_handling(events, runs, parent, *, controls=("advance",)):
+    """Associate exact executed CLI actions with uniquely attributable BB inputs."""
+    accepted = [binding for event in events if loop_notice_request(event)
+                and (binding := accepted_notice(events, event))]
+    by_run = {}
+    for run in runs:
+        if parent != run.get("originThreadId") or run.get("notificationOutcome") != "sent":
+            continue
+        candidates = [binding for binding in accepted if _before(run.get("finishedAt"), _time(binding["notice"]))]
+        matched = {}
+        for event in events:
+            item = event.get("data", {}).get("item", {})
+            if (event.get("type") not in ("item/started", "item/completed")
+                    or item.get("type") != "commandExecution"
+                    or not loop_action(item.get("command", ""), run["id"], controls)):
+                continue
+            inputs = [binding for binding in candidates if
+                      binding["start"]["scope"]["turnId"] == event.get("scope", {}).get("turnId")
+                      and _event_before(binding["accepted"], event)
+                      and (not binding["end"] or _event_before(event, binding["end"]))]
+            for binding in inputs:
+                matched[binding["notice"]["data"]["requestId"]] = binding
+        if len(matched) == 1:
+            by_run[run["id"]] = next(iter(matched.values()))
+    return {run: binding for run, binding in by_run.items()
+            if sum(other["notice"]["data"]["requestId"] == binding["notice"]["data"]["requestId"]
+                   for other in by_run.values()) == 1}
+
+
+def parent_wake_receipts(events, run, parent):
+    run_id = run["id"]
+    handling = completion_handling(events, [run], parent).get(run_id)
     if not handling:
         return []
     wake, ended = handling["start"], handling["end"]
@@ -311,8 +333,8 @@ def parent_wake_receipts(events, run_id, strict=False):
     return receipts
 
 
-def parent_archive_receipt(events, run_id, strict=False):
-    return next((receipt for receipt in parent_wake_receipts(events, run_id, strict)
+def parent_archive_receipt(events, run, parent):
+    return next((receipt for receipt in parent_wake_receipts(events, run, parent)
                  if receipt.get("disposition") == "confirmed-archive" and receipt.get("checkoutReleased") is True), None)
 
 
@@ -333,7 +355,7 @@ def owner_decision_report(evidence):
             and saved.get("result", {}).get("destination") == "escalate"):
         return None
     events = evidence.get("events", {}).get(evidence.get("parent"), [])
-    for report in parent_wake_receipts(events, latest["id"], evidence.get("strictNoticeBindings", False)):
+    for report in parent_wake_receipts(events, latest, evidence.get("parent")):
         decision = report.get("decision", {})
         if (report.get("checkoutReleased") is False and decision.get("id") == revision["id"]
                 and decision.get("kind") == "scope" and decision.get("planRevision") is True and not decision.get("answer")):
@@ -356,14 +378,14 @@ def terminal_settlement_blocker(evidence, threads, parent_queue_empty):
                 or any(thread.get("activity", {}).get(key, 1) != 0 for key in (
                     "activeBackgroundAgentCount", "activeBackgroundCommandCount", "activeWorkflowCount"))):
             return False
-    receipts = parent_wake_receipts(evidence.get("events", {}).get(evidence.get("parent"), []), latest["id"],
-                                    evidence.get("strictNoticeBindings", False))
+    receipts = parent_wake_receipts(evidence.get("events", {}).get(evidence.get("parent"), []), latest,
+                                    evidence.get("parent"))
     if receipts and receipts[-1].get("disposition") == "pending" and receipts[-1].get("settlement") and not receipts[-1].get("settling"):
         return True
     # A nonzero advance is also an observed refusal. Downstream artifacts cannot
     # exist on this path and must not turn its known outcome into a timeout.
     events = evidence.get("events", {}).get(evidence.get("parent"), [])
-    handling = handling_turn(events, latest["id"], evidence.get("strictNoticeBindings", False))
+    handling = completion_handling(events, [latest], evidence.get("parent")).get(latest["id"])
     if not handling or not handling["end"]:
         return False
     wake, ended = handling["start"], handling["end"]
@@ -418,7 +440,9 @@ def assess(evidence):
     calls = sorted(evidence.get("calls", []), key=lambda c: (
         run_order.get(c.get("runId"), len(runs)), c.get("callIndex", c.get("startedAt", c.get("createdAt", 0)))))
     fault = evidence.get("fault", [])
-    interventions = classify_interventions(events_by_thread)
+    handling_by_run = completion_handling(parent_events, runs, parent)
+    interventions = classify_interventions(events_by_thread, parent=parent, notice_ids=[
+        binding["notice"]["data"]["requestId"] for binding in handling_by_run.values()])
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -429,7 +453,6 @@ def assess(evidence):
     revision = evidence.get("revisionProbe") is True
     expected = REVISION_PHASES if revision else PHASES
     complete = evidence.get("eventsComplete") is True
-    strict = evidence.get("strictNoticeBindings", False)
     check("completeEventHistory", complete, evidence.get("eventsComplete") is not None)
     check("noInterventions", interventions["count"] == 0, interventions["count"] != "unknown")
     check("noPendingInteractions", interventions["pendingCount"] == 0)
@@ -476,7 +499,7 @@ def assess(evidence):
         check("confirmedArchive", final.get("disposition") == "confirmed-archive")
         check("checkoutReleased", final.get("checkoutReleased") is True)
         check("parentConfirmedBeforeObserver", bool(runs) and
-              parent_archive_receipt(parent_events, runs[-1]["id"], strict) is not None, complete)
+              parent_archive_receipt(parent_events, runs[-1], parent) is not None, complete)
         check("archiveArtifactsAndCanonicalSpec", evidence.get("archiveArtifacts") is True,
               evidence.get("archiveArtifacts") is not None)
         check("nativeArchiveOnce", sum(e.get("action") == "native-invocation" for e in fault) == 1)
@@ -518,7 +541,7 @@ def assess(evidence):
         r"\bbb\s+(?:openspec-loop\s+(?:answer|resume)|workflows\s+run)\b|bb_workflow_run", cmd) for _, cmd in commands))
     chains, advances, completion_proof, handling_turns = [], [], [], set()
     for index, run in enumerate(runs):
-        handling = handling_turn(parent_events, run["id"], evidence.get("strictNoticeBindings", False))
+        handling = handling_by_run.get(run["id"])
         wake, ended = (handling["start"], handling["end"]) if handling else (None, None)
         if wake:
             handling_turns.add(wake.get("scope", {}).get("turnId"))
@@ -541,7 +564,7 @@ def assess(evidence):
     starts = _turns(parent_events, "started")
     first_end = next((event for event in _turns(parent_events, "completed")
                       if starts and event.get("scope", {}).get("turnId") == starts[0].get("scope", {}).get("turnId")), None)
-    first_handling = handling_turn(parent_events, runs[0]["id"], evidence.get("strictNoticeBindings", False)) if runs else None
+    first_handling = handling_by_run.get(runs[0]["id"]) if runs else None
     check("initialYieldThenGenuineWake", bool(first_end and first_handling and not first_handling["steered"])
           and _before(_time(first_end), runs[0].get("finishedAt"), _time(first_handling["notice"]), _time(first_handling["start"])), complete)
     check("everyParentWakeFromCompletion", bool(starts) and all(
@@ -566,8 +589,12 @@ def assess(evidence):
         {"provider": c.get("resolvedProvider"), "model": c.get("resolvedModel"),
          "reasoningLevel": c.get("resolvedReasoningLevel")} ==
         (CHILD if c.get("phase") == "Verify" else FIXTURE_SELECTION) for c in calls))
-    if _access_problem(events_by_thread):
+    access = provider_access(events_by_thread, parent, {call.get("childThreadId"):
+        call.get("attemptEvidence", {}).get("completion", {}) for call in calls})
+    if access:
         missing.append("providerAccess")
+    elif access is None:
+        missing.append("providerAccessAttribution")
     status = ("blocked" if "providerAccess" in missing or evidence.get("terminalBlocker") else "inconclusive" if missing else
               "failed" if any(value is False for value in assertions.values()) else "blocked" if revision else "passed")
     outcomes = [{"phase": call.get("phase") if call.get("phase") in PHASES else "unexpected",
@@ -621,7 +648,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
         report["status"] = "blocked"
         live.update(status="blocked", blockedReason=blocked, parentTurns=0, childDispatches=0)
         return
-    evidence = {"events": {}, "runs": [], "calls": [], "effective": {}, "fault": [], "strictNoticeBindings": True,
+    evidence = {"events": {}, "runs": [], "calls": [], "effective": {}, "fault": [],
                 "revisionProbe": delivery is None,
                 "eventsComplete": None, "fixtureResult": None, "final": {}}
     if delivery:
@@ -735,7 +762,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             if terminal_runs and parent_settled:
                 latest = max(evidence["runs"], key=lambda r: r.get("createdAt", 0))
                 # The completed advance provides closeout evidence without a driver status call.
-                receipt = parent_archive_receipt(evidence["events"][parent], latest["id"], strict=True)
+                receipt = parent_archive_receipt(evidence["events"][parent], latest, parent)
                 if receipt:
                     evidence["final"] = receipt
                 destination = evidence["final"].get("outcome", {}).get("archive")
@@ -768,12 +795,13 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             excessive = (len(evidence["runs"]) > phase_limit or len(evidence["calls"]) > phase_limit
                          or len(threads) > phase_limit + 1
                          or len(_turns(evidence["events"][parent], "started")) > evidence.get("parentTurnLimit", 8))
-            if excessive or live["interventionCount"] or live["interventions"]["pendingCount"]:
+            if (excessive or live["interventions"]["knownInterventionCount"]
+                    or live["interventions"]["pendingCount"]):
                 live["stopReason"] = "excess-work" if excessive else "intervention-observed-or-needed"
                 break
             if terminal_runs and parent_settled:
                 break
-            if _access_problem(evidence["events"]):
+            if "providerAccess" in live["missingEvidence"]:
                 live["stopReason"] = "provider-access"
                 break
             time.sleep(.25)

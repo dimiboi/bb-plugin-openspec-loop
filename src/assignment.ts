@@ -47,14 +47,13 @@ const directions = {
     "Do not expand the investigation merely to collect more findings. Skip the remaining expensive checks on that candidate. " +
     "If an unmet test prerequisite prevents you from verifying the candidate or establishing a candidate defect, return escalate and identify the prerequisite and affected checks. " +
     "Before returning next, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",
-  Archive: "Follow the single nextAction returned by Archive begin clearance. If the helper fails, call openspec_loop_phase result with destination escalate and the exact available diagnostic and exit code or signal in reason. End the call without observing or launching the helper again. After helper success, or directly for observe, call openspec_loop_phase observe. If an early observe returns a corrective nextAction, follow it in this same call. End the turn after Loop records the observation. The owning parent checks Loop status for closeout after writer settlement."
+  Archive: "Follow the single nextAction returned by Archive begin clearance. For end-call, end the turn immediately. For run-helper, run the foreground helper at most once. If it succeeds, end the turn. If the helper fails, call openspec_loop_phase result with destination escalate and the exact available diagnostic and exit code or signal in reason, then end the turn. The owning parent checks Loop status for closeout after writer settlement."
 };
 const repairGuidance = "Reproduce the reported failure and trace it to the code that owns the decision. Check its direct callers for the same failure under the same rule. " +
   "Fix demonstrated related defects together and verify both the failing and normal success paths. " +
   "Stay within the approved scope. Avoid speculative fixes, unrelated refactoring and exhaustive edge-case exploration.";
 export function assignmentTitle(args: Submission, phase: Phase) {
-  const action = phase === "Apply" && args.rechecks?.Verify ? "Repair" :
-    phase === "Archive" && args.intent ? "Inspect" : phase;
+  const action = phase === "Apply" && args.rechecks?.Verify ? "Repair" : phase;
   return action + ": " + args.change;
 }
 
