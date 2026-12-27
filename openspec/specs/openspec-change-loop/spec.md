@@ -116,7 +116,8 @@ The loop SHALL give the plan reviser and the read-only reviewer distinct workflo
 #### Scenario: First Review of a handed-off plan
 - **WHEN** the first Review assesses a handed-off plan
 - **THEN** the reviewer measures the proposal, design, spec deltas and tasks against applicable canonical requirements and scenarios and against each other
-- **AND** an owner constraint counts only where the plan states it
+- **AND** for a prepared handoff the reviewer also checks the plan against the original agreed outcome, constraints and acceptance criteria supplied at clearance, with any authorized amendments
+- **AND** a directly started plan without a promoted preparation is reviewable using its admitted artifacts, applicable canonical requirements and any recorded owner answers
 
 #### Scenario: The target checkout changes during Review or before Apply starts
 - **WHEN** the checkout, reviewed plan, or relevant main-spec baseline changes during Review or before the initial Apply begins, including after BB admits the queued turn
@@ -156,6 +157,24 @@ The loop SHALL give the plan reviser and the read-only reviewer distinct workflo
 - **WHEN** a proposed change removes a canonical criterion with authority under the approved scope
 - **THEN** Review uses the canonical requirement, proposed change and relevant scope evidence to judge the removal
 - **AND** a missing heading alone does not force revision, and strict validation and isolated archive checks still apply
+
+#### Scenario: The prepared plan omits an agreed criterion
+- **WHEN** the current plan omits an applicable criterion from the prepared brief and the omission can be repaired within the owner's authority
+- **THEN** Review returns a located finding before Apply and identifies what the plan must cover
+- **AND** Revise receives the finding and original brief, and a fresh independent Review checks the revised plan against the applicable scope evidence
+
+#### Scenario: An owner amends a different prepared criterion
+- **GIVEN** a prepared handoff with an omitted criterion and a different criterion that the owner subsequently amends through an authorized scope answer
+- **WHEN** the handoff is reloaded and an explicit settled resume delivers the answer to Revise, followed by a fresh independent Review
+- **THEN** both workers receive the unchanged original brief and the authorized answers in their recorded order
+- **AND** the later authorized direction governs the amended criterion, and the omitted criterion remains in scope
+- **AND** the reviewer judges whether the full plan reflects both criteria and escalates if the revision needs further authority
+
+#### Scenario: An assignment guides reporting about prepared scope
+- **WHEN** Loop assigns Review or Revise for a prepared handoff
+- **THEN** the assignment instructs the worker to cite affected artifact locations and paraphrase the applicable scope in its results, decision requests and diagnostics
+- **AND** the assignment instructs the worker to omit the raw brief and verbatim excerpts from result text, including findings, and from decision evidence and diagnostics
+- **AND** Loop validates the existing result schema and preserves accepted worker text as submitted
 
 ### Requirement: Independent implementation verification
 The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned workspace. Each verification SHALL assess the agreed scope, the plan, implementation and check evidence. A Verify `next` SHALL have zero findings and `iterate` one or more, at submission and when consumed. Verify SHALL run and report all agreed final checks on the final candidate before `next`. Its free-text checks are notes Loop SHALL NOT parse or require.
@@ -1038,6 +1057,7 @@ The system SHALL durably reserve the owning parent, pinned host, implementation 
 #### Scenario: Preparation is promoted
 - **WHEN** the owning parent starts the prepared change
 - **THEN** Loop requires complete native plan admission and atomically promotes the preparation into the ordinary delivery handoff
+- **AND** promotion preserves the exact original brief under the preparation ID, which becomes the handoff ID
 - **AND** failed admission preserves the preparation and performs zero submissions
 - **AND** repeated or concurrent starts return the same reservation and run ID with at most one independent Review submission
 
@@ -1045,6 +1065,12 @@ The system SHALL durably reserve the owning parent, pinned host, implementation 
 - **WHEN** its owner releases an unpromoted preparation
 - **THEN** Loop releases its reservation without removing plan files or dispatching a worker
 - **AND** a release cannot close an admitted delivery handoff
+
+#### Scenario: The preparation receipt is owner-scoped
+- **WHEN** the parent prepares work or requests the preparation receipt before promotion
+- **THEN** the owning parent can read the original brief in that receipt and another thread cannot read it through preparation status
+- **WHEN** the owning parent looks up that ID after promotion
+- **THEN** it receives the ordinary handoff report and Loop adds no brief content from the preparation to that report
 
 ### Requirement: Release of stale preparations
 
@@ -1615,7 +1641,7 @@ Loop SHALL keep the latest accepted outcome of each phase across all phase runs 
 
 #### Scenario: Context arrives at begin
 - **WHEN** a worker requests clearance
-- **THEN** its prompt retains the instructions and identifiers needed to reach clearance, without serializing workspace or skill metadata, rechecks, prior evidence or owner answers
+- **THEN** its prompt retains the instructions and identifiers needed to reach clearance, without serializing workspace or skill metadata, rechecks, prior evidence, the prepared brief or owner answers
 - **AND** successful begin supplies the workspace, selected skills, rechecks, prior outcomes and genuine owner answers once for the call, preserving the order of actual owner answers
 
 #### Scenario: A later phase run follows an Apply acceptance
@@ -1633,6 +1659,16 @@ Loop SHALL keep the latest accepted outcome of each phase across all phase runs 
 - **THEN** Loop supplies the relevant saved outcomes, including destination, reasons, findings and checks, with the original call identities and input matches
 - **AND** only a saved acceptance matching the exact call supplies accepted evidence
 - **AND** status distinguishes the execution outcome from the full accepted phase result
+
+#### Scenario: The prepared brief is clearance evidence
+- **WHEN** the exact live Review or Revise worker for a prepared handoff receives successful begin clearance
+- **THEN** it receives the exact original brief from the promoted preparation, including after reload
+- **AND** recorded owner answers for that attempt remain separate and ordered, so the latest authorized direction on a criterion governs
+- **WHEN** attachment is pending, the caller is refused, the assignment is for another phase, or the handoff has no promoted preparation
+- **THEN** Loop supplies no original brief from the preparation in the phase response
+- **WHEN** Loop builds worker launch arguments, delivery reports, diagnostics or forwarded phase evidence
+- **THEN** Loop adds no brief content from the preparation
+- **AND** saved worker results and authorized owner answers retain their existing transport
 
 ### Requirement: Loop phase execution
 

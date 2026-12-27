@@ -39,6 +39,8 @@ Workers inherit the parent's effective BB permissions within their phase assignm
 
 After an interruption, repeat `prepare` with the same name, workspace and exact brief and finish the missing planning work. If it returns an already promoted handoff, follow that handoff. To check a preparation, run `bb openspec-loop status <preparation-id> --json`. On the owner's instruction to abandon planning, run `bb openspec-loop release <preparation-id> --json` from its parent. Release preserves the files. To adopt those files again, explicitly select the same brief with `--existing-plan`.
 
+The preparation receipt is scoped to its owning parent. After promotion, the same ID opens the delivery report. The assigned Review and Revise workers receive the original brief at successful clearance, with any later owner answers supplied separately. A direct named start can proceed with the admitted plan and applicable canonical requirements.
+
 ## Choose phase models
 
 Open **Settings → Plugins → OpenSpec Loop → Phase models**. Choose **All projects** or a project in **Scope**. Use **All phases** to set all five phases at once or pick a provider, model and reasoning level in one phase row. Choices save when picked. **Choose** saves BB's default for a row using **Starting thread**, and **x** clears an override.

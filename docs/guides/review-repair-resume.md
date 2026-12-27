@@ -16,6 +16,8 @@ Run owner commands in the [owning parent](../concepts.md#terms). Start with `bb 
 
 Review independently checks the plan against the agreed criteria and canonical requirements. It flags tasks that would make Apply edit reviewed planning content beyond a checkbox, or require Archive before Verify can pass. Verify independently checks the implementation and acceptance criteria.
 
+On a prepared handoff, Review and Revise receive the original brief at successful clearance, including on fresh attempts after a restart. Review checks for agreed criteria missing from the plan. Revise addresses located findings and keeps unaffected criteria in scope. Both cite the affected artifact path and section and paraphrase applicable scope in their results, decision requests and diagnostics.
+
 Each phase has its own Loop run. On `advance`, Loop checks the exact worker completion, the current saved acceptance, settlement and the accepted inputs, and uses the [phase transition table](../reference/phases.md#three-destination-outcome). Review `iterate` sends findings to Revise and fresh Review. Verify `iterate` sends findings to Apply repair and fresh Verify. Findings and evidence carry forward. Loop stops iteration when the checked inputs are unchanged after repair or the checker reaches the eight-round limit. Read `acceptedRounds` and `stopReason` for the recorded evidence.
 
 ## Iteration and escalation
@@ -39,7 +41,7 @@ bb openspec-loop answer <handoff> <attempt> <decision> --answer "<owner's answer
 bb openspec-loop stop <handoff-or-run> --json
 ```
 
-`answer` records the answer immediately. The current attempt stays blocked and Loop can retain later valid reports as evidence. Wait for settlement, then run `resume` to deliver the answer to a fresh attempt. A material plan revision goes through Revise and independent Review before Apply. Replaying a completion notice leaves the answer for explicit resume.
+`answer` records the answer immediately. The current attempt stays blocked and Loop can retain later valid reports as evidence. Wait for settlement, then run `resume` to deliver the answer to a fresh attempt. Clearance supplies actual answers in recorded order. The latest authorized direction governs where it changes the brief or an earlier answer. A material plan revision goes through Revise and independent Review before Apply. Replaying a completion notice leaves the answer for explicit resume.
 
 `stop` accepts the handoff or its current run ID. It saves the stop before requesting cancellation, including during a peer's archive hold. It retains the claim and blocks clearance and successor dispatch. Loop retains a late attachment for inspection and cancellation. Read `execution.cancellation` for the exact worker and request outcome.
 

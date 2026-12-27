@@ -300,6 +300,9 @@ async function turn(prompt, update, sessionId) {
       throw Error("Expected an instruction only in the installed skill.");
     evidence = instruction[1];
   }
+  const preparedReview = join(root, "prepared-review.json");
+  if (existsSync(preparedReview))
+    return preparedPhase(JSON.parse(readFileSync(preparedReview, "utf8")), stage, runId, clearance, phase);
   if (existsSync(join(root, "check-assignment-delivery"))) {
     const accepted = new Map(clearance.accepted.map(entry => [entry.acceptanceId ?? entry.call, entry]));
     if (accepted.size !== clearance.accepted.length)
@@ -498,6 +501,51 @@ async function turn(prompt, update, sessionId) {
   }
   const response = phase("result", { result });
   return { phaseResult: issuedResult(response), stage, runId };
+}
+function preparedPhase(control, stage, runId, clearance, phase) {
+  const { brief, ...evidence } = clearance;
+  const briefExact = stage !== "Apply" && brief === control.brief;
+  if (stage === "Apply" ? Object.hasOwn(clearance, "brief") : !briefExact)
+    throw Error(stage + " received an incorrect brief field.");
+  const encoded = JSON.stringify(evidence);
+  if (control.brief.trimEnd().split("\n").some(line => encoded.includes(JSON.stringify(line).slice(1, -1))))
+    throw Error("Clearance copied brief text outside its field.");
+  log("prepared-clearance", { runId, briefExact, clearance: evidence });
+
+  const outcome = (result, decision) => {
+    const response = issuedResult(phase("result", { result, decision }));
+    return { phaseResult: response, stage, runId };
+  };
+  const next = { destination: "next", reason: "The fixture plan assessment is complete.", findings: [], checks: [] };
+  const answers = evidence.answers.map(entry => entry.answer);
+  if (JSON.stringify(answers) !== JSON.stringify(control.directions.slice(0, answers.length)))
+    throw Error("The phase received incorrect ordered answers.");
+  if (stage === "Apply") {
+    if (answers.length !== 2) throw Error("Apply began before both decisions.");
+    return outcome({ ...next, destination: "escalate", reason: "Fixture ends at Apply clearance." });
+  }
+  const count = answers.length;
+  const defaultName = ["Guest", "Visitor", "Neighbor"];
+  const files = Object.entries(control.omitted).map(([path, addition]) => {
+    const file = join(clearance.workspace.changeDir, path);
+    return { file, addition, content: readFileSync(file, "utf8") };
+  });
+  if (stage === "Revise" && count > 0) {
+    const selected = /^Use (\w+) for an empty JSON name\.$/.exec(answers.at(-1))?.[1];
+    if (selected !== defaultName[count]) throw Error("Revise could not identify the latest authorized fallback.");
+    for (const { file, content, addition } of files) {
+      if (!content.includes(defaultName[count - 1]) || content.includes(addition))
+        throw Error("The fixture plan was already changed before revision.");
+      writeFileSync(file, content.replaceAll(defaultName[count - 1], selected) + (count === 2 ? addition : ""));
+    }
+    return outcome(next);
+  }
+  if (files.some(({ content, addition }) => !content.includes(defaultName[count]) ||
+      content.includes(addition) !== (count === 2)))
+    throw Error("Review found unexpected fallback or Unicode criteria in the plan.");
+  if (stage === "Review" && count === 0) return outcome(control.finding);
+  if (stage === "Revise" || count === 1) return outcome(control.escalation, control.request);
+  return outcome(next);
 }
 // Local test signals. The worker ends the worker turn without forwarding a verdict.
 function refusedResult(evidence, stage, runId) {

@@ -45,6 +45,10 @@ def run(root, case="review"):
             evidence = direct_delivery(instance, context, case)
         else:
             evidence = review_only(instance, context, environment)
+            direct, = instance.loop_attempts(owner)
+            closed = bb("openspec-loop", "close", direct["handoffId"], context=context)
+            assert closed["disposition"] == "owner-closed" and closed["checkoutReleased"], closed
+            evidence["prepared"] = prepared_review(instance, context)
     instance.cleanup["workersStopped"] = disposable_workers_stopped(root)
     assert instance.cleanup == {"portsClosed": True, "servicesStopped": True, "workersStopped": True}, instance.cleanup
     assert not any(e["action"] == "stock-attempt" for e in packaged_boundaries(root))
@@ -96,6 +100,132 @@ def review_only(instance, context, environment):
     assert receipt["checkoutReleased"] is False
     assert (instance.checkout / "openspec/changes/show-greeting").is_dir()
     return {"review": "accepted", "parentNotice": "sent"}
+
+
+def prepared_review(instance, context):
+    root, bb, owner = instance.root, instance.bb, context["BB_THREAD_ID"]
+    brief = ('Greeting agreement "meadow"\n- Preserve non-ASCII names in JSON output.\n'
+             '- For an empty JSON name use "Guest".\n')
+    finding = {"destination": "iterate", "reason": "The plan leaves out Unicode handling.", "checks": [],
+               "findings": [{"location": "proposal.md#what-changes",
+                             "evidence": "The JSON proposal includes an empty-name fallback and has no Unicode case.",
+                             "expected": "Add a criterion for retaining Unicode names."}]}
+    request = {"kind": "scope", "planRevision": True, "question": "Which fallback label is authorized?",
+               "evidence": "proposal.md#empty-names specifies a fallback label that needs an owner decision.",
+               "consequence": "Update the empty-name criterion and independently review the plan."}
+    escalation = {"destination": "escalate", "reason": "Confirm the fallback label.", "findings": [], "checks": []}
+    directions = ["Use Visitor for an empty JSON name.", "Use Neighbor for an empty JSON name."]
+    omitted = {
+        "proposal.md": "\n- Retain Unicode characters when encoding names as JSON.\n",
+        "design.md": "\nUse JSON encoding that preserves Unicode names.\n",
+        "tasks.md": "\n- [ ] Verify JSON round trips for Unicode names\n",
+        "specs/greeting/spec.md": ("\n#### Scenario: Unicode JSON name\n"
+                                   "- **WHEN** invoked with a Unicode name in JSON mode\n"
+                                   "- **THEN** decoding the response recovers the original name\n"),
+    }
+    initial = {
+        "proposal.md": "\n## Empty names\nIn JSON mode, substitute Guest for an empty name.\n",
+        "design.md": "\nUse Guest as the default in JSON mode.\n",
+        "tasks.md": "\n- [ ] Test the Guest fallback in JSON mode\n",
+        "specs/greeting/spec.md": ("\n#### Scenario: Empty JSON name\n"
+                                   "- **WHEN** invoked with an empty name in JSON mode\n"
+                                   "- **THEN** the message greets Guest\n"),
+    }
+    change = instance.checkout / "openspec/changes/show-greeting"
+    for path, addition in initial.items():
+        with (change / path).open("a") as file:
+            file.write(addition)
+    (root / "prepared-review.json").write_text(json.dumps({
+        "brief": brief, "finding": finding, "request": request, "escalation": escalation,
+        "directions": directions, "omitted": omitted,
+    }))
+
+    def without_brief(output):
+        serialized = json.dumps(output, ensure_ascii=False)
+        assert all(json.dumps(line, ensure_ascii=False)[1:-1] not in serialized
+                   for line in brief.splitlines()), "brief text appeared outside its field"
+
+    def loop(*args):
+        reply = bb("openspec-loop", *args, context=context)
+        without_brief(reply)
+        return reply
+
+    preparation = bb("openspec-loop", "prepare", "show-greeting", "--existing-plan", "--brief", brief, context=context)
+    handoff = preparation["id"]
+    assert preparation["brief"] == brief
+    assert bb("openspec-loop", "status", handoff, context=context)["brief"] == brief
+    launch = loop("start", "show-greeting")
+    assert launch["handoff"] == handoff and launch["phase"] == "Review"
+    answers, prior = [], []
+
+    def complete(receipt, phase, destination, result=None, decision=None):
+        run_id = receipt["runId"]
+        attempt = until(lambda: next((row for row in instance.loop_attempts(owner, handoff)
+                                     if row["runId"] == run_id and row["workerId"]), None), timeout=30)
+        worker = attempt["workerId"]
+        bb("thread", "wait", worker, "--status", "idle", "--timeout", "30s", context=context)
+        report = loop("status", run_id)
+        execution = report["execution"]
+        assert report["phase"] == phase and execution["completion"]["kind"] == "completed", report
+        assert execution["acceptance"]["result"]["destination"] == destination, report
+        assert report["latest"]["result"] == execution["acceptance"]["result"], report
+        if result is not None:
+            assert report["latest"]["result"] == result
+            assert execution["acceptance"].get("requested") == decision
+        raw_dispatch, = [event["data"] for event in instance.thread_events(worker)
+                         if event["type"] == "client/turn/requested"]
+        assert raw_dispatch["source"] == "spawn" and raw_dispatch["originPluginId"] == "openspec-loop"
+        assert raw_dispatch["requestId"] == execution["completion"]["requestId"]
+        without_brief(raw_dispatch)
+        boundary, = [row for row in packaged_boundaries(root)
+                     if row["action"] == "spawn-request" and row["metadata"]["runId"] == run_id]
+        assert boundary["briefExcluded"] is True
+        observed, = [row for row in fixture_events(root)
+                     if row["action"] == "prepared-clearance" and row["runId"] == run_id]
+        without_brief(observed)
+        assert observed["briefExact"] == (phase != "Apply")
+        observed_answers = [{key: entry[key] for key in ("id", "answer")} for entry in observed["clearance"]["answers"]]
+        assert observed_answers == answers
+        accepted = {entry["attempt"]: entry for entry in observed["clearance"]["accepted"]}
+        for earlier_attempt, earlier_result, earlier_decision in prior:
+            assert accepted[earlier_attempt]["result"] == earlier_result
+            assert accepted[earlier_attempt].get("requested") == earlier_decision
+        if result is not None:
+            prior.append((report["attempt"], result, decision))
+        return report
+
+    first = complete(launch, "Review", "iterate", finding)
+    revision = loop("advance", first["runId"])
+    before = revision
+    for index, direction in enumerate(directions):
+        decision = complete(before, "Revise" if index == 0 else "Review", "escalate", escalation, request)
+        assert decision["decision"]["evidence"] == request["evidence"]
+        decision_id = decision["decision"]["id"]
+        assert loop("answer", handoff, decision["attempt"], decision_id, "--answer", direction) == {"accepted": True}
+        answers.append({"id": decision_id, "answer": direction})
+        if index == 0:
+            held = loop("advance", decision["runId"])
+            assert held["runId"] == decision["runId"] and held["decision"]["answer"] == direction
+            instance.restart()
+            reloaded = loop("status", decision["runId"])
+            assert reloaded["decision"] == held["decision"]
+            assert reloaded["execution"]["acceptance"] == held["execution"]["acceptance"]
+        revised = complete(loop("resume", handoff), "Revise", "next")
+        before = loop("advance", revised["runId"])
+
+    clean = complete(before, "Review", "next")
+    complete(loop("advance", clean["runId"]), "Apply", "escalate")
+    for path, addition in omitted.items():
+        revised = (change / path).read_text()
+        assert addition in revised and initial[path].replace("Guest", "Neighbor").strip() in revised
+        assert "Guest" not in revised and "Visitor" not in revised
+    for output in fixture_events(root) + packaged_boundaries(root) + instance.thread_events(owner):
+        without_brief(output)
+    stages = [row["phase"] for row in instance.loop_attempts(owner, handoff)]
+    assert stages == ["Review", "Revise", "Revise", "Review", "Revise", "Review", "Apply"], stages
+    return {"phases": stages, "orderedAnswers": len(answers), "restarted": True,
+            "omittedCriterionRestored": True, "latestDirectionApplied": True, "briefBoundary": "passed"}
+
 
 def direct_delivery(instance, context, case):
     root, bb = instance.root, instance.bb

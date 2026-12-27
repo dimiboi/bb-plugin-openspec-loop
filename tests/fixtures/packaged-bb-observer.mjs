@@ -83,7 +83,10 @@ globalThis.fetch = async (input, init) => {
   if (request.originPluginId !== "openspec-loop") return fetch(input, init);
   const metadata = request.pluginMetadata;
   const phase = /^\[OpenSpec Loop (\w+) ·/.exec(request.input?.[0]?.text ?? "")?.[1];
-  record("spawn-request", { phase, metadata });
+  const prepared = file("prepared-review.json");
+  const brief = existsSync(prepared) ? JSON.parse(readFileSync(prepared, "utf8")).brief : undefined;
+  const briefExcluded = brief?.trimEnd().split("\n").every(line => !init.body.includes(JSON.stringify(line).slice(1, -1)));
+  record("spawn-request", { phase, metadata, briefExcluded });
   if (existsSync(file("drop-before-spawn"))) {
     unlinkSync(file("drop-before-spawn"));
     record("spawn-request-dropped", { metadata });

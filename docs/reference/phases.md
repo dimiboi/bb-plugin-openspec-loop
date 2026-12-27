@@ -2,6 +2,10 @@
 
 Each Loop run has one phase. The worker calls `openspec_loop_phase` with `action: "begin"` and the assigned handoff, attempt and phase before accessing the change. Clearance identifies the pinned workspace and supplies prior outcomes, owner answers and outstanding findings. Revise, Apply and Verify then call `opened` and use the accepted skill content before starting phase work.
 
+For a promoted preparation, successful Review and Revise `begin` responses include `brief` with the exact original wording. The admitted plan snapshot and ordered owner answers occupy separate fields. The latest authorized direction governs any criterion it amends, and unaffected criteria still apply. Direct named starts use the admitted plan and applicable canonical requirements, with any recorded answers.
+
+Review and Revise cite the affected artifact path and section and paraphrase applicable scope. Workers omit the original text and verbatim excerpts from results, decision requests and their evidence, and diagnostics. Loop validates the result structure and preserves the worker's submitted text in accepted evidence.
+
 | Phase | Assignment | Installed skill |
 | --- | --- | --- |
 | Review | Independently check the full plan, applicable canonical requirements and scenarios, and agreement among the planning artifacts. Use the clearance assessment for strict validation and isolated native archive. Check any agreed criteria the assessment leaves open. Send back tasks that require Apply to edit reviewed plan content or require archive first. | Built-in Review instructions |
