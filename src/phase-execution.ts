@@ -19,6 +19,10 @@ const missingThread = (error: unknown) => error instanceof experimental_BbHttpEr
 const stopClaimMs = 10_000;
 class WorkerIdentityConflict extends Error {}
 
+function cancellationTarget({ attachment, dispatch }: PhaseExecution) {
+  return { attachment, dispatch };
+}
+
 export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   launchGate(r: Handoff): Promise<string | undefined>;
   inventory(r: Handoff, e: PhaseExecution, workerId?: string): Promise<void>;
@@ -289,8 +293,10 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   async function requestStop(runId: string, workerId: string, source: NonNullable<PhaseExecution["cancellation"]>["source"],
       externalOwner?: string, retry?: PhaseExecution["cancellation"]) {
     const row = records.execution(runId);
-    const attached = row?.attempt.attachment;
-    if (!row || attached?.workerId !== workerId || row.attempt.completion ||
+    if (!row) return false;
+    const target = cancellationTarget(row.attempt);
+    const attached = target.attachment;
+    if (attached?.workerId !== workerId || row.attempt.completion ||
         !isDeepStrictEqual(row.attempt.cancellation, retry)) return false;
     try {
       const { thread, dispatch, queued } = await individualDispatch(row.handoff, row.attempt, workerId);
@@ -306,7 +312,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     }
     const token = randomUUID();
     const claim = records.updateExecution(runId, (r, e) => {
-      if (!isDeepStrictEqual(e.attachment, attached) || e.completion || !isDeepStrictEqual(e.cancellation, retry) ||
+      if (!isDeepStrictEqual(cancellationTarget(e), target) || e.completion || !isDeepStrictEqual(e.cancellation, retry) ||
           (retry && !canRecheckStop(r, e))) return false;
       const current = currentExecution(r)?.id === runId;
       const allowed = source === "external" ? externalOwner && canCancelExternal(r, e, externalOwner, workerId)

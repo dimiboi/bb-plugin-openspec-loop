@@ -1112,6 +1112,55 @@ test("queued cancellation requires the exact attached first message", async t =>
   assert.equal(f.saved().writerEvidence.grants.length, 0);
 });
 
+test("owner Stop refuses stale queued and active targets when status records dispatch", async t => {
+  for (const active of [false, true]) for (const race of [false, true])
+    await t.test(`${active ? "active" : "queued"} ${race ? "with concurrent dispatch" : "unchanged"}`, async t => {
+      const f = fixture(t);
+      let original: Events = [];
+      f.controls.reply = async () => {
+        const spawned = f.spawned[0];
+        original = f.events.get(workerId)!;
+        f.events.delete(workerId);
+        f.queue.set(workerId, [{ id: "fixture-queue", threadId: workerId, originPluginId: f.bb.pluginId,
+          payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
+          permissionMode, content: [{ type: "text", text: spawned.prompt, mentions: [] }] }]);
+        f.children.get(workerId)!.status = "pending";
+      };
+      const started = (await f.api.start(parentId, request))!;
+      assert.equal(currentExecution(f.saved())?.dispatch, undefined);
+      if (active) {
+        f.events.set(workerId, original);
+        f.queue.delete(workerId);
+        f.children.get(workerId)!.status = "active";
+      }
+      let read = 0;
+      if (race) {
+        const list = f.bb.sdk.threads.events.list;
+        f.bb.sdk.threads.events.list = async input => {
+          const rows = await list(input);
+          if (input.threadId === workerId && ++read === (active ? 1 : 2)) {
+            const changed = structuredClone(original);
+            for (const event of changed)
+              if (event.scope.kind === "turn") Object.assign(event.scope, { turnId: "fixture-other-turn" });
+            changed.push({ ...lifecycleEvents(workerId, "fixture-unrelated")[1], seq: changed.length + 1 });
+            f.events.set(workerId, changed);
+            f.queue.delete(workerId);
+            f.children.get(workerId)!.status = "active";
+            await f.reload().status(parentId, started.runId);
+            assert.deepEqual(currentExecution(f.saved())?.dispatch, {
+              requestId: "spawn", turnId: "fixture-other-turn", startedAt: 2,
+            });
+          }
+          return rows;
+        };
+      }
+      await f.api.stop(parentId, started.runId);
+      assert.deepEqual(f.stopped, race ? [] : [workerId]);
+      assert.equal(currentExecution(f.saved())?.cancellation?.state, race ? undefined : "acknowledged");
+      assert.equal(f.saved().ownerStopped, true);
+    });
+});
+
 test("reload can finish an exact saved acknowledgement after evidence becomes available", async t => {
   const f = fixture(t);
   let original: Events = [];
