@@ -53,7 +53,7 @@ bb openspec-loop resume <handoff-or-run> --json
 
 Run this on the owner's instruction after the current attempt and its predecessors settle. Loop checks the pinned change and saved phase choices. A retired choice or incompatible inherited permission mode can block launch. A proved rejection before spawn leaves a workerless run with its exact diagnostic and predecessor. An eligible resume reserves a fresh run. When dispatch is uncertain, inspect the same run and keep the checkout held.
 
-Ordinary resume can start Verify from an eligible Apply checkpoint, send an answered material revision to Revise, or start a fresh Review with the recorded answers and outstanding findings. Ordinary resume can launch the same expired reservation if dispatch never began and the launch checks still pass. The receipt for a closed handoff returns its recorded disposition. An existing archive intent follows [closeout inspection](close-out.md#read-the-native-archive-outcome).
+Ordinary resume can start Verify from an eligible Apply checkpoint, send an answered material revision to Revise, or start a fresh Review with the recorded answers and outstanding findings. To recover an expired ordinary resume reservation that never entered dispatch, the workspace must still match the inputs that qualified that reservation. This includes any permitted edits already present when Loop reserved the run. A mismatch keeps the reservation held. The receipt for a closed handoff returns its recorded disposition. An existing archive intent follows [closeout inspection](close-out.md#read-the-native-archive-outcome).
 
 ### After an interrupted writer
 

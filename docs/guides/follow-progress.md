@@ -53,7 +53,7 @@ BB's CLI route passes the request-supplied thread context under its local access
 
 ## Glance at the closeout card
 
-The OpenSpec Loop card above the parent thread's composer lists each open handoff or preparation and its saved hold reason. It refreshes when Loop saves changes and is visible while the owning thread has a composer and open work. Use it to spot a pending decision, archive settlement, inspection or another hold. See [hold reason precedence](../reference/status.md#closeout-card). Use Loop status to recheck live evidence, and run controls in the owning parent.
+The OpenSpec Loop card above the parent thread's composer lists each open handoff or preparation and its saved hold reason. It refreshes when Loop saves changes and is visible while the owning thread has a composer and open work. Use it to spot a pending decision, archive settlement, inspection or another hold. The card and its RPC show scoped launch diagnostics for holds and rejections. Use Loop status in the owning parent for the exact error and live evidence. See [hold reason precedence](../reference/status.md#closeout-card).
 
 ## Read completion and failure evidence
 

@@ -662,32 +662,43 @@ test("Verify and Archive clearance identify the run and worker for each accepted
   }
 });
 
-test("owner-authorized Revise can begin after plan edits", async t => {
-  const f = harness(t);
-  const id = (await f.api.start("parent", request))!.handoff;
-  const review = current(f, id);
-  const { calls: [call] } = f.publish(id, "Review");
-  const input = { handoff: id, attempt: review.args.attempt, phase: "Review" };
-  await phaseCall(f, call.childThreadId!, { ...input, action: "begin" });
-  await phaseCall(f, call.childThreadId!, {
-    ...input, action: "result", result: { ...accepted, destination: "escalate" },
-    decision: { kind: "scope", planRevision: true, question: "Revise the plan?",
-      evidence: "Acceptance criteria changed", consequence: "Review the revised plan independently" },
-  });
-  call.status = "succeeded";
-  f.api.answer("parent", id, review.args.attempt, current(f, id).decision!.id, "Revise.");
-  f.snapshots.value = { ...f.snapshots.value, full: "changed-plan", plan: "revised", meaning: "revised" };
-  await f.api.resume("parent", id);
+for (const recover of [false, true]) {
+  test("owner-authorized Revise can begin after plan edits" + (recover ? " and reservation recovery" : ""), async t => {
+    const f = harness(t);
+    const id = (await f.api.start("parent", request))!.handoff;
+    const review = current(f, id);
+    const { calls: [call] } = f.publish(id, "Review");
+    const input = { handoff: id, attempt: review.args.attempt, phase: "Review" };
+    await phaseCall(f, call.childThreadId!, { ...input, action: "begin" });
+    await phaseCall(f, call.childThreadId!, {
+      ...input, action: "result", result: { ...accepted, destination: "escalate" },
+      decision: { kind: "scope", planRevision: true, question: "Revise the plan?",
+        evidence: "Acceptance criteria changed", consequence: "Review the revised plan independently" },
+    });
+    call.status = "succeeded";
+    f.api.answer("parent", id, review.args.attempt, current(f, id).decision!.id, "Revise.");
+    f.snapshots.value = { ...f.snapshots.value, full: "changed-plan", plan: "revised", meaning: "revised" };
+    if (recover) f.hooks.environment = () => ({ status: "provisioning" });
+    const reservation = await f.api.resume("parent", id);
+    if (recover) {
+      assert.equal(reservation.state, "reserved");
+      assert.equal(f.dispatches.length, 1);
+      f.expireLease(id);
+      delete f.hooks.environment;
+      assert.equal((await f.reload().resume("parent", reservation.runId)).runId, reservation.runId);
+      assert.equal(f.dispatches.length, 2);
+    }
 
-  const revise = current(f, id);
-  assert.equal(revise.args.entry, "revise");
-  const worker = f.publish(id, "Revise").calls[0].childThreadId!;
-  const begin = { handoff: id, attempt: revise.args.attempt, phase: "Revise", action: "begin" };
-  assert.ok("clearance" in await phaseCall(f, worker, begin));
-  assert.ok("clearance" in await phaseCall(f, worker, begin));
-  f.snapshots.value = { ...f.snapshots.value, full: "worker-edited-plan", plan: "worker-edited", meaning: "worker-edited" };
-  await assert.rejects(phaseCall(f, worker, begin), /Inputs changed after clearance/);
-});
+    const revise = current(f, id);
+    assert.equal(revise.args.entry, "revise");
+    const worker = f.publish(id, "Revise").calls[0].childThreadId!;
+    const begin = { handoff: id, attempt: revise.args.attempt, phase: "Revise", action: "begin" };
+    assert.ok("clearance" in await phaseCall(f, worker, begin));
+    assert.ok("clearance" in await phaseCall(f, worker, begin));
+    f.snapshots.value = { ...f.snapshots.value, full: "worker-edited-plan", plan: "worker-edited", meaning: "worker-edited" };
+    await assert.rejects(phaseCall(f, worker, begin), /Inputs changed after clearance/);
+  });
+}
 
 test("an interrupted writer with a recorded grant remains untrusted through reload and Review", async t => {
   const { f, id } = await reviewed(t);

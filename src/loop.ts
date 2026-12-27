@@ -326,12 +326,12 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new Error("Loop submission refused. " + versionMismatch(detected) +
         (r ? heldClaims(r) : " This request acquired no reservation."));
   }
-  async function launch(r: Handoff, expired = false) {
+  async function launch(r: Handoff, expired = false, beforeDispatch?: () => Promise<void>) {
     const saved = records.get(r.id);
     if (saved.closed || saved.ownerStopped) return report(saved);
     const attempt = currentExecution(r);
     if (!attempt) throw new Error("Missing reserved Loop attempt for " + r.id);
-    await execution.launch(r, attempt, expired);
+    await execution.launch(r, attempt, expired, beforeDispatch);
     return report(records.get(r.id));
   }
   // Fresh check that the delivery still belongs where it was admitted. Returns the refusal cause, or undefined to proceed.
@@ -361,6 +361,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (e.promptDigest !== promptDigest(executionPrompt(r, e))) throw fail("the phase assignment changed.");
     if (await resumeIdentity(r) !== r.admitted.identity) throw fail("the pinned change directory is missing or changed.");
     if (e.predecessor) await releaseProof(r, e.predecessor);
+    if (j.reason === "resume" && !r.args.verifyCheckpoint) {
+      return launch(r, true, async () => {
+        if (j.resumeFingerprint === undefined) throw fail("the reserved resume input fingerprint is unavailable.");
+        const current = await host.call("snapshot", r.workspace, options(r));
+        if (current.full !== j.resumeFingerprint) throw fail("inputs changed since the resume was reserved.");
+      });
+    }
     const current = await host.call("snapshot", r.workspace, options(r));
     if (j.reason === "start" && (current.plan !== r.admitted.plan || current.mainSpecs !== r.admitted.mainSpecs))
       throw fail("the admitted plan or canonical specs changed.");
@@ -1324,8 +1331,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       }
     }
     const revision = pendingRevision(r);
-    if (!checkpoint && !advancing && r.started)
-      r = requireScopeAnswer(r, await host.call("snapshot", r.workspace, options(r)), !!revision?.answer) ?? r;
+    const resumeInputs = !checkpoint && !advancing ? await host.call("snapshot", r.workspace, options(r)) : undefined;
+    if (resumeInputs && r.started)
+      r = requireScopeAnswer(r, resumeInputs, !!revision?.answer) ?? r;
     const answers = ownerAnswers(r);
     // The bound run's last call ended without an accepted result: its partial work stays untrusted until a writer clears it.
     const lastCall = e.attachment && { id: e.call, phase: e.phase, childThreadId: e.attachment.workerId };
@@ -1335,7 +1343,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         (lastCall.phase === "Review" && open?.phase !== "Revise" && open?.phase !== "Apply"));
     let interrupted: Interrupted | undefined = open;
     let hold: { question: string; evidence: string } | undefined;
-    const liveInputs = () => host.call("snapshot", r.workspace, options(r));
+    const liveInputs = async () => resumeInputs ?? await host.call("snapshot", r.workspace, options(r));
     if (fresh && lastCall) {
       const phase = lastCall.phase as Interrupted["phase"];
       const own = r.clearance?.call === lastCall.id ? (r.clearance.original ?? r.clearance.before) : undefined;
@@ -1451,7 +1459,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           delete v.assessed;
           delete v.checks;
         }
-        reserveAttempt(v, phaseByEntry[entry], advancing ? "advance" : "resume");
+        reserveAttempt(v, phaseByEntry[entry], advancing ? "advance" : "resume", resumeInputs?.full);
         return v;
       });
     } catch (error) {

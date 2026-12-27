@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
-import { agentConfiguration } from "../server.ts";
+import registerPlugin, { agentConfiguration } from "../server.ts";
 import { loopCommand } from "../src/cli.ts";
+import { closeoutContract } from "../src/closeout.ts";
 import { registerExecutionUi } from "../src/execution-ui.ts";
 import { directiveRunId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelRunId } from "../src/ui-contract.ts";
 import { currentExecution, reserveExecution } from "../src/execution-record.ts";
@@ -270,6 +271,26 @@ test("workerless rejection and hold both keep their receipt and expose only scop
     assert.equal(run.canStop, false);
     assert.ok(run.diagnostic);
     assert.doesNotMatch(JSON.stringify(run), /fixture@example.invalid|promptDigest|permissionMode|workspace|acknowledgedWorker|attemptId|callId/);
+    let readCloseout: ((input: { threadId: string }) => unknown) | undefined;
+    registerPlugin({
+      ...f.bb,
+      rpc: { ...f.bb.rpc, register(contract, handlers) {
+        if ("closeout" in contract) readCloseout = handlers.closeout as typeof readCloseout;
+      } },
+      cli: { ...f.bb.cli, register() {} },
+      agents: { ...f.bb.agents, registerTool() {}, configure() {} },
+      events: { ...f.bb.events, on() {} },
+      experimental_hooks: { ...f.bb.experimental_hooks, on() {} },
+    });
+    assert.ok(readCloseout);
+    const card = closeoutContract.closeout.output.parse(await readCloseout(
+      closeoutContract.closeout.input.parse({ threadId: parentId })));
+    assert.deepEqual(card.rows, [{ kind: "handoff", id: receipt.handoff, change: request.change,
+      reason: state === "rejected" ? "launch-rejected" : "submission-unproven", detail: run.diagnostic }]);
+    assert.doesNotMatch(JSON.stringify(card), /fixture@example.invalid/);
+    const status = await loopCommand(reloaded)(["status", receipt.runId, "--json"], { threadId: parentId } as PluginCliContext);
+    assert.equal(status.exitCode, 0);
+    assert.match(JSON.parse(status.stdout!).execution.diagnostic, /fixture@example.invalid/);
     assert.deepEqual(await ui.active(), []);
     assert.deepEqual(await ui.stop(receipt.runId), { cancellationRecorded: false });
     assert.equal((await reloaded.status(parentId, receipt.runId))?.previewDirective, receipt.previewDirective);
@@ -795,4 +816,47 @@ test("only explicit resume can dispatch an expired untouched reservation after r
   assert.equal((await reloaded.resume(parentId, started.runId!))?.runId, started.runId);
   assert.equal(f.spawned.length, 1);
   assert.equal(f.saved().boundRunId, started.runId);
+});
+
+test("recovery of an expired ordinary resume rechecks the exact workspace inputs before spawn", async t => {
+  const f = fixture(t);
+  const started = (await f.api.start(parentId, request))!;
+  await f.begin();
+  f.finish(workerId, "interrupted");
+  await f.settle(workerId);
+
+  // The existing partial implementation is part of the inputs for the fresh Review.
+  const qualified = { ...f.snapshots.value, implementation: "partial implementation", full: "qualified inputs" };
+  f.snapshots.value = qualified;
+  f.hooks.environment = () => ({ status: "provisioning" });
+  const reserved = await f.api.resume(parentId, started.handoff);
+  assert.equal(reserved.state, "reserved");
+  assert.equal(reserved.execution.predecessor, started.runId);
+  assert.equal(f.spawned.length, 1);
+  f.expireLease(started.handoff);
+  delete f.hooks.environment;
+  const reloaded = f.reload();
+
+  await assert.rejects(reloaded.resume(parentId, reserved.runId, true), /same resume form/);
+  for (const key of ["plan", "mainSpecs", "implementation"] as const) {
+    f.snapshots.value = { ...qualified, [key]: "changed", full: "drift in " + key };
+    await assert.rejects(reloaded.resume(parentId, reserved.runId), /inputs changed since the resume was reserved/i);
+    assert.equal(f.spawned.length, 1);
+    assert.equal(currentExecution(f.saved())?.id, reserved.runId);
+    assert.equal(currentExecution(f.saved())?.dispatchedAt, undefined);
+  }
+  f.snapshots.value = qualified;
+  f.hooks.providers = () => {
+    f.snapshots.value = { ...qualified, plan: "changed during launch qualification", full: "late drift" };
+    return [provider];
+  };
+  await assert.rejects(reloaded.resume(parentId, reserved.runId), /inputs changed since the resume was reserved/i);
+  assert.equal(f.spawned.length, 1);
+  f.hooks.providers = () => [provider];
+  f.snapshots.value = qualified;
+  const recovered = await reloaded.resume(parentId, reserved.runId);
+  assert.equal(recovered.runId, reserved.runId);
+  assert.equal(recovered.execution.predecessor, started.runId);
+  assert.equal(f.spawned.length, 2);
+  assert.equal(f.saved().boundRunId, reserved.runId);
 });

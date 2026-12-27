@@ -134,13 +134,15 @@ interface SubmissionJournal {
   state: "reserved" | "dispatching" | "acknowledged" | "bound";
   reason: "start" | "resume" | "advance";
   leaseUntil: number;
+  resumeFingerprint?: string;
 }
 // How long the reserving invocation alone may dispatch.
 const reservationLease = 60_000;
-export function reserveAttempt(r: Record, phase: Phase, reason: SubmissionJournal["reason"]) {
+export function reserveAttempt(r: Record, phase: Phase, reason: SubmissionJournal["reason"], resumeFingerprint?: string) {
   const attempt = reserveExecution(r, phase);
   (r.executions ??= []).push(attempt);
-  r.submission = { version: 1, state: "reserved", reason, leaseUntil: Date.now() + reservationLease };
+  r.submission = { version: 1, state: "reserved", reason, leaseUntil: Date.now() + reservationLease,
+    ...(resumeFingerprint !== undefined && { resumeFingerprint }) };
 }
 
 export function bind(v: Record, runId: string) {

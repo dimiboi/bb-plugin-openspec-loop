@@ -1,5 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { publicLaunchDiagnostics } from "./ui-contract.ts";
 import type { Preparation, Record } from "./handoffs.ts";
 
 export const reasons = [
@@ -31,11 +32,12 @@ function reason(r: Record): Pick<CloseoutRow, "reason" | "detail"> {
   if (r.intent) return { reason: "archive-hold" };
   const execution = r.executions?.find(attempt => attempt.attempt === r.args.attempt);
   if (execution?.completion?.kind === "rejected") {
-    const detail = execution.completion.error;
-    return { reason: "launch-rejected", ...(detail && { detail }) };
+    return { reason: "launch-rejected", detail: publicLaunchDiagnostics.rejected };
   }
+  const launchDetail = execution?.launchHeld ? publicLaunchDiagnostics.held
+    : execution?.diagnostic ? publicLaunchDiagnostics.reserved : undefined;
   const savedDetail = r.quarantine ? "Quarantine: " + r.quarantine.reason
-    : execution?.diagnostic ?? escalationReason(r);
+    : launchDetail ?? escalationReason(r);
   if (!r.boundRunId) return { reason: "submission-unproven", ...(savedDetail && { detail: savedDetail }) };
   if (r.ownerStopped) return { reason: "owner-stopped", ...(savedDetail && { detail: savedDetail }) };
   return { reason: "delivery", ...(savedDetail && { detail: savedDetail }) };

@@ -2,10 +2,12 @@
 import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import sqlite3
@@ -13,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 from urllib.request import Request, urlopen
 
 from bb_test_instance import (APP, CLI, NODE, REPO, DisposableBB, WaitTimeout, archive_closeout, bounded_cli, check_attempt_receipt,
@@ -33,11 +34,106 @@ CASES = (
     "archive-dispatch", "apply-drift", "node-free-path",
 )
 EXPECTED = {
-    "archive-dispatch": "rejected-archive-dispatch",
+    "archive-dispatch": "failed-archive-dispatch",
     "apply-drift": "confirmed-archive-release",
     "close-archive": "owner-closed",
 }
 TRACE_LIMIT = 1024 * 1024
+PHASES = {"Review", "Revise", "Apply", "Verify", "Archive"}
+STATES = {"reserved", "dispatching", "running", "held", "cancelling", "completed",
+          "failed", "interrupted", "cancelled", "archived", "deleted", "rejected"}
+OPERATIONS = {
+    "setup", "start", "status", "advance", "resume", "answer", "stop", "close", "phase",
+    "worker-completion", "parent-notice", "initial-apply", "archive-escalation",
+    "native-archive", "archive-release", "checkout-reuse", "predecessor-hold",
+    "dispatch-expiry", "permission-request", "parent-progress", "parent-follow-up",
+}
+TRACE_ACTIONS = {"cleared", "live-archive", "observation", "waiting", "parent-receipt",
+                 "loop-phase-notice", "assignment-checked", "early-observe", "overlapping-advances",
+                 "permission-response"}
+OPERATIONS.update("wait-" + action for action in TRACE_ACTIONS)
+
+
+class TraceOversize(RuntimeError):
+    pass
+
+
+def bounded_observation(path):
+    try:
+        with path.open("rb") as source:
+            data = source.read(TRACE_LIMIT + 1)
+    except OSError:
+        return [], False
+    if len(data) > TRACE_LIMIT:
+        raise TraceOversize("Fixture trace exceeds its evidence limit")
+    return fixture_event_prefix(data)
+
+
+def linux_coverage(diagnostic):
+    """Keep only the machine fields from the two supported denial formats."""
+    match = re.search(r"Linux process coverage incomplete: pid=[0-9]+ "
+                      r"operation=(cwd|fd-list|fd-link|fd-table) code=([A-Z][A-Z0-9]*|unknown)(?![A-Za-z0-9_-])",
+                      diagnostic)
+    if match:
+        operation, code = match.groups()
+        return dict(operation=operation, code=code if code in errno.errorcode.values() else "unknown")
+    if ("Cannot scan for detached processes" in diagnostic and
+            re.search(r"\bEACCES\b[^\n]*\breadlink ['\"]/proc/[0-9]+/cwd['\"]", diagnostic)):
+        return dict(operation="cwd", code="EACCES")
+    return "unavailable"
+
+
+def failure_details(progress, error):
+    def field(name, allowed, default="unavailable"):
+        value = progress.get(name)
+        return value if isinstance(value, str) and value in allowed else default
+
+    operation = field("operation", OPERATIONS, "setup")
+    coverage = linux_coverage(str(error)) if operation == "close" and isinstance(error, RuntimeError) else "unavailable"
+    if coverage != "unavailable":
+        category = "process-scan-denied" if coverage["code"] == "EACCES" else "command"
+    elif progress.get("hardSettlement") is True:
+        category = "settlement"
+    elif isinstance(error, TraceOversize):
+        category = "trace-oversize"
+    elif isinstance(error, (WaitTimeout, TimeoutError, subprocess.TimeoutExpired)):
+        category = "timeout"
+    elif isinstance(error, AssertionError):
+        category = "assertion"
+    else:
+        category = "command"
+    released = progress.get("checkoutReleased")
+    return dict(operation=operation, category=category, phase=field("phase", PHASES), state=field("state", STATES),
+                checkoutReleased=released if isinstance(released, bool) else "unavailable",
+                priorProgress=field("priorProgress", {"archive-escalation", "apply-escalation"}),
+                trace=field("trace", {"complete"}), history=field("history", {"complete"}), processCoverage=coverage)
+
+
+@contextlib.contextmanager
+def capture_failure(progress):
+    try:
+        yield
+    except Exception as error:
+        if "_failure" not in progress:
+            progress["_failure"] = (error, failure_details(progress, error))
+        raise
+
+
+def passive_counts(root):
+    counts = dict(boundary="unavailable", trace="unavailable")
+    for file, coverage, actions in (
+        ("boundary.jsonl", "boundary", {"stockAttempts": "stock-attempt", "spawnRequests": "spawn-request",
+                                        "workersCreated": "spawn-created"}),
+        ("events.jsonl", "trace", {"nativeInvocations": "native-invocation"}),
+    ):
+        try:
+            rows, complete = bounded_observation(root / file)
+        except TraceOversize:
+            continue
+        if complete:
+            counts[coverage] = "complete"
+            counts.update({key: sum(row.get("action") == action for row in rows) for key, action in actions.items()})
+    return counts
 
 
 def worker_selection(provider=WORKER_PROVIDER):
@@ -148,7 +244,19 @@ class Delivery:
     def start(self):
         launch = self.cli("start", "show-greeting")
         self.handoff = launch["handoff"]
+        self.observe(launch)
         return launch
+
+    def observe(self, receipt):
+        self.progress.update(phase=receipt["phase"], checkoutReleased=receipt["checkoutReleased"])
+        if "state" in receipt["execution"]:
+            self.progress["state"] = receipt["execution"]["state"]
+
+    def history(self, thread, deadline=None):
+        self.progress["history"] = "unavailable"
+        rows = self.instance.thread_events(thread, deadline)
+        self.progress["history"] = "complete"
+        return rows
 
     def saved(self, *, deadline=None):
         path = self.root / "instance/plugins/openspec-loop/data.db"
@@ -168,17 +276,16 @@ class Delivery:
         return [row for row in events(self.root) if row["action"] == "native-invocation"]
 
     def trace(self):
-        self.progress["operation"] = "fixture-trace"
-        path = self.root / "events.jsonl"
-        with path.open("rb") as source:
-            data = source.read(TRACE_LIMIT + 1)
-        assert len(data) <= TRACE_LIMIT, "Fixture trace exceeds its evidence limit"
-        rows, complete = fixture_event_prefix(data)
+        self.progress["trace"] = "unavailable"
+        rows, complete = bounded_observation(self.root / "events.jsonl")
+        if complete:
+            self.progress["trace"] = "complete"
         errors = [row for row in rows if row.get("action") == "error"]
         assert not errors, errors[:1]
         return rows, complete
 
     def event(self, action, *, deadline=None, **expected):
+        self.progress["operation"] = "wait-" + action
         def match():
             rows, complete = self.trace()
             return next((row for row in rows if row.get("action") == action and
@@ -223,7 +330,7 @@ class Delivery:
         assert (thread["lifecycleOwnerThreadId"], thread["originPluginId"], thread["visibility"], thread["environmentId"]) == (
             self.owner, "openspec-loop", "hidden", self.environment), thread
         assert thread["providerId"] == execution["selection"]["provider"]
-        raw = self.instance.thread_events(worker, deadline if deadline is not None else time.monotonic() + 10)
+        raw = self.history(worker, deadline if deadline is not None else time.monotonic() + 10)
         requests = [row["data"] for row in raw if row["type"] == "client/turn/requested"]
         spawn, = requests
         assert spawn["source"] == "spawn" and spawn["originPluginId"] == "openspec-loop"
@@ -231,7 +338,7 @@ class Delivery:
         assert spawn["execution"]["model"] == execution["selection"]["model"]
         assert spawn["execution"]["reasoningLevel"] == execution["selection"]["reasoningLevel"]
         assert spawn["execution"]["permissionMode"] == execution["permissionMode"]
-        owner_dispatch = next(row["data"] for row in self.instance.thread_events(self.owner, deadline)
+        owner_dispatch = next(row["data"] for row in self.history(self.owner, deadline)
                               if row["type"] == "client/turn/requested")
         assert spawn["execution"]["permissionMode"] == owner_dispatch["execution"]["permissionMode"]
         grants = [grant for grant in self.saved(deadline=deadline)[0]["writerEvidence"]["grants"] if grant["run"] == receipt["runId"]]
@@ -261,16 +368,17 @@ class Delivery:
         expected = launch["runId"]
         worker = launch["execution"].get("workerId")
         assert worker, launch
-        self.progress.update(operation="worker-completion", phase=launch["phase"], checkoutReleased=False)
+        if self.progress.get("operation") not in {"initial-apply", "archive-escalation"}:
+            self.progress["operation"] = "worker-completion"
         def complete():
             self.trace()
-            candidates = self.instance.thread_events(worker, deadline)
+            candidates = self.history(worker, deadline)
             return any(row["type"] in ("turn/completed", "client/turn/rejected") for row in candidates)
         until(complete, timeout=time_left(deadline))
         # Read status only after independent evidence says that the BB call ended.
         receipt = bounded_cli(self.cli, deadline, "status", expected)
         check_attempt_receipt(receipt, launch["execution"])
-        self.progress["state"] = receipt["execution"]["state"]
+        self.observe(receipt)
         self.worker(receipt, launch["phase"], launch["execution"]["predecessor"], deadline=deadline)
         time_left(deadline)
         if require_acceptance:
@@ -278,11 +386,12 @@ class Delivery:
         return receipt
 
     def notice(self, receipt, *, deadline=None):
+        self.progress["operation"] = "parent-notice"
         if deadline is None:
             deadline = time.monotonic() + 30
         run = receipt["runId"]
         def exact_input():
-            raw = self.instance.thread_events(self.owner, deadline)
+            raw = self.history(self.owner, deadline)
             requested = [row for row in raw if row["type"] == "client/turn/requested" and
                          row["data"].get("originPluginId") == "openspec-loop" and
                          any(f"run {run} ended (" in item.get("text", "") for item in row["data"]["input"])]
@@ -308,8 +417,10 @@ class Delivery:
                 assert receipt["execution"]["callId"] != completed["execution"]["callId"], receipt
                 self.retained(receipt, phase, old, deadline=deadline)
                 time_left(deadline)
+                self.observe(receipt)
                 return receipt
             check_attempt_receipt(receipt, completed["execution"])
+            self.observe(receipt)
             self.progress.update(operation="advance", phase=completed["phase"],
                                  hardSettlement=bool(receipt.get("settlement")),
                                  checkoutReleased=receipt["checkoutReleased"])
@@ -345,8 +456,8 @@ def resolve_picker_route(root, project_id, projects, primary_host_id, hosts):
     payload = json.dumps(dict(projectId=project_id, projects=projects, primaryHostId=primary_host_id, hosts=hosts))
     output = subprocess.check_output([NODE, "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "-e",
         'import { resolvePickerRoute } from "./src/picker-routing.ts"; const input = JSON.parse(process.argv[1]);'
-        'process.stdout.write(JSON.stringify(resolvePickerRoute(input.projectId, input.projects, input.primaryHostId, input.hosts)));', payload],
-        cwd=REPO, text=True)
+    'process.stdout.write(JSON.stringify(resolvePickerRoute(input.projectId, input.projects, input.primaryHostId, input.hosts)));', payload],
+        cwd=REPO, text=True, stderr=subprocess.PIPE, timeout=20)
     return json.loads(output)
 
 
@@ -394,7 +505,7 @@ def phase_models_browser(root, bb, env, checkout, url, m, project_id):
     print("Host available after disable:", [(row["id"], row.get("available")) for row in json.loads(raw_bb(env, checkout, "provider", "list", "--machine", m["id"]).stdout)])
     ambient = {k: v for k, v in os.environ.items() if k.startswith("BB_")}
     environment = json.loads(subprocess.check_output([NODE, CLI, "environment", "show", ambient["BB_ENVIRONMENT_ID"], "--json"],
-                                                     text=True))
+                                                     text=True, stderr=subprocess.PIPE, timeout=20))
     host_id = environment["hostId"]
     def ambient_bb(*args):
         result = subprocess.run([NODE, CLI, *args, "--json"], env={**os.environ, **ambient},
@@ -424,11 +535,18 @@ def archive_done(delivery, launch, *, require_acceptance=False):
     deadline = time.monotonic() + 80
     finished = delivery.finish(launch, require_acceptance=require_acceptance, deadline=deadline)
     delivery.notice(finished, deadline=deadline)
-    assert delivery.trace()[1]
+    delivery.trace()
     assert finished["runId"] == launch["runId"], finished
-    result = archive_closeout(lambda end: bounded_cli(delivery.cli, end, "advance", launch["runId"]),
-                              finished["execution"], deadline)
-    assert delivery.trace()[1]
+    def read(end):
+        receipt = bounded_cli(delivery.cli, end, "advance", launch["runId"])
+        if receipt.get("settlement"):
+            check_attempt_receipt(receipt, finished["execution"])
+            delivery.progress["hardSettlement"] = True
+        return receipt
+    result = archive_closeout(read, finished["execution"], deadline)
+    delivery.observe(result)
+    delivery.progress["operation"] = "archive-release"
+    until(lambda: delivery.trace()[1], timeout=time_left(deadline))
     time_left(deadline)
     return result
 
@@ -497,6 +615,7 @@ def reuse(delivery):
         assert (receipt["handoff"], receipt["runId"], receipt["attempt"]) == (
             launch["handoff"], launch["runId"], launch["attempt"],
         ), receipt
+        delivery.progress["operation"] = "checkout-reuse"
         return receipt["execution"].get("acceptance")
     result = until(acceptance, timeout=time_left(deadline))
     assert result["phase"] == "Review" and result["result"]["reason"] == "Reuse fixture blocked Review"
@@ -505,7 +624,9 @@ def reuse(delivery):
 def drift_case(delivery):
     (delivery.root / "apply-drift").touch()
     (delivery.root / "revise-drift-plan").touch()
-    applied = delivery.finish(delivery.through(delivery.start(), ("Apply",)))
+    apply = delivery.through(delivery.start(), ("Apply",))
+    delivery.progress["operation"] = "initial-apply"
+    applied = delivery.finish(apply)
     delivery.notice(applied)
     decision = applied["decision"]
     assert decision["planRevision"] and "answer" not in decision and applied["stopReason"]["kind"] == "revision", applied
@@ -521,6 +642,7 @@ def drift_case(delivery):
     assert len(delivery.spawns()) == 2
     revised = delivery.cli("resume", delivery.handoff)
     delivery.retained(revised, "Revise", applied["runId"])
+    delivery.observe(revised)
     archive = delivery.through(revised, ("Review", "Apply", "Verify", "Archive"))
     delivery.notice(delivery.cli("status", revised["runId"]))
     result = archive_done(delivery, archive)
@@ -547,12 +669,20 @@ def closed_case(delivery, case):
         delivery.refuse("phase", authorization, contains="attachment", context={"BB_THREAD_ID": prior})
         assert "intent" not in delivery.saved()[0] and not delivery.native()
         (delivery.root / "pause-before-helper").unlink()
+    if phase == "Archive":
+        delivery.progress["operation"] = "archive-escalation"
     completed = delivery.finish(launch)
     delivery.notice(completed)
-    assert completed["execution"]["acceptance"]["result"]["destination"] == "escalate"
+    acceptance = completed["execution"]["acceptance"]
+    assert acceptance["result"]["destination"] == "escalate"
     record, holds = delivery.saved()
     assert not record.get("intent") and not holds and not delivery.native()
     if phase == "Archive":
+        assert acceptance in record["acceptances"] and acceptance["run"] == launch["runId"] == record["executions"][-1]["id"]
+        assert all(record["latest"][key] == acceptance[key] for key in ("phase", "call", "attempt", "child", "result"))
+        assert record["latest"].get("acceptanceId") == acceptance.get("acceptanceId")
+        delivery.observe(completed)
+        delivery.progress.update(priorProgress="archive-escalation", operation="native-archive")
         # The fixture owner's explicit move is separate from the plugin's native helper.
         subprocess.run(["openspec", "archive", "show-greeting", "--yes", "--json"], cwd=delivery.checkout,
                        env=delivery.instance.env, check=True, capture_output=True, timeout=25)
@@ -567,12 +697,12 @@ def closed_case(delivery, case):
         stale_release(delivery, completed, before)
         return
     key = completed["runId"] if phase == "Archive" else delivery.handoff
-    delivery.progress["expectedProgress"] = f"{phase.lower()}-escalation"
     closed = delivery.cli("close", key)
     assert closed["disposition"] == "owner-closed" and closed["checkoutReleased"], closed
     assert closed["execution"]["completion"] == completed["execution"]["completion"]
     assert closed["ownerClosure"]["callId"] == completed["execution"]["callId"]
     assert closed["ownerClosure"]["child"] == completed["execution"]["workerId"]
+    delivery.observe(closed)
     assert inventory(delivery.checkout) == before
     for op in ("status", "close", "resume"):
         for key in (completed["runId"], delivery.handoff):
@@ -700,7 +830,7 @@ def archive_dispatch(delivery, control):
                     e["metadata"] == dropped["metadata"]]
         assert spawned["metadata"]["runId"] == run and spawned["worker"]
         delivery.event("waiting", stage="Archive", runId=run)
-        requests = [row["data"] for row in delivery.instance.thread_events(spawned["worker"])
+        requests = [row["data"] for row in delivery.history(spawned["worker"])
                     if row["type"] == "client/turn/requested"]
         spawn, = requests
         assert spawn["source"] == "spawn" and spawn["originPluginId"] == "openspec-loop"
@@ -727,11 +857,12 @@ def archive_dispatch(delivery, control):
             delivery.bb("thread", "tell", worker, "LOOP_FIXTURE_HOLD")
             delivery.bb("thread", "wait", worker, "--status", "active", "--timeout", "25s")
             def accepted_hold():
-                observed = delivery.instance.thread_events(worker, time.monotonic() + 8)
+                observed = delivery.history(worker, time.monotonic() + 8)
                 holds = [row["data"]["requestId"] for row in observed if row["type"] == "client/turn/requested" and
                          any(part.get("text") == "LOOP_FIXTURE_HOLD" for part in row["data"]["input"])]
                 return any(row["type"] == "turn/input/accepted" and row["data"].get("clientRequestId") in holds
                            for row in observed)
+            delivery.progress["operation"] = "predecessor-hold"
             until(accepted_hold, timeout=20)
             delivery.refuse("close", run, contains=worker)
             assert not delivery.saved()[0].get("closed") and delivery.preview(delivery.cli("status", run)) == view
@@ -761,9 +892,11 @@ def fresh_case(delivery, initial):
         return "".join(row["data"]["delta"] for row in raw if row["type"] == "item/agentMessage/delta").count(
             f"Loop {review_id} is running (Review).")
     delivery.bb("thread", "tell", owner, "How’s it going?")
+    delivery.progress["operation"] = "parent-progress"
     until(lambda: progress_count() == 1, timeout=30)
     delivery.bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s")
     delivery.bb("thread", "tell", owner, "Send ongoing updates in chat while the run is active.")
+    delivery.progress["operation"] = "parent-follow-up"
     until(lambda: progress_count() == 2, timeout=30)
     assert delivery.bb("thread", "show", owner)["thread"]["status"] == "active"
     (root / "pause-first").unlink()
@@ -969,6 +1102,7 @@ def retention_case(delivery):
     assert created["worker"] and created["metadata"]["runId"] == run
     dispatch_expires = delivery.saved()[0]["submission"]["leaseUntil"] / 1000
     delivery.instance.restart()
+    delivery.progress["operation"] = "dispatch-expiry"
     until(lambda: time.time() >= dispatch_expires, timeout=65)
     for op in ("status", "resume", "advance"):
         result = delivery.cli(op, run)
@@ -993,6 +1127,7 @@ def permission_case(delivery):
                      and row["data"]["interaction"]["payload"]["kind"] == "approval"
                      and row["data"]["interaction"]["status"] == "pending"]
         return approvals[0] if approvals else None
+    delivery.progress["operation"] = "permission-request"
     interaction = until(pending, timeout=30)
     path = f"/api/v1/threads/{worker}/interactions/{interaction['id']}/resolve"
     request(delivery.instance, path, {"decision": "deny"})
@@ -1055,7 +1190,7 @@ def run(root, case, control, progress, cleanup=None):
     if case == "node-free-path" and control == "default":
         node_free(instance)
     try:
-        with instance:
+        with instance, capture_failure(progress):
             setup(instance)
             if case.startswith("phase-models"):
                 model_case(instance, progress)
@@ -1099,18 +1234,17 @@ def run(root, case, control, progress, cleanup=None):
         instance.cleanup["workersStopped"] = None
         try:
             instance.cleanup["workersStopped"] = disposable_workers_stopped(root)
-            observations = boundary(root)
-            guard_hits = [e for e in observations if e["action"] == "stock-attempt"]
-            progress.update(stockAttempts=len(guard_hits),
-                            spawnRequests=sum(e["action"] == "spawn-request" for e in observations),
-                            workersCreated=sum(e["action"] == "spawn-created" for e in observations),
-                            nativeInvocations=sum(e["action"] == "native-invocation" for e in events(root)))
-        except (OSError, ValueError, subprocess.SubprocessError) as evidence_error:
-            progress["evidenceError"] = type(evidence_error).__name__
+        except Exception:
+            instance.cleanup.setdefault("errors", []).append("worker-scan")
             if first_error is None:
                 raise
-        if first_error is None:
-            assert not guard_hits, guard_hits
+        if first_error is not None:
+            with contextlib.suppress(Exception):
+                progress["afterFailure"] = passive_counts(root)
+        else:
+            counts = passive_counts(root)
+            assert counts["stockAttempts"] == 0
+            progress.update({key: value for key, value in counts.items() if isinstance(value, int)})
             assert instance.cleanup == {"portsClosed": True, "servicesStopped": True, "workersStopped": True}, instance.cleanup
 
 
@@ -1130,43 +1264,44 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.control and (not args.case or args.control not in controls(args.case)):
         parser.error("--control requires a case containing that control")
-    pinned = "v" + (REPO / ".node-version").read_text().strip()
-    assert subprocess.check_output([NODE, "--version"], text=True, timeout=5).strip() == pinned
-    assert json.loads((APP / "package.json").read_text())["version"] == "0.52.0"
     failed = False
     for case in (args.case,) if args.case else CASES:
         for control in (args.control,) if args.control else controls(case):
             start = time.monotonic()
-            progress, cleanup = {}, {}
-            error = None
-            with tempfile.TemporaryDirectory(prefix="loop-stock-") as directory:
-                root = Path(directory)
-                try:
+            progress, cleanup = dict(operation="setup"), {}
+            root, error = None, None
+            try:
+                with tempfile.TemporaryDirectory(prefix="loop-stock-") as directory, capture_failure(progress):
+                    root = Path(directory)
+                    pinned = "v" + (REPO / ".node-version").read_text().strip()
+                    assert subprocess.check_output([NODE, "--version"], text=True, stderr=subprocess.PIPE,
+                                                   timeout=5).strip() == pinned
+                    assert json.loads((APP / "package.json").read_text())["version"] == "0.52.0"
                     run(root, case, control, progress, cleanup)
-                except Exception as failure:
-                    error = type(failure).__name__
-                    if (progress.get("operation") == "close" and
-                            progress.get("expectedProgress") == "archive-escalation" and
-                            "EACCES" in str(failure) and "/cwd" in str(failure)):
-                        progress["category"] = "process-scan-denied"
-                    debug_dir = os.environ.get("LOOP_PACKAGED_DEBUG_DIR")
-                    if debug_dir:
-                        path = Path(debug_dir) / f"{case}-{control}.log"
-                        first_error = traceback.format_exc()
-                        try:
-                            trace = events(root)[-25:]
-                            observed = boundary(root)[-25:]
-                        except (OSError, ValueError):
-                            trace, observed = [], []
-                        path.write_text(first_error + "\nFixture trace:\n" + json.dumps(trace, indent=2) +
-                                        "\nBB boundaries:\n" + json.dumps(observed, indent=2))
-            summary = {"case": case, "control": control, "result": "failed" if error else "passed",
-                       "elapsedSeconds": round(time.monotonic() - start, 1),
-                       **progress, "cleanup": {**cleanup, "temporaryRootRemoved": not root.exists()}}
-            if error:
+            except Exception as failure:
+                error = failure
+            cleanup_result = {key: cleanup[key] if isinstance(cleanup.get(key), bool) else "unavailable"
+                              for key in ("portsClosed", "servicesStopped", "workersStopped")}
+            cleanup_result["temporaryRootRemoved"] = not root.exists() if root is not None else "unavailable"
+            summary = dict(case=case, control=control, elapsedSeconds=round(time.monotonic() - start, 1),
+                           cleanup=cleanup_result)
+            if error is not None:
                 failed = True
-                summary.update(error=error, expected=EXPECTED.get(case))
+                primary, details = progress["_failure"] if "_failure" in progress else (error, failure_details(progress, error))
+                summary.update(details, result="failed", expected=EXPECTED.get(case),
+                               cleanupFailed=primary is not error or bool(cleanup.get("errors")) or
+                               any(value is False for value in cleanup_result.values()))
+                if "afterFailure" in progress:
+                    summary["afterFailure"] = progress["afterFailure"]
+                else:
+                    summary["afterFailure"] = dict(trace="unavailable", boundary="unavailable")
+            else:
+                summary.update(progress, result="passed")
             print(json.dumps(summary), flush=True)
+            debug_dir = os.environ.get("LOOP_PACKAGED_DEBUG_DIR")
+            if error is not None and debug_dir:
+                with contextlib.suppress(OSError):
+                    (Path(debug_dir) / f"{case}-{control}.log").write_text(json.dumps(summary) + "\n")
     return int(failed)
 
 

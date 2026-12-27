@@ -151,7 +151,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     }
   }
 
-  async function launch(r: Handoff, e: PhaseExecution, expired: boolean) {
+  async function launch(r: Handoff, e: PhaseExecution, expired: boolean, beforeDispatch?: () => Promise<void>) {
     if (e.dispatchedAt || e.completion || r.submission?.state !== "reserved") return;
     const prompt = executionPrompt(r, e);
     if (promptDigest(prompt) !== e.promptDigest) throw new Error("The reserved Loop phase assignment changed.");
@@ -184,6 +184,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       records.submission(r, v => { currentExecution(v)!.diagnostic = changed; });
       return;
     }
+    if (beforeDispatch) await beforeDispatch();
     const dispatching = records.dispatch(r, expired, permissionMode);
     if (!dispatching) return;
     let child;

@@ -190,7 +190,7 @@ class MatrixSettlementTests(unittest.TestCase):
         log = io.StringIO()
 
         def run(root, case, control, progress, cleanup):
-            progress.update(operation="close", expectedProgress="archive-escalation", checkoutReleased=False)
+            progress.update(operation="close", priorProgress="archive-escalation", checkoutReleased=False)
             cleanup.update(portsClosed=True, servicesStopped=True, workersStopped=True)
             raise RuntimeError("EACCES reading /proc/123/cwd, omitted from public reports")
 
@@ -203,6 +203,131 @@ class MatrixSettlementTests(unittest.TestCase):
         self.assertEqual(summary["expected"], "owner-closed")
         self.assertFalse(summary["checkoutReleased"])
         self.assertTrue(all(summary["cleanup"].values()))
+
+    def failure(self, run, case="close-archive"):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(MATRIX, "stop_on_signals"), patch.object(MATRIX, "run", run), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            args = ["--case", case]
+            if case == "archive-dispatch":
+                args += ["--control", "rejected"]
+            self.assertEqual(MATRIX.main(args), 1)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertNotIn("private-fixture-marker", stdout.getvalue())
+        self.assertNotIn("/proc/123/cwd", stdout.getvalue())
+        return json.loads(stdout.getvalue())
+
+    def test_move_failure_retains_proved_archive_escalation(self):
+        def run(root, case, control, progress, cleanup):
+            current = self.receipt("loop_archive", "Archive")
+            execution = current["execution"]
+            acceptance = dict(run=current["runId"], attempt=current["attempt"], call=execution["callId"],
+                              child=execution["workerId"], phase="Archive", result={"destination": "escalate"})
+            execution["acceptance"] = acceptance
+            execution["state"] = "completed"
+            delivery = self.delivery()
+            delivery.root, delivery.checkout, delivery.progress = root, root, progress
+            delivery.handoff = current["handoff"]
+            delivery.instance = Mock(env={})
+            delivery.start = Mock()
+            delivery.through = Mock(return_value=current)
+            delivery.finish = Mock(return_value=current)
+            delivery.notice = Mock()
+            delivery.event = Mock()
+            delivery.refuse = Mock()
+            delivery.native = Mock(return_value=[])
+            delivery.saved = Mock(return_value=({"acceptances": [acceptance], "latest": acceptance,
+                                                 "executions": [{"attachment": {"workerId": "prior"}},
+                                                                {"id": current["runId"]}]}, []))
+            original = subprocess.run
+            def invoke(args, **kwargs):
+                if args[:2] == ["openspec", "archive"]:
+                    raise subprocess.CalledProcessError(1, args, stderr=b"private-fixture-marker")
+                return original(args, **kwargs)
+            with patch.object(MATRIX.subprocess, "run", side_effect=invoke):
+                MATRIX.closed_case(delivery, case)
+
+        report = self.failure(run)
+        self.assertEqual(report["operation"], "native-archive")
+        self.assertEqual(report["priorProgress"], "archive-escalation")
+        self.assertEqual((report["phase"], report["state"], report["checkoutReleased"]),
+                         ("Archive", "completed", False))
+        self.assertEqual(report["category"], "command")
+
+    def test_process_coverage_formats_project_only_operation_and_errno(self):
+        for diagnostic in (
+            "Linux process coverage incomplete: pid=123 operation=cwd code=EACCES private-fixture-marker",
+            "Cannot scan for detached processes: EACCES: permission denied, readlink '/proc/123/cwd' private-fixture-marker",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                def run(root, case, control, progress, cleanup):
+                    progress.update(operation="close", priorProgress="archive-escalation", checkoutReleased=False)
+                    raise RuntimeError(diagnostic)
+                report = self.failure(run)
+                self.assertEqual(report["category"], "process-scan-denied")
+                self.assertEqual(report["processCoverage"], {"operation": "cwd", "code": "EACCES"})
+
+    def test_unreadable_trace_keeps_named_wait_and_last_verified_execution(self):
+        def run(root, case, control, progress, cleanup):
+            delivery = self.delivery()
+            delivery.root, delivery.progress = root, progress
+            progress.update(phase="Verify", state="completed", checkoutReleased=False, trace="complete")
+            with patch.object(MATRIX, "until", side_effect=lambda poll, **_: poll() or
+                              self.raise_timeout()):
+                delivery.event("waiting")
+        report = self.failure(run, "archive-dispatch")
+        self.assertEqual(report["operation"], "wait-waiting")
+        self.assertEqual(report["category"], "timeout")
+        self.assertEqual(report["trace"], "unavailable")
+        self.assertEqual((report["phase"], report["state"]), ("Verify", "completed"))
+
+    def test_failure_is_frozen_before_late_observations_and_teardown_error(self):
+        def run(root, case, control, progress, cleanup):
+            try:
+                with MATRIX.capture_failure(progress):
+                    progress.update(operation="advance", phase="Verify", state="completed",
+                                    hardSettlement=True, checkoutReleased=False, trace="unavailable")
+                    raise AssertionError("private-fixture-marker")
+            finally:
+                progress.update(operation="status", phase="Archive", checkoutReleased=True)
+                (root / "events.jsonl").write_text('{"action":"native-invocation"}\n')
+                (root / "boundary.jsonl").write_text('{"action":"spawn-request"')
+                progress["afterFailure"] = MATRIX.passive_counts(root)
+                cleanup.update(workersStopped=False)
+                raise OSError("private-fixture-marker")
+        report = self.failure(run, "archive-dispatch")
+        self.assertEqual((report["operation"], report["phase"], report["category"]),
+                         ("advance", "Verify", "settlement"))
+        self.assertFalse(report["checkoutReleased"])
+        self.assertEqual(report["trace"], "unavailable")
+        self.assertEqual(report["afterFailure"], {"trace": "complete", "boundary": "unavailable", "nativeInvocations": 1})
+        self.assertTrue(report["cleanupFailed"])
+
+    def test_setup_command_failure_keeps_both_streams_private(self):
+        def run(root, case, control, progress, cleanup):
+            with patch.object(MATRIX.subprocess, "check_output",
+                              side_effect=subprocess.CalledProcessError(
+                                  1, ["node", "/private-fixture-marker"], output="private-fixture-marker",
+                                  stderr="private-fixture-marker")) as command:
+                try:
+                    MATRIX.resolve_picker_route(root, "fixture", [], None, [])
+                finally:
+                    self.assertEqual(command.call_args.kwargs["stderr"], subprocess.PIPE)
+        report = self.failure(run)
+        self.assertEqual((report["operation"], report["category"]), ("setup", "command"))
+        self.assertEqual(report["checkoutReleased"], "unavailable")
+
+    def test_unrecognized_diagnostic_cannot_supply_process_context(self):
+        self.assertEqual(MATRIX.linux_coverage("EACCES somewhere near /proc/123/cwd"), "unavailable")
+        self.assertEqual(MATRIX.linux_coverage(
+            "Linux process coverage incomplete: pid=123 operation=cwd code=EACCESprivate"), "unavailable")
+        self.assertEqual(MATRIX.linux_coverage(
+            'Linux process coverage incomplete: pid=123 operation=fd-link code=EBADF"'),
+            {"operation": "fd-link", "code": "EBADF"})
+
+    @staticmethod
+    def raise_timeout():
+        raise MATRIX.WaitTimeout("private-fixture-marker")
 
     def test_worker_teardown_waits_for_an_observed_process_to_exit(self):
         with patch("bb_test_instance.disposable_processes", side_effect=[[123], []]) as processes, \

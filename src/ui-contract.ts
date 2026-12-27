@@ -1,6 +1,12 @@
 // Adapted from BB Workflows (BB 0.52.0), ui-contract.ts. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+
+export const publicLaunchDiagnostics = {
+  held: "A BB worker attachment could not be verified. The attempt stays held.",
+  rejected: "The launch was rejected before BB created a worker.",
+  reserved: "A launch check blocked dispatch. The owning parent can inspect Loop status.",
+} as const;
 import { phases } from "./phases.ts";
 
 export const loopPreviewId = "openspec-loop-preview";

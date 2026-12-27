@@ -36,7 +36,7 @@ test("each hold reason maps from the saved handoff, with its detail", t => {
     ["submission-unproven", () => {}, undefined, false],
     ["launch-rejected", r => {
       currentExecution(r)!.completion = { kind: "rejected", at: 1, error: "Selected provider is unavailable" };
-    }, "Selected provider is unavailable", false],
+    }, "The launch was rejected before BB created a worker.", false],
     ["owner-stopped", r => { r.ownerStopped = true; }, undefined],
     ["delivery", () => {}, undefined],
   ];
@@ -48,7 +48,7 @@ test("each hold reason maps from the saved handoff, with its detail", t => {
   }
 });
 
-test("the card reports the saved launch diagnostic for a held dispatch", t => {
+test("the card reports a scoped launch diagnostic for a held dispatch", t => {
   const f = harness(t);
   handoff(f, "held", r => {
     const execution = currentExecution(r)!;
@@ -57,7 +57,7 @@ test("the card reports the saved launch diagnostic for a held dispatch", t => {
   }, false);
   const row = only(held(f, "held"));
   assert.equal(row.reason, "submission-unproven");
-  assert.equal(row.detail, "BB spawn acknowledgement unavailable");
+  assert.equal(row.detail, "A BB worker attachment could not be verified. The attempt stays held.");
 });
 
 test("bare status identifies the reserved phase in each saved handoff summary", async t => {
