@@ -21,7 +21,7 @@
 
 ## 4. Final candidate verification
 
-- [ ] 4.1 Run focused tests on pinned Node inherited by all children, then strict OpenSpec validation and the repository checklist, harness tests, and disposable packaged delivery controls with Workflows disabled and scripted providers. Cover Review and interrupted Archive, including a single invocation with matching disk, conflicting disk and Stop, as well as deterministic delivery and progress controls. Verify process teardown and retain only sanitized evidence. Independent review checks the final candidate and the documented spec contracts.
+- [x] 4.1 Run focused tests on pinned Node inherited by all children, then strict OpenSpec validation and the repository checklist, harness tests, and disposable packaged delivery controls with Workflows disabled and scripted providers. Cover Review and interrupted Archive, including a single invocation with matching disk, conflicting disk and Stop, as well as deterministic delivery and progress controls. Verify process teardown and retain only sanitized evidence. Independent review checks the final candidate and the documented spec contracts.
 
 ## Workflow follow-up
 
