@@ -784,7 +784,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       phaseModels: r.args.phaseModels, acceptedRounds,
       stopReason,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }), ...(r.staleRelease && { staleRelease: r.staleRelease }),
-      latest: r.latest, decision: r.decision ?? hold, ...(interruptedBaseline && { interruptedBaseline }),
+      latest: r.latest, decision: hold ?? r.decision, ...(interruptedBaseline && { interruptedBaseline }),
       outcome: r.outcome, inspection: r.inspection,
       active: r.workspace.changeDir, archive: r.intent?.destination, lastAction: r.intent?.lastAction,
       processes: [...reportedProcesses(r).map(entry => "pid:" + entry.pid + (entry.label ? " " + entry.label : "")),

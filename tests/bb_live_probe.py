@@ -157,7 +157,10 @@ def provider_access(events_by_thread, parent, completions):
                         != ("failed", request_id, turn))):
                 unknown = True
                 continue
-            info = causes[0].get("data", {}).get("errorInfo", {})
+            info = causes[0].get("data", {}).get("errorInfo")
+            if info is None:
+                unknown = True
+                continue
             if (info.get("category") == "unauthorized" or info.get("httpStatusCode") in (401, 403)
                     or info.get("providerCode") in ("model_not_found", "model_unavailable")):
                 return True

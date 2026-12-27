@@ -788,6 +788,44 @@ test("an interrupted Revise requires explicit adoption of the inspected inputs",
     });
 });
 
+test("exact owner status shows the interrupted Revise hold after an answered plan revision", async t => {
+  const f = harness(t);
+  const { handoff, attempt, runId } = (await f.api.start("parent", request))!;
+  const review = await runPhase(f, handoff);
+  await phaseCall(f, review.thread, {
+    handoff, attempt, phase: "Review", action: "result",
+    result: { ...accepted, destination: "escalate" },
+    decision: { kind: "scope", planRevision: true, question: "Revise the plan?",
+      evidence: "Acceptance criteria changed", consequence: "Review the revised plan independently" },
+  });
+  review.h.calls[0].status = "succeeded";
+  f.api.answer("parent", handoff, attempt, current(f, handoff).decision!.id, "Revise the plan.");
+  const answered = current(f, handoff).decision!;
+  await f.api.resume("parent", handoff);
+  const revise = await runPhase(f, handoff);
+  assert.equal(revise.stage, "Revise");
+  const candidate = { ...f.snapshots.value, implementation: "partial implementation", full: "fixture-inspected" };
+  f.snapshots.value = candidate;
+  revise.h.calls[0].status = "failed";
+  await assert.rejects(f.api.resume("parent", handoff), /pending baseline/i);
+
+  const reloaded = f.reload();
+  const status = (await reloaded.status("parent", revise.h.run.id))!;
+  const saved = current(f, handoff);
+  const hold = saved.interrupted?.hold;
+  assert.ok(hold?.question && hold.evidence && hold.consequence);
+  assert.equal(status.attempt, revise.r.args.attempt);
+  assert.deepEqual(status.interruptedBaseline, {
+    decisionId: hold.id, candidateFingerprint: candidate.full, adoptedFingerprint: undefined,
+  });
+  assert.deepEqual(status.decision, hold);
+  assert.deepEqual(saved.decision, answered);
+  assert.equal(saved.answers?.find(answer => answer.id === answered.id)?.answer, "Revise the plan.");
+  assert.deepEqual((await reloaded.status("parent", runId))?.decision, answered);
+  await assert.rejects(reloaded.resume("parent", handoff), /adopt/i);
+  assert.equal(f.dispatches.length, 2);
+});
+
 test("an ungranted Revise uses only a matching Review iterate checkpoint", async t => {
   for (const match of [true, false]) await t.test(match ? "matching" : "changed", async t => {
     const f = harness(t);

@@ -173,13 +173,14 @@ class EvidenceTests(unittest.TestCase):
             self.assertNotIn("secret", json.dumps(result))
 
     def test_structured_access_requires_the_unique_exact_failed_turn(self):
-        for evidence_kind in ("exact", "other-turn", "ambiguous", "other-cause",
+        for evidence_kind in ("exact", "empty-metadata", "null-metadata", "other-turn", "ambiguous", "other-cause",
                               "cause-before-request", "start-before-request", "cause-before-acceptance"):
             with self.subTest(evidence=evidence_kind):
                 observed = valid_evidence()
                 worker = observed["events"]["thr_fixture_first"]
-                parsed = ({"category": "internal", "httpStatusCode": 500} if evidence_kind == "other-cause"
-                          else {"category": "unauthorized", "httpStatusCode": 403})
+                parsed = {"other-cause": {"category": "internal", "httpStatusCode": 500},
+                          "empty-metadata": {}, "null-metadata": None}.get(
+                              evidence_kind, {"category": "unauthorized", "httpStatusCode": 403})
                 worker[0]["data"]["requestId"] = "fixture-worker-request"
                 failure = event("provider/error", 37, "wrong-turn" if evidence_kind == "other-turn"
                                 else "turn-fixture-1", errorInfo=parsed, message="private diagnostic")
