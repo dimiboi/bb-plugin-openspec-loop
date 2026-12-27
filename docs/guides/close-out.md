@@ -1,6 +1,6 @@
 # Close out a handoff
 
-In the [owning parent](../concepts.md#terms), run `bb openspec-loop status <handoff> --json` to check the disposition and claims. Use `checkoutReleased` for the release decision and report `stockStatus` separately.
+In the [owning parent](../concepts.md#terms), run `bb openspec-loop status <handoff> --json` to check the disposition and claims. Use `checkoutReleased` for the release decision and report `execution.state` separately.
 
 | What you see | Next action |
 | --- | --- |
@@ -8,7 +8,7 @@ In the [owning parent](../concepts.md#terms), run `bb openspec-loop status <hand
 | `confirmed-archive` | Report the archive, checks, Git status and whether the checkout was released. |
 | An archive intent and `settling` or a `settlement` blocker | Keep the checkout and spec root held. Recheck status after the reported work settles. |
 | `inspection` with settlement clear | Report the differences and held paths. Inspect the disk state before asking for the owner's decision. |
-| An archive intent and expired Workflows history | [Inspect by handoff ID](#inspect-after-workflows-history-expires). |
+| An archive intent with a lost reply | [Inspect by handoff ID](#inspect-an-existing-intent). |
 | No intent and the owner wants to release the checkout | [Close the settled handoff](#close-without-an-archive-intent). An eligible initial unbound reservation has its own exact abandonment command. |
 | A `quarantine` record | [Follow the reported recheck route](#a-quarantined-handoff) before attempting to resume. |
 
@@ -18,7 +18,7 @@ Clean Verify pins the implementation, staged evidence, active artifacts, config 
 
 The Archive worker follows the cleared action, `run-helper` or `observe`. The helper stages a private copy of the binary returned by the host lookup, checks for standalone OpenSpec 2.3.0 or later, and checks the copy's digest before execution. See the [runtime requirements](../../README.md#requirements). If execution is blocked on the temporary filesystem, use `TMPDIR` on an executable filesystem. Follow the installer command when the diagnostic identifies an unsupported executable. Preserve a helper failure's exact diagnostic and any exit code or signal in the report, including if closeout later confirms the archive.
 
-If the date changes before authorization, Loop can refresh the assessment. The verified snapshot, checks, plan, main specs, expected result, time zone and planning root must still match. If the refreshed assessment differs beyond its ID and destination, obtain a fresh clean Verify. Once authorized, the recorded destination stays pinned. Loop records the archive process ID and available start time and boot identity. A different parseable start time or different boot identity proves a reused PID belongs to another process. A live PID with insufficient identity evidence remains a blocker. See [Interrupted native archive](../../openspec/specs/openspec-change-loop/spec.md#requirement-interrupted-native-archive).
+If the date changes before authorization, Loop can refresh the assessment. The verified snapshot, checks, plan, main specs, expected result, time zone and planning root must still match. If the refreshed assessment differs beyond its ID and destination, obtain a fresh clean Verify. Once authorized, the recorded destination stays pinned. Loop records the archive process ID and available start time and boot identity. A different parseable start time or different boot identity proves a reused PID belongs to another process. A live PID with insufficient identity evidence remains a blocker. See [Interrupted native archive reconciliation](../../openspec/specs/openspec-change-loop/spec.md#requirement-interrupted-native-archive-reconciliation).
 
 The worker's observation is followed by a fresh disk check in the owning parent's closeout after full writer settlement. A stopped or cancelled run, or a lost helper response after the move, can still yield confirmed archive through that check. Closeout of an existing intent uses the saved destination and invokes no further archive command.
 
@@ -27,11 +27,11 @@ The worker's observation is followed by a fresh disk check in the owning parent'
 
 For a new canonical `spec.md`, the assessment records exact and canonical digests. The canonical form normalizes only the spacing between the unique top-level `## Purpose` heading and its first paragraph to one blank line. The final observation checks file modes and every other byte as part of the proof.
 
-## Inspect after Workflows history expires
+## Inspect an existing intent
 
-If Workflows reports a run in the archive handoff's chain as unknown, run `bb openspec-loop status <handoff> --json` from the live owning parent. This targeted status and exact `resolve` can use the history-free proof for the missing part of the chain. Reachable runs before the first unknown run still need full history checks. Loop checks current workers, terminals, recorded processes and detached processes before re-observing the disk. A matching observation can confirm the archive. Release requires a further settlement check.
+Run `bb openspec-loop status <handoff> --json` or `bb openspec-loop resume <handoff> --json` from the live owning parent. Loop checks the current execution and its retained attempt ancestry. Once the workers and processes settle, Loop rechecks the disk against the pinned intent. Confirmation needs matching disk evidence. Release needs a further settlement check.
 
-Status without an ID, start and its replays, ordinary `resume` and `advance` cannot use the history-free archive path. A timeout, conflicting run identity or incomplete evidence keeps the holds. If the parent was deleted, its protected archive hold stays with the original handoff. Another parent has no resolution authority.
+A missing worker witness, conflicting execution identity or incomplete process inventory keeps both holds. If the parent was deleted, its protected archive hold stays with the original handoff. Resolution requires the original live parent.
 
 ## Resolve an inspection
 
@@ -49,7 +49,7 @@ Loop checks settlement, re-observes the disk and checks settlement and live owne
 bb openspec-loop close <handoff-or-run> --json
 ```
 
-Use this on explicit owner instruction to move on from a bound handoff before archive intent. Close proves settlement, records the disposition and releases the parent and checkout claims. A dirty checkout or unanswered decision can remain. Report any evidence gap or live-work blocker and keep the claim held. An existing intent follows [inspection and resolution](#resolve-an-inspection).
+Use this on explicit owner instruction to move on from a handoff before archive intent. Close applies to a settled attached run or a proved rejection before spawn. Loop still checks the full ancestry, worker inventory and processes. A rejected launch remains held if another archive intent protects the same physical planning root. A dirty checkout or unanswered decision can remain. Report any evidence gap or live-work blocker and keep the claim held. An existing intent follows [inspection and resolution](#resolve-an-inspection).
 
 To abandon a never-bound initial reservation with no execution evidence or predecessor, use the exact handoff ID and current attempt on explicit owner instruction.
 
@@ -59,13 +59,11 @@ bb openspec-loop close <handoff> --abandon-unbound <attempt> --json
 
 Loop records `owner-closed` with the submission outcome unknown. A delayed launch cannot bind or obtain clearance after abandonment. This command applies only to initial reservations.
 
-For `owner-closed`, report the change, attempt, last phase, any escalated outcome or error, and any unanswered decision. For failed dispatch, `ownerClosure.phase` and `ownerClosure.stockError` identify the failure, and `ownerClosure.callPhase`, `child` and `callResult` identify the last recorded worker evidence when available. Repeated close and ordinary resume on a closed handoff return the saved evidence with `submit: false`. Use the original handoff or bound run ID to look up that evidence within the 30-day retention period.
+For `owner-closed`, report the change, attempt, last phase, any escalated outcome or failure, and any unanswered decision. Use `ownerClosure.phase`, `ownerClosure.reason` and `execution.completion` for a failed dispatch. An uncertain dispatch holds the checkout. A missing reply or worker does not prove rejection. Repeated close and ordinary resume on a closed handoff return the saved evidence. Use the original handoff or run ID within the 30-day retention period.
 
-### A run expired from Workflows
+### A deleted parent
 
-If a run in the resume chain is reported unknown, ordinary `close` can use the history-free proof and record `owner-closed` with stock history unavailable. Runs reached before the first unknown run keep all history checks. The missing portion is covered by checking every worker owned by the parent, including archived workers, for a settled turn, empty queue, and absence of live interactions, tasks and terminal commands. Known and detached processes must also be clear. Every other history failure or evidence gap keeps the claim held. See [History-free settlement proof](../../openspec/specs/openspec-change-loop/spec.md#requirement-history-free-settlement-proof) and [Scope of history-based settlement coverage](../../openspec/specs/openspec-change-loop/spec.md#requirement-scope-of-history-based-settlement-coverage).
-
-A conflicting start can release a stale, eligible claim after settlement when Workflows reports a run as unknown or the owning parent was deleted. An archive hold or quarantine rules out stale release. When the parent still exists, an unbound dispatch or acknowledgement also blocks stale release. For an archived parent, unarchive it and handle close or resume there. See [Start a handoff](start.md#release-a-stale-claim) for admission and preparation claims.
+A conflicting start can release an eligible stale claim after proving that the owning parent was deleted and that the original dispatch and all writers have settled. An archive hold, quarantine or uncertain dispatch keeps the claim held. For an archived parent, unarchive it and handle close or resume there.
 
 ### A quarantined handoff
 
@@ -82,14 +80,14 @@ On Linux, incomplete coverage of a candidate keeps the claim held and reports `L
 ## Spec
 
 - [Native verified archive](../../openspec/specs/openspec-change-loop/spec.md#requirement-native-verified-archive)
-- [Interrupted native archive](../../openspec/specs/openspec-change-loop/spec.md#requirement-interrupted-native-archive)
+- [Interrupted native archive reconciliation](../../openspec/specs/openspec-change-loop/spec.md#requirement-interrupted-native-archive-reconciliation)
 - [Main-spec proof across host RPC](../../openspec/specs/openspec-change-loop/spec.md#requirement-main-spec-proof-across-host-rpc)
-- [Owner-visible closeout disposition](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-visible-closeout-disposition)
+- [Owner-visible closeout and execution status](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-visible-closeout-and-execution-status)
 - [Archive worker's next action](../../openspec/specs/openspec-change-loop/spec.md#requirement-archive-workers-next-action)
-- [Owner closure of a settled handoff](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-closure-of-a-settled-handoff)
+- [Owner closure after complete settlement](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-closure-after-complete-settlement)
 - [Durable owner-closed reporting](../../openspec/specs/openspec-change-loop/spec.md#requirement-durable-owner-closed-reporting)
 - [Retention of closed handoffs](../../openspec/specs/openspec-change-loop/spec.md#requirement-retention-of-closed-handoffs)
-- [History-free settlement proof](../../openspec/specs/openspec-change-loop/spec.md#requirement-history-free-settlement-proof)
-- [Scope of history-based settlement coverage](../../openspec/specs/openspec-change-loop/spec.md#requirement-scope-of-history-based-settlement-coverage)
+- [Settlement across the attempt ancestry](../../openspec/specs/openspec-change-loop/spec.md#requirement-settlement-across-the-attempt-ancestry)
+- [Worker settlement for a deleted parent](../../openspec/specs/openspec-change-loop/spec.md#requirement-worker-settlement-for-a-deleted-parent)
 - [Detached process detection in settlement](../../openspec/specs/openspec-change-loop/spec.md#requirement-detached-process-detection-in-settlement)
 - [Exact abandonment of an unbound initial submission](../../openspec/specs/openspec-change-loop/spec.md#requirement-exact-abandonment-of-an-unbound-initial-submission)

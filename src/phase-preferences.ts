@@ -68,7 +68,7 @@ export function preferences(kv: BbPluginApi["storage"]["kv"], sdk: Pick<BbPlugin
       }
       return selection;
     },
-    /** Project record, else All projects record, with the speed tier dropped (stock cannot accept it). */
+    /** Project record, else All projects record, with the speed tier omitted from Loop worker selection. */
     async resolvedPreferences(projectId: string) {
       const { all, projects } = await readSettings();
       const result: Partial<PhasePreferences> = {};

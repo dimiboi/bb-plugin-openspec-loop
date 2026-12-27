@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { closeoutRows } from "../src/closeout.ts";
+import { currentExecution } from "../src/execution-record.ts";
 import { openHandoffs, type Record } from "../src/handoffs.ts";
 import { harness, request, target, workspace } from "./fixtures/workflow-harness.ts";
 
@@ -12,7 +13,7 @@ function handoff(f: Fixture, owner: string, shape: (r: Record) => void = () => {
   const n = ++sequence;
   const ws = { ...workspace, checkout: "/" + owner + n, changeDir: workspace.changeDir + owner + n };
   const { record } = f.store.create({ ...target, owner, workspace: ws }, { ...request, change: "change-" + owner + n });
-  f.store.update(record, r => { if (bound) r.workflowId = "run-" + owner + n; shape(r); });
+  f.store.update(record, r => { if (bound) r.boundRunId = "run-" + owner + n; shape(r); });
   return f.store.get(record.id);
 }
 function preparation(f: Fixture, owner: string) {
@@ -33,6 +34,9 @@ test("each hold reason maps from the saved handoff, with its detail", t => {
     ["inspection", r => { r.inspection = { kind: "inspection", differences: ["first", "second"] } as Record["inspection"]; }, "first"],
     ["archive-hold", r => { r.intent = { id: "intent" } as Record["intent"]; }, undefined],
     ["submission-unproven", () => {}, undefined, false],
+    ["launch-rejected", r => {
+      currentExecution(r)!.completion = { kind: "rejected", at: 1, error: "Selected provider is unavailable" };
+    }, "The launch was rejected before BB created a worker.", false],
     ["owner-stopped", r => { r.ownerStopped = true; }, undefined],
     ["delivery", () => {}, undefined],
   ];
@@ -42,6 +46,44 @@ test("each hold reason maps from the saved handoff, with its detail", t => {
     const row = only(held(f, owner));
     assert.deepEqual(row, { kind: "handoff", id: r.id, change: r.request.change, reason: expected, ...(detail && { detail }) });
   }
+});
+
+test("the card reports a scoped launch diagnostic for a held dispatch", t => {
+  const f = harness(t);
+  handoff(f, "held", r => {
+    const execution = currentExecution(r)!;
+    execution.launchHeld = true;
+    execution.diagnostic = "BB spawn acknowledgement unavailable";
+  }, false);
+  const row = only(held(f, "held"));
+  assert.equal(row.reason, "submission-unproven");
+  assert.equal(row.detail, "A BB worker attachment could not be verified. The attempt stays held.");
+});
+
+test("bare status identifies the reserved phase in each saved handoff summary", async t => {
+  const f = harness(t);
+  const held = handoff(f, "parent", r => {
+    r.quarantine = { at: 1, reason: "ambiguous-dispatch", missing: ["attachment"],
+      recheck: { command: "bb openspec-loop status " + r.id, instruction: "Recheck the attempt." } };
+  }, false);
+  const other = f.store.create({ ...target, owner: "parent", workspace: {
+    ...workspace, checkout: "/other-checkout", planningRoot: "/other-plan", changeDir: "/other-plan/changes/other",
+  } }, { change: "other" }).record;
+  const status = await f.api.status("parent");
+  assert.deepEqual(JSON.parse(JSON.stringify(status)).records, [
+    { handoff: other.id, change: "other", phase: "Review", runId: currentExecution(other)!.id,
+      preparation: false, state: "reserved" },
+    { handoff: held.id, change: held.request.change, phase: "Review", runId: currentExecution(held)!.id,
+      preparation: false, state: "quarantined", quarantine: held.quarantine },
+  ]);
+});
+
+test("exact abandonment retains the claim when the attempt record is absent", async t => {
+  const f = harness(t);
+  const saved = handoff(f, "parent", r => { delete r.executions; }, false);
+  await assert.rejects(f.api.close("parent", saved.id, saved.args.attempt), /exact Loop attempt/);
+  assert.equal(f.store.get(saved.id).closed, undefined);
+  assert.equal(f.store.held("parent").handoffs[0].id, saved.id);
 });
 
 test("the first reason in the fixed order wins", t => {
@@ -120,7 +162,10 @@ test("closed handoffs and finished preparations are left out", t => {
     r.inspection = { kind: "inspect", intentId: "i2", observation: "seen" } as unknown as Record["inspection"];
   });
   f.store.resolve(f.store.get(resolved.id), "i2", "seen");
-  f.store.close(handoff(f, "closed"), "closed", { phase: null, child: null });
+  const closed = handoff(f, "closed", r => {
+    currentExecution(r)!.completion = { kind: "rejected", at: Date.now() };
+  }, false);
+  f.store.close(closed, "closed", { phase: null, child: null });
   f.store.staleRelease(handoff(f, "stale"), "caller", "stale");
   const released = preparation(f, "released");
   assert.equal(held(f, "released").length, 1);
@@ -149,7 +194,7 @@ test("the store notifies once per handoff and preparation save, including the pr
   const store = openHandoffs(f.db, owner => seen.push(owner));
   const { record } = store.create({ ...target, owner: "o1" }, request, {} as never);
   assert.deepEqual(seen.splice(0), ["o1"]);
-  store.update(record, r => { r.workflowId = "run"; });
+  store.update(record, r => { currentExecution(r)!.completion = { kind: "rejected", at: Date.now() }; });
   assert.deepEqual(seen.splice(0), ["o1"]);
   store.close(store.get(record.id), "o1", { phase: null, child: null });
   assert.deepEqual(seen.splice(0), ["o1"]);
@@ -168,32 +213,35 @@ test("the store notifies once per handoff and preparation save, including the pr
   assert.deepEqual(seen.splice(0), ["o4"]);
 });
 
-test("an owner answer, a phase-tool write and an owner close each invalidate exactly the owner's tag", async t => {
+test("owner and phase writes invalidate the exact owner and attempt surfaces", async t => {
   const f = harness(t);
   const out = await f.api.start("parent", request);
   const r = f.store.get(out!.handoff);
   const h = f.publish(r.id, "Review");
   const thread = h.calls[0].childThreadId!;
+  const expected = ["loop-closeout:parent", "loop-executions:parent", "loop-execution:" + out!.runId];
+  const assertScope = () => {
+    assert.ok(f.invalidated.length > 0);
+    for (const tags of f.invalidated) assert.deepEqual(tags, expected);
+  };
   await f.api.status("parent", r.id);
   f.invalidated.length = 0;
   const scope = { handoff: r.id, attempt: r.args.attempt, phase: "Review" as const };
   await f.api.phase(thread, { ...scope, action: "begin" });
-  assert.ok(f.invalidated.length > 0);
-  assert.ok(f.invalidated.every(tags => tags.length === 1 && tags[0] === "loop-closeout:parent"));
+  assertScope();
   await f.api.phase(thread, { ...scope, action: "result",
     result: { destination: "escalate", reason: "question", findings: [], checks: [] },
     decision: { kind: "scope", question: question.question, evidence: "e", consequence: "c", planRevision: true } });
-  h.run.status = h.calls[0].status = "succeeded";
+  h.calls[0].status = "succeeded";
   const decision = f.store.get(r.id).decision!;
   assert.equal(held(f, "parent")[0].reason, "decision");
   f.invalidated.length = 0;
   f.api.answer("parent", r.id, r.args.attempt, decision.id, "Revise it.");
-  assert.deepEqual(f.invalidated, [["loop-closeout:parent"]]);
+  assert.deepEqual(f.invalidated, [expected]);
   assert.equal(held(f, "parent")[0].reason, "delivery");
   f.invalidated.length = 0;
   await f.api.close("parent", r.id);
-  assert.ok(f.invalidated.length > 0);
-  assert.ok(f.invalidated.every(tags => tags.length === 1 && tags[0] === "loop-closeout:parent"));
+  assertScope();
   assert.deepEqual(held(f, "parent"), []);
 });
 

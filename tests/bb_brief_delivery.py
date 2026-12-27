@@ -45,7 +45,6 @@ def run_guidance_control(instance, report, timeout=180):
         "--provider", "acp-loop-fixture", "--model", "fixture", "--prompt", BRIEF)
     parent = parent.get("thread", parent)["id"]
     context = {"BB_THREAD_ID": parent}
-    run = None
     try:
         observed = until(lambda: next((row for row in fixture_events(instance.root)
             if row.get("action") == "guidance-observed" and row.get("role") == "parent"), None), timeout)
@@ -53,26 +52,29 @@ def run_guidance_control(instance, report, timeout=180):
         requests = [row for row in instance.thread_events(parent) if row.get("type") == "client/turn/requested"]
         texts = [part.get("text") for row in requests for part in row.get("data", {}).get("input", []) if part.get("type") == "text"]
         check("naturalAssignmentUnchanged", texts == [BRIEF] and observed.get("receivedNaturalBrief") is True)
-        source = ('export const meta = {name:"guidance-transport",description:"Observe child instruction scope"};\n'
-            'return await agent("LOOP_GUIDANCE_CHILD_PROBE", {provider:"acp-loop-fixture",model:"fixture",reasoningLevel:"medium"});')
-        launched = instance.bb("workflows", "run", "--script", source, "--args", "{}", context=context)
-        run = launched.get("runId") or launched.get("id")
-        child = until(lambda: next((row for row in fixture_events(instance.root)
-            if row.get("action") == "guidance-observed" and row.get("role") == "workflow-child"), None), timeout)
-        check("workflowChildOmitsParentGuidance", child.get("instructionsPresent") is False)
-        def settled():
-            rows = instance.history(run, context)
-            return rows if any(row.get("type") == "run" and row.get("status") in ("succeeded", "failed", "cancelled") for row in rows) else None
-        history = until(settled, timeout)
-        calls = [row for row in history if row.get("type") == "call"]
-        check("oneDeterministicStockChild", len(calls) == 1 and calls[0].get("resolvedProvider") == "acp-loop-fixture"
-              and calls[0].get("status") == "succeeded")
-        check("transportProbeWritesNoProjectFiles", fingerprint(instance.checkout) == baseline)
         check("transportProbeCreatesNoPlan", not (instance.checkout / "openspec/changes").exists())
+        check("parentTransportWritesNoProjectFiles", fingerprint(instance.checkout) == baseline)
+        # A real Review requires an agreed plan. Seed it only after observing the clean parent.
+        shutil.copytree(FIXTURE / "openspec/changes", instance.checkout / "openspec/changes")
+        baseline = fingerprint(instance.checkout)
+        (instance.root / "owner").write_text(parent)
+        launched = instance.bb("openspec-loop", "start", "show-greeting", context=context)
+        run = launched["runId"]
+        child = until(lambda: next((row for row in fixture_events(instance.root)
+            if row.get("action") == "guidance-observed" and row.get("runId") == run
+            and row.get("role") == "phase-worker"), None), timeout)
+        check("phaseWorkerOmitsParentGuidance", child.get("instructionsPresent") is False)
+        from bb_live_probe import _notice
+        until(lambda: any(_notice(row, run) for row in instance.thread_events(parent)), timeout)
+        attempts = instance.loop_attempts(parent, launched["handoff"])
+        check("oneDeterministicReview", len(attempts) == 1 and attempts[0]["runId"] == run
+              and attempts[0]["selection"]["provider"] == "acp-loop-fixture"
+              and attempts[0]["state"] == "completed" and attempts[0]["workerId"] == child["thread"])
+        from bb_trial_evidence import phase_observation
+        phase_observation(instance, attempts[0])
+        check("reviewTransportWritesNoProjectFiles", fingerprint(instance.checkout) == baseline)
         report["status"] = "passed"
     finally:
-        if run:
-            instance.bb("workflows", "stop", run, context=context)
         instance.bb("thread", "stop", parent)
 
 
@@ -199,7 +201,7 @@ def run_scripted_brief(instance, report, timeout=180):
     denied("competingPreparationDenied", "prepare", "other-change", "--brief", BRIEF, context=rival)
     denied("competingStartDenied", "start", "show-greeting", context=rival)
     denied("foreignReleaseDenied", "release", first["id"], context=rival)
-    check("noWorkflowDuringPlanning", instance.bb("workflows", "list", context=owner) == [])
+    check("noExecutionDuringPlanning", instance.loop_attempts(owner["BB_THREAD_ID"]) == [])
     status = instance.bb("openspec-loop", "status", first["id"], context=owner)
     check("planningStatusPreservesFiles", status.get("preparation") is True and inventory(change) == partial)
     released = instance.bb("openspec-loop", "release", first["id"], context=owner)

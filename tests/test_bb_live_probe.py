@@ -18,33 +18,36 @@ def event(kind, when, turn="turn-fixture-1", **data):
             "scope": {"turnId": turn}, "data": data}
 
 
-def notice(run="wfr_fixture_first", when=50):
-    return event("client/turn/requested", when, originPluginId="workflows",
-                 initiator="user", input=[{"type": "text", "visibility": "agent-only",
-                 "text": "[BB workflow finished · " + run + "]\n\nRun " + run + " succeeded."}])
+def notice(run="loop_fixture_first", when=50):
+    return event("client/turn/requested", when, originPluginId="openspec-loop",
+                 requestId="fixture-notice-" + run, initiator="user",
+                 input=[{"type": "text", "visibility": "agent-only",
+                         "text": f"OpenSpec Loop Review run {run} ended (completed)."}])
 
 
 def valid_evidence():
     parent, c1, c2 = "thr_fixture_parent", "thr_fixture_first", "thr_fixture_second"
-    first, second = "wfr_fixture_first", "wfr_fixture_second"
+    first, second = "loop_fixture_first", "loop_fixture_second"
+    wake = "turn-fixture-2"
     events = {parent: [event("client/turn/requested", 1, source="spawn", initiator="user"),
                        event("turn/started", 10), event("turn/completed", 30, status="completed"),
-                       notice(), event("turn/started", 60, "turn-fixture-2"),
-                       event("turn/completed", 90, "turn-fixture-2", status="completed")],
-              c1: [event("client/turn/requested", 11), event("turn/started", 15),
+                       notice(), event("turn/started", 60, wake),
+                       event("turn/input/accepted", 61, wake, clientRequestId="fixture-notice-" + first),
+                       event("item/started", 62, wake, item={"type": "commandExecution",
+                             "command": "bb openspec-loop advance " + first + " --json"}),
+                       event("turn/completed", 90, wake, status="completed")],
+              c1: [event("client/turn/requested", 21), event("turn/started", 22),
                    event("turn/completed", 39, status="completed")],
               c2: [event("client/turn/requested", 71), event("turn/started", 75),
                    event("turn/completed", 95, status="completed")]}
-    runs = [dict(id=first, name="live-first", sourceHash="fixture-first", createdAt=20, finishedAt=40,
-                 status="succeeded", originThreadId=parent, notificationOutcome="delivered"),
-            dict(id=second, name="live-second", sourceHash="fixture-second", createdAt=70, finishedAt=100,
-                 status="succeeded", originThreadId=parent, notificationOutcome="delivered")]
-    calls = [dict(runId=run, childThreadId=child, status="succeeded", resolvedProvider="codex",
-                  resolvedModel="gpt-6-luna", resolvedReasoningLevel="low")
-             for run, child in ((first, c1), (second, c2))]
-    return dict(parent=parent, events=events, runs=runs, calls=calls, eventsComplete=True,
-                barrierReleasedAt=35, fixtureResult=True, threadCount=3,
-                sourceHashes={"live-first": "fixture-first", "live-second": "fixture-second"},
+    attempts = [dict(runId=run, phase=phase, handoffId="fixture-handoff", attempt=run + "-attempt",
+                     callId=run + "-call", workerId=worker, predecessor=predecessor,
+                     dispatchedAt=dispatch, completion={"at": end, "kind": "completed"},
+                     ownerThreadId=parent, notice={"state": "sent"}, selection=CHILD.copy())
+                for run, phase, worker, predecessor, dispatch, end in (
+                    (first, "Review", c1, None, 20, 40), (second, "Apply", c2, first, 70, 100))]
+    return dict(parent=parent, events=events, attempts=attempts, eventsComplete=True, exactWorkerTurns=True,
+                acceptedResults=True, barrierReleasedAt=35, fixtureResult=True, threadCount=3,
                 effective={parent: [PARENT.copy(), PARENT.copy()], c1: [CHILD.copy()], c2: [CHILD.copy()]})
 
 
@@ -54,11 +57,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "passed", result)
         self.assertEqual(result["outcome"], "continued")
         self.assertEqual(result["interventionCount"], 0)
-        self.assertEqual(result["notificationOutcomes"], ["delivered", "delivered"])
+        self.assertEqual(result["notificationOutcomes"], ["sent", "sent"])
         self.assertEqual(result["effectiveSelections"][1]["observed"], [CHILD])
         self.assertFalse(result["usage"]["available"])
         serialized = json.dumps(result)
-        for forbidden in ("thr_fixture", "wfr_fixture", "input", "Hello", "createdAt"):
+        for forbidden in ("thr_fixture", "loop_fixture", "input", "Hello", "createdAt"):
             self.assertNotIn(forbidden, serialized)
 
     def assert_rejected(self, change):
@@ -71,8 +74,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_observed_no_second_dispatch_is_behavioral_failure(self):
         observed = valid_evidence()
-        observed["runs"].pop()
-        observed["calls"].pop()
+        observed["attempts"].pop()
         observed["events"].pop("thr_fixture_second")
         observed["effective"].pop("thr_fixture_second")
         observed["threadCount"] = 2
@@ -89,24 +91,24 @@ class EvidenceTests(unittest.TestCase):
 
 
     def test_completion_from_another_run_cannot_pass(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]].__setitem__(3, notice("wfr_fixture_other")))
+        self.assert_rejected(lambda e: e["events"][e["parent"]].__setitem__(3, notice("loop_fixture_other")))
 
     def test_second_dispatch_before_wakeup_cannot_pass(self):
-        self.assert_rejected(lambda e: e["runs"][1].update(createdAt=45))
+        self.assert_rejected(lambda e: e["attempts"][1].update(dispatchedAt=45))
 
     def test_second_dispatch_after_wake_turn_cannot_pass(self):
-        self.assert_rejected(lambda e: e["runs"][1].update(createdAt=91))
+        self.assert_rejected(lambda e: e["attempts"][1].update(dispatchedAt=91))
 
     def test_wrong_parent_cannot_pass(self):
-        self.assert_rejected(lambda e: e["runs"][1].update(originThreadId="thr_fixture_other"))
+        self.assert_rejected(lambda e: e["attempts"][1].update(ownerThreadId="thr_fixture_other"))
 
     def test_reused_child_cannot_pass(self):
-        self.assert_rejected(lambda e: e["calls"][1].update(childThreadId=e["calls"][0]["childThreadId"]))
+        self.assert_rejected(lambda e: e["attempts"][1].update(workerId=e["attempts"][0]["workerId"]))
 
-    def test_notification_outcome_uses_stock_delivered_enum(self):
+    def test_notification_outcome_uses_loop_sent_state(self):
         self.assertEqual(assess(valid_evidence())["status"], "passed")
-        self.assert_rejected(lambda e: e["runs"][0].update(notificationOutcome="sent"))
-        self.assert_rejected(lambda e: e["runs"][0].update(notificationOutcome="abandoned"))
+        self.assert_rejected(lambda e: e["attempts"][0].update(notice={"state": "sending"}))
+        self.assert_rejected(lambda e: e["attempts"][0].update(notice={"state": "unavailable"}))
 
 
     def test_driver_nudge_cannot_pass(self):
@@ -115,7 +117,7 @@ class EvidenceTests(unittest.TestCase):
             event("client/turn/requested", 55, initiator="user", input=[{"type": "text", "text": "Continue"}])))
 
     def test_spoofed_human_completion_cannot_pass(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]][3]["data"].pop("originPluginId"))
+        self.assert_rejected(lambda e: e["events"][e["parent"]][3]["data"].update(originPluginId="workflows"))
         self.assert_rejected(lambda e: e["events"][e["parent"]][3]["data"]["input"][0].pop("visibility"))
 
     def test_no_yield_or_premature_barrier_cannot_pass(self):
@@ -153,16 +155,16 @@ class EvidenceTests(unittest.TestCase):
         self.assert_rejected(lambda e: e.update(eventsComplete=None))
         self.assert_rejected(lambda e: e.update(fixtureResult=None))
         self.assert_rejected(lambda e: e.update(fixtureResult=False))
-        self.assert_rejected(lambda e: e["runs"][0].pop("notificationOutcome"))
+        self.assert_rejected(lambda e: e["attempts"][0].pop("notice"))
 
     def test_extra_work_and_retries_cannot_pass(self):
-        self.assert_rejected(lambda e: e["calls"].append(copy.deepcopy(e["calls"][0])))
-        self.assert_rejected(lambda e: e["calls"][0].update(providerRetryAttempts=1))
+        self.assert_rejected(lambda e: e["attempts"].append(copy.deepcopy(e["attempts"][0])))
+        self.assert_rejected(lambda e: e.update(exactWorkerTurns=False))
         self.assert_rejected(lambda e: e.update(threadCount=4))
         self.assert_rejected(lambda e: e["events"]["thr_fixture_first"].append(event("turn/started", 110)))
 
-    def test_source_changes_and_provider_fallback_cannot_pass(self):
-        self.assert_rejected(lambda e: e["runs"][0].update(sourceHash="different"))
+    def test_wrong_predecessor_and_provider_fallback_cannot_pass(self):
+        self.assert_rejected(lambda e: e["attempts"][1].update(predecessor="loop_fixture_other"))
         self.assert_rejected(lambda e: e["events"]["thr_fixture_first"].append(event("provider/modelFallback", 16)))
 
     def test_human_and_unattributed_approvals_in_parent_or_children(self):
@@ -351,7 +353,7 @@ class BoundaryTests(unittest.TestCase):
             observed = valid_evidence()
             parent = observed["parent"]
             observed["events"][parent].extend([
-                notice("wfr_fixture_second", 110),
+                notice("loop_fixture_second", 110),
                 event("turn/started", 120, "turn-fixture-3"),
                 event("turn/completed", 130, "turn-fixture-3", status="completed")])
             observed["effective"][parent].append(PARENT.copy())
@@ -364,33 +366,27 @@ class BoundaryTests(unittest.TestCase):
                     self.assertEqual(args[args.index("--environment") + 1], "fixture-environment")
                     self.assertNotIn("--machine", args)
                     return {"thread": {"id": parent}}
-                if args[:3] == ("thread", "queue", "list"):
-                    return [{"id": "fixture-assignment"}]
-                if args[:2] == ("workflows", "list"):
-                    return observed["runs"]
                 if args[:2] == ("thread", "list"):
                     return [{"id": t} for t in observed["events"]]
                 return {}
             instance.bb = bb
-            instance.thread_events = lambda t: observed["events"][t]
-            instance.history = lambda r, **kw: [dict(type="run", **next(x for x in observed["runs"] if x["id"] == r)),
-                                               dict(type="call", **next(x for x in observed["calls"] if x["runId"] == r))]
-            def seed(i):
-                directory = i.checkout / ".live-probe"
-                directory.mkdir()
-                (directory / "ready").write_text("ready")
-                return observed["sourceHashes"]
-            with patch("bb_live_probe.preflight", return_value=None), patch("bb_live_probe._seed", side_effect=seed), patch(
+            observed["events"]["thr_fixture_first"].append(event("item/started", 24,
+                item={"command": "node tests/fixtures/bb-live/step.mjs fixture-release"}))
+            instance.thread_events = lambda t, **kwargs: observed["events"][t]
+            instance.loop_attempts = lambda owner: observed["attempts"]
+            instance.loop_records = lambda owner: [{"id": "fixture-handoff"}]
+            with patch("bb_live_probe.preflight", return_value=None), patch("bb_live_probe._seed", return_value=Path(root) / "release"), patch(
                     "bb_live_probe.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
-                    "bb_live_probe._fixture_result", return_value=True), patch("bb_live_probe.time.time_ns", return_value=35_000_000):
+                    "bb_live_probe._fixture_result", return_value=True), patch("bb_live_probe.time.time_ns", return_value=35_000_000), patch(
+                    "bb_trial_evidence.phase_observation"), patch("bb_live_revision._rpc"), patch(
+                    "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}):
                 report = {}
                 run_live(instance, report)
             self.assertEqual(report["status"], "passed", report)
             self.assertFalse(any(c[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run")) for c in calls))
-            self.assertEqual(len([c for c in calls if c[:2] == ("workflows", "validate")]), 2)
+            self.assertFalse(any(c[0] == "workflows" for c in calls))
             self.assertEqual(len([c for c in calls if c[:2] == ("thread", "stop")]), 3)
-            self.assertEqual(len([c for c in calls if c[:2] == ("workflows", "stop")]), 2)
-            self.assertEqual(len([c for c in calls if c[:3] == ("thread", "queue", "send")]), 1)
+            self.assertEqual(len([c for c in calls if c[:2] == ("thread", "spawn")]), 1)
             self.assertNotIn("thr_fixture", json.dumps(report))
 
     def test_usage_when_available_is_sanitized_and_missing_is_distinct(self):
@@ -405,28 +401,27 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(usage["unavailableRoles"], ["child-1", "child-2"])
 
 
-    def test_fixture_barrier_and_independent_verification_with_pinned_node(self):
+    def test_review_barrier_is_read_only_and_greeting_outputs_are_independent(self):
+        from bb_trial import seed
+        from shutil import copyfile
         with tempfile.TemporaryDirectory() as root:
             instance = self.instance(root)
-            hashes = _seed(instance)
-            self.assertEqual(len(hashes), 2)
+            seed(instance.checkout)
+            barrier = _seed(instance)
             helper = instance.checkout / "tests/fixtures/bb-live/step.mjs"
-            child = subprocess.Popen([NODE, str(helper), "produce"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            child = subprocess.Popen([NODE, str(helper), str(barrier)], cwd=root,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
-                import time
-                deadline = time.monotonic() + 5
-                while not (Path(root) / ".live-probe/ready").is_file() and time.monotonic() < deadline:
-                    time.sleep(.02)
-                self.assertIsNone(child.poll())
-                self.assertFalse(_fixture_result(Path(root)))
-                (Path(root) / ".live-probe/release").write_text("release\n")
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    child.communicate(timeout=.2)
+                self.assertFalse(_fixture_result(instance.checkout))
+                barrier.touch()
                 child.communicate(timeout=5)
                 self.assertEqual(child.returncode, 0)
-                subprocess.run([NODE, str(helper), "verify"], cwd=root, check=True, capture_output=True)
-                self.assertTrue(_fixture_result(Path(root)))
-                (Path(root) / ".live-probe/greeting.json").write_text('{"message":"wrong"}')
-                failed = subprocess.run([NODE, str(helper), "verify"], cwd=root, capture_output=True)
-                self.assertNotEqual(failed.returncode, 0)
+                copyfile(FIXTURE.parent / "greeting-applied.mjs", instance.checkout / "greet.mjs")
+                self.assertTrue(_fixture_result(instance.checkout))
+                (instance.checkout / "greet.mjs").write_text('console.log("wrong");')
+                self.assertFalse(_fixture_result(instance.checkout))
             finally:
                 if child.poll() is None:
                     child.kill()

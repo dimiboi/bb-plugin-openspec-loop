@@ -1,6 +1,7 @@
 """Bounded observation of the deterministic parent. Only the parent advances Loop."""
 import hashlib
 import json
+import sqlite3
 import subprocess
 import time
 from urllib.error import URLError
@@ -11,10 +12,10 @@ from bb_test_instance import fixture_event_prefix
 
 
 class DeliveryFailure(RuntimeError):
-    def __init__(self, category, *, resume_stock=None):
+    def __init__(self, category, *, resume_binding=None):
         super().__init__(category)
         self.category = category
-        self.resume_stock = resume_stock
+        self.resume_binding = resume_binding
 
 
 def remaining(deadline):
@@ -80,38 +81,37 @@ class ScriptedDelivery:
                 and e.get("action") == "parent-report" and e.get("handoff") == self.handoff
                 and e.get("notification") in self.runs]
 
-    def stock(self, run, deadline, before=None, candidate=None):
-        """Check direct successor independently of advance replies, including a lost reply."""
-        ctx = {"BB_THREAD_ID": self.parent}
+    def binding(self, run, deadline, before=None, candidate=None):
+        """Read the exact attempt and direct successor without reconciling Loop."""
         try:
-            rows = self.instance.bb("workflows", "list", "--limit", "50", context=ctx, timeout=remaining(deadline))
-            current = next((r for r in rows if r["id"] == run), None)
-            if len(rows) >= 50 or current is None:
-                raise DeliveryFailure("inspection")
-            children = [r for r in rows if r.get("resumedFromRunId") == run
-                        and (before is None or r["createdAt"] <= before)]
-            if not children or (candidate is not None and not any(r["id"] == candidate for r in children)):
-                return current, None
-            if len(children) > 1:
-                raise DeliveryFailure("lineage")
-            history = self.instance.history(children[0]["id"], ctx, timeout=remaining(deadline))
-            if not history:
-                raise DeliveryFailure("inspection")
+            remaining(deadline)
+            rows = self.instance.loop_attempts(self.parent, self.handoff)
+            remaining(deadline)
         except DeliveryFailure:
             raise
         except (subprocess.TimeoutExpired, TimeoutError) as error:
             raise DeliveryFailure("timeout") from error
-        except (subprocess.CalledProcessError, OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, sqlite3.Error) as error:
             raise DeliveryFailure("command") from error
         except json.JSONDecodeError as error:
             raise DeliveryFailure("malformed") from error
-        child = history[0]
-        if (child.get("id") != children[0]["id"] or child.get("resumedFromRunId") != run
-                or child.get("args", {}).get("handoff") != self.handoff or child.get("originThreadId") != self.parent):
+        current = [r for r in rows if r["runId"] == run]
+        if len(current) != 1:
+            raise DeliveryFailure("inspection")
+        children = [r for r in rows if r.get("predecessor") == run
+                    and (before is None or r["reservedAt"] <= before)]
+        if len(children) > 1:
             raise DeliveryFailure("lineage")
-        if candidate is not None:
-            child = dict(child, createdAt=children[0].get("createdAt"))
-        return current, child
+        for entry in current + children:
+            if (entry.get("handoffId") != self.handoff or entry.get("ownerThreadId") != self.parent
+                    or not entry.get("attempt") or not entry.get("callId")):
+                raise DeliveryFailure("lineage")
+        if not children or (candidate is not None and children[0]["runId"] != candidate):
+            return current[0], None
+        child = children[0]
+        if child["attempt"] == current[0]["attempt"] or child["callId"] == current[0]["callId"]:
+            raise DeliveryFailure("lineage")
+        return current[0], child
 
     def check_progress(self, deadline):
         owner_runs = []
@@ -127,7 +127,7 @@ class ScriptedDelivery:
                     if not owner_runs:
                         continue
                     predecessor = owner_runs[-1]
-                    _, successor = self.stock(predecessor, deadline, candidate=event["runId"])
+                    _, successor = self.binding(predecessor, deadline, candidate=event["runId"])
                     if not successor:
                         self.checked.add(index)
                         continue
@@ -141,12 +141,12 @@ class ScriptedDelivery:
             if event["action"] == "owner-decision-answered" and event.get("runId") in self.runs:
                 owner_runs.append(event["runId"])
             if event["action"] == "owner-failure" and event.get("handoff") == self.handoff:
-                self.run = event.get("workflowId")
+                self.run = event.get("runId")
                 self.wait_name = "owner-resume"
                 raise DeliveryFailure(event["failure"])
             if event["action"] != "parent-report" or event.get("handoff") != self.handoff:
                 continue
-            run, bound = event["notification"], event.get("workflowId")
+            run, bound = event["notification"], event.get("runId")
             failure = event.get("failure")
             if event.get("settlement"):
                 failure = "settlement"
@@ -156,25 +156,25 @@ class ScriptedDelivery:
                 if failure and owner_runs:
                     # Resume may finish before the worker can write any gate events.
                     for predecessor in reversed(owner_runs):
-                        current, successor = self.stock(predecessor, deadline, candidate=run)
+                        current, successor = self.binding(predecessor, deadline, candidate=run)
                         if successor:
                             self.runs.add(run)
                             self.run = predecessor
-                            raise DeliveryFailure(failure, resume_stock=(current, successor))
+                            raise DeliveryFailure(failure, resume_binding=(current, successor))
                     self.checked.add(index)
                 continue
             if failure or bound != run:
                 self.run = run
                 try:
-                    _, successor = self.stock(run, deadline)
+                    _, successor = self.binding(run, deadline)
                 except DeliveryFailure as error:
                     if failure:
                         raise DeliveryFailure(failure) from error
                     raise
-                if not successor or (bound and bound != run and bound != successor["id"]):
+                if not successor or (bound and bound != run and bound != successor["runId"]):
                     raise DeliveryFailure(failure or "lineage")
-                self.runs.add(successor["id"])
-                self.run = successor["id"]
+                self.runs.add(successor["runId"])
+                self.run = successor["runId"]
             self.checked.add(index)
 
     def read_trace(self):
@@ -199,7 +199,7 @@ class ScriptedDelivery:
                 if self.handoff is None and (self.instance.root / "submission.json").exists():
                     submission = json.loads((self.instance.root / "submission.json").read_text())
                     self.handoff = submission["handoff"]
-                    self.submitted_run = submission["workflowId"]
+                    self.submitted_run = submission["runId"]
                     self.runs.add(self.submitted_run)
                     self.run = self.run or self.submitted_run
             except json.JSONDecodeError:
@@ -239,7 +239,7 @@ class ScriptedDelivery:
     def completion(self, name, run=None):
         def match(events):
             for event in reversed(self.reports()):
-                if event.get("injected") or event["notification"] != event.get("workflowId"):
+                if event.get("injected") or event["notification"] != event.get("runId"):
                     continue
                 if run is not None:
                     if event["notification"] != run:
@@ -250,7 +250,7 @@ class ScriptedDelivery:
                     continue
                 self.run = event["notification"]
                 history = self.instance.thread_events(self.parent, deadline=self.deadline)
-                if any(_notice(row, event["notification"]) for row in history):
+                if notice_evidence(history, event["notification"], event.get("replyDigest")).get("accepted") == "observed":
                     return event
             return None
         return self.wait(name, match, run)
@@ -265,7 +265,7 @@ class ScriptedDelivery:
         except OSError:
             pass
         data = self.report["delivery"] = dict.fromkeys(
-            ("phase", "stockStatus", "notice", "accepted", "fixtureReport", "reply", "successor",
+            ("phase", "executionState", "notice", "accepted", "fixtureReport", "reply", "successor",
              "injected", "checkoutReleased"), "unavailable")
         if (isinstance(error, (subprocess.TimeoutExpired, TimeoutError))
                 or isinstance(error, URLError) and isinstance(error.reason, TimeoutError)):
@@ -292,7 +292,7 @@ class ScriptedDelivery:
             if (event.get("action") == "owner-decision-answered" and event.get("runId") == run
                     and isinstance(decision, dict) and decision.get("id") and event.get("decision") == decision["id"]):
                 data["answerRecorded"] = True
-            if (event.get("action") == "owner-failure" and event.get("workflowId") == run
+            if (event.get("action") == "owner-failure" and event.get("runId") == run
                     and event.get("handoff") == self.handoff):
                 answer = event.get("answerRecorded")
                 if answer is True:
@@ -301,9 +301,11 @@ class ScriptedDelivery:
                     data.setdefault("answerRecorded", False)
                 elif data.get("answerRecorded") is not True:
                     data["answerRecorded"] = "unavailable"
-        for field in ("phase", "stockStatus", "checkoutReleased"):
-            if field in receipt and (field == "checkoutReleased" or receipt.get("workflowId") == run):
-                data[field] = receipt[field]
+        if "checkoutReleased" in receipt:
+            data["checkoutReleased"] = receipt["checkoutReleased"]
+        if receipt.get("runId") == run:
+            data["phase"] = receipt.get("phase", data["phase"])
+            data["executionState"] = receipt.get("execution", {}).get("state", "unavailable")
         injected = any(e.get("injected") and e.get("notification") == run and e.get("action") == "parent-report"
                        and e.get("thread") == self.parent and e.get("handoff") == self.handoff
                        for e in self.events[self.replay_start:])
@@ -317,21 +319,26 @@ class ScriptedDelivery:
         except Exception:
             pass  # Keep unknown observations unavailable.
         try:
-            resume_stock = getattr(error, "resume_stock", None)
-            if resume_stock and resume_stock[0]["id"] == run:
-                current, successor = resume_stock
-                if (successor.get("createdAt") or 0) > before:
+            resume_binding = getattr(error, "resume_binding", None)
+            if resume_binding and resume_binding[0]["runId"] == run:
+                current, successor = resume_binding
+                if (successor.get("reservedAt") or 0) > before:
                     successor = None
             else:
-                current, successor = self.stock(run, deadline, before)
+                current, successor = self.binding(run, deadline, before)
             data["successor"] = presence(successor)
-            if (current.get("startedAt") or 0) <= before and (current.get("finishedAt") or 0) <= before:
-                data["stockStatus"] = current["status"]
+            cancellation = current.get("cancellation", {})
+            if cancellation.get("workerId") and (cancellation.get("at") or 0) <= before:
+                if cancellation["workerId"] == current.get("workerId"):
+                    data["cancellationSource"] = cancellation.get("source")
+                    data["cancellationState"] = cancellation.get("state")
+            if (current.get("dispatchedAt") or 0) <= before and (current.get("completion", {}).get("at") or 0) <= before:
+                data["executionState"] = current["state"]
                 data["phase"] = current.get("phase") or data["phase"]
-            if successor and (successor.get("startedAt") or 0) <= before:
-                if (successor.get("finishedAt") or 0) <= before:
-                    data["successorStatus"] = successor.get("status")
-                gate = next((e for e in reversed(self.events) if e.get("runId") == successor["id"]
+            if successor and (successor.get("dispatchedAt") or 0) <= before:
+                if (successor.get("completion", {}).get("at") or 0) <= before:
+                    data["successorStatus"] = successor.get("state")
+                gate = next((e for e in reversed(self.events) if e.get("runId") == successor["runId"]
                              and e.get("action") in ("waiting", "cleared")), {})
                 data["successorPhase"] = gate.get("stage") or successor.get("phase")
                 data["successorClearance"] = "cleared" if gate.get("action") == "cleared" else gate.get("kind")

@@ -69,13 +69,13 @@ test("status reference lists every report field", async (t) => {
   const status = await api.status("parent", started.handoff);
   assert.ok(status);
   // Check report in src/loop.ts when adding conditionally included keys.
-  for (const key of [...Object.keys(status), "recovery", "submissionBlocker", "submissionHold", "ownerClosure", "settling"]) {
+  for (const key of [...Object.keys(status), "beginRefusal", "quarantine", "recovery", "ownerClosure", "settling", "staleRelease"]) {
     assert.ok(text.includes("`" + key + "`"), `${file} is missing: ${key}`);
   }
 });
 
-function documentationLinkErrors(read = readDoc) {
-  const spec = "openspec/specs/openspec-change-loop/spec.md";
+function specCoverage(spec: string, read: typeof readDoc) {
+  const capability = basename(dirname(spec));
   const headings = new Set<string>();
   const requirements = new Map<string, string>();
   const markdown = read(spec);
@@ -95,13 +95,15 @@ function documentationLinkErrors(read = readDoc) {
 
   // A requirement a pending change adds is documented before archive moves it into the canonical spec.
   // One it removes no longer needs a link, because archive deletes it from the spec.
-  for (const delta of globSync("openspec/changes/*/specs/openspec-change-loop/spec.md", { cwd: root })) {
-    for (const section of readDoc(delta).split(/^(?=## )/m)) {
+  for (const delta of globSync(`openspec/changes/*/specs/${capability}/spec.md`, { cwd: root })) {
+    for (const section of read(delta).split(/^(?=## )/m)) {
       const removes = section.startsWith("## REMOVED Requirements");
       for (const [, title] of section.matchAll(/^### (Requirement: .+?)\s*$/gm)) {
         const slug = title.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, "").replaceAll(" ", "-");
-        if (removes) requirements.delete(slug);
-        else if (!headings.has(slug)) {
+        if (removes) {
+          requirements.delete(slug);
+          headings.delete(slug);
+        } else if (!headings.has(slug)) {
           headings.add(slug);
           requirements.set(slug, title);
         }
@@ -109,6 +111,12 @@ function documentationLinkErrors(read = readDoc) {
     }
   }
 
+  return { headings, requirements };
+}
+
+function documentationLinkErrors(read = readDoc) {
+  const specs = new Map(globSync("openspec/specs/*/spec.md", { cwd: root })
+    .map(spec => [join(root, spec), specCoverage(spec, read)]));
   const docs = new Set(globSync("docs/**/*.md", { cwd: root }));
   const errors: string[] = [];
   for (const file of ["README.md", "CONTRIBUTING.md", "PLUGIN_OVERVIEW.md", ...docs]) {
@@ -146,20 +154,22 @@ function documentationLinkErrors(read = readDoc) {
         const fragment = fragmentStart === -1 ? "" : url.slice(fragmentStart + 1);
         const pathname = decodeURIComponent(target.split("?")[0]);
         const path = pathname ? join(root, target.startsWith("/") ? "" : dirname(file), pathname) : join(root, file);
+        const coverage = specs.get(path);
         if (!isRepositoryFile(path)) {
           errors.push(`${file}: missing relative target ${url}`);
-        } else if (path === join(root, spec) && fragment) {
+        } else if (coverage && fragment) {
           const slug = decodeURIComponent(fragment);
-          if (!headings.has(slug)) {
+          if (!coverage.headings.has(slug)) {
             errors.push(`${file}: invalid spec anchor ${url}`);
           } else if (node.name === "Link" && docs.has(file)) {
-            requirements.delete(slug);
+            coverage.requirements.delete(slug);
           }
         }
       },
     });
   }
-  for (const title of requirements.values()) errors.push(`Unlinked spec requirement: ${title}`);
+  for (const { requirements } of specs.values())
+    for (const title of requirements.values()) errors.push(`Unlinked spec requirement: ${title}`);
   return errors;
 }
 
@@ -174,15 +184,17 @@ test("spec links require exact path spelling and a valid fragment", () => {
   const misCasedFile = `${specs}/openspec-change-loop/SpEc.md#${anchor}-bad`;
   const misCasedDirectory = `${specs}/OpenSpec-Change-Loop/spec.md#${anchor}`;
   const badAnchor = `${specs}/openspec-change-loop/spec.md#${anchor}-bad`;
+  const badTrialAnchor = `${specs}/bb-test-trials/spec.md#requirement-disposable-trial-environment-bad`;
   const errors = documentationLinkErrors((path) => {
     const markdown = readDoc(path);
     if (path !== file) return markdown;
-    return `${markdown}\n[File](${misCasedFile})\n[Directory](${misCasedDirectory})\n[Anchor](${badAnchor})\n`;
+    return `${markdown}\n[File](${misCasedFile})\n[Directory](${misCasedDirectory})\n[Anchor](${badAnchor})\n[Trial anchor](${badTrialAnchor})\n`;
   });
   assert.deepEqual(errors, [
     `${file}: missing relative target ${misCasedFile}`,
     `${file}: missing relative target ${misCasedDirectory}`,
     `${file}: invalid spec anchor ${badAnchor}`,
+    `${file}: invalid spec anchor ${badTrialAnchor}`,
   ]);
 });
 

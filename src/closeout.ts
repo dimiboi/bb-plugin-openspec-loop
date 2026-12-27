@@ -1,10 +1,11 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { publicLaunchDiagnostics } from "./ui-contract.ts";
 import type { Preparation, Record } from "./handoffs.ts";
 
 export const reasons = [
   "decision", "archive-settling", "inspection", "archive-hold",
-  "submission-unproven", "owner-stopped", "delivery", "preparation",
+  "submission-unproven", "launch-rejected", "owner-stopped", "delivery", "preparation",
 ] as const;
 export const row = z.object({
   kind: z.enum(["handoff", "preparation"]),
@@ -29,8 +30,15 @@ function reason(r: Record): Pick<CloseoutRow, "reason" | "detail"> {
   if (r.outcome) return { reason: "archive-settling" };
   if (r.inspection) return { reason: "inspection", detail: r.inspection.differences[0] };
   if (r.intent) return { reason: "archive-hold" };
-  const savedDetail = r.quarantine ? "Quarantine: " + r.quarantine.reason : escalationReason(r);
-  if (!r.workflowId) return { reason: "submission-unproven", ...(savedDetail && { detail: savedDetail }) };
+  const execution = r.executions?.find(attempt => attempt.attempt === r.args.attempt);
+  if (execution?.completion?.kind === "rejected") {
+    return { reason: "launch-rejected", detail: publicLaunchDiagnostics.rejected };
+  }
+  const launchDetail = execution?.launchHeld ? publicLaunchDiagnostics.held
+    : execution?.diagnostic ? publicLaunchDiagnostics.reserved : undefined;
+  const savedDetail = r.quarantine ? "Quarantine: " + r.quarantine.reason
+    : launchDetail ?? escalationReason(r);
+  if (!r.boundRunId) return { reason: "submission-unproven", ...(savedDetail && { detail: savedDetail }) };
   if (r.ownerStopped) return { reason: "owner-stopped", ...(savedDetail && { detail: savedDetail }) };
   return { reason: "delivery", ...(savedDetail && { detail: savedDetail }) };
 }

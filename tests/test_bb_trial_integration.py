@@ -1,10 +1,15 @@
 """Scripted real-instance regressions for source choice and failed trial receipts."""
+import json
+import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import shutil
 import tempfile
 import unittest
 
-from bb_test_instance import DisposableBB, REPO
+from bb_test_instance import DisposableBB, REPO, disposable_processes, fixture_events, until
 from bb_trial import execute, run_scripted, verify_greeting
 
 
@@ -18,17 +23,17 @@ class TrialIntegrationTests(unittest.TestCase):
                 shutil.copytree(REPO, source, ignore=shutil.ignore_patterns(".git", "dist", "node_modules", "__pycache__"))
                 (source / "node_modules").symlink_to(REPO / "node_modules", target_is_directory=True)
                 sources.append(source)
-            workflow = sources[1] / "src/workflow.ts"
-            workflow.write_text(workflow.read_text().replace(
-                'description: "Take an agreed OpenSpec change',
-                'description: "Selected comparison copy: take an agreed OpenSpec change', 1))
+            assignment = sources[1] / "src/assignment.ts"
+            assignment.write_text(assignment.read_text().replace(
+                'Read-only independent review.',
+                'Read-only independent review of the selected comparison copy.', 1))
             first = execute(sources[0], root / "a.json")
             second = execute(sources[1], root / "b.json")
             self.assertEqual(first["status"], "passed", first)
             self.assertEqual(second["status"], "passed", second)
             self.assertEqual(first["fixture"], second["fixture"])
             self.assertNotEqual(first["package"]["sha256"], second["package"]["sha256"])
-            self.assertNotEqual(first["scripted"]["workflowSourceSha256"], second["scripted"]["workflowSourceSha256"])
+            self.assertNotEqual(first["scripted"]["reviewDirectionSha256"], second["scripted"]["reviewDirectionSha256"])
             for report in (first, second):
                 self.assertEqual(report["package"]["sha256"], report["package"]["installedSha256"])
                 self.assertTrue(report["cleanup"]["portsClosed"])
@@ -48,6 +53,45 @@ class TrialIntegrationTests(unittest.TestCase):
             self.assertEqual(failed["scripted"]["childDispatches"], 4)
             self.assertTrue(failed["cleanup"]["portsClosed"])
             self.assertNotIn("wrong greeting", path.read_text())
+
+    def test_sigterm_while_accepted_revision_reply_is_held(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = root / "interrupted.json"
+            with (root / "runner.log").open("w") as log:
+                process = subprocess.Popen([sys.executable, str(REPO / "tests/bb_trial.py"),
+                    "--revision", "within", "--report", str(report), "--timeout", "90"],
+                    env={**os.environ, "TMPDIR": temp}, stdout=log, stderr=log, start_new_session=True)
+            scratch = None
+            try:
+                def held_revision():
+                    for path in root.glob("loop-trial-*"):
+                        if (path / "hold-revision-response").exists() and (path / "accepted-revision").exists():
+                            try:
+                                if any(row["action"] == "accepted-revision" for row in fixture_events(path)):
+                                    return path
+                            except json.JSONDecodeError:
+                                pass
+                    if process.poll() is not None:
+                        self.fail("Revision trial exited before the held response")
+                    return None
+                scratch = until(held_revision, 120)
+                os.killpg(process.pid, signal.SIGTERM)
+                self.assertEqual(process.wait(30), 128 + signal.SIGTERM)
+                partial = json.loads(report.read_text())
+                self.assertTrue(partial["interrupted"])
+                self.assertEqual(partial["cleanup"], {"portsClosed": True, "servicesStopped": True,
+                                                     "workersStopped": True, "temporaryRootRemoved": True})
+                self.assertFalse(scratch.exists())
+                self.assertEqual(disposable_processes(scratch), [])
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(30)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
 
     def test_partial_startup_report(self):
         class BrokenStartup(DisposableBB):

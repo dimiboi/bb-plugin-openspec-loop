@@ -16,6 +16,21 @@
     "host": "./host.ts",
     "app": "./app.tsx"
   },
+  "files": [
+    "dist",
+    "skills",
+    "server.ts",
+    "host.ts",
+    "app.tsx",
+    "src",
+    "components",
+    "components.json",
+    "lib",
+    "docs",
+    "NOTICE",
+    "LICENSES",
+    "PLUGIN_OVERVIEW.md"
+  ],
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
     "@lezer/markdown": "^1.8.1",

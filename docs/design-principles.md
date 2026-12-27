@@ -36,20 +36,20 @@ Code never interprets model-written text or makes a judgement call. It may match
 ## Results
 
 - **Structured, once.** A worker records its result once, through Loop's tool, whose schema uses fixed enums where a choice is involved. Loop validates it, saves it and routes on the typed fields. The saved result is authoritative.
-- **No copies.** Workers never restate a verdict to prove it and never forward a Loop-generated receipt or Archive observation. Loop records the accepted outcome itself and advances the next one-phase stock run from that saved acceptance and the fixed transition table. A stock result is transport only; it never grants or denies a transition. Independent agents judge the work.
+- **No copies.** Workers submit the typed result to Loop once and finish. The parent advances from the saved acceptance and the fixed transition table. The executor records BB completion separately. Independent agents judge the work.
 - **Don't ask for facts the plugin has.** If Loop already knows a value, such as the pinned checkout, a file's digest or a previous result, it uses it instead of asking a worker to report it and then checking the report. Writable permission is BB's policy and observed host-path state, never a worker-declared root list or unrestricted flag.
 
 ### When a result is invalid
 
 1. **The same worker fixes it.** Loop's tool returns its validation errors to the worker in the same call. The worker still has its context and resubmits. This covers missing fields, wrong enum values and contradictions such as a clean verdict that lists findings.
-2. **Otherwise the run ends.** If the call ends without a valid result, including a stock schema failure, the run ends with a typed reason and the parent decides.
+2. **Otherwise the run ends.** If the call ends without a valid result, the run ends with a typed reason and the parent decides.
 3. **Never in code.** No normalising values, guessing intent or falling back to defaults. Nobody but the worker edits its result: if the parent or a separate step rewrote a Review or Verify verdict, the check would no longer be independent.
 
 ## Runs and the parent
 
-Each stock run performs one phase. On completion the parent calls `advance` with that exact run ID. Loop uses the saved acceptance and [fixed transition table](reference/phases.md#three-destination-outcome). Archive success comes from observed disk state and settlement.
+Each Loop run performs one phase. On completion the parent calls `advance` with that exact run ID. Loop uses the saved acceptance and [fixed transition table](reference/phases.md#three-destination-outcome). Archive success comes from observed disk state and settlement.
 
-- **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop refuses stock replacements and provider retries. The owner can direct a fresh attempt after settlement.
+- **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop accounts for any BB retry or additional dispatch in clearance and settlement. The owner can direct a fresh attempt after settlement.
 - **Keep choices with the owner.** The parent reports evidence and uses the authorized command. Beyond-scope changes and irreversible choices go to the human. The parent's confidence cannot grant authority.
 - **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit, bypass a required Verify or release an unsettled checkout.
 - **Use status for action.** The parent uses [Loop status](reference/status.md) for outcomes, rounds and frozen settings. Contributors diagnosing a failure can also inspect worker transcripts.
@@ -58,7 +58,7 @@ Each stock run performs one phase. On completion the parent calls `advance` with
 
 Choose evidence based on the failure you want to prevent.
 
-- **A defect in Loop's own code,** such as a race, a broad `catch` or a lost hold: a deterministic failing test or stock case is enough. The defect is real once the test shows it.
+- **A defect in Loop's own code,** such as a race, a broad `catch` or a lost hold: a deterministic failing test or packaged case is enough. The defect is real once the test shows it.
 - **An invariant guarding an irreversible action:** a deterministic reproduction through Loop's own code is enough. If the reproduction needs a scripted worker to misbehave, the next point applies.
 - **A mechanism aimed at agent or infrastructure behaviour,** such as a retry, a check on worker output, a limit or a required setting: it needs real agents or real infrastructure failing in a real or live run. A scripted fake doesn't count, and analysis alone is a hypothesis.
 
@@ -103,7 +103,7 @@ Two dependencies can still interrupt a valid delivery. Watch for these symptoms 
 
 **Upstream diagnostic envelopes.** Where the installed BB plugin SDK exposes no machine code, Loop matches documented BB envelopes for expired runs, resume rejection, deleted owners and terminal failed turns. A reworded upstream message is treated as unavailable evidence and keeps the handoff and claims held. Status names the unsupported envelope. A BB release that adds machine codes for these envelopes would remove this dependency.
 
-**Host path and permission observation.** The BB SDK and stock CLI expose no inventory of a worker's effective write roots. Loop checks that the pinned checkout and planning root exist and are accessible on the host, and relies on BB's permission policy and native permission events for actual tool permission. A worker is never asked to declare an unrestricted policy. An Archive helper's exit and diagnostics are still visible only to the worker that ran it.
+**Host path and permission observation.** The BB SDK exposes no inventory of a worker's effective write roots. Loop checks that the pinned checkout and planning root exist and are accessible on the host, and relies on BB's permission policy and native permission events for actual tool permission. A worker is never asked to declare an unrestricted policy. An Archive helper's exit and diagnostics are still visible only to the worker that ran it.
 
 ## Before you add code, check
 

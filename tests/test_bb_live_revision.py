@@ -32,14 +32,14 @@ def valid_evidence(*, revision=False):
     final = {} if revision else {"disposition": "confirmed-archive", "checkoutReleased": True,
                                 "outcome": {"checks": checks.copy()}}
     for index, phase in enumerate(phases):
-        run = "wfr_fixture_run_" + str(index)
+        run = "loop_fixture_run_" + str(index)
         created, finished, received, wake, advanced, ended = (
             10 + index * 100, 30 + index * 100, 40 + index * 100, 50 + index * 100, 60 + index * 100, 120 + index * 100)
-        status = "failed" if revision and phase == "Apply" else "succeeded"
+        status = "failed" if revision and phase == "Apply" else "completed"
         args = {"handoff": "fixture-handoff", "attempt": "fixture-attempt-" + str(index), "entry": phase.lower()}
         runs.append(dict(id=run, status=status, createdAt=created, finishedAt=finished, originThreadId=parent,
-            notificationOutcome="delivered", sourceHash="fixture-source", args=args,
-            resumedFromRunId="wfr_fixture_run_" + str(index - 1) if index else None))
+            notificationOutcome="sent", sourceHash="fixture-source", args=args,
+            resumedFromRunId="loop_fixture_run_" + str(index - 1) if index else None))
         turn = "turn-fixture-" + str(index + 2)
         incoming = notice(run, received)
         request_id = "creq_fixture_notice_" + str(index)
@@ -49,7 +49,7 @@ def valid_evidence(*, revision=False):
             event("turn/input/accepted", wake + 1, turn, clientRequestId=request_id),
             advanced_event, event("turn/completed", ended, turn)])
         if phase == "Archive":
-            advanced_event["data"]["item"]["aggregatedOutput"] = "Final output:\n" + json.dumps({"workflowId": run, **final})
+            advanced_event["data"]["item"]["aggregatedOutput"] = "Final output:\n" + json.dumps({"runId": run, **final})
         child = "thr_fixture_child_" + str(index)
         selected = CHILD if phase == "Verify" else FIXTURE_SELECTION
         call = dict(id="fixture-call-" + str(index), runId=run, phase=phase, source="live", status=status,
@@ -69,10 +69,10 @@ def valid_evidence(*, revision=False):
                 saved.update(revision={"id": "fixture-decision", "source": "requested"}, requested={"planRevision": True})
                 decision = {"id": "fixture-decision", "kind": "scope", "planRevision": True}
                 advanced_event["data"]["item"]["aggregatedOutput"] = json.dumps({
-                    "workflowId": run, "disposition": "pending", "decision": decision, "checkoutReleased": False})
+                    "runId": run, "disposition": "pending", "decision": decision, "checkoutReleased": False})
                 fault.extend([{"action": "accepted-revision", "runId": run, "thread": child,
                                "destination": "escalate", "planRevision": True},
-                              {"action": "response-dropped-before-stock", "thread": child}])
+                              {"action": "response-dropped-after-acceptance", "thread": child}])
         else:
             fault.append({"action": "native-invocation"})
         events[child] = [event("client/turn/requested", created + 1), event("turn/started", created + 2),
@@ -83,7 +83,7 @@ def valid_evidence(*, revision=False):
             if row.get("type") == "client/turn/requested":
                 row["data"]["execution"] = {"permissionMode": PERMISSION_MODE}
     return dict(parent=parent, events=events, runs=runs, calls=calls, eventsComplete=True, threadCount=len(events),
-        effective=effective, fixtureResult=True, archiveArtifacts=True, sourceHash="fixture-source", acceptances=acceptances,
+        effective=effective, fixtureResult=True, archiveArtifacts=True, exactWorkerTurns=True, acceptances=acceptances,
         final=final, fault=fault, strictNoticeBindings=True, revisionProbe=revision)
 
 
@@ -120,12 +120,12 @@ class EvidenceTests(unittest.TestCase):
         evidence["calls"][2]["result"] = {"untrusted": "private transport"}
         result = assess(evidence)
         self.assertEqual(result["status"], "passed", result)
-        self.assertEqual(result["stockCallsByRun"], [1, 1, 1, 1])
+        self.assertEqual(result["workerCallsByRun"], [1, 1, 1, 1])
         self.assertEqual([row["destination"] for row in result["savedOutcomes"]], ["next"] * 3)
         self.assertEqual(result["effectiveSelections"][0]["observed"][0], PARENT)
         self.assertEqual(result["effectiveSelections"][1]["observed"], [CHILD])
         self.assertEqual(result["interventionCount"], 0)
-        for forbidden in ("thr_fixture", "wfr_fixture", "fixture-source", "private transport", "Verify evidence"):
+        for forbidden in ("thr_fixture", "loop_fixture", "fixture-source", "private transport", "Verify evidence"):
             self.assertNotIn(forbidden, json.dumps(result))
 
     def test_saved_verify_identity_destination_and_checks_are_required(self):
@@ -172,11 +172,11 @@ class EvidenceTests(unittest.TestCase):
             self.assertNotEqual(assess(altered)["observedCause"], "owner-decision-required")
 
     def test_wrong_or_missing_completion_cannot_authorize_advance(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]].__setitem__(4, notice("wfr_fixture_other", 40)))
+        self.assert_rejected(lambda e: e["events"][e["parent"]].__setitem__(4, notice("loop_fixture_other", 40)))
         self.assert_rejected(lambda e: e["events"][e["parent"]][7]["data"]["item"].update(
-            command="bb openspec-loop advance wfr_fixture_run_0-other --json"))
+            command="bb openspec-loop advance loop_fixture_run_0-other --json"))
         self.assert_rejected(lambda e: e["runs"][1].update(createdAt=45))
-        self.assert_rejected(lambda e: e["runs"][1].update(resumedFromRunId="wfr_fixture_other"))
+        self.assert_rejected(lambda e: e["runs"][1].update(resumedFromRunId="loop_fixture_other"))
         self.assert_rejected(lambda e: e["runs"][1]["args"].update(entry="revise"))
         self.assert_rejected(lambda e: e["runs"][0].update(notificationOutcome="pending"))
 
@@ -219,7 +219,7 @@ class EvidenceTests(unittest.TestCase):
         evidence = valid_evidence(revision=True)
         command_event = evidence["events"][evidence["parent"]][-2]["data"]["item"]
         command_event["aggregatedOutput"] = json.dumps({
-            "workflowId": evidence["runs"][-1]["id"], "disposition": "pending", "checkoutReleased": False,
+            "runId": evidence["runs"][-1]["id"], "disposition": "pending", "checkoutReleased": False,
             "settlement": "Unresolved automatic retry"})
         threads = [{"id": evidence["parent"], "status": "idle", "queuedWork": "none", "hasPendingInteraction": False,
                     "activity": {"activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activeWorkflowCount": 0}}]
@@ -240,12 +240,12 @@ class EvidenceTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
-    def test_durable_acceptance_read_binds_existing_stock_identity_without_reconciliation(self):
+    def test_durable_acceptance_read_binds_exact_attempt_without_reconciliation(self):
         evidence = valid_evidence()
         call = evidence["calls"][2]
         witness = evidence["acceptances"].pop(call["id"])
         entry = {name: witness[name] for name in ("run", "phase", "child", "attempt", "call", "fingerprint", "result")}
-        record = {"id": witness["handoff"], "acceptances": [entry], "checks": entry["result"]["checks"],
+        record = {"id": witness["handoff"], "owner": evidence["parent"], "acceptances": [entry], "checks": entry["result"]["checks"],
                   "evidence": {"Verify": entry}, "latest": {**entry, "at": witness["acceptedAt"]}}
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -254,7 +254,9 @@ class BoundaryTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 db.execute("CREATE TABLE workflow_handoffs(body TEXT)")
                 db.execute("INSERT INTO workflow_handoffs(body) VALUES (?)", (json.dumps(record),))
+            from bb_test_instance import DisposableBB
             instance = SimpleNamespace(root=root)
+            instance.loop_records = lambda owner: DisposableBB.loop_records(instance, owner)
             self.assertEqual(capture_acceptances(instance, evidence), {call["id"]: witness})
             entry.update(child="thr_fixture_foreign")
             with sqlite3.connect(path) as db:
@@ -306,6 +308,8 @@ class BoundaryTests(unittest.TestCase):
 
     def test_revision_driver_stops_at_gate_without_answer_resume_or_status(self):
         observed = valid_evidence(revision=True)
+        for call in observed["calls"]:
+            call["attemptEvidence"] = {"workerId": call["childThreadId"]}
         with tempfile.TemporaryDirectory() as root:
             calls = []
             sent = False
@@ -325,26 +329,21 @@ class BoundaryTests(unittest.TestCase):
                     return [] if sent else [{"id": "fixture-assignment"}]
                 if args[:3] == ("thread", "queue", "send"):
                     sent = True
-                if args[:2] == ("workflows", "list"):
-                    return observed["runs"]
                 if args[:2] == ("thread", "list"):
                     return [{"id": thread, "status": "idle", "queuedWork": "none", "hasPendingInteraction": False}
                             for thread in observed["events"]]
-                if args[:2] in (("thread", "stop"), ("workflows", "stop"), ("plugin", "config"), ("plugin", "enable")):
+                if args[:2] in (("thread", "stop"), ("plugin", "enable")):
                     return {}
                 if args[:3] != ("thread", "queue", "send"):
                     self.fail(f"Unexpected driver command {args[:2]}")
 
-            def history(run_id, **kwargs):
-                return [dict(type="run", **next(run for run in observed["runs"] if run["id"] == run_id)),
-                        *[dict(type="call", **call) for call in observed["calls"] if call["runId"] == run_id]]
-
             instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project", machine={"id": "fixture-machine"},
-                bb=bb, thread_events=lambda t: observed["events"][t], history=history)
-            with patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare", return_value="fixture-source"), patch(
+                bb=bb, thread_events=lambda t: observed["events"][t])
+            with patch("bb_live_revision.native_phase_rows", return_value=(observed["runs"], observed["calls"])), patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
                 "bb_live_revision.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                 "bb_trial.fixture_events", return_value=observed["fault"]), patch(
                 "bb_live_revision.capture_acceptances", return_value=observed["acceptances"]), patch(
+                "bb_trial_evidence.phase_observation"), patch(
                 "bb_live_revision.time.sleep", side_effect=AssertionError("Unexpected polling past owner gate")):
                 report = {}
                 run_live_revision(instance, report, timeout=3)
@@ -353,4 +352,4 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(sum(c[:3] == ("thread", "queue", "send") for c in calls), 1)
             self.assertFalse(any(c[0] == "openspec-loop" or c[:2] == ("thread", "tell") for c in calls))
             self.assertEqual(sum(c[:2] == ("thread", "stop") for c in calls), 3)
-            self.assertEqual(sum(c[:2] == ("workflows", "stop") for c in calls), 2)
+            self.assertFalse(any(c[0] == "workflows" for c in calls))

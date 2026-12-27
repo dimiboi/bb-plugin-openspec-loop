@@ -14,7 +14,7 @@ These instructions apply when changing this repository. For running Loop in a pr
 | --- | --- | --- |
 | Commands, reports and documentation | [CLI](src/cli.ts), [coordinator](src/loop.ts), [status fields](docs/reference/status.md) | [Documentation](tests/docs.test.ts) |
 | Handoffs, recovery and release | [Coordinator](src/loop.ts), [claims](src/handoffs.ts), [worker settlement](src/worker-settlement.ts) | [Workflow](tests/workflow.test.ts), [lifecycle](tests/lifecycle.test.ts) and their [shared harness](tests/fixtures/workflow-harness.ts) |
-| Phase assignments and stock integration | [Workflow](src/workflow.ts), [transport and history](src/stock.ts) | [Assignments](tests/assignments.test.ts) and `npm run test:stock -- --help` for packaged cases |
+| Phase assignments and execution | [Assignments](src/assignment.ts), [executor](src/phase-execution.ts), [execution record](src/execution-record.ts) | [Assignment tests](tests/assignments.test.ts), [execution tests](tests/phase-execution.test.ts) and [disposable package controls](tests/review-integration.py) |
 | Workspace evidence and archive | [Host RPC](host.ts), [evidence](src/host-evidence.ts), [native closeout](src/native-closeout.ts) | [Evidence](tests/evidence.test.ts), [native closeout](tests/native-closeout.test.ts) |
 
 See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full layout.
@@ -23,7 +23,7 @@ See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full l
 
 Loop should take an agreed OpenSpec change through review, implementation, verification and archive with as little manual intervention as the required safeguards allow.
 
-- Reuse BB Workflows wherever it meets Loop's requirements. If Loop must own part of the workflow, adapt the existing implementation and change only what a requirement or demonstrated failure demands. Plan with the BB capabilities available today.
+- Reuse BB SDK capabilities and the adapted Workflows implementation where they meet Loop's requirements. Change only what a requirement or demonstrated failure demands. Plan with the BB capabilities available today.
 - Before adding a check, setting or recovery path, identify the delivery problem it solves. Prefer deleting or simplifying existing logic. For example, trace an unusual worker status to a stalled delivery or unsafe action before adding recovery logic.
 - A defect in Loop's code needs a failing test. A mechanism aimed at agent or infrastructure behaviour needs a real or live run. Keep Loop usable with the documented prerequisites.
 - Stop expanding scope once the agreed outcome and required safeguards are verified. In review, tie each blocking finding to a demonstrated defect or unmet requirement. Keep optional improvements out of the acceptance criteria.

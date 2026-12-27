@@ -83,8 +83,8 @@ test("a project override wins in its project, others use All projects, and the t
 
 test("inherited implicit-only ACP reasoning names every affected phase before reservation", async t => {
   const { api, hooks, dispatches, store, preferences } = harness(t);
-  hooks.thread = () => ({ providerId: acp.provider });
-  hooks.execution = () => ({ model: acp.model, reasoningLevel: "high", permissionMode: "workspace-write" });
+  hooks.thread = id => id === "parent" ? { providerId: acp.provider } : {};
+  hooks.execution = () => ({ model: acp.model, reasoningLevel: "high", permissionMode: "accept-edits" });
   hooks.models = ({ providerId, selectedModel }) =>
     catalog(selectedModel, providerId === acp.provider ? "unknown" : "known", []);
   await save(preferences, ["Verify"], fixturePin);
@@ -100,26 +100,24 @@ test("inherited implicit-only ACP reasoning names every affected phase before re
 });
 
 test("selected-only known-empty defaults normalize at start and remain frozen on resume and duplicate start", async t => {
-  const { api, hooks, dispatches, store, preferences, publish, stock, reload } = harness(t);
-  hooks.thread = () => ({ providerId: acp.provider });
-  hooks.execution = () => ({ model: acp.model, reasoningLevel: "high", permissionMode: "workspace-write" });
+  const { api, hooks, dispatches, store, preferences, publish, reload } = harness(t);
+  hooks.thread = id => id === "parent" ? { providerId: acp.provider } : {};
+  hooks.execution = () => ({ model: acp.model, reasoningLevel: "high", permissionMode: "accept-edits" });
   hooks.models = ({ selectedModel }) => catalog(selectedModel, "known", []);
-  const validated: string[] = [];
-  stock.validate = async source => { validated.push(source); return { valid: true }; };
   const started = (await api.start("parent", request))!;
   for (const selection of Object.values(dispatches[0].phaseModels!)) assert.deepEqual(selection, acp);
-  assert.match(validated[1], /"provider":"acp-unknown","model":"fixture","reasoningLevel":"medium"/);
   const predecessor = publish(started.handoff, "Review");
-  predecessor.run.status = predecessor.calls[0].status = "cancelled";
+  predecessor.calls[0].status = "cancelled";
   await save(preferences, ["Apply"], fixturePin);
-  hooks.thread = () => ({ providerId: "codex" });
-  hooks.execution = () => ({ model: "new", reasoningLevel: "high", permissionMode: "workspace-write" });
+  hooks.thread = id => id === "parent" ? { providerId: "codex" } : {};
+  hooks.execution = () => ({ model: "new", reasoningLevel: "high", permissionMode: "accept-edits" });
   const reloaded = reload();
-  assert.equal((await reloaded.start("parent", request))?.workflowId, started.workflowId);
+  assert.equal((await reloaded.start("parent", request))?.runId, started.runId);
   assert.equal(dispatches.length, 1);
+  await api.status("parent", started.handoff);
   const bound = store.get(started.handoff);
-  hooks.providers = () => [{ id: acp.provider, available: true, capabilities: { permissionModes: ["full-access"] } }];
-  await assert.rejects(reloaded.resume("parent", started.handoff), /Apply .*inherited permission mode "workspace-write"/);
+  hooks.providers = () => [{ id: acp.provider, available: true, capabilities: { permissionModes: ["full"] } }];
+  await assert.rejects(reloaded.resume("parent", started.handoff), /Apply .*inherited permission mode "accept-edits"/);
   assert.deepEqual(store.get(started.handoff), bound);
   delete hooks.providers;
   hooks.models = () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] });
@@ -134,7 +132,7 @@ test("selected-only known-empty defaults normalize at start and remain frozen on
 test("start names an unavailable override and missing worker skill without reserving", async t => {
   const { api, hooks, dispatches, store, preferences } = harness(t);
   const selection = { ...acp, reasoningLevel: "high" };
-  hooks.execution = () => ({ model: acp.model, reasoningLevel: "medium", permissionMode: "workspace-write" });
+  hooks.execution = () => ({ model: acp.model, reasoningLevel: "medium", permissionMode: "accept-edits" });
   hooks.models = ({ selectedModel }) => catalog(selectedModel, "known", ["medium"]);
   await save(preferences, ["Apply"], { ...selection, provider: "unavailable" });
   await assert.rejects(api.start("parent", request), /Apply .*unavailable\/fixture\/high.*provider is unavailable/);

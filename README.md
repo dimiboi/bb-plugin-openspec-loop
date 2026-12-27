@@ -4,7 +4,7 @@ OpenSpec Loop is a BB plugin that takes an agreed brief or a ready OpenSpec plan
 
 ## Requirements
 
-- **BB** 0.52.0 or newer (release server), Plugin SDK 0.6.255 or newer and stock Workflows enabled in the project.
+- **BB** 0.52.0 or newer (release server), Plugin SDK 0.6.255 or newer. Loop runs its own phases and can coexist with BB Workflows.
 - **Workspace host** running macOS or Linux with Git, a Git checkout and the [required OpenSpec skills](docs/reference/phases.md). Archive needs Node with POSIX `process.execve` support and an executable temporary directory. The [repository's Node pin](.node-version) works.
 - **Planning root** in the checkout or a registered OpenSpec store, using the built-in `spec-driven` layout.
 - **Standalone OpenSpec** 2.3.0 or newer from the [official installer](https://openspec.dev/cli/install.sh). Check `openspec --version` and `command -v openspec` on the host. An npm wrapper first on BB's PATH will fail [host qualification](docs/guides/start.md#pin-the-workspace-and-qualify-the-host).
@@ -16,7 +16,7 @@ bb plugin install https://github.com/dimiboi/bb-plugin-openspec-loop.git
 bb plugin list
 ```
 
-Check that `openspec-loop` and `workflows` are enabled. Open a BB project thread at the checkout root. Run `openspec list --json` to confirm that OpenSpec finds your project. If it reports no root, [initialize the checkout or select a registered store](docs/guides/start.md#pin-the-workspace-and-qualify-the-host) before starting.
+Enable `openspec-loop` in the project. Open a BB project thread at the checkout root. Run `openspec list --json` to confirm that OpenSpec finds your project. If it reports no root, [initialize the checkout or select a registered store](docs/guides/start.md#pin-the-workspace-and-qualify-the-host) before starting.
 
 ## Start from the parent thread
 
@@ -42,9 +42,9 @@ flowchart LR
   V -->|Findings| A
 ```
 
-Each phase gets a separate BB Workflows run. The **handoff ID** stays the same. On each BB completion notice the parent calls `bb openspec-loop advance <completed-run-id> --json` with that notice's run ID. Loop checks the saved outcome and workspace before starting another phase. Leave the checkout to Loop while it holds the claim.
+Each phase gets a separate Loop run and an independent BB worker. The **handoff ID** stays the same. On each BB completion notice the parent calls `bb openspec-loop advance <completed-run-id> --json` with that notice's run ID. Loop checks the saved outcome and workspace before starting another phase. Leave the checkout to Loop while it holds the claim.
 
-To check progress, ask the parent for `bb openspec-loop status <handoff> --json`. A successful stock run can still leave an owner decision pending. **Delivery succeeds when `disposition` is `confirmed-archive` and `checkoutReleased` is `true`.** Publishing the resulting code follows your repository's own process.
+To check progress, ask the parent for `bb openspec-loop status <handoff> --json`. A completed worker can still leave an owner decision pending. **Delivery succeeds when `disposition` is `confirmed-archive` and `checkoutReleased` is `true`.** Publishing the resulting code follows your repository's own process.
 
 ## Documentation map
 

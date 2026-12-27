@@ -1,6 +1,6 @@
 # Review, repair and resume
 
-Run owner commands in the [owning parent](../concepts.md#terms). Start with `bb openspec-loop status <handoff> --json` and use the exact stock run ID from the BB completion notice for `advance`.
+Run owner commands in the [owning parent](../concepts.md#terms). Start with `bb openspec-loop status <handoff> --json` and use the exact Loop run ID from the parent completion notice for `advance`.
 
 | What you see | Next action |
 | --- | --- |
@@ -16,11 +16,11 @@ Run owner commands in the [owning parent](../concepts.md#terms). Start with `bb 
 
 Review independently checks the plan against the agreed criteria and canonical requirements. It flags tasks that would make Apply edit reviewed planning content beyond a checkbox, or require Archive before Verify can pass. Verify independently checks the implementation and acceptance criteria.
 
-Each phase runs in its own stock Workflows run. On `advance`, Loop matches the completed run to its current saved acceptance, checks settlement and the accepted inputs, and uses the [phase transition table](../reference/phases.md#three-destination-outcome). Review `iterate` sends findings to Revise and fresh Review. Verify `iterate` sends findings to Apply repair and fresh Verify. Findings and evidence carry forward. Loop stops iteration when the checked inputs are unchanged after repair or the checker reaches the eight-round limit. Read `acceptedRounds` and `stopReason` for the recorded evidence.
+Each phase has its own Loop run. On `advance`, Loop checks the exact worker completion, the current saved acceptance, settlement and the accepted inputs, and uses the [phase transition table](../reference/phases.md#three-destination-outcome). Review `iterate` sends findings to Revise and fresh Review. Verify `iterate` sends findings to Apply repair and fresh Verify. Findings and evidence carry forward. Loop stops iteration when the checked inputs are unchanged after repair or the checker reaches the eight-round limit. Read `acceptedRounds` and `stopReason` for the recorded evidence.
 
 ## Iteration and escalation
 
-An `escalate`, failed call or gate refusal brings the run back to the owning parent. Inspect `latest`, `stopReason`, and the stock run and call errors. A writer that needs a plan change or new authority escalates before editing the plan. Stock replacement calls, workers and provider retries receive no clearance. Continuing after a failure requires explicit owner action.
+An `escalate`, failed turn or gate refusal brings the run back to the owning parent. Inspect `latest`, `stopReason` and `execution.completion`. Use `execution.completion.providerCause` when Loop can attribute a provider error to the exact failed request and turn. A writer that needs a plan change or new authority escalates before editing the plan. Extra requests and workers receive no clearance. Continuing after a failure requires explicit owner action.
 
 If a worker is still finishing its turn after the run ends, Loop can report `settling` for up to 10 minutes from run completion. Treat it as progress. When the window expires or evidence conflicts, report the specific `settlement` blocker and held checkout. Use the [settlement evidence](../concepts.md#settlement) to identify the relevant run, call, worker, task or process. To inspect reported background work, use `bb thread background-tasks list <worker-id> --json`.
 
@@ -28,7 +28,11 @@ Drift in reviewed planning content beyond task checkbox state, or in relevant ma
 
 ## Answer a decision or stop a run
 
-For a Loop decision, present its question, evidence and consequence once. Use the current `attempt` and `decision.id` from status with the handoff ID. For native BB permission, use the original interaction in the worker identified by the report or stock call history, or follow the applicable permission policy.
+For a Loop decision, present its question, evidence and consequence once. Use the current `attempt` and `decision.id` from status with the handoff ID. For native BB permission, use the original interaction in the worker identified by `execution.workerId`, or follow the applicable permission policy.
+
+When BB records **Deny** before a command runs, Loop can treat that operation as settled. It requires the exact approval lifecycle and pending command to match the denied, interrupted completion in the same worker turn. A later start, an exit code, duration, output or missing or conflicting approval evidence defeats that proof. An interrupted command without an exit or exact proof of denial before execution remains a settlement blocker.
+
+The original native permission blocker stays on the attempt. Report it even when the command has settled. Continuing requires the owner's explicit `resume` after the full settlement and normal resume checks pass.
 
 ```text
 bb openspec-loop answer <handoff> <attempt> <decision> --answer "<owner's answer>" --json
@@ -37,7 +41,11 @@ bb openspec-loop stop <handoff-or-run> --json
 
 `answer` records the answer immediately. The current attempt stays blocked and Loop can retain later valid reports as evidence. Wait for settlement, then run `resume` to deliver the answer to a fresh attempt. A material plan revision goes through Revise and independent Review before Apply. Replaying a completion notice leaves the answer for explicit resume.
 
-`stop` saves the stop before requesting cancellation, including during a peer's archive hold. It retains the claim and blocks clearance and successor dispatch. A run acknowledged after the stop is kept for inspection and cancellation. If stock cannot confirm cancellation, read `cancellation.error` and use `cancellation.retry` when offered. Status rechecks the cancellation. A stock cancellation also stops normal continuation. An existing archive intent still follows the [closeout path](close-out.md#read-the-native-archive-outcome).
+`stop` accepts the handoff or its current run ID. It saves the stop before requesting cancellation, including during a peer's archive hold. It retains the claim and blocks clearance and successor dispatch. Loop retains a late attachment for inspection and cancellation. Read `execution.cancellation` for the exact worker and request outcome.
+
+If Stop wins before dispatch, `execution.state` becomes `cancelled` with no worker ID or dispatch time. Explicit ordinary resume or close still requires all predecessors and processes to settle. If dispatch entered BB and its outcome is uncertain, the attempt stays held for inspection.
+
+If a cancellation is uncertain, run status. When status supplies `execution.cancellation.retry`, the owner can issue that command to retry Stop on the same worker. Loop checks that the original turn is still active and that the preceding request no longer holds the cancellation claim. Panel Stop also blocks normal continuation. An existing archive intent still follows the [closeout path](close-out.md#read-the-native-archive-outcome).
 
 ## Resume ordinary work
 
@@ -45,9 +53,11 @@ bb openspec-loop stop <handoff-or-run> --json
 bb openspec-loop resume <handoff-or-run> --json
 ```
 
-Run this on the owner's instruction after the bound run and all its stock predecessors settle. Loop checks the pinned change and uses the saved phase choices. A retired choice or incompatible inherited permission mode blocks submission and identifies the affected phase and selection. If stock definitively rejects a submission because the parent moved, Loop restores the preceding attempt. If submission is uncertain, inspect the same handoff and keep the reservation held.
+Run this on the owner's instruction after the current attempt and its predecessors settle. Loop checks the pinned change and saved phase choices. A retired choice or incompatible inherited permission mode can block launch. A proved rejection before spawn leaves a workerless run with its exact diagnostic and predecessor. An eligible resume reserves a fresh run. When dispatch is uncertain, inspect the same run and keep the checkout held.
 
-Ordinary resume can start Verify from an eligible Apply checkpoint, send an answered material revision to Revise, or start a fresh Review with the recorded answers and outstanding findings. On an unbound handoff, ordinary resume can recover an expired reservation that had yet to dispatch, or check an expired acknowledgement for the exact run. An uncertain dispatch stays held for inspection. A closed handoff returns its recorded disposition. An existing archive intent follows closeout inspection. For an expired archive run, use [status with the handoff ID](close-out.md#inspect-after-workflows-history-expires).
+Ordinary resume can start Verify from an eligible Apply checkpoint, send an answered material revision to Revise, or start a fresh Review with the recorded answers and outstanding findings. The receipt for a closed handoff returns its recorded disposition. An existing archive intent follows [closeout inspection](close-out.md#read-the-native-archive-outcome).
+
+If a reservation expired before dispatch, use ordinary resume for a reservation made by start or advance. For a reservation made by resume, repeat the original form. An ordinary resume that selected Verify still uses ordinary resume. Loop rechecks the reserved inputs and any predecessor after checking the worker selection. It then confirms the owner and pinned environment before claiming dispatch. The inputs may include permitted edits already present when Loop qualified the reservation. A mismatch keeps the same reservation held.
 
 ### After an interrupted writer
 
@@ -57,7 +67,7 @@ Fresh Review compares the live plan and partial work against the trusted inputs 
 
 ## Recover a failed Verify
 
-If `workflowId` is missing, [inspect the unbound reservation first](../reference/cli.md#stop-resume-and-release-a-handoff). Even a strict resume can launch the reserved work.
+If the attempt is still reserved, inspect `execution.state` and `execution.diagnostic` first. Use `--verify-only` to recover an expired reservation only if its original command used that flag.
 
 For an open, bound handoff with a failed live Verify before archive intent, check the [Verify-only advice](../reference/status.md#verify-only-owner-action) in status.
 
@@ -68,7 +78,7 @@ For an open, bound handoff with a failed live Verify before archive intent, chec
 bb openspec-loop resume <handoff> --verify-only --json
 ```
 
-Use strict resume on the open, bound handoff named by the advice. Direct entry requires a settled chain, a current accepted Apply checkpoint linked to its exact stock call, and a failed live Verify with no later accepted outcome. Loop also checks the pinned workspace and change identity, full snapshot, reviewed plan and main specs, and owner answers. An outstanding decision, revision or Review recheck blocks direct entry. Verify clearance checks the checkpoint again. Verify `iterate` still routes to Apply repair and independent Verify, while an accepted `next` can advance to Archive after the gates pass.
+Use strict resume on the open, bound handoff named by the advice. Direct entry requires a settled chain, a current accepted Apply checkpoint linked to its exact Loop call, and a failed Verify worker turn with no later accepted outcome. Loop also checks the pinned workspace and change identity, full snapshot, reviewed plan and main specs, and owner answers. An outstanding decision, revision or Review recheck blocks direct entry. Verify clearance checks the checkpoint again. Verify `iterate` still routes to Apply repair and independent Verify, while an accepted `next` can advance to Archive after the gates pass.
 
 A worker that failed without a verdict can settle while its thread is still unarchived. Loop needs the matching terminal failed call and worker turn, the matching recorded provider-retry decline, and complete command exits with no active work. The failure stays on record. See [Settlement](../concepts.md#settlement) for the full proof.
 
@@ -77,7 +87,7 @@ A worker that failed without a verdict can settle while its thread is still unar
 - [Independent plan review](../../openspec/specs/openspec-change-loop/spec.md#requirement-independent-plan-review)
 - [Independent implementation verification](../../openspec/specs/openspec-change-loop/spec.md#requirement-independent-implementation-verification)
 - [Decisions and escalation outcomes](../../openspec/specs/openspec-change-loop/spec.md#requirement-decisions-and-escalation-outcomes)
-- [Owner run controls](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-run-controls)
+- [Owner controls for Loop execution](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-controls-for-loop-execution)
 - [OpenSpec skill selection by worker phase](../../openspec/specs/openspec-change-loop/spec.md#requirement-openspec-skill-selection-by-worker-phase)
 - [Verification findings across repair rounds](../../openspec/specs/openspec-change-loop/spec.md#requirement-verification-findings-across-repair-rounds)
 - [Direct Verify from saved Apply evidence](../../openspec/specs/openspec-change-loop/spec.md#requirement-direct-verify-from-saved-apply-evidence)
