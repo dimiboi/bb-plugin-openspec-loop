@@ -18,10 +18,18 @@ for (const state of ["idle", "finishing", "scan-error", "overlap"]) {
     if (state === "finishing") f.hooks.listed = () => ({ status: "running", runtime: { displayStatus: "running" } });
     if (state === "scan-error") f.hooks.detached = () => { throw Error("scan unavailable"); };
     if (state === "overlap") {
-      let reads = 0;
-      f.hooks.page = ({ listed, offset, limit }) => {
-        if (!offset && ++reads === 2) f.workers.get(thread).archived = true;
-        return listed.slice(offset, offset + limit);
+      let tails = 0, release;
+      const bothRead = new Promise(resolve => { release = resolve; });
+      f.hooks.page = async ({ listed, offset, limit }) => {
+        const page = listed.slice(offset, offset + limit);
+        if (offset === 1 && !page.length && tails < 2) {
+          if (++tails === 2) {
+            f.workers.get(thread).archived = true;
+            release();
+          }
+          await bothRead;
+        }
+        return page;
       };
     }
     writeFileSync(join(root, "submission.json"), JSON.stringify(start));

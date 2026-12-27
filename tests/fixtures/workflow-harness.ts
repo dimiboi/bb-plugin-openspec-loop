@@ -36,10 +36,16 @@ export const domainEvidence = {
 } as unknown as Evidence;
 // Evidence of an accepted clean Verify.
 export const verifiedEvidence = domainEvidence;
+type WorkerMetadataRow = { threadId: string; metadata: Record<string, unknown> };
+
 export function harness(t: Pick<TestContext, "after">, db = new Database(":memory:")) {
-  const hooks: { [method: string]: (input: any) => unknown } = {};
+  const hooks: {
+    [method: string]: ((input: any) => unknown) | undefined;
+    workerMetadata?: (threadIds: string[]) => string[] | void;
+    metadataRows?: (rows: WorkerMetadataRow[]) => WorkerMetadataRow[];
+  } = {};
   const published = new Map<string, History>();
-  const workers = new Map<string, { callId: string; runId: string; archived?: boolean; environmentId?: string }>();
+  const workers = new Map<string, { callId: string; runId: string; archived?: boolean; hidden?: boolean; environmentId?: string }>();
   t.after(() => db.close());
   let history: History | undefined;
   const reads: string[] = [];
@@ -117,21 +123,23 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
           assert.equal(projectId, "project");
           assert.equal(originPluginId, "workflows");
           const listed = [...workers].filter(([, w]) => archived === undefined || !!w.archived === archived)
+            .filter(([, w]) => includeHidden || !w.hidden)
             .filter(([, w]) => !environmentId || environmentId === (w.environmentId ?? "environment"))
             .map(([id, w]) => ({ id, lifecycleOwnerThreadId: "parent", environmentId: w.environmentId ?? "environment",
               status: "idle", runtime: { displayStatus: "idle" }, queuedWork: "none", hasPendingInteraction: false,
               archivedAt: w.archived ? 1 : null,
               activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: hooks.commands?.(id) ?? 0, activeWorkflowCount: 0 },
               ...hooks.listed?.(id) as object }));
-          return hooks.page ? hooks.page({ listed, limit, offset }) : listed.slice(offset, offset + limit);
+          return hooks.page ? hooks.page({ archived, listed, limit, offset }) : listed.slice(offset, offset + limit);
         },
         experimental_listPluginMetadata: async ({ pluginId, threadIds }: {pluginId: string; threadIds: string[]}) => {
           assert.equal(pluginId, "workflows");
           assert.ok(threadIds.length <= 200);
-          await hooks.workerMetadata?.(threadIds);
-          return { threads: threadIds.map(threadId => ({
+          const omitted = await hooks.workerMetadata?.(threadIds);
+          const rows = threadIds.filter(threadId => !omitted?.includes(threadId)).map(threadId => ({
             threadId, metadata: { workflowWorker: 1, originThreadId: "parent", ...workers.get(threadId) }
-          })) };
+          }));
+          return { threads: hooks.metadataRows?.(rows) ?? rows };
         },
         experimental_backgroundTasks: {
           list: async ({ threadId }: { threadId: string }) =>

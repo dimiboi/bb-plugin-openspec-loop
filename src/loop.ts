@@ -1176,58 +1176,47 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
     if (!cause || !terminal(h.run.status) || typeof since !== "number" || Date.now() - since > settlingWindow) return undefined;
     return { call: cause.detail?.call, worker: cause.detail?.worker, since };
   }
-  // The SDK takes a boolean `archived` filter and has no include-archived option (checked against its types).
-  // On the BB version checked, omitting it still returned archived threads, but coverage must not depend on
-  // that default, so live and archived threads are each listed and proven complete on their own.
+  // On the supported BB SDK, omitting `archived` includes both archive states in the same inventory.
   async function listWorkers(r: Handoff) {
     const pageSize = 200;
     const detected = await detectedVersion();
     // Supported SDK routes apply the requested limit without a cap.
-    const proveShort = () => {
-      if (!supportedBbVersion(detected))
-        throw new Error("Worker inventory coverage unavailable: effective thread list limit is unknown. " +
-          versionMismatch(detected) + heldClaims(r));
-    };
-    const page = (archived: boolean, limit: number, offset: number) => bb.sdk.threads.list({
-      projectId: r.projectId, originPluginId: "workflows", includeHidden: true, archived, limit, offset,
+    if (!supportedBbVersion(detected))
+      throw new Error("Worker inventory coverage unavailable: effective thread list limit is unknown. " +
+        versionMismatch(detected) + heldClaims(r));
+    const page = (limit: number, offset: number) => bb.sdk.threads.list({
+      projectId: r.projectId, originPluginId: "workflows", includeHidden: true, limit, offset,
     }).catch(error => {
       throw new Error("Worker inventory coverage unavailable: thread list at offset " + offset + ", limit " + limit + ": " + error);
     });
-    const side = async (archived: boolean) => {
-      const first = await page(archived, pageSize, 0);
-      const ids = new Set(first.map(worker => worker.id));
-      if (first.length > pageSize || ids.size !== first.length)
-        throw new Error("Worker inventory coverage unavailable: conflicting thread list at offset 0");
-      let last = first.length;
-      for (let offset = pageSize; last === pageSize; offset += pageSize) {
-        const batch = await page(archived, pageSize, offset);
-        if (batch.length > pageSize)
-          throw new Error("Worker inventory coverage unavailable: oversized thread page at offset " + offset);
-        for (const { id } of batch) {
-          if (ids.has(id)) throw new Error("Worker inventory coverage unavailable: duplicate thread " + id + " at offset " + offset);
-          ids.add(id);
-        }
-        last = batch.length;
+    const first = await page(pageSize, 0);
+    const ids = new Set(first.map(worker => worker.id));
+    if (first.length > pageSize || ids.size !== first.length)
+      throw new Error("Worker inventory coverage unavailable: conflicting thread list at offset 0");
+    let last = first.length;
+    for (let offset = pageSize; last === pageSize; offset += pageSize) {
+      const batch = await page(pageSize, offset);
+      if (batch.length > pageSize)
+        throw new Error("Worker inventory coverage unavailable: oversized thread page at offset " + offset);
+      for (const { id } of batch) {
+        if (ids.has(id)) throw new Error("Worker inventory coverage unavailable: duplicate thread " + id + " at offset " + offset);
+        ids.add(id);
       }
-      // A page cap would also end the listing on a short page. The next page must be empty.
-      if (last > 0) {
-        const rest = await page(archived, pageSize, ids.size);
-        if (rest.length) throw new Error("Worker inventory coverage unavailable: more threads follow offset " + ids.size);
-      }
-      if (ids.size >= pageSize) {
-        const witness = await page(archived, ids.size + 1, 0);
-        if (witness.length !== ids.size || new Set(witness.map(worker => worker.id)).size !== ids.size ||
-            witness.some(worker => !ids.has(worker.id)))
-          throw new Error("Worker inventory coverage unavailable: membership witness differs from paged discovery");
-        return witness;
-      }
-      return first;
-    };
-    const listed = [...await side(false), ...await side(true)];
-    if (new Set(listed.map(worker => worker.id)).size !== listed.length)
-      throw new Error("Worker inventory coverage unavailable: a thread is listed as both live and archived");
-    proveShort();
-    return listed;
+      last = batch.length;
+    }
+    // A page cap would also end the listing on a short page. The next page must be empty.
+    if (last > 0) {
+      const rest = await page(pageSize, ids.size);
+      if (rest.length) throw new Error("Worker inventory coverage unavailable: more threads follow offset " + ids.size);
+    }
+    if (ids.size >= pageSize) {
+      const witness = await page(ids.size + 1, 0);
+      if (witness.length !== ids.size || new Set(witness.map(worker => worker.id)).size !== ids.size ||
+          witness.some(worker => !ids.has(worker.id)))
+        throw new Error("Worker inventory coverage unavailable: membership witness differs from paged discovery");
+      return witness;
+    }
+    return first;
   }
   async function listBackgroundTasks(threadId: string) {
     const { backgroundTasks } = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });
@@ -2093,22 +2082,59 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
   }
   // Stock can replace a failed worker or call on its own. Loop never grants write authority to that
   // replacement: only an explicit owner resume starts a fresh delivery after settlement.
-  async function replacementGate(r: Handoff, call: StockCall, thread: string) {
+  async function replacementGate(r: Handoff, runId: string, call: StockCall, calls: StockCall[], thread: string) {
     if (call.providerRetryAttempts)
       throw new Error("Stock recorded a provider retry for call " + call.id +
         ". Only an explicit owner resume after settlement can continue.");
     const listed = await listWorkers(r);
-    const threadIds = listed.map(thread => thread.id);
-    for (let offset = 0; offset < threadIds.length; offset += 200) {
-      const batch = threadIds.slice(offset, offset + 200);
-      const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "workflows", threadIds: batch });
-      if (new Set(threads.map(entry => entry.threadId)).size !== threads.length)
-        throw new Error("Conflicting stock worker metadata for threads " + batch.join(", "));
-      for (const { threadId, metadata } of threads)
-        if (metadata?.runId && metadata.runId === r.workflowId && threadId !== thread)
-          throw new Error("Stock attributed another worker (" + threadId + ") to run " + r.workflowId +
-            ", call " + (metadata.callId ?? "(unknown)") +
+    if (!listed.some(worker => worker.id === thread))
+      throw new Error("Worker inventory does not include caller " + thread + " in run " + runId + " for call " + call.id);
+
+    const bindings = [
+      ...calls.map(call => ({ run: runId, call: call.id, child: call.childThreadId })),
+      ...r.writerEvidence.grants,
+      ...(r.acceptances ?? []),
+    ];
+    const knownRuns = new Set([r.predecessor, ...(r.continuation?.runs ?? []), ...bindings.map(binding => binding.run)]);
+    for (let offset = 0; offset < listed.length; offset += 200) {
+      const batch = listed.slice(offset, offset + 200);
+      const requested = new Set(batch.map(worker => worker.id));
+      const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({
+        pluginId: "workflows", threadIds: [...requested],
+      });
+      const byId = new Map<string, (typeof threads)[number]["metadata"]>();
+      for (const { threadId, metadata } of threads) {
+        if (!requested.has(threadId) || byId.has(threadId))
+          throw new Error("Conflicting stock worker metadata for " + threadId + " in run " + runId + " for call " + call.id);
+        byId.set(threadId, metadata);
+      }
+      for (const { id, lifecycleOwnerThreadId: owner } of batch) {
+        const metadata = byId.get(id);
+        const { runId: workerRun, callId: workerCall, originThreadId } = metadata ?? {};
+        const known = bindings.filter(binding => binding.child === id || binding.call === workerCall);
+        if (id === thread) {
+          // The exact live call already identifies the caller, even if stock omits its metadata.
+          const expected = { workflowWorker: 1, originThreadId: r.owner, runId, callId: call.id };
+          if (owner !== r.owner || known.some(binding => binding.run !== runId || binding.call !== call.id) ||
+              Object.entries(expected).some(([key, value]) => metadata?.[key] !== undefined && metadata[key] !== value))
+            throw new Error("Conflicting stock identity for caller " + id + " in run " + runId + " for call " + call.id);
+          continue;
+        }
+        const currentBinding = known.find(binding => binding.run === runId);
+        if (workerRun === runId || currentBinding)
+          throw new Error("Stock attributed another worker (" + id + ") to run " + runId +
+            ", call " + (currentBinding?.call ?? workerCall ?? "(unknown)") +
             ". Only an explicit owner resume after settlement can continue.");
+        const knownRun = typeof workerRun === "string" && knownRuns.has(workerRun);
+        if (owner?.trim() && owner !== r.owner && !known.length && !knownRun &&
+            (originThreadId === undefined || originThreadId === owner)) continue;
+        if (owner !== r.owner || metadata?.workflowWorker !== 1 || originThreadId !== owner ||
+            typeof workerRun !== "string" || !workerRun.trim() || typeof workerCall !== "string" || !workerCall.trim() ||
+            known.some(binding => binding.run !== workerRun || (binding.child === id && binding.call !== workerCall)))
+          throw new Error("Missing or conflicting stock identity for worker " + id +
+            " in run " + (known[0]?.run ?? workerRun ?? "(unknown)") +
+            " for call " + (known[0]?.call ?? workerCall ?? "(unknown)"));
+      }
     }
   }
   function clearanceEvidence(r: Handoff, current: Evidence, open?: Rechecks) {
@@ -2225,7 +2251,7 @@ export function loop(bb: BbPluginApi, stock = stockCli, choices = preferences(bb
       if (replacement)
         throw new Error("Stock created a replacement " + replacement.phase + " call " + replacement.id +
           " without Loop authorization. Only an explicit owner resume after settlement can continue.");
-      await replacementGate(r, call, thread);
+      await replacementGate(r, run.id, call, calls, thread);
       const directVerify = !!r.args.verifyCheckpoint;
       const firstDirectVerify = stage === "Verify" && directVerify && initialVerifyGrant(r, call.id);
       let predecessor: Acceptance | undefined;

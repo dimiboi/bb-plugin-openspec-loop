@@ -43,7 +43,7 @@ Run commands in the foreground and wait for them before reporting. If Loop retur
 
 ## Code-owned gates
 
-- Loop checks the caller against the bound run, call, worker and phase. A stock replacement call, replacement worker or provider retry has no clearance.
+- Loop checks the caller against the bound run, call, worker and phase. Before granting clearance, it matches listed Workflows workers to stock metadata and checks their ownership. Another worker linked to the bound run, missing or conflicting attribution for a relevant worker, or a stock replacement call or provider retry blocks clearance. The saved begin refusal identifies the worker and any known run or call.
 - Review and Verify must leave their checked snapshots unchanged. Loop checks the accepted fingerprints again before a successor can use them.
 - To advance from Review to Apply, native strict validation and the isolated archive assessment must pass. If the assessment finds plan defects, a Review `iterate` can route to Revise. If Loop cannot reassess the plan, the run stops.
 - Observed drift in the plan or relevant main specs can require an owner decision, followed by Revise and fresh Review. A pending owner decision or native permission blocks continuation.

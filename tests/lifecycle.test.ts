@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { UnknownRun } from "../src/stock.ts";
 import {
   advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase, target, workspace,
 } from "./fixtures/workflow-harness.ts";
@@ -70,36 +71,152 @@ test("advance refuses an acceptance superseded while proving settlement", async 
   assert.equal(current(f, id).workflowId, review.h.run.id);
 });
 
-test("overlapping advances hold the checkout when a worker retires between inventory reads", async t => {
+for (const { state, initiallyArchived, switchTo } of [
+  { state: "stays live", initiallyArchived: false },
+  { state: "stays archived", initiallyArchived: true },
+  { state: "switches from archived to live", initiallyArchived: true, switchTo: false },
+  { state: "switches from live to archived", initiallyArchived: false, switchTo: true },
+]) {
+  test("close holds the checkout for an earlier worker's unresolved retry when it " + state, async t => {
+    const { f, id, review } = await reviewed(t);
+    const { run, calls: [call] } = review.h;
+    const earlier = "thr_fixture_prior_worker";
+    const worker = { callId: call.id, runId: run.id, archived: initiallyArchived, hidden: true };
+    const before = current(f, id);
+    assert.equal(call.providerRetryAttempts, 0);
+    assert.equal(call.childThreadId, review.thread);
+    assert.ok(!before.writerEvidence.grants.some(grant => grant.child === earlier));
+    f.workers.set(earlier, worker);
+    f.hooks.lifecycle = thread => thread === earlier
+      ? lifecycleEvents(thread, "spawn", "failed") : undefined;
+
+    let switched = false;
+    f.hooks.page = ({ archived, listed, offset, limit }) => {
+      const page = listed.slice(offset, offset + limit);
+      // Capture the empty tail of the live or mixed inventory before changing archive state.
+      if (switchTo !== undefined && !switched && archived !== true && offset > 0 && !page.length) {
+        assert.equal(offset, listed.length);
+        assert.equal(listed.some(({ id }: { id: string }) => id === earlier),
+          archived === undefined || !initiallyArchived);
+        worker.archived = switchTo;
+        switched = true;
+      }
+      return page;
+    };
+
+    const [close] = await Promise.allSettled([f.api.close("parent", id)]);
+    const reloaded = f.reload();
+    const status = await reloaded.status("parent", id);
+    const [conflictingStart] = await Promise.allSettled([reloaded.start("sibling", request)]);
+    assert.equal(switched, switchTo !== undefined);
+    assert.deepEqual({
+      close: close.status,
+      state: status?.state,
+      checkoutReleased: status?.checkoutReleased,
+      conflictingStart: conflictingStart.status,
+    }, {
+      close: "rejected", state: "succeeded", checkoutReleased: false, conflictingStart: "rejected",
+    });
+    assert.equal(conflictingStart.status, "rejected");
+    assert.match(conflictingStart.reason.message, new RegExp("Checkout .* is claimed by " + id));
+    assert.deepEqual(current(f, id), before);
+    assert.equal(close.status, "rejected");
+    assert.match(close.reason.message, new RegExp(
+      "run " + run.id + ".*worker " + earlier + ".*call " + call.id + ".*Unresolved automatic retry for failed request spawn"));
+  });
+}
+
+test("overlapping advances dispatch one Apply when the settled Review worker retires during discovery", async t => {
   const { f, id, review } = await reviewed(t);
   const run = review.h.run.id;
   let release!: () => void;
   const barrier = new Promise<void>(resolve => { release = resolve; });
   let captured = 0;
-  f.hooks.page = async ({ listed, offset, limit }) => {
-    if (!offset && listed[0]?.archivedAt === null) {
+  f.hooks.page = async ({ archived, listed, offset, limit }) => {
+    const page = listed.slice(offset, offset + limit);
+    if (archived !== true && offset === 1 && !page.length && captured < 2) {
       assert.equal(listed[0].id, review.thread);
+      assert.equal(listed[0].archivedAt, null);
       if (++captured === 2) {
         f.workers.get(review.thread)!.archived = true;
         release();
       }
       await barrier;
     }
-    return listed.slice(offset, offset + limit);
+    return page;
   };
-  const pair = await Promise.all([f.api.advance("parent", run), f.reload().advance("parent", run)]);
+  const reloaded = f.reload();
+  const pair = await Promise.all([
+    f.api.advance("parent", run).finally(release), reloaded.advance("parent", run).finally(release),
+  ]);
   assert.equal(captured, 2);
   for (const result of pair) {
-    assert.match(result.settlement!, /both live and archived/);
     assert.equal(result.checkoutReleased, false);
-    assert.equal(result.workflowId, run);
+    assert.equal(result.handoff, id);
   }
-  delete f.hooks.page;
-  assert.equal((await f.api.status("parent", id))?.settlement, undefined);
-  assert.equal(f.dispatches.length, 1);
-  await f.api.advance("parent", run);
-  assert.equal(f.dispatches.length, 2);
+  assert.equal((await reloaded.status("parent", id))?.checkoutReleased, false);
+  await assert.rejects(reloaded.start("sibling", request), new RegExp("Checkout .* is claimed by " + id));
+  assert.deepEqual({
+    dispatched: f.dispatches.map(({ entry }) => entry),
+    blockers: pair.flatMap(result => result.settlement ?? []),
+  }, { dispatched: ["review", "apply"], blockers: [] });
   assert.equal(current(f, id).args.entry, "apply");
+});
+
+test("close retains the claim when project worker coverage cannot be proven", async t => {
+  for (const { fault, diagnostic } of [
+    { fault: "short page with a nonempty tail", diagnostic: /more threads follow offset 1/ },
+    { fault: "conflicting membership witness", diagnostic: /membership witness differs from paged discovery/ },
+    { fault: "unsupported server version", diagnostic: /effective thread list limit is unknown.*Detected BB server version "0.51.0"/ },
+    { fault: "missing recorded worker", diagnostic: /Missing or conflicting worker .* for recorded call/ },
+    { fault: "unsettled history-free worker", diagnostic: /thr_fixture_history_free.*has queue state/ },
+  ]) {
+    await t.test(fault, async t => {
+      const { f, id, review } = await reviewed(t);
+      const before = current(f, id);
+      const addWorker = (name: string, archived = true) => f.workers.set(name, {
+        runId: review.h.run.id, callId: review.h.calls[0].id, hidden: true, archived,
+      });
+      switch (fault) {
+        case "short page with a nonempty tail":
+          addWorker("thr_fixture_later_page");
+          f.hooks.page = ({ archived, listed, limit, offset }) => {
+            assert.equal(archived, undefined);
+            return offset === 0 ? listed.slice(0, 1) : listed.slice(offset, offset + limit);
+          };
+          break;
+        case "conflicting membership witness": {
+          for (let index = 0; index < 201; index++)
+            addWorker("thr_fixture_page_worker_" + index, index % 2 === 0);
+          f.hooks.page = ({ archived, listed, limit, offset }) => {
+            assert.equal(archived, undefined);
+            const page = listed.slice(offset, offset + limit);
+            if (limit === 203 && offset === 0) page[0] = { ...page[0], id: "thr_fixture_boundary_shift" };
+            return page;
+          };
+          break;
+        }
+        case "unsupported server version":
+          f.hooks.version = () => "0.51.0";
+          break;
+        case "missing recorded worker":
+          f.workers.delete(review.thread);
+          break;
+        case "unsettled history-free worker":
+          addWorker("thr_fixture_history_free");
+          f.stock.history = async run => { throw new UnknownRun(run, "Unknown fixture run"); };
+          f.hooks.listed = worker => worker === "thr_fixture_history_free" ? { queuedWork: "queued" } : {};
+          break;
+      }
+
+      await assert.rejects(f.api.close("parent", id), diagnostic);
+      const reloaded = f.reload();
+      assert.equal((await reloaded.status("parent", id))?.checkoutReleased, false);
+      await assert.rejects(reloaded.start("sibling", request), new RegExp("Checkout .* is claimed by " + id));
+      assert.deepEqual(current(f, id), before);
+      assert.equal(f.dispatches.length, 1);
+    });
+  }
 });
 
 test("competing advances across coordinator instances dispatch one successor", async t => {
@@ -229,6 +346,113 @@ test("stock replacement with an earlier worker on an unlisted call refuses write
   assert.ok("clearance" in await phaseCall(f, call.childThreadId!, input));
 });
 
+for (const omission of ["the replacement gate", "every metadata batch"]) {
+  test("stock replacement refuses Apply when the earlier worker's metadata is omitted from " + omission, async t => {
+    const { f, id } = await reviewed(t);
+    const apply = await advanceTo(f, id, "apply");
+    const { run, calls: [call] } = f.publish(id, "Apply");
+    const earlier = "thr_fixture_prior_worker";
+    const child = call.childThreadId!;
+    assert.equal(call.providerRetryAttempts, 0);
+    f.workers.set(earlier, { callId: "fixture-earlier-call", runId: run.id });
+    const metadata: string[] = [];
+    f.hooks.workerMetadata = (threadIds: string[]) => {
+      assert.ok(threadIds.includes(earlier));
+      const omit = metadata.length === 0 || omission === "every metadata batch";
+      metadata.push(omit ? "omitted" : "returned");
+      return omit ? [earlier] : [];
+    };
+    const input = { action: "begin", handoff: id, attempt: apply.args.attempt, phase: "Apply" };
+
+    const [begin] = await Promise.allSettled([phaseCall(f, child, input)]);
+    const reloaded = f.reload();
+    const status = await reloaded.status("parent", id);
+    const saved = current(f, id);
+    assert.equal(metadata[0], "omitted");
+    t.diagnostic("Metadata for " + earlier + " in successive requests: " + metadata.join(", "));
+    assert.equal(status?.checkoutReleased, false);
+    await assert.rejects(reloaded.start("sibling", request), new RegExp("Checkout .* is claimed by " + id));
+    assert.deepEqual({
+      begin: begin.status,
+      grants: saved.writerEvidence.grants,
+      clearance: saved.clearance && { call: saved.clearance.call, child: saved.clearance.child, phase: saved.clearance.phase },
+    }, { begin: "rejected", grants: apply.writerEvidence.grants, clearance: undefined });
+    assert.equal(begin.status, "rejected");
+    assert.match(begin.reason.message, new RegExp(earlier));
+    const refusal = saved.beginRefusal;
+    assert.ok(refusal);
+    assert.deepEqual(status?.beginRefusal, refusal);
+    assert.deepEqual(
+      { attempt: refusal.attempt, phase: refusal.phase, call: refusal.call, worker: refusal.worker, error: refusal.error },
+      { attempt: apply.args.attempt, phase: "Apply", call: call.id, worker: child, error: begin.reason.message },
+    );
+    t.diagnostic("Saved begin refusal: " + refusal.error);
+  });
+}
+
+test("stock replacement refuses conflicting attribution and requires the live caller in the inventory", async t => {
+  const { f, id, review } = await reviewed(t);
+  const apply = await advanceTo(f, id, "apply");
+  const { calls: [call] } = f.publish(id, "Apply");
+  const child = call.childThreadId!;
+  const input = { action: "begin", handoff: id, attempt: apply.args.attempt, phase: "Apply" };
+  const cases: { rewrite: NonNullable<typeof f.hooks.metadataRows>; diagnostic: RegExp }[] = [
+    { rewrite: rows => [...rows, rows[0]], diagnostic: /Conflicting stock worker metadata/ },
+    { rewrite: rows => [...rows, { ...rows[0], threadId: "thr_fixture_unrequested" }],
+      diagnostic: /Conflicting stock worker metadata for thr_fixture_unrequested/ },
+    { rewrite: rows => rows.map(row => row.threadId === review.thread
+      ? { ...row, metadata: { ...row.metadata, callId: call.id } } : row),
+      diagnostic: /Stock attributed another worker/ },
+    { rewrite: rows => rows.map(row => row.threadId === review.thread
+      ? { ...row, metadata: { ...row.metadata, originThreadId: "thr_fixture_other_owner" } } : row),
+      diagnostic: /Missing or conflicting stock identity for worker/ },
+    { rewrite: rows => rows.map(row => row.threadId === child
+      ? { ...row, metadata: { ...row.metadata, callId: "fixture-other-call" } } : row),
+      diagnostic: /Conflicting stock identity for caller/ },
+  ];
+  for (const { rewrite, diagnostic } of cases) {
+    let batches = 0;
+    f.hooks.metadataRows = rows => {
+      batches++;
+      return rewrite(rows);
+    };
+    await assert.rejects(phaseCall(f, child, input), diagnostic);
+    assert.equal(batches, 1, "The replacement gate must refuse before predecessor settlement");
+    const saved = current(f, id);
+    assert.equal(saved.clearance, undefined);
+    assert.deepEqual(saved.writerEvidence.grants, apply.writerEvidence.grants);
+  }
+  delete f.hooks.metadataRows;
+  f.workers.delete(child);
+  await assert.rejects(phaseCall(f, child, input), /Worker inventory does not include caller/);
+  assert.equal(current(f, id).clearance, undefined);
+  assert.deepEqual(current(f, id).writerEvidence.grants, apply.writerEvidence.grants);
+});
+
+test("Apply saves one grant with a settled predecessor and sparse metadata for another owner's worker", async t => {
+  const { f, id, review } = await reviewed(t);
+  const apply = await advanceTo(f, id, "apply");
+  const { run, calls: [call] } = f.publish(id, "Apply");
+  const child = call.childThreadId!;
+  const unrelated = "thr_fixture_unrelated_worker";
+  f.workers.set(unrelated, { callId: "fixture-unrelated-call", runId: "fixture-unrelated-run", hidden: true });
+  f.hooks.listed = worker => worker === unrelated ? { lifecycleOwnerThreadId: "thr_fixture_other_owner" } : {};
+  f.hooks.workerMetadata = threadIds => {
+    assert.ok(threadIds.includes(review.thread));
+    assert.ok(threadIds.includes(unrelated));
+    return [unrelated];
+  };
+  const input = { action: "begin", handoff: id, attempt: apply.args.attempt, phase: "Apply" };
+
+  assert.ok("clearance" in await phaseCall(f, child, input));
+  // The exact live call still identifies the caller if its metadata is omitted on a repeat.
+  f.hooks.workerMetadata = () => [unrelated, child];
+  assert.ok("clearance" in await phaseCall(f, child, input));
+  assert.deepEqual(current(f, id).writerEvidence.grants, [...apply.writerEvidence.grants, {
+    run: run.id, attempt: apply.args.attempt, call: call.id, child, phase: "Apply",
+  }]);
+});
+
 test("a dispatched successor requires its exact settled stock predecessor before clearance", async t => {
   const { f, id, review } = await reviewed(t);
   const apply = await advanceTo(f, id, "apply");
@@ -278,6 +502,10 @@ test("ordinary Verify refuses implementation drift after its successor is dispat
   f.store.update(saved, row => {
     row.acceptances = row.acceptances?.map(entry =>
       entry.phase === "Apply" ? { ...entry, run: "unrelated-fixture-run" } : entry);
+  });
+  await assert.rejects(phaseCall(f, call.childThreadId!, input), /Missing or conflicting stock identity for worker/);
+  f.store.update(current(f, id), row => {
+    row.acceptances = saved.acceptances?.filter(entry => entry.phase !== "Apply");
   });
   await assert.rejects(phaseCall(f, call.childThreadId!, input), /Missing saved predecessor acceptance/);
   assert.equal(current(f, id).clearance, undefined);

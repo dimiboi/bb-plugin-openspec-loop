@@ -1153,7 +1153,7 @@ For a bound run, ordinary Loop status and the originating parent’s completion 
 
 ### Requirement: Complete worker discovery for checkout release
 
-Loop SHALL establish complete worker coverage across the bound run and its resume ancestry before any operation releases the checkout. When paged discovery leaves coverage uncertain, Loop SHALL identify the inventory gap and retain the checkout claim and any archive hold.
+Loop SHALL establish complete worker coverage across the bound run and its resume ancestry before any operation releases the checkout. Loop SHALL discover live and archived Workflows workers, including hidden workers, through one project-wide inventory. When paged discovery leaves coverage uncertain, Loop SHALL identify the inventory gap and retain the checkout claim and any archive hold.
 
 #### Scenario: A replacement worker appears after the first page
 
@@ -1162,6 +1162,13 @@ Loop SHALL establish complete worker coverage across the bound run and its resum
 - **THEN** Loop identifies the blocking predecessor, call and worker and retains the claim
 - **WHEN** discovery accounts for every worker and all settlement and operation-specific checks subsequently pass
 - **THEN** the requested release can complete
+
+#### Scenario: An earlier worker changes archive state during close
+
+- **GIVEN** a hidden earlier Workflows worker for the bound run or a predecessor has unresolved retry work and is absent from the attached worker and saved writer records
+- **WHEN** the owner requests close while that worker is live, while it is archived, or across either archive transition during discovery
+- **THEN** with complete inventory coverage, Loop accounts for the same worker and reports its unresolved work
+- **AND** the durable checkout claim remains held and a conflicting start is refused
 
 #### Scenario: A page boundary moves during discovery
 
@@ -1522,12 +1529,26 @@ Loop SHALL record when each handoff closes and SHALL delete a closed handoff 30 
 
 ### Requirement: Worker stops on refused clearance
 
-Loop SHALL record a begin refusal at its source. A refused worker SHALL stop without edits or copying the error to stock. The refusal SHALL confer no authority.
+Loop SHALL record a begin refusal at its source. A refused worker SHALL stop without edits or copying the error to stock. The refusal SHALL confer no authority. Before granting clearance, Loop SHALL use complete worker discovery and require sufficient stock evidence to rule out another worker for the bound run.
 
 #### Scenario: Refused begin ends the call
 
 - **WHEN** a worker's `begin` is refused
 - **THEN** the original error remains available without a worker transcription, the worker stops without writing and without submitting a stock result, and no clearance, writer grant or accepted outcome follows from the refusal
+
+#### Scenario: An earlier worker lacks attribution at replacement clearance
+
+- **GIVEN** the replacement is the attached live Apply worker, the call reports zero provider retries, and the project inventory contains an earlier worker of the same owner
+- **WHEN** the metadata response for the replacement check omits the earlier worker's row even though its ID was requested and complete metadata is available to the later predecessor settlement check
+- **THEN** Loop records the refusal with the implicated worker and any known run or call, preserves the checkout claim and existing grants, and records no new clearance or grant
+- **AND** Loop also refuses if stock attributes the earlier worker to the same run or supplies invalid or conflicting evidence that leaves attribution uncertain
+
+#### Scenario: Worker attribution permits an ordinary Apply grant
+
+- **GIVEN** the exact live Apply caller is established and the settled predecessor worker is still listed with complete attribution
+- **AND** the inventory also includes a worker with a verified distinct lifecycle owner and no contradictory stock link
+- **WHEN** the Apply worker requests clearance, the metadata response omits that worker's row, and the predecessor settlement and other clearance checks pass
+- **THEN** Loop saves exactly one new grant for the exact run, attempt, call and worker
 
 ### Requirement: Ownership during brief preparation
 The system SHALL durably reserve the owning parent, pinned host, implementation checkout and named change before a delivery parent writes planning files. A preparation SHALL confer planning authority only. It SHALL be distinct from an admitted workflow and SHALL respect active checkout, change and native archive claims.
@@ -1990,6 +2011,11 @@ Loop SHALL run one phase assignment per stock Workflows run and SHALL choose the
 - **WHEN** completion handling or `advance` is repeated for the same completed run
 - **THEN** at most one successor is reserved and dispatched
 - **AND** a delayed notice cannot advance a newer run
+
+#### Scenario: A settled Review worker retires during overlapping advances
+- **GIVEN** Loop has accepted Review `next`, worker identity and settlement are established, and all other continuation checks pass
+- **WHEN** two advances overlap and the Review worker becomes archived during discovery with complete evidence
+- **THEN** exactly one Apply successor is reserved and dispatched, and the checkout claim stays with the handoff
 
 #### Scenario: No background mutation
 - **WHEN** the plugin loads or a minute passes with an open handoff

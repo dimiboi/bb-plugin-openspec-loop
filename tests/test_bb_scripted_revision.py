@@ -382,12 +382,15 @@ class DeliveryTests(unittest.TestCase):
                 driver.parent = "parent"
                 receipts = [e["receipt"] for e in sample["events"] if e["action"] == "advance-receipt"]
                 first = sample["start"]["workflowId"]
-                if state in ("scan-error", "overlap"):
+                if state == "scan-error":
                     self.assertEqual(len(receipts), 2)
                     self.assertTrue(all(r["settlement"] and not r["checkoutReleased"] for r in receipts))
                     with self.assertRaisesRegex(DeliveryFailure, "settlement"):
                         wait_for_apply(driver, first)
                 else:
+                    if state == "overlap":
+                        self.assertEqual(len(receipts), 2)
+                        self.assertTrue(all(not r.get("settlement") and not r["checkoutReleased"] for r in receipts))
                     if state == "finishing":
                         self.assertEqual(len(receipts), 3)
                         self.assertTrue(all(r["settling"]["run"] == first for r in receipts[:2]))
