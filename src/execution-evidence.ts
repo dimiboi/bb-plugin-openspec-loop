@@ -1,6 +1,6 @@
 // Adapted from BB Workflows (BB 0.52.0), service.ts. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { preservesDispatch, promptDigest, type DispatchIdentity, type DispatchObservation, type PhaseExecution } from "./execution-record.ts";
+import { promptDigest, type DispatchIdentity, type DispatchObservation, type PhaseExecution } from "./execution-record.ts";
 import { failureCause, workerLifecycle } from "./worker-settlement.ts";
 
 type Sdk = BbPluginApi["sdk"];
@@ -8,8 +8,13 @@ type Event = Awaited<ReturnType<Sdk["threads"]["events"]["list"]>>[number];
 type Requested = Extract<Event, { type: "client/turn/requested" }>;
 interface DispatchEvidence {
   observed: DispatchObservation;
-  live?: DispatchIdentity;
   completion?: PhaseExecution["completion"];
+}
+
+export function liveDispatch(evidence: DispatchEvidence | undefined): DispatchIdentity | undefined {
+  if (!evidence || evidence.completion || evidence.observed.competing) return;
+  const { requestId, turnId, startedAt } = evidence.observed;
+  if (turnId !== undefined) return { requestId, turnId, startedAt };
 }
 const dispatchTypes = ["client/thread/start", "client/turn/start", "client/turn/requested", "client/turn/rejected",
   "turn/started", "turn/input/accepted", "turn/completed"] as const;
@@ -53,20 +58,12 @@ export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExec
   const requests = events.filter(event => event.type === "client/turn/requested");
   const roots = requests.filter(({ data }) => data.source === "spawn" && data.target.kind === "thread-start" &&
     data.originPluginId === pluginId && data.retryOfRequestId === undefined && data.retryAttempt === undefined);
-  if (!roots.length) {
-    if (e.dispatch) throw new Error("BB no longer has the attached spawn request " + e.dispatch.requestId);
-    return undefined;
-  }
+  if (!roots.length) return undefined;
   const [request] = roots;
   const { requestId } = request.data;
   if (roots.length !== 1 || !requestId || requests.filter(row => row.data.requestId === requestId).length !== 1 ||
       !exactInput(request.data.input, e.promptDigest) || !matchesExecution(request.data.execution, e))
     throw new Error("Missing or conflicting BB spawn request for Loop run " + e.id);
-  function observe<T extends DispatchObservation>(dispatch: T) {
-    if (!preservesDispatch(e.dispatch, dispatch))
-      throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
-    return dispatch;
-  }
   const accepts = events.filter(event => event.type === "turn/input/accepted")
     .filter(event => event.data.clientRequestId === requestId);
   const rejections = events.filter(event => event.type === "client/turn/rejected")
@@ -78,10 +75,10 @@ export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExec
     if (rejection.seq <= request.seq) throw new Error("BB dispatch rejection precedes its request " + requestId);
     const completion: PhaseExecution["completion"] = { kind: "failed", requestId, at: rejection.createdAt,
       error: rejection.data.message, ...(rejection.scope.kind === "turn" && { turnId: rejection.scope.turnId }) };
-    return { observed: observe({ requestId }), completion };
+    return { observed: { requestId }, completion };
   }
   const [acceptance] = accepts;
-  if (!acceptance) return { observed: observe({ requestId }) };
+  if (!acceptance) return { observed: { requestId, ...(requests.length > 1 && { competing: true }) } };
   if (acceptance.scope.kind !== "turn" || acceptance.seq <= request.seq)
     throw new Error("Missing or conflicting BB turn for request " + requestId);
   const { turnId } = acceptance.scope;
@@ -94,19 +91,17 @@ export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExec
       start.data.providerThreadId !== acceptance.data.providerThreadId || (end && (end.seq <= acceptance.seq ||
         end.data.providerThreadId !== acceptance.data.providerThreadId)))
     throw new Error("Conflicting BB turn lifecycle " + turnId + " for request " + requestId);
-  const observed: DispatchIdentity = observe({ requestId, turnId, startedAt: start.createdAt });
-  if (!end) {
-    const onlyDispatch = requests.length === 1 && events.every(event => {
-      switch (event.type) {
-        case "turn/started": return event === start;
-        case "turn/input/accepted": return event === acceptance;
-        case "client/turn/rejected":
-        case "turn/completed": return false;
-        default: return true;
-      }
-    });
-    return { observed, live: onlyDispatch ? observed : undefined };
-  }
+  const competing = requests.length !== 1 || events.some(event => {
+    switch (event.type) {
+      case "turn/started": return event !== start;
+      case "turn/input/accepted": return event !== acceptance;
+      case "turn/completed": return event !== end;
+      case "client/turn/rejected": return true;
+      default: return false;
+    }
+  });
+  const observed: DispatchObservation = { requestId, turnId, startedAt: start.createdAt, ...(competing && { competing: true }) };
+  if (!end) return { observed };
   const completion: NonNullable<PhaseExecution["completion"]> = { kind: end.data.status, at: end.createdAt, requestId, turnId };
   if (end.data.status === "failed") {
     completion.error = end.data.error?.message ?? "BB worker turn failed.";

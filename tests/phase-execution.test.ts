@@ -27,6 +27,27 @@ function deferred() {
   return { promise, done };
 }
 
+function afterDispatchRead(f: { bb: BbPluginApi }, threadId: string, read: number, after: () => Promise<unknown>) {
+  const events = f.bb.sdk.threads.events;
+  const list = events.list;
+  events.list = async input => {
+    const rows = await list(input);
+    if (input.threadId === threadId && input.types?.includes("client/turn/requested") && --read === 0)
+      await after();
+    return rows;
+  };
+}
+
+const competingHistories = ["competing start", "second input on the original turn"] as const;
+const liveRefusal = /exact accepted BB spawn turn|conflicting BB dispatch evidence|evidence changed concurrently/;
+
+function competingEvents(thread: string, originalTurn: Events[number]["scope"], history: typeof competingHistories[number], offset = 0) {
+  const [request, start, input] = lifecycleEvents(thread, "fixture-competing", "completed", offset);
+  if (history === "competing start") return [{ ...start, seq: offset + 1 }];
+  Object.assign(input.scope, originalTurn);
+  return [request, { ...input, seq: offset + 2 }];
+}
+
 function fixture(t: TestContext) {
   const f = harness(t);
   f.hooks.stockAccess = () => assert.fail("direct Review used Workflows");
@@ -908,28 +929,100 @@ test("only the original start and acceptance can supply live authority", async t
   });
 });
 
+test("live Review actions use current dispatch evidence at commit", async t => {
+  for (const action of ["begin", "result", "stop"] as const) {
+    for (const history of ["unchanged", "request only", ...competingHistories] as const) await t.test(`${action} / ${history}`, async t => {
+      const f = fixture(t);
+      const { runId } = (await f.api.start(parentId, request))!;
+      const original = f.events.get(workerId)!;
+      if (action === "result") await f.begin();
+      const grants = f.saved().writerEvidence.grants.length;
+      const run = () => action === "begin" ? f.begin() : action === "result" ? f.result() : f.api.stop(parentId, runId);
+      let inspected = false;
+      if (history === "request only") f.events.set(workerId, original.slice(0, 1));
+      else if (history !== "unchanged") {
+        afterDispatchRead(f, workerId, action === "stop" ? 1 : 2, async () => {
+          f.events.set(workerId, [...original, ...competingEvents(workerId, original[2].scope, history, original.length)]);
+          await f.reload().status(parentId, runId);
+          inspected = true;
+        });
+      }
+      const eligible = history === "unchanged";
+      if (action === "stop" || eligible) await run();
+      else await assert.rejects(run, liveRefusal);
+      assert.equal(inspected, history !== "unchanged" && history !== "request only");
+      assert.equal(f.saved().writerEvidence.grants.length, grants + Number(action === "begin" && eligible));
+      assert.equal(f.saved().latest?.phase, action === "result" && eligible ? "Review" : undefined);
+      assert.deepEqual(f.stopped, action === "stop" && eligible ? [workerId] : []);
+      assert.equal(currentExecution(f.saved())?.cancellation?.state, action === "stop" && eligible ? "acknowledged" : undefined);
+      assert.equal(f.saved().ownerStopped === true, action === "stop");
+    });
+  }
+});
+
+test("an older status read preserves a competing dispatch and later exact completion", async t => {
+  for (const history of competingHistories) await t.test(history, async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    const original = f.events.get(workerId)!;
+    const competing = competingEvents(workerId, original[2].scope, history, original.length);
+    let inspected = false;
+    afterDispatchRead(f, workerId, 1, async () => {
+      f.events.set(workerId, [...original, ...competing]);
+      await f.reload().status(parentId, runId);
+      inspected = true;
+    });
+    await f.reload().status(parentId, runId);
+    assert.equal(inspected, true);
+
+    f.events.set(workerId, original);
+    await assert.rejects(phaseCall({ ...f, api: f.reload() }, workerId, {
+      action: "begin", phase: "Review", handoff: f.saved().id, attempt: f.saved().args.attempt,
+    }), liveRefusal);
+    assert.equal(f.saved().writerEvidence.grants.length, 0);
+
+    f.finish(workerId);
+    const seq = original.length + competing.length + 1;
+    f.events.set(workerId, [...original, ...competing, { ...f.events.get(workerId)!.at(-1)!, seq, createdAt: seq }]);
+    await f.settle(workerId);
+    const terminal = f.reload().execution.details({ ownerThreadId: parentId, runId: runId! });
+    assert.equal(terminal?.completion?.kind, "completed");
+    assert.equal(terminal?.completion?.turnId, "spawn-turn");
+    assert.equal(terminal?.acceptance, undefined);
+  });
+});
+
 test("native Archive can authorize only with the same unique live dispatch", async t => {
-  const f = harness(t);
-  const { handoff } = (await f.api.start(parentId, request))!;
-  const clean = { destination: "next", reason: "Accepted", checks: ["fixture checks"] };
-  await runPhase(f, handoff, clean);
-  for (const phase of ["apply", "verify"]) {
-    await advanceTo(f, handoff, phase);
+  for (const history of ["matching start", "request only", ...competingHistories] as const) await t.test(history, async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start(parentId, request))!;
+    const clean = { destination: "next", reason: "Accepted", checks: ["fixture checks"] };
     await runPhase(f, handoff, clean);
-  }
-  await advanceTo(f, handoff, "archive");
-  const archive = await runPhase(f, handoff);
-  const authorize = () => phaseCall(f, archive.thread, { handoff, attempt: archive.r.args.attempt,
-    action: "authorize", phase: "Archive", pid: 4321 });
-  for (const index of [1, 2]) {
-    const event = lifecycleEvents(archive.thread, "foreign")[index];
-    f.hooks.events = thread => thread === archive.thread ? [{ ...event, seq: 1 }] : [];
-    await assert.rejects(authorize(), /exact accepted BB spawn turn/);
-    assert.equal(f.store.get(handoff).intent, undefined);
-  }
-  delete f.hooks.events;
-  await authorize();
-  assert.ok(f.store.get(handoff).intent);
+    for (const phase of ["apply", "verify"]) {
+      await advanceTo(f, handoff, phase);
+      await runPhase(f, handoff, clean);
+    }
+    await advanceTo(f, handoff, "archive");
+    const { h, r, thread } = await runPhase(f, handoff);
+    const authorize = () => phaseCall(f, thread, { handoff, attempt: r.args.attempt,
+      action: "authorize", phase: "Archive", pid: 4321 });
+    let inspected = false;
+    if (history === "request only") {
+      f.hooks.rewriteEvents = ({ threadId, rows }) => threadId === thread ? rows.slice(0, 1) : rows;
+    } else {
+      f.hooks.processIdentity = async () => {
+        if (history !== "matching start")
+          f.hooks.events = worker => worker === thread ? competingEvents(thread, lifecycleEvents(thread)[2].scope, history) : [];
+        await f.reload().status(parentId, h.run.id);
+        inspected = true;
+        return {};
+      };
+    }
+    if (history === "matching start") assert.ok("invocation" in await authorize());
+    else await assert.rejects(authorize(), liveRefusal);
+    assert.equal(inspected, history !== "request only");
+    assert.equal(!!f.store.get(handoff).intent, history === "matching start");
+  });
 });
 
 test("settlement still attributes an exact completed retry independently of live authority", async t => {
@@ -1112,53 +1205,64 @@ test("queued cancellation requires the exact attached first message", async t =>
   assert.equal(f.saved().writerEvidence.grants.length, 0);
 });
 
-test("owner Stop refuses stale queued and active targets when status records dispatch", async t => {
-  for (const active of [false, true]) for (const race of [false, true])
-    await t.test(`${active ? "active" : "queued"} ${race ? "with concurrent dispatch" : "unchanged"}`, async t => {
-      const f = fixture(t);
-      let original: Events = [];
-      f.controls.reply = async () => {
-        const spawned = f.spawned[0];
-        original = f.events.get(workerId)!;
-        f.events.delete(workerId);
-        f.queue.set(workerId, [{ id: "fixture-queue", threadId: workerId, originPluginId: f.bb.pluginId,
-          payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
-          permissionMode, content: [{ type: "text", text: spawned.prompt, mentions: [] }] }]);
-        f.children.get(workerId)!.status = "pending";
-      };
-      const started = (await f.api.start(parentId, request))!;
-      assert.equal(currentExecution(f.saved())?.dispatch, undefined);
-      if (active) {
-        f.events.set(workerId, original);
+test("concurrent status can confirm an inspected turn and invalidate an inspected queue or turn", async t => {
+  const controls = [
+    ["begin", "request only"], ["begin", "matching start"],
+    ["stop", "request only"], ["stop", "matching start"], ["stop", "different turn"],
+    ["queued stop", "matching start"], ["queued stop", "unchanged"],
+  ] as const;
+  for (const [action, progress] of controls) await t.test(`${action} / ${progress}`, async t => {
+    const f = fixture(t);
+    let original: Events = [];
+    f.controls.reply = async () => {
+      const spawned = f.spawned[0];
+      original = f.events.get(workerId)!;
+      f.events.delete(workerId);
+      f.queue.set(workerId, [{ id: "fixture-queue", threadId: workerId, originPluginId: f.bb.pluginId,
+        payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
+        permissionMode, content: [{ type: "text", text: spawned.prompt, mentions: [] }] }]);
+      f.children.get(workerId)!.status = "pending";
+    };
+    const started = (await f.api.start(parentId, request))!;
+    assert.equal(currentExecution(f.saved())?.dispatch, undefined);
+    if (action !== "queued stop") {
+      f.events.set(workerId, original);
+      f.queue.delete(workerId);
+      f.children.get(workerId)!.status = "active";
+    }
+    let inspected: ReturnType<typeof f.saved> | undefined;
+    if (progress !== "unchanged") {
+      afterDispatchRead(f, workerId, action === "stop" ? 1 : 2, async () => {
+        const observed = progress === "request only" ? original.slice(0, 1) : structuredClone(original);
+        if (progress === "different turn")
+          for (const { scope } of observed) if (scope.kind === "turn") Object.assign(scope, { turnId: "fixture-other-turn" });
+        f.events.set(workerId, observed);
         f.queue.delete(workerId);
         f.children.get(workerId)!.status = "active";
-      }
-      let read = 0;
-      if (race) {
-        const list = f.bb.sdk.threads.events.list;
-        f.bb.sdk.threads.events.list = async input => {
-          const rows = await list(input);
-          if (input.threadId === workerId && ++read === (active ? 1 : 2)) {
-            const changed = structuredClone(original);
-            for (const event of changed)
-              if (event.scope.kind === "turn") Object.assign(event.scope, { turnId: "fixture-other-turn" });
-            changed.push({ ...lifecycleEvents(workerId, "fixture-unrelated")[1], seq: changed.length + 1 });
-            f.events.set(workerId, changed);
-            f.queue.delete(workerId);
-            f.children.get(workerId)!.status = "active";
-            await f.reload().status(parentId, started.runId);
-            assert.deepEqual(currentExecution(f.saved())?.dispatch, {
-              requestId: "spawn", turnId: "fixture-other-turn", startedAt: 2,
-            });
-          }
-          return rows;
-        };
-      }
+        await f.reload().status(parentId, started.runId);
+        inspected = f.saved();
+        f.events.set(workerId, original);
+      });
+    }
+    if (action === "begin") {
+      assert.ok("clearance" in await f.begin());
+      assert.equal(f.saved().writerEvidence.grants.length, 1);
+    } else {
       await f.api.stop(parentId, started.runId);
-      assert.deepEqual(f.stopped, race ? [] : [workerId]);
-      assert.equal(currentExecution(f.saved())?.cancellation?.state, race ? undefined : "acknowledged");
+      const eligible = action === "queued stop" ? progress === "unchanged" : progress !== "different turn";
+      assert.deepEqual(f.stopped, eligible ? [workerId] : []);
+      assert.equal(currentExecution(f.saved())?.cancellation?.state, eligible ? "acknowledged" : undefined);
       assert.equal(f.saved().ownerStopped, true);
-    });
+    }
+    if (progress !== "unchanged") {
+      assert.ok(inspected);
+      const observed = currentExecution(inspected)?.dispatch;
+      assert.equal(observed?.requestId, "spawn");
+      assert.equal(observed?.turnId,
+        progress === "request only" ? undefined : progress === "different turn" ? "fixture-other-turn" : "spawn-turn");
+      assert.equal(inspected.writerEvidence.grants.length, 0);
+    }
+  });
 });
 
 test("reload can finish an exact saved acknowledgement after evidence becomes available", async t => {

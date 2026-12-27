@@ -953,9 +953,9 @@ test("a stopped or cancelled Archive still reconciles an existing intent exactly
       await runPhase(f, handoff, nextOutcome);
       await advanceTo(f, handoff, entry);
     }
-    const { h, r } = await runPhase(f, handoff);
+    const { h, r, thread } = await runPhase(f, handoff);
     const intent = r.assessed!;
-    f.store.reserve(f.store.get(handoff), intent, 4321, f.store.rootGeneration(r));
+    await phaseCall(f, thread, { action: "authorize", phase: "Archive", handoff, attempt: r.args.attempt, pid: 4321 });
     if (stop === "owner") f.store.update(f.store.get(handoff), v => { v.ownerStopped = true; });
     h.calls[0].status = stop === "cancelled" ? "cancelled" : "succeeded";
     f.hooks.processes = () => [];

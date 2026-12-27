@@ -93,9 +93,11 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 ## Safety and concurrency code
 
-- Keep `catch` blocks in claim, handoff and archive code narrow: catch the one conflict you expect and let anything else surface.
-- Serialize writers of the same record instead of reconciling their outcomes afterwards.
-- Concurrency tests need negative controls: a truly conflicting outcome and an unrelated error must still fail.
+- **Give each state transition one owner.** Route every caller through its decision point. Name the facts the decision depends on and check them against the latest durable state where the change commits. Keep error handling specific to the expected conflict.
+- **Preserve observed facts.** Merge compatible progress and retain contradictions when an older read arrives. Observations establish facts and projections display them. Permission comes from the action's own proof and current prerequisites. Isolate notice, cleanup and other bookkeeping from decisions that do not depend on them.
+- **Keep live eligibility and historical settlement distinct.** Live action needs fresh, sufficient proof of the exact target. Settlement accounts for all work that ran, including later turns and retries. An action refusal leaves that historical proof available.
+- **Respect external boundaries.** Local transactions order local decisions. BB Stop acts on a thread, and activity can change after dispatch. Record the reply against its exact request and prove settlement independently.
+- **Test the race and the normal path.** Control the ordering of two observers and assert the resulting state and side effects. Include compatible progress, conflicting evidence and an ordinary successful action. Prefer removing duplicated checks or decisions when the same proof covers them.
 
 ## Known gaps
 
@@ -111,7 +113,7 @@ Two dependencies can still interrupt a valid delivery. Watch for these symptoms 
 - Does it make a worker repeat or report something Loop has? Use Loop's value.
 - Does it branch inside a run? If it chooses between different actions, end the run with a typed reason.
 - What shows the failure: a failing test for a defect in Loop's code, or a real or live run for agent or infrastructure behaviour? If nothing, don't add it.
-- Does it guard an irreversible action? Keep `catch` blocks narrow, serialise writers and add negative controls.
+- Does it grant authority or commit a transition? Identify its owner, current dependencies and external boundary.
 - Does it need a new required setting? Find a default.
 - Could deleting something solve the same problem?
 

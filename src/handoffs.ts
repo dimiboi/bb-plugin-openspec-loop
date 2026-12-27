@@ -8,8 +8,8 @@ import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimK
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
 import {
-  completedWithoutDispatch, currentExecution, neverDispatched, preservesDispatch, reserveExecution,
-  type DispatchIdentity, type PhaseExecution,
+  completedWithoutDispatch, currentExecution, matchesDispatchTarget, neverDispatched, reserveExecution,
+  type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
@@ -113,11 +113,6 @@ export interface Interrupted {
   trusted?: Evidence;
   before?: Evidence;
   hold?: OwnerDecision;
-}
-interface ClearanceDispatch {
-  runId: string;
-  workerId: string;
-  identity: DispatchIdentity;
 }
 export interface Submission {
   handoff: string;
@@ -269,6 +264,12 @@ export interface Record {
 // Closed handoffs are deleted this long after they close.
 const retention = 30 * 24 * 60 * 60 * 1000;
 const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
+export function matchesPhaseDispatch(r: Record, proof: LiveDispatch) {
+  const attempt = currentExecution(r);
+  return !!attempt && !r.closed && !r.ownerStopped && !r.quarantine && !r.outcome &&
+    r.boundRunId === proof.runId && !attempt.cancellation && matchesDispatchTarget(attempt, proof);
+}
+
 export function isAbandoned(r: Record) {
   return r.closed === true && r.ownerClosure?.kind === "abandoned-unbound" &&
     r.ownerClosure.phase === null && r.ownerClosure.child === null;
@@ -465,7 +466,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   );
   // Quarantine has operation-specific guards. Notice and cleanup are independent receipts.
   function sameRow(row: Record, expected: Record, options?: {
-    allowTeardownWitness?: boolean; allowStop?: boolean; clearance?: ClearanceDispatch;
+    allowTeardownWitness?: boolean; allowStop?: boolean;
   }) {
     const bare = (r: Record) => {
       const c = JSON.parse(JSON.stringify(r)) as Record;
@@ -478,30 +479,30 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       }
       return c;
     };
-    const snapshot = bare(expected);
-    const dispatch = options?.clearance;
-    if (dispatch) {
-      const before = currentExecution(snapshot);
-      const after = currentExecution(row);
-      if (row.quarantine || before?.id !== dispatch.runId || after?.id !== dispatch.runId ||
-          before.attachment?.workerId !== dispatch.workerId || after.attachment?.workerId !== dispatch.workerId)
-        return false;
-      if (!preservesDispatch(before.dispatch, after.dispatch) || !preservesDispatch(after.dispatch, dispatch.identity))
-        return false;
-      // Only a concurrent observation of the same accepted dispatch can agree with the live proof.
-      if (after.dispatch && "turnId" in after.dispatch) before.dispatch = after.dispatch;
-    }
-    return isDeepStrictEqual(bare(row), snapshot);
+    return isDeepStrictEqual(bare(row), bare(expected));
   }
-  function current(expected: Record, r = get(expected.id), clearance?: ClearanceDispatch) {
-    if (!sameRow(r, expected, { clearance }))
-      throw new EvidenceConflict("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
+
+  function evidenceChanged(expected: Record) {
+    return new EvidenceConflict("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
+  }
+  function current(expected: Record, r = get(expected.id)) {
+    if (!sameRow(r, expected)) throw evidenceChanged(expected);
     return r;
   }
-  function update<T>(expected: Record, fn: (r: Record) => T, clearance?: ClearanceDispatch) {
+
+  function currentPhase(expected: Record, proof: LiveDispatch) {
+    const r = get(expected.id);
+    if (!matchesPhaseDispatch(expected, proof) || !matchesPhaseDispatch(r, proof)) throw evidenceChanged(expected);
+    const dispatch = currentExecution(r)!.dispatch;
+    // Both observations agree with the fresh proof. Compare the remaining handoff inputs normally.
+    const executions = expected.executions?.map(e => e.id === proof.runId ? { ...e, dispatch } : e);
+    return current({ ...expected, executions }, r);
+  }
+
+  function writeChecked<T>(read: () => Record, fn: (r: Record) => T) {
     return db
       .transaction(() => {
-        const r = current(expected, undefined, clearance);
+        const r = read();
         peer(r.hostId, r.workspace.planningRoot, r.id);
         const result = fn(r);
         save(r);
@@ -509,6 +510,16 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       })
       .immediate();
   }
+  function update<T>(expected: Record, fn: (r: Record) => T) {
+    return writeChecked(() => current(expected), fn);
+  }
+  function updatePhase<T>(expected: Record, proof: LiveDispatch, fn: (r: Record) => T) {
+    return writeChecked(() => currentPhase(expected, proof), r => {
+      currentExecution(r)!.dispatch = proof.target.identity;
+      return fn(r);
+    });
+  }
+
   // Release and resolve advance a counter that deleting handoffs never lowers.
   // A completed peer therefore invalidates a concurrent gate even after its
   // exclusive hold is released and its row is pruned.
@@ -685,12 +696,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     create: create.immediate,
     update,
     current,
-    clearance(expected: Record, dispatch: ClearanceDispatch, grant: (r: Record) => void) {
-      return update(expected, r => {
-        currentExecution(r)!.dispatch = dispatch.identity;
-        grant(r);
-      }, dispatch);
-    },
+    currentPhase,
+    updatePhase,
     close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
       const row = get(expected.id);
       if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");
@@ -715,10 +722,9 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return r;
     },
     rootGeneration,
-    reserve(expected: Record, intent: ArchiveIntent, pid: number, generation: number, nativeProcess?: ProcessIdentity) {
-      return update(expected, (r) => {
-        if (r.closed || r.quarantine || r.intent || r.outcome)
-          throw new Error("Archive handoff is closed, quarantined or already has an intent.");
+    reserve(expected: Record, proof: LiveDispatch, intent: ArchiveIntent, pid: number, generation: number, nativeProcess?: ProcessIdentity) {
+      return updatePhase(expected, proof, (r) => {
+        if (r.intent) throw new Error("Archive handoff already has an intent.");
         const planning = activePreparations().find(p => p.hostId === r.hostId && p.workspace.planningRoot === r.workspace.planningRoot);
         if (planning) conflict("Planning preparation at " + r.workspace.planningRoot, planning.id, planning.owner, "preparation");
         if (rootGeneration(r) !== generation)

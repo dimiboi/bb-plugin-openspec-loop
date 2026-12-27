@@ -3,8 +3,9 @@ import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { dispatchEvidence, exactInput, executionEvents, hasDispatchActivity, matchesExecution } from "./execution-evidence.ts";
-import { currentExecution, executionPrompt, executionView, preservesDispatch, promptDigest, workerMetadata, type PhaseExecution } from "./execution-record.ts";
+import { dispatchEvidence, exactInput, executionEvents, hasDispatchActivity, liveDispatch, matchesExecution } from "./execution-evidence.ts";
+import { currentExecution, executionPrompt, executionView, matchesDispatchTarget, mergeDispatch, preservesDispatch, promptDigest,
+  workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
 
@@ -18,10 +19,6 @@ const missingThread = (error: unknown) => error instanceof experimental_BbHttpEr
 // Longer than the SDK stop deadline, so concurrent owner and panel calls share one dispatch.
 const stopClaimMs = 10_000;
 class WorkerIdentityConflict extends Error {}
-
-function cancellationTarget({ attachment, dispatch }: PhaseExecution) {
-  return { attachment, dispatch };
-}
 
 export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   launchGate(r: Handoff): Promise<string | undefined>;
@@ -241,7 +238,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     return row;
   }
 
-  async function live(r: Handoff, e: PhaseExecution, threadId: string) {
+  async function live(r: Handoff, e: PhaseExecution, threadId: string): Promise<LiveDispatch> {
     if (r.closed || r.ownerStopped || r.quarantine || e.attachment?.workerId !== threadId ||
         r.boundRunId !== e.id || e.completion || e.cancellation)
       throw new Error("Wait read-only for a current, verified Loop attachment.");
@@ -251,11 +248,13 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     if (!matchesExecution(actual, e)) throw new Error("BB worker execution differs from the frozen Loop selection.");
     if (thread.archivedAt != null || !["starting", "active"].includes(thread.status))
       throw new Error("The exact Loop worker has no active turn.");
-    const dispatch = await readDispatch(e, threadId);
-    if (!dispatch?.live) throw new Error("Wait read-only for the exact accepted BB spawn turn.");
+    const identity = liveDispatch(await readDispatch(e, threadId));
+    if (!identity) throw new Error("Wait read-only for the exact accepted BB spawn turn.");
+    const proof: LiveDispatch = { runId: e.id, workerId: threadId, target: { kind: "live", identity } };
+    if (!matchesDispatchTarget(e, proof)) throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
     const blocked = await checks.launchGate(r);
     if (blocked) throw new Error(blocked);
-    return dispatch.live;
+    return proof;
   }
 
   function canRecheckStop(r: Handoff, e: PhaseExecution) {
@@ -268,14 +267,19 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   async function retryEvidence(r: Handoff, e: PhaseExecution) {
     if (!canRecheckStop(r, e)) return;
     const saved = e.cancellation!;
+    let proof: LiveDispatch;
     try {
       const thread = await verifyWorker(r, e, saved.workerId);
-      if (thread.archivedAt != null || thread.status !== "active" || !(await readDispatch(e, saved.workerId))?.live) return;
+      if (thread.archivedAt != null || thread.status !== "active") return;
+      const identity = liveDispatch(await readDispatch(e, saved.workerId));
+      if (!identity) return;
+      proof = { runId: e.id, workerId: saved.workerId, target: { kind: "live", identity } };
     } catch {
       return;
     }
     const fresh = records.execution(e.id);
-    if (fresh && canRecheckStop(fresh.handoff, fresh.attempt) && isDeepStrictEqual(fresh.attempt.cancellation, saved))
+    if (fresh && canRecheckStop(fresh.handoff, fresh.attempt) && isDeepStrictEqual(fresh.attempt.cancellation, saved) &&
+        matchesDispatchTarget(fresh.attempt, proof))
       return saved;
   }
 
@@ -294,31 +298,35 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       externalOwner?: string, retry?: PhaseExecution["cancellation"]) {
     const row = records.execution(runId);
     if (!row) return false;
-    const target = cancellationTarget(row.attempt);
-    const attached = target.attachment;
+    const attached = row.attempt.attachment;
     if (attached?.workerId !== workerId || row.attempt.completion ||
         !isDeepStrictEqual(row.attempt.cancellation, retry)) return false;
+    let proof: InspectedDispatch;
     try {
       const { thread, dispatch, queued } = await individualDispatch(row.handoff, row.attempt, workerId);
       if (thread.archivedAt != null) return false;
       if (dispatch) {
-        if (!dispatch.live || !["starting", "active"].includes(thread.status)) return false;
+        const identity = liveDispatch(dispatch);
+        if (!identity || !["starting", "active"].includes(thread.status)) return false;
+        proof = { runId, workerId, target: { kind: "live", identity } };
       } else {
         if (!attached.queueId || queued?.id !== attached.queueId) return false;
         if (hasDispatchActivity(await executionEvents(sdk, workerId))) return false;
+        proof = { runId, workerId, target: { kind: "queued", queueId: queued.id } };
       }
     } catch {
       return false;
     }
     const token = randomUUID();
     const claim = records.updateExecution(runId, (r, e) => {
-      if (!isDeepStrictEqual(cancellationTarget(e), target) || e.completion || !isDeepStrictEqual(e.cancellation, retry) ||
+      if (!matchesDispatchTarget(e, proof) || !isDeepStrictEqual(e.cancellation, retry) ||
           (retry && !canRecheckStop(r, e))) return false;
       const current = currentExecution(r)?.id === runId;
       const allowed = source === "external" ? externalOwner && canCancelExternal(r, e, externalOwner, workerId)
         : source === "abandoned" ? r.closed : current && r.ownerStopped && !r.closed;
       if (!allowed) return false;
       const at = Date.now();
+      if (proof.target.kind === "live") e.dispatch = proof.target.identity;
       e.cancellation = { workerId, source: retry?.source ?? source, at, state: "requested",
         claim: { token, until: at + stopClaimMs } };
       return true;
@@ -400,12 +408,15 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     const archivedAt = thread?.archivedAt;
     const observed = dispatch?.observed;
     records.updateExecution(runId, (_r, v) => {
-      if (v.attachment?.workerId !== workerId || (observed && !preservesDispatch(v.dispatch, observed))) return false;
-      const newCompletion = !v.completion && completion;
-      const newDispatch = observed && !preservesDispatch(observed, v.dispatch);
+      if (v.attachment?.workerId !== workerId) return false;
+      const merged = mergeDispatch(v.dispatch, observed);
+      const newDispatch = !isDeepStrictEqual(v.dispatch, merged);
+      const exactCompletion = completion?.queueId ? !v.dispatch :
+        !dispatch?.completion || preservesDispatch(v.dispatch, observed);
+      const newCompletion = !v.completion && exactCompletion && completion;
       const newArchive = !v.completion && archivedAt != null && v.workerArchivedAt !== archivedAt;
       if (newCompletion) v.completion = newCompletion;
-      if (newDispatch) v.dispatch = observed;
+      if (newDispatch) v.dispatch = merged;
       if (newArchive) v.workerArchivedAt = archivedAt;
       return !!(newCompletion || newDispatch || newArchive);
     });

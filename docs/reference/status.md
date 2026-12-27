@@ -123,6 +123,8 @@ Read `execution.diagnostic` for an unproven launch. Uncertain dispatch retains t
 
 `execution.cancellation` identifies the exact `workerId`, request time `at` and `source` (`owner`, `external` or `abandoned`). Its `state` is `requested`, `acknowledged` or `uncertain`. A bounded `leaseUntil` protects an outstanding request. An error can accompany uncertainty. After the claim ends, `retry` appears when BB still proves the original worker turn is active and eligible for an explicit owner Stop. An acknowledgement records BB's reply. Read `execution.completion` and check settlement separately. Owner stop stays in force until an eligible resume.
 
+Stop rechecks the exact queued message or original active turn before claiming cancellation. Saved evidence of competing activity blocks the BB request. A queued target that starts during the check also blocks that request. BB Stop acts on the whole worker thread, and activity can change after dispatch. See the [current evidence requirement](../../openspec/specs/openspec-change-loop/spec.md#requirement-current-evidence-governs-live-phase-actions-and-stop).
+
 When `execution.evidenceGap` is `queue-cancellation-unproven`, Loop lacks the exact cancellation or dispatch witness for the original queued message. Queue disappearance and thread archival cannot fill this gap. Inspect the exact attempt and keep the checkout held.
 
 ## Transition precedence

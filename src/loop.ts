@@ -23,6 +23,7 @@ import {
   ClaimConflict,
   EvidenceConflict,
   isAbandoned,
+  matchesPhaseDispatch,
   reserveAttempt,
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
@@ -1092,7 +1093,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     await checkBackgroundTasks(workerId);
     const events = await checkCommands(r, workerId);
     const dispatch = dispatchEvidence(events, bb.pluginId, e);
-    const queuedCancellation = e.completion.kind === "cancelled" && e.completion.queueId &&
+    if (!preservesDispatch(e.dispatch, dispatch?.observed))
+      throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
+    const queuedCancellation = e.completion.kind === "cancelled" && e.completion.queueId && !e.dispatch &&
       e.completion.queueId === e.attachment?.queueId && !hasDispatchActivity(events);
     if (!queuedCancellation && (!dispatch?.completion || dispatch.completion.requestId !== e.completion.requestId ||
         dispatch.completion.turnId !== e.completion.turnId || dispatch.completion.kind !== e.completion.kind ||
@@ -1111,7 +1114,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (!isDeepStrictEqual(tail, events.at(-1))) throw new Error("BB dispatch events changed during the worker recheck");
     if (checked) await recheckDeclines(bb.sdk, checked.declines);
     await checkTerminals(workerId);
-    if (dispatch?.completion && "turnId" in dispatch.observed) {
+    if (dispatch?.completion && dispatch.observed.turnId !== undefined) {
       const { turnId, startedAt } = dispatch.observed;
       const call = { id: e.call, turnId, startedAt, finishedAt: dispatch.completion.at };
       return { ...call, permission: permissionFromEvents(call, workerId, events) };
@@ -1570,8 +1573,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new Error("Wait read-only for a current, bound Loop submission.");
     if (attempt.phase !== input.phase) throw new Error("Phase differs from the current Loop assignment.");
     if (attempt.attachment?.workerId === thread) bound.call = attempt.call;
-    const dispatch = await execution.live(r, attempt, thread);
-    return { attempt, call: { id: attempt.call, startedAt: dispatch.startedAt, turnId: dispatch.turnId }, dispatch };
+    const proof = await execution.live(r, attempt, thread);
+    const { startedAt, turnId } = proof.target.identity;
+    return { attempt, call: { id: attempt.call, startedAt, turnId }, proof };
   }
   function clearanceEvidence(r: Handoff, current: Evidence, open?: Rechecks) {
     const latest = Object.entries(r.evidence ?? {});
@@ -1679,7 +1683,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   }
   async function phaseStep(r: Handoff, thread: string, input: Input, bound: { call?: string }) {
     const { action, phase: stage } = input;
-    const { attempt: direct, call, dispatch: initialDispatch } = await live(r, thread, input, bound);
+    const { attempt: direct, call, proof } = await live(r, thread, input, bound);
+    const recheckDispatch = async () => {
+      const final = await live(r, thread, input);
+      if (!preservesDispatch(proof.target.identity, final.proof.target.identity))
+        throw new Error("BB dispatch evidence changed during " + action + ".");
+      return final;
+    };
     const opts = options(r);
     const source = r.skills[stage as SkillPhase];
     if (stage in phaseSkills && !source) throw new Error("Missing installed skill selection for " + stage);
@@ -1784,10 +1794,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           : undefined;
       const approved = stage === "Review" && !r.latest && !r.approved
         ? await host.call("approvedPlan", r.workspace, opts) : undefined;
-      const final = await live(r, thread, input);
+      const final = await recheckDispatch();
       await directInventory(r, direct, thread);
-      if (!preservesDispatch(initialDispatch, final.dispatch))
-        throw new Error("BB dispatch evidence changed during clearance.");
       if ((await host.call("snapshot", r.workspace, opts)).full !== before.full)
         throw new Error("Inputs changed during " + stage + " clearance.");
       if (predecessorCall && predecessor) {
@@ -1797,11 +1805,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       const evidence = stage === "Archive" ? clearanceEvidence(r, before)
         : clearanceEvidence(r, before, outstandingRechecks(r));
       if (r.clearance?.call === call.id && r.clearance.child === thread) {
-        records.current(r);
+        records.currentPhase(r, final.proof);
         if (before.full !== r.clearance.before.full && !r.intent)
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
-        records.clearance(r, { runId: direct.id, workerId: thread, identity: final.dispatch }, (v) => {
+        records.updatePhase(r, final.proof, (v) => {
           const grants = v.writerEvidence.grants;
           if (!grants.some(w => w.run === v.boundRunId && w.call === call.id && w.child === thread))
             grants.push({ run: v.boundRunId!, attempt: v.args.attempt, call: call.id, child: thread, phase: stage });
@@ -1843,7 +1851,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if ((await host.call("snapshot", r.workspace, opts)).full !== c.before.full)
         throw new Error("Inputs changed before phase work. Repeat the independent check.");
       await checkPlanningRoot(r);
-      records.update(r, (v) => {
+      records.updatePhase(r, proof, (v) => {
         v.clearance!.opened = true;
         if (stage === "Apply") v.started = true;
       });
@@ -1879,16 +1887,16 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
             throw new Error("Archive gates changed before invocation.");
           assessed = refreshed;
         }
-        await live(r, thread, input);
+        const final = await recheckDispatch();
         const identity = await host.call("processIdentity", input.pid, opts);
-        records.reserve(r, assessed, input.pid, generation, identity);
+        records.reserve(r, final.proof, assessed, input.pid, generation, identity);
         return { invocation: assessed.invocation };
       }
     }
     if (action !== "result" || !input.result) throw new Error("Unexpected phase operation.");
     const running = await listBackgroundTasks(thread).catch(() => []);
     if (running.length) {
-      records.current(r);
+      records.currentPhase(r, proof);
       return { accepted: false, correction: {
         action: "result" as const,
         tasks: running.map(({ itemId, description }) => ({ id: itemId, description })),
@@ -1968,7 +1976,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
     if ((await host.call("snapshot", r.workspace, opts)).full !== after.full)
       throw new Error("Inputs changed while recording phase evidence.");
-    const final = await live(r, thread, input);
+    const final = await recheckDispatch();
     if (!permission) {
       const latePermission = await nativePermission(final.call, thread);
       if (latePermission) {
@@ -1989,11 +1997,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       const repeated = matchesResult(replay);
       const audit = observation && (!repeated || !isDeepStrictEqual(observation, replay.blocker));
       if (!audit && !input.processes?.length) {
-        records.current(r);
+        records.currentPhase(r, final.proof);
         if (repeated) return { accepted: true };
         throw new Error("A result is already accepted for this Loop call.");
       }
-      records.update(r, v => {
+      records.updatePhase(r, final.proof, v => {
         if (audit && !v.acceptances?.some(entry => entry.superseded && entry.run === direct.id &&
             entry.fingerprint === after.full && matchesResult(entry) && isDeepStrictEqual(entry.blocker, observation))) {
           keepAcceptance(v, { run: direct.id, attempt: direct.attempt, child: thread, call: call.id, phase: stage,
@@ -2076,13 +2084,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       }
       keepAcceptance(v, acceptance);
     }
-    try { records.update(r, saveResult); } catch (error) {
+    try { records.updatePhase(r, final.proof, saveResult); } catch (error) {
       if (!(error instanceof EvidenceConflict) || input.processes?.length) throw error;
       const current = records.get(r.id);
       const winner = currentAcceptance(current, direct.id);
-      if (!winner || current.closed || current.ownerStopped || current.quarantine ||
-          currentExecution(current)?.id !== direct.id || current.boundRunId !== direct.id ||
-          currentExecution(current)?.completion || currentExecution(current)?.cancellation ||
+      if (!winner || !matchesPhaseDispatch(current, final.proof) ||
           !isDeepStrictEqual(current.clearance, c) || winner.fingerprint !== after.full || !matchesResult(winner) ||
           (observation && !isDeepStrictEqual(observation, winner.blocker))) throw error;
       // The exact duplicate can acknowledge the winner without replaying the transaction.

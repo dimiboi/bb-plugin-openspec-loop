@@ -57,6 +57,12 @@ Workers and the owning parent thread are models: their output varies between run
 - Validation errors from Loop's tool go back to the same worker in the same call. Otherwise the run ends and the parent decides. Limit any repeat to one identical attempt after a failure that carries no information. Never add automatic retries. No normalising or fallbacks in code.
 - In claim, handoff and archive code, catch only the conflict you expect and let anything else surface.
 
+## Review state transitions
+
+- Trace every caller that can commit the transition. Put the decision in one place, list the facts it depends on and check them against the latest durable state at commit. Remove duplicate decisions when the same proof covers them.
+- Review what a stale read can overwrite, which compatible facts can merge, and where an external call leaves local control. Keep status projections, bookkeeping and historical settlement out of a live action's permission check unless they supply a required fact.
+- Require a deterministic race and an ordinary passing control. Assert the saved state and the action or side-effect count. For example, after Stop reads a clean turn, an inspection that records competing activity must prevent the BB call while preserving the owner stop. An inspection that records the same original request must allow one call when Stop independently proves the exact live turn.
+
 ## Keep the repository public
 
 This repository is public. Specs, docs, code, tests, commit messages and branch names must stand on their own for an outside reader.

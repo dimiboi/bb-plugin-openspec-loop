@@ -12,13 +12,43 @@ export interface DispatchIdentity {
   startedAt: number;
 }
 
-export type DispatchObservation = { requestId: string } | DispatchIdentity;
+export type DispatchObservation = (
+  { requestId: string; turnId?: never; startedAt?: never } | DispatchIdentity
+) & { competing?: true };
+
+export type LiveDispatch = {
+  runId: string;
+  workerId: string;
+  target: { kind: "live"; identity: DispatchIdentity };
+};
+export type InspectedDispatch = LiveDispatch | {
+  runId: string;
+  workerId: string;
+  target: { kind: "queued"; queueId: string };
+};
 
 export function preservesDispatch(previous: DispatchObservation | undefined, observed: DispatchObservation | undefined) {
   if (!previous) return true;
   if (!observed || previous.requestId !== observed.requestId) return false;
-  return !("turnId" in previous) ||
-    ("turnId" in observed && previous.turnId === observed.turnId && previous.startedAt === observed.startedAt);
+  return previous.turnId === undefined ||
+    (previous.turnId === observed.turnId && previous.startedAt === observed.startedAt);
+}
+
+export function mergeDispatch(saved: DispatchObservation | undefined, observed: DispatchObservation | undefined) {
+  if (!saved || !observed) return observed ?? saved;
+  const extendsSaved = preservesDispatch(saved, observed);
+  const progress = extendsSaved ? observed : saved;
+  // A shorter observation cannot erase progress or disqualifying activity already recorded.
+  return saved.competing || observed.competing || (!extendsSaved && !preservesDispatch(observed, saved))
+    ? { ...progress, competing: true as const }
+    : progress;
+}
+
+export function matchesDispatchTarget(e: PhaseExecution, { runId, workerId, target }: InspectedDispatch) {
+  if (e.id !== runId || e.attachment?.workerId !== workerId || e.completion || e.workerArchivedAt != null)
+    return false;
+  return target.kind === "queued" ? target.queueId === e.attachment.queueId && !e.dispatch
+    : !e.dispatch?.competing && preservesDispatch(e.dispatch, target.identity);
 }
 
 export interface PhaseExecution {
@@ -94,7 +124,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
   const current = currentExecution(r)?.id === e.id;
   const attachment = e.attachment;
   const workerId = attachment?.workerId;
-  const startedAt = e.dispatch && "startedAt" in e.dispatch ? e.dispatch.startedAt : undefined;
+  const startedAt = e.dispatch?.startedAt;
   const queued = !!attachment?.queueId && !e.dispatch;
   const expiredDispatch = current && e.dispatchedAt !== undefined && (r.submission?.leaseUntil ?? Infinity) <= Date.now();
   const held = !workerId && (e.launchHeld || expiredDispatch || (current && (r.closed || r.ownerStopped)));
@@ -111,7 +141,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     runId: e.id, handoffId: r.id, phase: e.phase, title: e.title, attempt: e.attempt, callId: e.call, predecessor: e.predecessor,
     ownerThreadId: r.owner, change: r.request.change, reservedAt: e.reservedAt, dispatchedAt: e.dispatchedAt,
     current, state, active: active && state !== "held" && state !== "archived",
-    canStop: active && r.boundRunId === e.id && (state === "queued" || state === "running"),
+    canStop: active && r.boundRunId === e.id && !e.dispatch?.competing && (state === "queued" || state === "running"),
     workerId, attachedAt: attachment?.at, startedAt, workerArchivedAt: e.workerArchivedAt,
     evidenceGap,
     diagnostic: evidenceGap ? "Awaiting exact BB cancellation or dispatch evidence for the original queued message."
