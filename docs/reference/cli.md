@@ -1,6 +1,6 @@
 # CLI reference
 
-Run `bb openspec-loop` in a BB project thread. Use the owning parent for handoff controls. Where the syntax says `<handoff-or-run>`, use the handoff ID or its bound BB Workflows run ID.
+Run `bb openspec-loop` in a BB project thread. Use the owning parent for handoff controls. Where the syntax says `<handoff-or-run>`, use the handoff ID or a retained Loop run ID.
 
 ## Syntax
 
@@ -8,8 +8,8 @@ Run `bb openspec-loop` in a BB project thread. Use the owning parent for handoff
 bb openspec-loop prepare <change> --brief <agreed-brief-text> [--existing-plan] [--store <id>] [--checkout <path>] [--json]
 bb openspec-loop release <preparation-id> [--json]
 bb openspec-loop start [<change>] [--store <id>] [--checkout <path>] [--json]
-bb openspec-loop status [<handoff-or-run>] [--workflow <run-id>] [--json]
-bb openspec-loop advance <completed-stock-run-id> [--json]
+bb openspec-loop status [<handoff-or-run>] [--json]
+bb openspec-loop advance <completed-run-id> [--json]
 bb openspec-loop close <handoff-or-run> [--abandon-unbound <attempt>] [--json]
 bb openspec-loop stop <handoff-or-run> [--json]
 bb openspec-loop resume <handoff-or-run> [--verify-only] [--json]
@@ -36,8 +36,8 @@ See [Start a handoff](../guides/start.md).
 
 | Command | Use and constraints |
 | --- | --- |
-| `status` | Look up a preparation, handoff or bound run. A preparation ID resolves to the delivery handoff after promotion. With no ID, several open records return a saved summary list. A lone active preparation returns its receipt. Otherwise Loop reads the parent's latest handoff, or returns JSON `null` if none exists. The optional `--workflow` hint is ignored. |
-| `advance` | Use the exact completed Workflows run ID from the notice to the owning parent. Loop checks settlement and inputs before applying the fixed transition table to the current saved outcome. Concurrent or repeated calls for that run share one successor reservation. If the run reports `settling`, retry the same ID within the settlement window. |
+| `status` | Look up a preparation, handoff or exact run. A preparation ID resolves to the delivery handoff after promotion. With no ID, several open records return a saved summary list. A lone active preparation returns its receipt. Otherwise Loop reads the parent's latest handoff, or returns JSON `null` if none exists. |
+| `advance` | Use the exact completed Loop run ID from the notice to the owning parent. Loop checks settlement and inputs before applying the fixed transition table to the current saved outcome. Concurrent or repeated calls for that run share one successor reservation. If the run reports `settling`, retry the same ID within the settlement window. |
 
 See [Status JSON](status.md) and [Follow progress](../guides/follow-progress.md).
 
@@ -45,16 +45,16 @@ See [Status JSON](status.md) and [Follow progress](../guides/follow-progress.md)
 
 | Command | Use and constraints |
 | --- | --- |
-| `stop` | Save an owner stop, retain the claim and request cancellation of the bound run or a run Workflows already acknowledged. Loop saves the stop even during a peer's archive hold. A cancellation failure still returns the report. Check `cancellation.error` and use the command in `cancellation.retry` when offered. |
+| `stop` | Save an owner stop for the current attempt, retain the claim and request cancellation of the exact attached worker. Loop saves the stop even during a peer's archive hold. A cancellation failure still returns the report. Check `execution.cancellation` for the request outcome and any eligible retry command. Use status to inspect completion and settlement. |
 | `answer` | Record a nonblank answer for the exact handoff, current attempt and pending decision IDs. The receipt is `{ "accepted": true }`. Use `resume` after settlement to proceed with the answer. Native permission decisions use the original BB interaction or applicable policy. |
-| `resume` | Resume after the bound run and its stock predecessors settle. The eligible route starts a fresh Review, an owner-directed revision or a Verify from a matching Apply checkpoint. For an explicit direct Verify request, use `--verify-only` on an eligible bound handoff. Ordinary resume can also recover an expired unbound reservation or inspect a closed handoff or one with an archive intent. |
-| `close` | Close a settled handoff before archive intent, including eligible cases where stock history expired. To abandon an initial unbound submission without execution evidence, use `--abandon-unbound` with the exact handoff ID and attempt. Repeating close returns the saved disposition. Closed handoffs are retained for 30 days. |
+| `resume` | Resume after the current attempt and its predecessors settle. The eligible route starts a fresh Review, an owner-directed revision or a Verify from a matching Apply checkpoint. For an explicit direct Verify request, use `--verify-only` on an eligible bound handoff. Ordinary resume can also recover an expired unbound reservation or inspect a closed handoff or one with an archive intent. |
+| `close` | Close before archive intent after full settlement, including after a proved no-worker rejection. To abandon an initial unbound submission without execution evidence, use `--abandon-unbound` with the exact handoff ID and attempt. Repeating close returns the saved disposition. Closed handoffs are retained for 30 days. |
 | `resolve` | Accept an inspected open archive intent on the owner's instruction. Supply the exact handoff ID, intent ID and saved observation digest. Loop rechecks the disk observation and settlement before release. An exact replay returns the recorded resolution. |
 
-**Check the binding first.** If the report has no `workflowId`, inspect the handoff with `status`. Avoid `resume` as a probe, even with `--verify-only`. The current implementation can [complete an expired reservation](../../src/loop.ts) and launch its original phase before checking direct Verify eligibility.
+**Check the binding first.** Use `status` to check `execution.state` and the verified `execution.workerId`. Avoid `resume` as a probe, even with `--verify-only`. The current implementation can [complete an expired reservation](../../src/loop.ts) and launch its original phase before checking direct Verify eligibility.
 
 See [Review, repair and resume](../guides/review-repair-resume.md) and [Close out a handoff](../guides/close-out.md).
 
 ## Worker command
 
-`phase` and the `openspec_loop_phase` tool are for Workflows workers. Pass one JSON object with `action`, `handoff`, `attempt` and `phase`. The available actions are `begin`, `opened`, `result`, `observe`, `archive-info` and `authorize`. The schema also accepts action-specific `result`, `decision`, `processes` and `pid` fields. See [Phases and outcomes](phases.md).
+`phase` and the `openspec_loop_phase` tool are for assigned Loop workers. Pass one JSON object with `action`, `handoff`, `attempt` and `phase`. The available actions are `begin`, `opened`, `result`, `observe`, `archive-info` and `authorize`. The schema also accepts action-specific `result`, `decision`, `processes` and `pid` fields. See [Phases and outcomes](phases.md).

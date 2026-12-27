@@ -1,11 +1,11 @@
-"""Opt-in stock BB continuation probe. Imports and unit tests launch no agents.
+"""Opt-in Loop parent wake-up probe. Imports and unit tests launch no agents.
 
 Raw events and Codex session records remain in memory. Reports contain only
 allowlisted assertions, counts and role aliases, never prompts or identifiers.
 """
-import hashlib
 import json
 import re
+from shlex import join as shell_join
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,23 +16,20 @@ from bb_test_instance import NODE
 FIXTURE = Path(__file__).parent / "fixtures" / "bb-live"
 PARENT = {"provider": "codex", "model": "gpt-6-luna", "reasoningLevel": "medium"}
 CHILD = {**PARENT, "reasoningLevel": "low"}
-NAMES = ("live-first", "live-second")
+PHASES = ("Review", "Apply")
 
 
 def _notice(event, run_id=None):
     data = event.get("data", {})
     inputs = data.get("input", [])
-    pattern = (r"^\[BB workflow finished · (" + re.escape(run_id) + r")\]" if run_id else
-               r"^\[BB workflow finished · (wfr_[a-zA-Z0-9_-]+)\]")
-    fallback = (r"^\[BB workflow " + re.escape(run_id) + r"\]" if run_id else
-                r"^\[BB workflow wfr_[a-zA-Z0-9_-]+\]")
+    run = re.escape(run_id) if run_id else r"loop_[\w-]+"
+    pattern = rf"^OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run {run} ended \(\w+\)\."
     return (event.get("type") == "client/turn/requested"
-            and data.get("originPluginId") == "workflows"
-            and bool(inputs)
-            and all(i.get("visibility") == "agent-only" for i in inputs)
-            and any(i.get("type") == "text" and
-                    (re.match(pattern, i.get("text", "")) or re.match(fallback, i.get("text", "")))
-                    for i in inputs))
+            and data.get("originPluginId") == "openspec-loop"
+            and len(inputs) == 1
+            and inputs[0].get("visibility") == "agent-only"
+            and inputs[0].get("type") == "text"
+            and bool(re.match(pattern, inputs[0].get("text", ""))))
 
 
 def classify_interventions(events_by_thread):
@@ -52,7 +49,7 @@ def classify_interventions(events_by_thread):
             if event.get("type") == "client/turn/requested":
                 if not initial:
                     initial = True
-                elif not _notice(event):
+                elif role != "parent" or not _notice(event):
                     actor = data.get("actor")
                     origin = actor.get("kind") if isinstance(actor, dict) else data.get("initiator")
                     if origin in ("user", "human"):
@@ -150,8 +147,7 @@ def assess(evidence):
     parent = evidence.get("parent")
     events_by_thread = evidence.get("events", {})
     events = events_by_thread.get(parent, [])
-    runs = evidence.get("runs", [])
-    calls = evidence.get("calls", [])
+    attempts = evidence.get("attempts", [])
     completed, started = _turns(events, "completed"), _turns(events, "started")
     interventions = classify_interventions(events_by_thread)
     assertions, missing = {}, []
@@ -163,59 +159,61 @@ def assess(evidence):
 
     check("completeEventHistory", evidence.get("eventsComplete") is True,
           evidence.get("eventsComplete") is not None)
-    check("twoWorkflows", len(runs) == 2)
-    check("twoChildCalls", len(calls) == 2)
+    check("twoPhaseAttempts", len(attempts) == 2)
     check("boundedParentTurns", 2 <= len(started) <= 3)
     check("noInterventions", interventions["count"] == 0, interventions["count"] != "unknown")
     check("noPendingInteractions", interventions["pendingCount"] == 0)
-    check("fixtureResult", evidence.get("fixtureResult") is True,
-          evidence.get("fixtureResult") is not None)
+    check("fixtureResult", evidence.get("fixtureResult") is True, evidence.get("fixtureResult") is not None)
     check("noFallback", not any(e.get("type") == "provider/modelFallback"
                                for rows in events_by_thread.values() for e in rows))
     check("noDriverNudge", not evidence.get("driverNudges"))
-    check("noUnexpectedThreads", evidence.get("threadCount") == 3,
-          evidence.get("threadCount") is not None)
-    if len(runs) == 2 and len(calls) == 2:
-        first, second = sorted(runs, key=lambda r: r.get("createdAt", 0))
-        ordered_calls = [next((c for c in calls if c.get("runId") == r.get("id")), {})
-                         for r in (first, second)]
-        children = [c.get("childThreadId") for c in ordered_calls]
-        check("expectedWorkflowSources", [r.get("name") for r in (first, second)] == list(NAMES)
-              and all(r.get("sourceHash") == evidence.get("sourceHashes", {}).get(r.get("name"))
-                      and r.get("sourceHash") for r in runs))
-        check("sameParent", bool(parent) and all(r.get("originThreadId") == parent for r in runs))
+    check("noUnexpectedThreads", evidence.get("threadCount") == 3, evidence.get("threadCount") is not None)
+    if len(attempts) == 2:
+        from bb_live_revision import advances_run, handling_turn, _event_before
+        first, second = attempts
+        children = [a.get("workerId") for a in attempts]
+        check("exactAttemptChain", [a.get("phase") for a in attempts] == list(PHASES)
+              and first.get("handoffId") and first["handoffId"] == second.get("handoffId")
+              and first.get("predecessor") is None and second.get("predecessor") == first.get("runId")
+              and all(len({a.get(key) for a in attempts} - {None}) == 2
+                      for key in ("runId", "attempt", "callId")))
+        check("sameParent", bool(parent) and all(a.get("ownerThreadId") == parent for a in attempts))
         check("distinctChildren", all(children) and len(set(children + [parent])) == 3)
-        check("childrenSucceeded", all(c.get("status") == "succeeded" for c in calls))
-        check("runsSucceeded", all(r.get("status") == "succeeded" for r in runs))
-        check("requestedChildSelections", all(
-            {"provider": c.get("resolvedProvider"), "model": c.get("resolvedModel"),
-             "reasoningLevel": c.get("resolvedReasoningLevel")} == CHILD for c in calls))
-        check("noRetries", all(not c.get("providerRetryAttempts") and not c.get("repairAttempts")
-                               and not c.get("replayedFromCallId") for c in calls)
-              and all(len(_turns(events_by_thread.get(child, []), "started")) == 1 for child in children))
-        notices = [e for e in events if _notice(e, first.get("id"))]
-        # The same parent turn sequence must end, receive the first completion,
-        # open a new turn, and dispatch the second workflow inside that turn.
-        wake = next((e for e in started if completed and _time(e) is not None
-                     and _time(completed[0]) is not None and _time(e) > _time(completed[0])), None)
-        check("firstDispatchInsideLaunchTurn", bool(started) and bool(completed) and
-              _before(_time(started[0]), first.get("createdAt"), _time(completed[0])), bool(started) and bool(completed))
-        check("firstTurnYielded", bool(completed) and completed[0].get("data", {}).get("status") == "completed",
-              bool(completed))
-        barrier = evidence.get("barrierReleasedAt")
-        check("barrierAfterYield", bool(completed) and _before(_time(completed[0]), barrier, first.get("finishedAt")),
-              bool(completed) and barrier is not None and first.get("finishedAt") is not None)
-        check("completionNotice", bool(notices), bool(events))
-        check("wakeThenSecondDispatch", bool(completed) and bool(notices) and bool(wake)
-              and _before(_time(completed[0]), first.get("finishedAt"), _time(notices[0]),
-                          _time(wake), second.get("createdAt")),
-              bool(completed) and bool(notices) and wake is not None)
-        wake_end = next((e for e in completed if wake and e.get("scope", {}).get("turnId") ==
-                         wake.get("scope", {}).get("turnId")), None)
-        check("dispatchInsideWakeTurn", bool(wake_end) and
-              _before(second.get("createdAt"), _time(wake_end)), wake_end is not None)
-        check("completionDelivered", first.get("notificationOutcome") == "delivered",
-              first.get("notificationOutcome") is not None)
+        check("exactWorkerTurns", evidence.get("exactWorkerTurns") is True,
+              evidence.get("exactWorkerTurns") is not None)
+        check("acceptedResults", evidence.get("acceptedResults") is True,
+              evidence.get("acceptedResults") is not None)
+        check("requestedChildSelections", all(a.get("selection") == CHILD for a in attempts))
+        check("noRetries", all(len(_turns(events_by_thread.get(child, []), "started")) == 1 for child in children))
+        handling = handling_turn(events, first["runId"], strict=True)
+        end = completed[0] if completed else {}
+        first_finished = first.get("completion", {}).get("at")
+        check("firstDispatchInsideLaunchTurn", bool(started) and
+              _before(_time(started[0]), first.get("dispatchedAt"), _time(end)))
+        check("firstTurnYielded", end.get("data", {}).get("status") == "completed")
+        check("barrierAfterYield", _before(_time(end), evidence.get("barrierReleasedAt"), first_finished))
+        check("completionNoticeAccepted", bool(handling) and not handling["steered"])
+        check("wakeThenSecondDispatch", bool(handling) and
+              _before(_time(end), first_finished, _time(handling["notice"]),
+                      _time(handling["start"]), second.get("dispatchedAt")))
+        advances = []
+        if handling:
+            turn = handling["start"].get("scope", {}).get("turnId")
+            for event in events:
+                if event.get("scope", {}).get("turnId") != turn:
+                    continue
+                item = event.get("data", {}).get("item", {})
+                if item.get("type") != "commandExecution" or not advances_run(item.get("command", ""), first["runId"]):
+                    continue
+                if event["type"] == "item/started" and _event_before(handling["accepted"], event):
+                    advances.append(event)
+            check("dispatchInsideExactAdvance", len(advances) == 1 and
+                  _time(advances[0]) <= second.get("dispatchedAt", -1)
+                  and _before(second.get("dispatchedAt"), _time(handling["end"] or {})))
+        else:
+            check("dispatchInsideExactAdvance", False)
+        check("completionDelivered", first.get("notice", {}).get("state") == "sent",
+              first.get("notice") is not None)
     elif not evidence.get("eventsComplete"):
         missing.append("continuationChain")
 
@@ -245,9 +243,9 @@ def assess(evidence):
             "assertions": assertions, "missingEvidence": missing,
             "interventionCount": interventions["count"], "interventions": interventions,
             "parentTurns": len(started), "parentWakeUps": max(0, len(started) - 1),
-            "childDispatches": len(calls), "effectiveSelections": selections,
-            "notificationOutcomes": [r.get("notificationOutcome") if r.get("notificationOutcome") in
-                                     ("pending", "delivered", "abandoned") else "unavailable" for r in runs],
+            "childDispatches": sum(bool(a.get("workerId")) for a in attempts), "effectiveSelections": selections,
+            "notificationOutcomes": [a.get("notice", {}).get("state") if a.get("notice", {}).get("state") in
+                                     ("sending", "sent", "uncertain", "unavailable") else "unavailable" for a in attempts],
             "usage": _usage(events_by_thread)}
 
 
@@ -341,34 +339,38 @@ def preflight(instance, diagnostics=None, deadline=None):
 def _seed(instance):
     fixture = instance.checkout / "tests/fixtures/bb-live"
     shutil.copytree(FIXTURE, fixture)
-    workflows = instance.checkout / ".bb/workflows"
-    workflows.mkdir(parents=True, exist_ok=True)
-    hashes = {}
-    for name, file in zip(NAMES, ("first.js", "second.js")):
-        source = (FIXTURE / file).read_bytes()
-        (workflows / (name + ".js")).write_bytes(source)
-        hashes[name] = hashlib.sha256(source).hexdigest()
-    return hashes
+    barrier = instance.root / "review-release"
+    design = instance.checkout / "openspec/changes/show-greeting/design.md"
+    check = shell_join([NODE, "tests/fixtures/bb-live/step.mjs", str(barrier)])
+    with design.open("a") as out:
+        out.write("\n## Agreed Review check\n\n"
+                  f"During independent Review, run `{check}` "
+                  "in the foreground before submitting the Review result. Wait for the driver "
+                  "to release this read-only fixture barrier and record the successful check.\n")
+    return barrier
 
 
 def _fixture_result(checkout):
+    from bb_trial import greeting_outputs
     try:
-        return (json.loads((checkout / ".live-probe/greeting.json").read_text()) == {"message": "Hello, Ada!"}
-                and json.loads((checkout / ".live-probe/checked.json").read_text()) ==
-                {"checked": True, "message": "Hello, Ada!"})
-    except (OSError, ValueError):
+        greeting_outputs(checkout)
+    except (AssertionError, OSError, subprocess.SubprocessError, ValueError):
         return False
+    return True
 
 
 def run_live(instance, report, timeout=180):
-    """Update a caller-owned report; never send a post-handoff parent message."""
+    """Observe one Review and one Apply after a single authorized parent input."""
+    from bb_live_revision import _rpc
+    from bb_scripted_revision import saved_acceptance
+    from bb_trial_evidence import phase_observation
+
     start = time.monotonic()
     live = report.setdefault("live", {})
     live.update(selected={"parent": PARENT.copy(), "children": CHILD.copy(), "serviceTier": "default"},
                 authentication={"method": "native-codex-login", "available": False},
-                usage={"available": False, "reason": "not-observed"}, controls=[])
-    timeout = min(max(float(timeout), 1), 300)
-    deadline = start + timeout
+                usage={"available": False}, controls=[])
+    deadline = start + min(max(float(timeout), 1), 300)
     reason = preflight(instance, diagnostics=live["authentication"], deadline=deadline)
     if reason:
         report["status"] = "blocked"
@@ -377,103 +379,82 @@ def run_live(instance, report, timeout=180):
                     interventionCount=0, elapsedSeconds=round(time.monotonic() - start, 3))
         return
     live["authentication"]["available"] = True
-    evidence = {"events": {}, "runs": [], "calls": [], "effective": {}, "sourceHashes": {},
-                "eventsComplete": None, "fixtureResult": False, "threadCount": None}
-    parent, context, known_runs, known_threads = None, None, set(), set()
+    evidence = {"events": {}, "attempts": [], "effective": {}, "eventsComplete": None}
+    known_threads = set()
+    barrier = None
     operation = "seed-fixture"
     try:
-        evidence["sourceHashes"] = _seed(instance)
-        operation = "configure-workflow-limits"
-        for key, value in (("maxActiveRuns", 1), ("maxAgentCalls", 1), ("maxConcurrentAgents", 1),
-                           ("totalRunTimeoutMs", max(60000, int(timeout * 1000)))):
-            instance.bb("plugin", "config", "workflows", "set", key, str(value))
-        # Disable the separate automatic retry plugin. Workflow history and
-        # turn counts are still checked for internal retries and extra work.
-        operation = "disable-provider-retry"
+        barrier = _seed(instance)
+        operation = "configure-loop"
         instance.bb("plugin", "disable", "provider-retry")
-        assignment = instance.checkout / "live-assignment.txt"
+        _rpc(instance, "savePreferences", {"projectId": instance.project_id, "phases": list(PHASES),
+                                            "selection": CHILD})
+        assignment = instance.root / "live-assignment.txt"
         assignment.write_text(
-            "You are authorized to perform exactly these two steps with stock BB workflows. "
-            "Call bb_workflow_run once with name live-first and args " + json.dumps({"node": NODE}) + ". "
-            "Emit its returned previewDirective and END YOUR TURN immediately, while it runs. "
-            "Do not wait, poll, sleep, or inspect files. BB will wake this same thread on completion. "
-            "On the successful first workflow completion notification, call bb_workflow_run once with "
-            "name live-second and the same args, emit its previewDirective and end your turn. "
-            "On the second completion report its result. Do not call any other agents or workflows, "
-            "retry, edit fixtures, release the barrier, or ask for approval or further instructions.\n")
-        # Queue the ONE initial assignment to let the driver validate the exact
-        # sources in this origin's environment before any paid parent turn.
+            "Use the installed openspec-loop skill. Start Review once for the prepared show-greeting change. "
+            "Return its preview and end your turn immediately. Do not monitor, sleep or poll. "
+            "When BB sends Review completion, run bb openspec-loop advance with that exact completed run ID "
+            "to launch Apply; emit the new preview and end your turn. On Apply completion report its outcome "
+            "without advancing. Authorize only those two phases. Do not retry, modify the plan or release the fixture barrier.\n")
         operation = "prepare-origin-environment"
         prepared = instance.bb("environment", "create", "--project", instance.project_id,
                                "--machine", instance.machine["id"], "--provider", "project-checkout",
                                "--inputs", json.dumps({"path": str(instance.checkout)}))
-        environment_id = prepared.get("environment", prepared)["id"]
-        operation = "schedule-initial-assignment"
+        operation = "launch-parent"
         spawned = instance.bb("thread", "spawn", "--project", instance.project_id,
-                              "--environment", environment_id,
+                              "--environment", prepared.get("environment", prepared)["id"],
                               "--provider", PARENT["provider"], "--model", PARENT["model"],
                               "--reasoning-level", PARENT["reasoningLevel"], "--service-tier", "default",
-                              "--permission-mode", "auto", "--prompt-file", str(assignment), "--send-at", "1h")
+                              "--permission-mode", "accept-edits", "--prompt-file", str(assignment))
         parent = spawned.get("thread", spawned)["id"]
         evidence["parent"] = parent
         known_threads.add(parent)
-        context = {"BB_THREAD_ID": parent}
-        operation = "validate-workflow-sources"
-        for name in NAMES:
-            instance.bb("workflows", "validate", "--name", name, context=context)
-        operation = "read-initial-assignment"
-        queued = instance.bb("thread", "queue", "list", parent)
-        if isinstance(queued, dict):
-            queued = queued.get("messages", queued.get("items", []))
-        if len(queued) != 1:
-            raise RuntimeError("initial-assignment-unavailable")
-        operation = "send-initial-assignment"
-        instance.bb("thread", "queue", "send", parent, queued[0]["id"])
         live["controls"].append({"kind": "initial-assignment", "actor": "driver"})
         while time.monotonic() < deadline:
-            operation = "observe-workflows"
-            runs = instance.bb("workflows", "list", "--limit", "20", context=context)
-            evidence["runs"], evidence["calls"] = [], []
-            for run in runs:
-                known_runs.add(run["id"])
-                rows = instance.history(run["id"], context=context)
-                evidence["runs"].extend(r for r in rows if r.get("type") == "run")
-                evidence["calls"].extend(r for r in rows if r.get("type") == "call")
             operation = "observe-thread-list"
             threads = instance.bb("thread", "list", "--project", instance.project_id,
                                   "--include-hidden", "--include-archived", "--limit", "100")
             evidence["threadCount"] = len(threads)
             known_threads.update(t["id"] for t in threads)
-            # Parent first for intervention role aliases.
-            operation = "observe-thread-events"
-            evidence["events"] = {thread: instance.thread_events(thread)
+            evidence["events"] = {thread: instance.thread_events(thread, deadline=deadline)
                                   for thread in [parent, *sorted(known_threads - {parent})]}
             evidence["eventsComplete"] = True
-            operation = "observe-effective-selections"
-            for thread, events in evidence["events"].items():
-                evidence["effective"][thread] = effective_selections(instance, thread, events)
+            operation = "observe-loop-attempts"
+            attempts = evidence["attempts"] = instance.loop_attempts(parent)
+            evidence["effective"] = {thread: effective_selections(instance, thread, rows)
+                                     for thread, rows in evidence["events"].items()}
             parent_events = evidence["events"][parent]
-            barrier = instance.checkout / ".live-probe"
-            if ("barrierReleasedAt" not in evidence and _turns(parent_events, "completed")
-                    and (barrier / "ready").is_file()):
+            first = attempts[0] if attempts else {}
+            review_events = evidence["events"].get(first.get("workerId"), [])
+            gate_started = any(row.get("type") == "item/started"
+                               and "tests/fixtures/bb-live/step.mjs" in row.get("data", {}).get("item", {}).get("command", "")
+                               for row in review_events)
+            if "barrierReleasedAt" not in evidence and gate_started and _turns(parent_events, "completed"):
                 evidence["barrierReleasedAt"] = time.time_ns() / 1_000_000
-                (barrier / "release").write_text("release\n")
+                barrier.touch()
                 live["controls"].append({"kind": "fixture-barrier-release", "actor": "driver",
                                          "sendsParentInput": False})
-            evidence["fixtureResult"] = _fixture_result(instance.checkout)
+            if len(attempts) == 2 and all(a.get("completion") and a.get("workerId") in evidence["events"] for a in attempts):
+                try:
+                    for attempt in attempts:
+                        phase_observation(instance, attempt, events=evidence["events"][attempt["workerId"]])
+                except AssertionError:
+                    evidence["exactWorkerTurns"] = False
+                else:
+                    evidence["exactWorkerTurns"] = True
+                records = {record["id"]: record for record in instance.loop_records(parent)}
+                entries = [saved_acceptance(records[a["handoffId"]], a) for a in attempts]
+                evidence["acceptedResults"] = all(a and a["result"]["destination"] == "next" for a in entries)
+                evidence["fixtureResult"] = _fixture_result(instance.checkout)
             assessment = assess(evidence)
             live.update(assessment)
-            excessive = (len(runs) > 2 or len(evidence["calls"]) > 2 or len(threads) > 3 or
-                         len(_turns(parent_events, "started")) > 3 or
-                         any(len(_turns(e, "started")) > 1 for t, e in evidence["events"].items() if t != parent))
-            if excessive or assessment["interventionCount"] or assessment["interventions"]["pendingCount"]:
+            excessive = (len(attempts) > 2 or len(threads) > 3 or len(_turns(parent_events, "started")) > 3 or
+                         any(len(_turns(rows, "started")) > 1 for t, rows in evidence["events"].items() if t != parent))
+            if excessive or assessment["interventions"]["knownInterventionCount"] or assessment["interventions"]["pendingCount"]:
                 live["stopReason"] = "excess-work" if excessive else "intervention-observed-or-needed"
                 break
-            if len(evidence["runs"]) == 2 and all(r.get("status") in ("succeeded", "failed", "cancelled")
-                                                    for r in evidence["runs"]):
-                # Wait until the parent has settled its second dispatch turn.
-                if len(_turns(parent_events, "completed")) >= 3:
-                    break
+            if len(attempts) == 2 and len(_turns(parent_events, "completed")) == 3:
+                break
             time.sleep(.25)
         else:
             live["stopReason"] = "timeout"
@@ -482,46 +463,13 @@ def run_live(instance, report, timeout=180):
             live.update(status="failed", outcome="observed-behavioral-failure")
         report["status"] = live["status"]
     except Exception as error:
-        live["lastOperation"] = operation
-        live["exceptionType"] = type(error).__name__
-        # Recover partial launch evidence even if setup failed before returning
-        # a thread ID. No messages, retries, or workflow reconciliation actions.
-        try:
-            threads = instance.bb("thread", "list", "--project", instance.project_id,
-                                  "--include-hidden", "--include-archived", "--limit", "100")
-            known_threads.update(t["id"] for t in threads)
-            evidence["threadCount"] = len(threads)
-            if parent is None and len(threads) == 1:
-                parent = threads[0]["id"]
-                evidence["parent"] = parent
-            if parent:
-                context = {"BB_THREAD_ID": parent}
-                evidence["events"] = {}
-                for thread in [parent, *sorted(known_threads - {parent})]:
-                    evidence["events"][thread] = instance.thread_events(thread)
-                    evidence["effective"][thread] = effective_selections(instance, thread, evidence["events"][thread])
-                runs = instance.bb("workflows", "list", "--limit", "20", context=context)
-                evidence["runs"], evidence["calls"] = [], []
-                for run in runs:
-                    known_runs.add(run["id"])
-                    rows = instance.history(run["id"], context=context)
-                    evidence["runs"].extend(r for r in rows if r.get("type") == "run")
-                    evidence["calls"].extend(r for r in rows if r.get("type") == "call")
-                evidence["eventsComplete"] = True
-        except Exception:
-            evidence["eventsComplete"] = None
-        # Exception messages, CLI stdout and native logs may contain credentials,
-        # IDs, paths or prompts. Preserve only the evidence collected so far.
+        evidence["eventsComplete"] = None
         live.update(assess(evidence))
-        live.update(status="inconclusive", outcome="blocked/inconclusive", stopReason="probe-observation-unavailable")
+        live.update(status="inconclusive", outcome="blocked/inconclusive", lastOperation=operation,
+                    exceptionType=type(error).__name__, stopReason="probe-observation-unavailable")
         report["status"] = "inconclusive"
     finally:
-        for run in known_runs:
-            try:
-                instance.bb("workflows", "stop", run, context=context)
-            except Exception:
-                pass
-        for thread in known_threads:
+        for thread in sorted(known_threads, key=lambda thread: thread != evidence.get("parent")):
             try:
                 instance.bb("thread", "stop", thread)
             except Exception:

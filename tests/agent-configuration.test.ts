@@ -32,18 +32,18 @@ test("parent activation preserves the agreed delivery boundary and worker implem
   assert.match(parentDeliveryInstructions, /without a repeated human prompt/);
   assert.match(parentDeliveryInstructions, /prepare the exact named change before planning writes.*missing or incomplete/);
   assert.match(parentDeliveryInstructions, /native planning instructions.*bb openspec-loop start <change> --json.*exact change.*pinned options/);
-  assert.match(parentDeliveryInstructions, /Leave implementation to the workflow workers and preserve unrelated active plans/);
+  assert.match(parentDeliveryInstructions, /Leave implementation to the Loop phase workers and preserve unrelated active plans/);
   assert.match(parentDeliveryInstructions, /only to explicit OpenSpec delivery/);
   assert.match(parentDeliveryInstructions, /ordinary non-OpenSpec work on its normal route/);
-  assert.match(parentDeliveryInstructions, /Discovery, discussion and capture-only requests retain their stated scope and create no delivery preparation or workflow/);
+  assert.match(parentDeliveryInstructions, /Discovery, discussion and capture-only requests retain their stated scope and create no delivery preparation or phase execution/);
 });
 
-test("workflow children keep phase tools and catalog access without parent delivery activation", () => {
+test("ordinary Workflows children retain catalog access without Loop phase tools", () => {
   for (const parentThreadId of ["thr_fixture_parent", null]) {
     const config = agentConfiguration({ ...parent, thread: { ...parent.thread, parentThreadId },
       origin: { kind: null, pluginId: "workflows" } });
     assert.equal(config.instructions, undefined);
-    assert.deepEqual(config.tools, ["openspec_loop_phase"]);
+    assert.deepEqual(config.tools, []);
     assert.deepEqual(config.skills, ["openspec-loop"]);
   }
 });

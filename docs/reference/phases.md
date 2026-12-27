@@ -1,6 +1,6 @@
 # Phases and outcomes
 
-Each BB Workflows run has one phase. The worker calls `openspec_loop_phase` with `action: "begin"` and the assigned handoff, attempt and phase before accessing the change. Clearance identifies the pinned workspace and supplies prior outcomes, owner answers and outstanding findings. Revise, Apply and Verify then call `opened` and use the accepted skill content before starting phase work.
+Each Loop run has one phase. The worker calls `openspec_loop_phase` with `action: "begin"` and the assigned handoff, attempt and phase before accessing the change. Clearance identifies the pinned workspace and supplies prior outcomes, owner answers and outstanding findings. Revise, Apply and Verify then call `opened` and use the accepted skill content before starting phase work.
 
 | Phase | Assignment | Installed skill |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ Run commands in the foreground and wait for them before reporting. If Loop retur
 
 ## Code-owned gates
 
-- Loop checks the caller against the bound run, call, worker and phase. Before granting clearance, it matches listed Workflows workers to stock metadata and checks their ownership. Another worker linked to the bound run, missing or conflicting attribution for a relevant worker, or a stock replacement call or provider retry blocks clearance. The saved begin refusal identifies the worker and any known run or call.
+- Loop checks the caller against the bound run, call, worker and phase. Before granting clearance, it checks the saved attachment, BB origin and exact dispatch evidence. Another worker linked to the attempt, missing or conflicting evidence, or an unexplained additional dispatch blocks clearance. The saved begin refusal identifies the worker and any known run or call.
 - Review and Verify must leave their checked snapshots unchanged. Loop checks the accepted fingerprints again before a successor can use them.
 - To advance from Review to Apply, native strict validation and the isolated archive assessment must pass. If the assessment finds plan defects, a Review `iterate` can route to Revise. If Loop cannot reassess the plan, the run stops.
 - Observed drift in the plan or relevant main specs can require an owner decision, followed by Revise and fresh Review. A pending owner decision or native permission blocks continuation.
@@ -52,7 +52,7 @@ Run commands in the foreground and wait for them before reporting. If Loop retur
 
 ## Results and transport
 
-The owning parent runs `bb openspec-loop advance <completed-stock-run-id> --json` on each completion notice. Loop matches the exact run, attempt, phase, call and worker to the current saved acceptance, then applies the table. The workflow makes one agent call without a result schema. Workers record outcomes in Loop and finish their turn. Stock results describe execution. Loop's saved acceptance drives transitions. If a call ends without a usable acceptance, or a blocker or escalation prevents advance, the owning parent decides how to proceed. Each successor requires a parent command.
+The owning parent runs `bb openspec-loop advance <completed-run-id> --json` on each completion notice. Loop matches the exact run, attempt, phase, call and worker to the current saved acceptance, then applies the table. Each assignment goes to one worker. The worker submits its typed result directly to Loop and finishes its turn. BB events establish execution completion. Loop's saved acceptance drives transitions. If a call ends without a usable acceptance, or a blocker or escalation prevents advance, the owning parent decides how to proceed. Each successor requires a parent command.
 
 ## Archive actions
 
@@ -68,12 +68,12 @@ Loop leaves failed calls, blocked runs and escalations for [explicit action by t
 ## Spec
 
 - [Three-destination phase outcomes](../../openspec/specs/openspec-change-loop/spec.md#requirement-three-destination-phase-outcomes)
-- [Loop-owned phase transitions](../../openspec/specs/openspec-change-loop/spec.md#requirement-loop-owned-phase-transitions)
+- [Parent-authorized phase transitions](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-authorized-phase-transitions)
 - [Typed process and permission evidence](../../openspec/specs/openspec-change-loop/spec.md#requirement-typed-process-and-permission-evidence)
-- [Structured upstream failure evidence](../../openspec/specs/openspec-change-loop/spec.md#requirement-structured-upstream-failure-evidence)
+- [Structured BB failure evidence](../../openspec/specs/openspec-change-loop/spec.md#requirement-structured-bb-failure-evidence)
 - [OpenSpec-owned plan and archive evidence](../../openspec/specs/openspec-change-loop/spec.md#requirement-openspec-owned-plan-and-archive-evidence)
 - [Decisions and escalation outcomes](../../openspec/specs/openspec-change-loop/spec.md#requirement-decisions-and-escalation-outcomes)
-- [Owner run controls](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-run-controls)
+- [Owner controls for Loop execution](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-controls-for-loop-execution)
 - [Verify-only owner action after a failed Verify](../../openspec/specs/openspec-change-loop/spec.md#requirement-verify-only-owner-action-after-a-failed-verify)
 - [Parent completion and advance](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-completion-and-advance)
 - [Open handoff closeout card](../../openspec/specs/openspec-change-loop/spec.md#requirement-open-handoff-closeout-card)

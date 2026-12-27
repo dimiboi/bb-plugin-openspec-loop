@@ -1,0 +1,798 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
+import { agentConfiguration } from "../server.ts";
+import { loopCommand } from "../src/cli.ts";
+import { registerExecutionUi } from "../src/execution-ui.ts";
+import { directiveRunId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelRunId } from "../src/ui-contract.ts";
+import { currentExecution, reserveExecution } from "../src/execution-record.ts";
+import { phaseInput } from "../src/loop.ts";
+import { harness, lifecycleEvents, request, target } from "./fixtures/workflow-harness.ts";
+
+const workerId = "thr_fixture_review";
+const conflictingId = "thr_fixture_other";
+const parentId = target.owner;
+const permissionMode = "accept-edits";
+const reviewModel = { provider: "codex", model: "fixture-review", reasoningLevel: "medium" };
+const provider = { id: reviewModel.provider, available: true, capabilities: { permissionModes: [permissionMode] } };
+type Spawn = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0];
+type Send = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0];
+type Events = ReturnType<typeof lifecycleEvents>;
+
+function deferred() {
+  let done!: () => void;
+  const promise = new Promise<void>(resolve => { done = resolve; });
+  return { promise, done };
+}
+
+function fixture(t: TestContext) {
+  const f = harness(t);
+  f.hooks.stockAccess = () => assert.fail("direct Review used Workflows");
+  f.hooks.providers = () => [provider];
+  f.hooks.execution = () => ({ model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel, permissionMode });
+  const spawned: Spawn[] = [];
+  const spawnByWorker = new Map<string, Spawn>();
+  const notices: Send[] = [];
+  const stopped: string[] = [];
+  const archived: string[] = [];
+  const children = new Map<string, { archivedAt: number | null; deletedAt: number | null; status: string;
+    metadata: NonNullable<Spawn["pluginMetadata"]>; environmentId: string; updatedAt: number }>();
+  const events = new Map<string, Events>();
+  const queue = new Map<string, unknown[]>();
+  const sdk = f.bb.sdk.threads;
+  const defaultGet = sdk.get;
+  const defaultExecution = sdk.defaultExecutionOptions;
+  const controls = {
+    reply: async () => {},
+    notice: async () => {},
+    stop: async () => {},
+  };
+  function dispatch(input: Spawn, id: string, outcome?: string) {
+    assert.ok(input.prompt);
+    const rows = lifecycleEvents(id, "spawn", outcome);
+    rows[0].data = { ...rows[0].data, originPluginId: f.bb.pluginId,
+      input: [{ type: "text", text: input.prompt, mentions: [] }],
+      execution: { model: input.model, permissionMode: input.permissionMode, reasoningLevel: input.reasoningLevel } } as never;
+    return outcome ? rows : rows.slice(0, -1);
+  }
+  function finish(id: string, outcome = "completed", errors: { detail: string; errorInfo?: unknown }[] = []) {
+    const full = dispatch(spawnByWorker.get(id)!, id, outcome);
+    const end = full.pop()!;
+    for (const [index, error] of errors.entries()) full.push({ ...end, id: "provider-" + index,
+      type: "provider/error", data: { ...error, willRetry: false } as never, seq: full.length + 1, createdAt: end.createdAt });
+    full.push({ ...end, seq: full.length + 1 });
+    events.set(id, full);
+    children.get(id)!.status = outcome === "failed" ? "error" : "idle";
+  }
+  const settle = async (id: string, outcome: "completed" | "failed" | "deleted" | "archived" = "completed") => {
+    await f.api.execution.settled({ outcome, thread: await sdk.get({ threadId: id }),
+      lastAssistantText: null, error: "Generic worker failure" } as never);
+  };
+  Object.assign(sdk, {
+    spawn: async (input: Spawn) => {
+      const childId = spawned.length ? `thr_fixture_successor_${spawned.length}` : workerId;
+      spawned.push(input);
+      spawnByWorker.set(childId, input);
+      assert.deepEqual(input.environment, { type: "reuse", environmentId: target.environmentId });
+      assert.equal(input.projectId, target.projectId);
+      assert.equal(input.lifecycleOwnerThreadId, parentId);
+      assert.equal(input.visibility, "hidden");
+      assert.equal(input.permissionMode, permissionMode);
+      assert.match(input.prompt!, /Call openspec_loop_phase begin/);
+      children.set(childId, { metadata: input.pluginMetadata!, archivedAt: null, deletedAt: null,
+        status: "active", environmentId: target.environmentId, updatedAt: 1 });
+      events.set(childId, dispatch(input, childId));
+      await controls.reply();
+      return sdk.get({ threadId: childId });
+    },
+    get: async ({ threadId }: { threadId: string }) => {
+      const row = children.get(threadId);
+      if (!row) return defaultGet({ threadId });
+      return { ...(await defaultGet({ threadId })), ...row, originKind: null, originPluginId: f.bb.pluginId,
+        visibility: "hidden", queuedMessageCount: queue.get(threadId)?.length ?? 0, runtime: { displayStatus: row.status } };
+    },
+    defaultExecutionOptions: async ({ threadId }: { threadId: string }) => {
+      if (!children.has(threadId)) return defaultExecution({ threadId });
+      const selected = spawnByWorker.get(threadId)!;
+      return f.hooks.workerExecution?.(threadId) ?? { model: selected.model, permissionMode: selected.permissionMode,
+        reasoningLevel: selected.reasoningLevel };
+    },
+    getPluginMetadata: async ({ threadId }: { threadId: string }) => children.get(threadId)?.metadata,
+    experimental_listPluginMetadata: async ({ pluginId, threadIds }: { pluginId: string; threadIds: string[] }) => {
+      assert.equal(pluginId, f.bb.pluginId);
+      return { threads: threadIds.filter(id => children.has(id)).map(threadId => ({ threadId, metadata: children.get(threadId)!.metadata })) };
+    },
+    list: async ({ originPluginId, projectId, includeHidden, offset, limit, ...filters }: {
+      originPluginId: string; projectId: string; includeHidden: boolean; offset: number; limit: number }) => {
+      assert.equal(originPluginId, f.bb.pluginId);
+      assert.equal(projectId, target.projectId);
+      assert.equal(includeHidden, true);
+      assert.equal("archived" in filters, false);
+      return Promise.all([...children.keys()].slice(offset, offset + limit).map(async threadId => ({
+        ...(await sdk.get({ threadId })), hasPendingInteraction: false, queuedWork: queue.get(threadId)?.length ? "queued" : "none",
+        activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0 },
+      })));
+    },
+    events: { list: async ({ threadId, afterSeq = 0, beforeSeq = Infinity, limit = 100, order, types }: {
+      threadId: string; afterSeq?: number; beforeSeq?: number; limit?: number; order: string; types?: string[];
+    }) => {
+      const rows = (events.get(threadId) ?? []).filter(e => e.seq > Number(afterSeq) && e.seq < Number(beforeSeq) &&
+        (!types || types.includes(e.type)));
+      return (order === "desc" ? rows.reverse() : rows).slice(0, Number(limit));
+    } },
+    queue: { list: async ({ threadId }: { threadId: string }) => queue.get(threadId) ?? [] },
+    send: async (input: Send) => { notices.push(input); await controls.notice(); },
+    stop: async ({ threadId }: { threadId: string }) => { stopped.push(threadId); await controls.stop(); },
+    archive: async ({ threadId }: { threadId: string }) => {
+      archived.push(threadId);
+      children.get(threadId)!.archivedAt = 2;
+    },
+  });
+  const saved = () => f.store.latest(parentId)!;
+  const begin = (thread = workerId) => f.api.phase(thread, phaseInput.parse({
+    action: "begin", phase: "Review", handoff: saved().id, attempt: saved().args.attempt,
+  }));
+  const result = () => f.api.phase(workerId, phaseInput.parse({ action: "result", phase: "Review",
+    handoff: saved().id, attempt: saved().args.attempt, result: { destination: "next", reason: "Agreed plan meets its brief." } }));
+  return { ...f, controls, spawned, children, events, queue, notices, stopped, archived, finish, settle, saved, begin, result };
+}
+
+function uiClient(api: ReturnType<typeof fixture>["api"]) {
+  const handlers = new Map<string, { call(input: unknown): unknown; parse(input: unknown): unknown; output(value: unknown): unknown }>();
+  registerExecutionUi({
+    register(contract, registered) {
+      for (const [name, method] of Object.entries(contract)) {
+        const input = method.input as typeof loopUiRpcContract.loopRunView.input;
+        const output = method.output as typeof loopUiRpcContract.loopRunView.output;
+        handlers.set(name, { call: registered[name] as (input: unknown) => unknown,
+          parse: value => input.parse(value), output: value => output.parse(value) });
+      }
+    },
+  }, api.execution);
+  const call = async (method: string, input: unknown) => {
+    const handler = handlers.get(method);
+    if (!handler) throw Object.assign(new Error("RPC method is unavailable"), { code: "unknown_method" });
+    let parsed;
+    try { parsed = handler.parse(input); }
+    catch (error) { throw Object.assign(new Error("RPC input did not match its contract", { cause: error }), { code: "invalid_input" }); }
+    return handler.output(await handler.call(parsed));
+  };
+  return {
+    active: async (ownerThreadId = parentId) => loopUiRpcContract.loopActiveRuns.output
+      .parse(await call("loopActiveRuns", { ownerThreadId })).runs,
+    details: async (runId: string, ownerThreadId = parentId) => loopUiRpcContract.loopRunView.output
+      .parse(await call("loopRunView", { ownerThreadId, runId })).run,
+    stop: (runId: string, worker = workerId, ownerThreadId = parentId) =>
+      call("loopStopRun", { ownerThreadId, runId, workerId: worker }),
+    call,
+  };
+}
+
+test("Loop preview and panel parsers bind only exact Loop run IDs", () => {
+  const runId = "loop_12345678-4321-4321-8321-123456789abc";
+  assert.equal(loopPreviewDirective(runId), '::openspec-loop-preview{run="' + runId + '"}');
+  assert.equal(loopRunTabId, "openspec-loop-run");
+  assert.equal(directiveRunId({ run: runId }), runId);
+  assert.equal(panelRunId({ runId }), runId);
+  for (const invalid of ["wfr_12345678-4321-4321-8321-123456789abc", "loop_1234", " " + runId, ""]) {
+    assert.equal(directiveRunId({ run: invalid }), undefined);
+    assert.equal(panelRunId({ runId: invalid }), undefined);
+  }
+  assert.equal(directiveRunId({ run: runId, ownerThreadId: parentId }), undefined);
+  assert.equal(panelRunId({ runId, workerId }), undefined);
+  assert.equal(panelRunId(null), undefined);
+  assert.deepEqual(loopUiRpcContract.loopRunView.tags?.({ ownerThreadId: parentId, runId }, { run: null }),
+    [ownerExecutionsTag(parentId), executionTag(runId)]);
+});
+
+test("saved active and exact historical views follow verified attachment and acceptance", async t => {
+  const f = fixture(t);
+  const reached = deferred(), release = deferred();
+  f.controls.reply = async () => { reached.done(); await release.promise; };
+  const launch = f.api.start(parentId, request);
+  const ui = uiClient(f.reload());
+  let runId: string;
+  try {
+    await reached.promise;
+    runId = currentExecution(f.saved())!.id;
+    const pending = (await ui.details(runId))!;
+    assert.equal(pending.state, "dispatching");
+    assert.equal(pending.workerId, null);
+    assert.equal(pending.canStop, false);
+    assert.deepEqual(await ui.active(), [pending]);
+    assert.deepEqual(await ui.active(conflictingId), []);
+    assert.deepEqual(await ui.stop(runId), { cancellationRecorded: false });
+    assert.equal(await ui.details(runId, conflictingId), null);
+    assert.equal(await ui.details("loop_12345678-4321-4321-8321-123456789abc"), null);
+    await assert.rejects(ui.details("wfr_other"), { code: "invalid_input" });
+    await assert.rejects(ui.call("loopRunView", { ownerThreadId: parentId, runId, workerId }), { code: "invalid_input" });
+  } finally {
+    release.done();
+    await launch;
+  }
+  assert.equal((await launch)?.previewDirective, loopPreviewDirective(runId!));
+  const attached = (await ui.details(runId!))!;
+  assert.equal(attached.state, "running");
+  assert.equal(attached.workerId, workerId);
+  assert.equal(attached.canStop, true);
+  assert.equal(attached.resultAvailable, false);
+
+  await f.begin();
+  await f.result();
+  assert.equal((await ui.details(runId!))?.resultAvailable, true);
+  f.finish(workerId);
+  await f.settle(workerId);
+  const reloadedUi = uiClient(f.reload());
+  const historical = (await reloadedUi.details(runId!))!;
+  assert.equal(historical.state, "completed");
+  assert.equal(historical.workerId, workerId);
+  assert.equal(historical.resultAvailable, true);
+  assert.equal(historical.canStop, false);
+  assert.deepEqual(await reloadedUi.active(), []);
+  assert.ok(f.invalidated.some(tags => tags.includes(ownerExecutionsTag(parentId)) && tags.includes(executionTag(runId!))));
+
+  f.store.update(f.saved(), r => {
+    r.args.attempt = "fixture-next";
+    r.predecessor = runId!;
+    r.executions!.push(reserveExecution(r, "Review"));
+  });
+  assert.deepEqual(await reloadedUi.details(runId!), historical);
+  assert.equal((await reloadedUi.active())[0].state, "reserved");
+  assert.deepEqual(await reloadedUi.stop(runId!), { cancellationRecorded: false });
+});
+
+test("workerless rejection and hold both keep their receipt and expose only scoped diagnostics", async t => {
+  for (const state of ["rejected", "held"]) await t.test(state, async t => {
+    const f = fixture(t);
+    const privateText = "fixture@example.invalid internal checkout input";
+    if (state === "rejected") {
+      let reads = 0;
+      f.hooks.providers = () => {
+        if (++reads !== 1) throw new Error(privateText);
+        return [provider];
+      };
+    } else {
+      f.controls.reply = async () => { throw new Error(privateText); };
+    }
+    const cli = loopCommand(f.api);
+    const result = await cli(["start", request.change, "--json"], { threadId: parentId } as PluginCliContext);
+    const receipt = JSON.parse(result.stdout!);
+    assert.equal(result.exitCode, 0);
+    assert.equal(receipt.execution.state, state);
+    assert.ok(receipt.execution.diagnostic.includes(privateText));
+    assert.equal(receipt.previewDirective, loopPreviewDirective(receipt.runId));
+    assert.equal(receipt.failedDispatch === true, state === "rejected");
+    const reloaded = f.reload();
+    const ui = uiClient(reloaded);
+    const run = (await ui.details(receipt.runId))!;
+    assert.equal(run.state, state);
+    assert.equal(run.workerId, null);
+    assert.equal(run.canStop, false);
+    assert.ok(run.diagnostic);
+    assert.doesNotMatch(JSON.stringify(run), /fixture@example.invalid|promptDigest|permissionMode|workspace|acknowledgedWorker|attemptId|callId/);
+    assert.deepEqual(await ui.active(), []);
+    assert.deepEqual(await ui.stop(receipt.runId), { cancellationRecorded: false });
+    assert.equal((await reloaded.status(parentId, receipt.runId))?.previewDirective, receipt.previewDirective);
+    if (state === "rejected") {
+      await reloaded.close(parentId, receipt.runId);
+      assert.deepEqual(await ui.details(receipt.runId), run);
+    }
+    assert.deepEqual(f.stopped, []);
+  });
+});
+
+test("client RPC lookup IDs grant neither delivery controls nor native helper access", async t => {
+  const f = fixture(t);
+  const r = (await f.api.start(parentId, request))!;
+  const runId = r.runId!;
+  const before = f.saved();
+  const ui = uiClient(f.api);
+  assert.equal((await ui.details(runId))?.workerId, workerId);
+  assert.equal(await ui.details(runId, workerId), null);
+  const input = { ownerThreadId: parentId, runId, workerId, handoff: r.handoff, attempt: r.attempt };
+  for (const method of ["stop", "advance", "answer", "resume", "close", "release", "resolve", "phase", "archive-info", "authorize"])
+    await assert.rejects(ui.call(method, input), { code: "unknown_method" });
+  await assert.rejects(ui.call("loopStopRun", input), { code: "invalid_input" });
+  const cli = loopCommand(f.api);
+  for (const ctx of [{}, { threadId: conflictingId }, { threadId: workerId }] as PluginCliContext[]) {
+    for (const command of ["stop", "advance", "resume", "close", "status"])
+      assert.equal((await cli([command, runId, "--json"], ctx)).exitCode, 1, command);
+  }
+  assert.deepEqual(f.saved(), before);
+  assert.deepEqual(await ui.stop(runId), { cancellationRecorded: true });
+  assert.equal(f.saved().ownerStopped, undefined);
+  assert.equal(f.saved().intent, undefined);
+  assert.deepEqual(f.stopped, [workerId]);
+});
+
+test("panel Stop and owner stop make one cancellation request regardless of the claim winner", async t => {
+  for (const winner of ["external", "owner"]) await t.test(winner, async t => {
+    const f = fixture(t);
+    const runId = (await f.api.start(parentId, request))!.runId!;
+    const ui = uiClient(f.api);
+    const entered = deferred(), release = deferred();
+    f.controls.stop = async () => { entered.done(); await release.promise; throw new Error("fixture@example.invalid stop error"); };
+    const first = winner === "external" ? ui.stop(runId) : f.api.stop(parentId, runId);
+    try {
+      await entered.promise;
+      if (winner === "external") await f.api.stop(parentId, runId);
+      else assert.deepEqual(await ui.stop(runId), { cancellationRecorded: false });
+      assert.deepEqual(await ui.stop(runId), { cancellationRecorded: false });
+      const pending = (await ui.details(runId))!;
+      assert.equal(pending.cancellation, "requested");
+      assert.equal(pending.canStop, false);
+      assert.equal(f.saved().ownerStopped, true);
+    } finally {
+      release.done();
+      await first;
+    }
+    const saved = (await ui.details(runId))!;
+    assert.equal(saved.cancellation, "uncertain");
+    assert.doesNotMatch(JSON.stringify(saved), /fixture@example.invalid/);
+    assert.equal(f.saved().executions?.[0].cancellation?.source, winner);
+    assert.equal(f.saved().closed, undefined);
+    assert.deepEqual(f.stopped, [workerId]);
+  });
+});
+
+test("owner Stop on an older run cannot stop its successor", async t => {
+  const f = fixture(t);
+  const phase = (await f.api.start(parentId, request))!;
+  await f.begin();
+  await f.result();
+  f.finish(workerId);
+  await f.settle(workerId);
+  const successor = await f.api.advance(parentId, phase.runId);
+  assert.notEqual(successor.runId, phase.runId);
+  await assert.rejects(f.api.stop(parentId, phase.runId), /current Loop run/);
+  assert.equal(f.saved().ownerStopped, undefined);
+  assert.deepEqual(f.stopped, []);
+});
+
+test("owner Stop retries only with positive BB evidence for the same active worker", async t => {
+  for (const control of ["running", "idle", "unavailable", "different turn"]) await t.test(control, async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    f.controls.stop = async () => { throw new Error("fixture lost Stop reply"); };
+    const failed = await f.api.stop(parentId, runId);
+    assert.equal(failed.execution.cancellation?.state, "uncertain");
+    if (control === "idle") f.children.get(workerId)!.status = "idle";
+    if (control === "unavailable") f.hooks.thread = id => { if (id === workerId) throw new Error("fixture unavailable"); };
+    if (control === "different turn") f.events.set(workerId, []);
+    const status = await f.reload().status(parentId, runId);
+    assert.equal(status?.execution.cancellation?.retry, control === "running" ? "bb openspec-loop stop " + runId + " --json" : undefined);
+    f.controls.stop = async () => {};
+    const second = await f.reload().stop(parentId, runId);
+    assert.equal(second.execution.cancellation?.state, control === "running" ? "acknowledged" : "uncertain");
+    assert.equal(second.execution.cancellation?.retry, undefined);
+    await f.api.stop(parentId, runId);
+    assert.deepEqual(f.stopped, control === "running" ? [workerId, workerId] : [workerId]);
+    assert.equal(f.saved().ownerStopped, true);
+  });
+});
+
+test("an expired Stop claim can be rechecked once and a late reply cannot overwrite its successor", async t => {
+  const f = fixture(t);
+  const { runId } = (await f.api.start(parentId, request))!;
+  const firstEntered = deferred(), firstRelease = deferred(), secondEntered = deferred(), secondRelease = deferred();
+  f.controls.stop = async () => { firstEntered.done(); await firstRelease.promise; };
+  const first = f.api.stop(parentId, runId);
+  let second;
+  try {
+    await firstEntered.promise;
+    await f.api.stop(parentId, runId);
+    assert.deepEqual(f.stopped, [workerId]);
+    assert.equal((await f.api.status(parentId, runId))?.execution.cancellation?.retry, undefined);
+    f.store.update(f.saved(), r => { currentExecution(r)!.cancellation!.claim!.until = 0; });
+    f.controls.stop = async () => { secondEntered.done(); await secondRelease.promise; throw new Error("second reply lost"); };
+    second = f.reload().stop(parentId, runId);
+    await secondEntered.promise;
+    await f.api.stop(parentId, runId);
+    assert.deepEqual(f.stopped, [workerId, workerId]);
+    firstRelease.done();
+    assert.equal((await first).execution.cancellation?.state, "requested");
+  } finally {
+    firstRelease.done();
+    secondRelease.done();
+    await Promise.all([first, second]);
+  }
+  assert.equal((await second)!.execution.cancellation?.error, "second reply lost");
+  assert.equal(f.saved().ownerStopped, true);
+});
+
+test("launch snapshots the inherited selection and reuses an exact environment before granting Review", async t => {
+  const f = fixture(t);
+  const started = (await f.api.start(parentId, request))!;
+  const record = f.saved();
+  const e = currentExecution(record)!;
+  assert.equal(e.id, started.runId);
+  assert.equal(e.attempt, started.attempt);
+  assert.equal(e.call, started.execution.callId);
+  assert.equal(e.attachment?.workerId, workerId);
+  assert.equal(e.attachment?.requestId, "spawn");
+  assert.deepEqual(e.selection, reviewModel);
+  assert.equal(f.spawned[0].parentNotifications, "off");
+  assert.equal(f.spawned[0].title, "Review: feature");
+  assert.ok(f.invalidated.some(tags => tags.includes("loop-execution:" + e.id)));
+  f.hooks.workerExecution = () => ({ ...reviewModel, permissionMode: "full" });
+  await assert.rejects(f.begin(), /frozen Loop selection/);
+  assert.equal(f.saved().beginRefusal?.worker, workerId);
+  assert.equal(f.saved().beginRefusal?.call, e.call);
+  f.hooks.thread = id => id === parentId ? { environmentId: "moved" } : {};
+  delete f.hooks.workerExecution;
+  await assert.rejects(f.begin(), /no longer in the pinned project and environment/);
+  delete f.hooks.thread;
+  await assert.rejects(f.begin(conflictingId), /verified Loop attachment/);
+  assert.equal(f.saved().writerEvidence.grants.length, 0);
+  const clearance = await f.begin();
+  assert.ok("clearance" in clearance && clearance.clearance);
+  assert.deepEqual(f.saved().clearance?.dispatch, { requestId: "spawn", turnId: "spawn-turn" });
+  assert.equal((await f.result()).accepted, true);
+  f.finish(workerId);
+  await f.settle(workerId);
+  const completed = f.api.execution.details({ ownerThreadId: parentId, runId: e.id })!;
+  assert.equal(completed.state, "completed");
+  assert.equal(completed.acceptance?.call, e.call);
+  assert.equal(completed.completion?.requestId, "spawn");
+  assert.equal(completed.completion?.turnId, "spawn-turn");
+  assert.deepEqual(f.archived, [workerId]);
+  assert.equal(f.reload().execution.details({ ownerThreadId: parentId, runId: e.id })?.workerId, workerId);
+  assert.equal(f.api.execution.details({ ownerThreadId: "foreign", runId: e.id }), null);
+  const cli = loopCommand(f.reload());
+  const advance = ["advance", e.id, "--json"];
+  assert.equal((await cli(advance, {} as PluginCliContext)).exitCode, 1);
+  assert.equal((await cli(advance, { threadId: workerId } as PluginCliContext)).exitCode, 1);
+  assert.equal((await cli(advance, { threadId: parentId } as PluginCliContext)).exitCode, 0);
+  assert.equal(f.spawned.length, 2);
+  assert.equal(f.saved().args.entry, "apply");
+  assert.equal(f.saved().closed, undefined);
+});
+
+test("explicit project picks beat all-project picks and known-empty reasoning can be sent explicitly", async t => {
+  const f = fixture(t);
+  f.hooks.projects = () => [{ id: target.projectId }];
+  const knownEmpty = { ...reviewModel, model: "fixture-selected-model", reasoningLevel: "default" };
+  await f.preferences.savePreferences({ projectId: null, phases: ["Review"], selection: reviewModel });
+  await f.preferences.savePreferences({ projectId: target.projectId, phases: ["Review"], selection: { ...knownEmpty, serviceTier: "fast" } });
+  f.hooks.models = ({ selectedModel }: { selectedModel: string }) => ({ modelLoadError: null,
+    models: [], selectedOnlyModels: [{ id: selectedModel, model: selectedModel, reasoningDiscovery: "known",
+      defaultReasoningEffort: "default", supportedReasoningEfforts: selectedModel === reviewModel.model ? [{ reasoningEffort: "medium" }] : [] }] });
+  await f.api.start(parentId, request);
+  assert.deepEqual(currentExecution(f.saved())?.selection, knownEmpty);
+  assert.equal(f.spawned[0].model, knownEmpty.model);
+  assert.equal(f.spawned[0].reasoningLevel, "default");
+  assert.equal(f.spawned[0].serviceTier, undefined);
+});
+
+test("unsupported selections fail before reserving or spawning", async t => {
+  for (const control of ["unknown", "missing", "permission", "placement"]) await t.test(control, async t => {
+    const f = fixture(t);
+    if (control === "unknown" || control === "missing") f.hooks.models = () => ({ modelLoadError: null,
+      models: control === "missing" ? [] : [{ id: reviewModel.model, model: reviewModel.model, reasoningDiscovery: "unknown",
+        defaultReasoningEffort: "default", supportedReasoningEfforts: [] }], selectedOnlyModels: [] });
+    if (control === "permission") f.hooks.providers = () => [{ ...provider, capabilities: { permissionModes: ["full"] } }];
+    if (control === "placement") f.hooks.providers = () => [{ ...provider, placement: "server" }];
+    await assert.rejects(f.api.start(parentId, request), /reasoning level|model is unavailable|inherited permission mode|cannot reuse/);
+    assert.equal(f.store.rows().length, 0);
+    assert.equal(f.spawned.length, 0);
+  });
+});
+
+test("an overlapping start returns the inherited reservation and early begin waits read-only", async t => {
+  const f = fixture(t);
+  const reached = deferred(), release = deferred();
+  f.controls.reply = async () => { reached.done(); await release.promise; };
+  const launch = f.api.start(parentId, request);
+  await reached.promise;
+  const before = currentExecution(f.saved())!;
+  const replay = await f.reload().start(parentId, request);
+  assert.equal(replay?.runId, before.id);
+  assert.equal(replay?.execution?.workerId, undefined);
+  const early = f.begin();
+  assert.equal(f.saved().clearance, undefined);
+  assert.equal(f.saved().writerEvidence.grants.length, 0);
+  release.done();
+  assert.equal((await launch)?.runId, before.id);
+  const clearance = await early;
+  assert.ok("clearance" in clearance && clearance.clearance);
+  assert.equal(f.spawned.length, 1);
+});
+
+test("a selection rejected after reservation keeps its exact workerless receipt and can be closed explicitly", async t => {
+  const f = fixture(t);
+  let reads = 0;
+  f.hooks.providers = () => ++reads === 1 ? [provider] : [{ ...provider, available: false }];
+  const started = (await f.api.start(parentId, request))!;
+  assert.equal(started.state, "rejected");
+  assert.match(started.submissionDiagnostic!, /provider is unavailable/);
+  assert.equal(started.execution.workerId, undefined);
+  assert.equal(f.spawned.length, 0);
+  assert.equal(f.notices.length, 1);
+  const reloaded = f.reload();
+  assert.equal((await reloaded.status(parentId, started.runId))?.state, "rejected");
+  assert.equal((await reloaded.start(parentId, request))?.runId, started.runId);
+  assert.equal(await reloaded.execution.cancelExternal({ ownerThreadId: parentId, runId: started.runId!, workerId }), false);
+  await assert.rejects(reloaded.close("wrong-parent", started.runId!), /owning parent/);
+  await assert.rejects(reloaded.close(parentId, started.handoff, started.attempt), /rejected before spawn/);
+  const closed = await reloaded.close(parentId, started.runId!);
+  assert.equal(closed.checkoutReleased, true);
+  assert.equal(closed.runId, started.runId);
+  assert.equal(closed.execution?.state, "rejected");
+});
+
+test("a lost spawn acknowledgement never binds the surviving metadata match or resends", async t => {
+  const f = fixture(t);
+  f.controls.reply = async () => { throw new Error("lost spawn reply"); };
+  const started = (await f.api.start(parentId, request))!;
+  assert.equal(f.children.size, 1);
+  assert.equal(started.state, "held");
+  assert.match(started.execution?.diagnostic ?? "", /lost spawn reply/);
+  assert.equal(started.execution.workerId, undefined);
+  f.expireLease(started.handoff);
+  const reloaded = f.reload();
+  assert.equal((await reloaded.start(parentId, request))?.runId, started.runId);
+  assert.equal((await reloaded.resume(parentId, started.runId!))?.runId, started.runId);
+  assert.equal((await reloaded.status(parentId, started.runId))?.quarantine?.reason, "ambiguous-dispatch");
+  await assert.rejects(f.begin(), /quarantined/);
+  await assert.rejects(reloaded.close(parentId, started.runId!), /unproven quarantine/);
+  assert.equal(f.saved().writerEvidence.grants.length, 0);
+  assert.equal(f.spawned.length, 1);
+  assert.equal(f.notices.length, 0);
+});
+
+test("a late acknowledgement after Stop or exact initial abandonment cannot grant clearance", async t => {
+  for (const control of ["stop", "abandon"]) await t.test(control, async t => {
+    const f = fixture(t);
+    const reached = deferred(), release = deferred();
+    f.controls.reply = async () => { reached.done(); await release.promise; };
+    const launch = f.api.start(parentId, request);
+    await reached.promise;
+    const r = f.saved();
+    const e = currentExecution(r)!;
+    if (control === "stop") await f.api.stop(parentId, e.id);
+    else await f.api.close(parentId, r.id, r.args.attempt);
+    release.done();
+    const receipt = await launch;
+    assert.equal(receipt?.runId, e.id);
+    assert.equal(receipt?.execution?.workerId, workerId);
+    assert.deepEqual(f.stopped, [workerId]);
+    await assert.rejects(f.begin(), /bound Loop submission/);
+    assert.equal(f.saved().writerEvidence.grants.length, 0);
+    assert.equal(f.saved().closed === true, control === "abandon");
+    assert.equal(f.saved().ownerStopped === true, control === "stop");
+    if (control === "stop") await assert.rejects(f.api.close(parentId, r.id, r.args.attempt), /without execution evidence/);
+    assert.equal(f.spawned.length, 1);
+  });
+});
+
+test("a conflicting child defeats attachment and a child in a different environment cannot substitute", async t => {
+  for (const control of ["duplicate", "environment"]) await t.test(control, async t => {
+    const f = fixture(t);
+    f.controls.reply = async () => {
+      const row = f.children.get(workerId)!;
+      if (control === "duplicate") f.children.set(conflictingId, { ...row });
+      else row.environmentId = "unrelated";
+    };
+    const started = (await f.api.start(parentId, request))!;
+    assert.equal(started.state, "held");
+    assert.match(started.execution?.diagnostic ?? "", /conflict/i);
+    assert.equal(currentExecution(f.saved())?.acknowledgedWorker, workerId);
+    assert.equal(f.saved().boundRunId, undefined);
+    assert.equal(f.saved().writerEvidence.grants.length, 0);
+    assert.equal((await f.reload().status(parentId, started.runId))?.execution.workerId, undefined);
+    assert.equal(f.spawned.length, 1);
+  });
+});
+
+test("completion before attachment or missed during restart emits one exact notice and preserves navigation", async t => {
+  for (const control of ["early", "missed", "notice-loss"]) await t.test(control, async t => {
+    const f = fixture(t);
+    if (control === "early") f.controls.reply = async () => { f.finish(workerId); await f.settle(workerId); };
+    if (control === "notice-loss") f.controls.notice = async () => { throw new Error("lost notification reply"); };
+    const started = (await f.api.start(parentId, request))!;
+    if (control !== "early") f.finish(workerId);
+    const reloaded = f.reload();
+    const [result] = await Promise.all([
+      reloaded.status(parentId, started.runId), reloaded.advance(parentId, started.runId!),
+    ]);
+    await f.settle(workerId);
+    assert.equal(result?.execution?.completion?.kind, "completed");
+    const settled = reloaded.execution.details({ ownerThreadId: parentId, runId: started.runId! })!;
+    assert.equal(settled.notice?.state, control === "notice-loss" ? "uncertain" : "sent");
+    assert.equal(settled.workerId, workerId);
+    assert.equal(settled.acceptance, undefined);
+    assert.equal(f.notices.length, 1);
+    assert.equal(f.notices[0].threadId, parentId);
+    assert.equal(f.notices[0].mode, "steer-if-active");
+    const message = f.notices[0].input[0];
+    assert.ok(message.type === "text");
+    assert.equal(message.visibility, "agent-only");
+    assert.ok(message.text.includes(started.runId!));
+    assert.equal(f.spawned.length, 1);
+  });
+});
+
+test("a structured terminal provider error only supplies a cause for the exact failed turn", async t => {
+  for (const control of ["exact", "ambiguous", "unrelated"]) await t.test(control, async t => {
+    const f = fixture(t);
+    const started = (await f.api.start(parentId, request))!;
+    const error = { detail: "Model quota was exhausted", errorInfo: { category: "rate_limit", httpStatusCode: 429,
+      providerCode: "quota" } };
+    const errors = control === "ambiguous" ? [error, { ...error, detail: "A different terminal failure" }] : [error];
+    f.finish(workerId, "failed", errors);
+    if (control === "unrelated") {
+      const rows = f.events.get(workerId)!;
+      rows[3] = { ...rows[3], scope: { kind: "turn", turnId: "unrelated" } };
+    }
+    await f.settle(workerId, "failed");
+    const view = f.api.execution.details({ ownerThreadId: parentId, runId: started.runId! })!;
+    assert.equal(view.state, "failed");
+    assert.match(view.completion?.error ?? "", /worker turn failed/);
+    assert.equal(view.completion?.providerCause, control === "exact" ? "Model quota was exhausted (rate_limit, HTTP 429, quota)" : undefined);
+  });
+});
+
+test("external cancellation is exact, leaves owner stop unset, and fences a stale attempt", async t => {
+  const f = fixture(t);
+  const started = (await f.api.start(parentId, request))!;
+  const input = { ownerThreadId: parentId, runId: started.runId!, workerId };
+  assert.equal(await f.api.execution.cancelExternal({ ...input, ownerThreadId: "other" }), false);
+  assert.equal(await f.api.execution.cancelExternal({ ...input, workerId: conflictingId }), false);
+  const entered = deferred(), release = deferred();
+  f.controls.stop = async () => { entered.done(); await release.promise; throw new Error("lost stop reply"); };
+  const stop = f.api.execution.cancelExternal(input);
+  await entered.promise;
+  assert.equal(await f.api.execution.cancelExternal(input), false);
+  await assert.rejects(f.begin(), /current, verified Loop attachment/);
+  assert.equal(f.saved().ownerStopped, undefined);
+  let successor;
+  try {
+    f.store.update(f.saved(), r => {
+      r.args.attempt = "fixture-successor";
+      r.predecessor = input.runId;
+      r.executions!.push(reserveExecution(r, "Review"));
+    });
+    successor = currentExecution(f.saved());
+    assert.equal(await f.api.execution.cancelExternal(input), false);
+  } finally { release.done(); await stop; }
+  assert.equal(await stop, true);
+  assert.deepEqual(f.stopped, [workerId]);
+  assert.equal(f.api.execution.details(input)?.cancellation?.state, "uncertain");
+  assert.equal(f.api.execution.details(input)?.completion, undefined);
+  assert.deepEqual(currentExecution(f.saved()), successor);
+  f.finish(workerId, "interrupted");
+  await f.settle(workerId);
+  assert.equal(f.api.execution.details(input)?.state, "interrupted");
+  assert.equal(f.notices.length, 0);
+  assert.equal(f.saved().args.attempt, "fixture-successor");
+});
+
+test("Loop offers the direct phase tool only to its own seeded worker origin", () => {
+  type Config = Parameters<typeof agentConfiguration>[0];
+  const context = { thread: { parentThreadId: null }, pluginMetadata: { loopWorker: 1 },
+    origin: { kind: null, pluginId: "openspec-loop" } } as unknown as Config;
+  assert.deepEqual(agentConfiguration(context).tools, ["openspec_loop_phase"]);
+  assert.deepEqual(agentConfiguration({ ...context, pluginMetadata: {} }).tools, []);
+  assert.deepEqual(agentConfiguration({ ...context, origin: { kind: "fork", pluginId: "openspec-loop" } }).tools, []);
+  assert.deepEqual(agentConfiguration({ ...context, origin: { kind: null, pluginId: "unrelated" } }).tools, []);
+});
+
+
+test("queued cancellation requires the exact attached first message", async t => {
+  const f = fixture(t);
+  const queued = { id: "queued-fixture", threadId: workerId, originPluginId: f.bb.pluginId,
+    payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
+    permissionMode, content: [{ type: "text", text: "", mentions: [] }] };
+  f.controls.reply = async () => {
+    queued.content[0].text = f.spawned[0].prompt!;
+    f.events.delete(workerId);
+    f.queue.set(workerId, [queued]);
+    f.children.get(workerId)!.status = "pending";
+  };
+  const started = (await f.api.start(parentId, request))!;
+  const thread = await f.bb.sdk.threads.get({ threadId: workerId });
+  const run = { ownerThreadId: parentId, runId: started.runId! };
+  assert.equal(f.api.execution.details(run)?.workerId, workerId);
+  assert.equal(currentExecution(f.saved())?.attachment?.queueId, queued.id);
+  f.queue.delete(workerId);
+  await f.api.execution.settled({ thread, outcome: "cancelled", entry: { ...queued, id: "another-queue-row" } } as never);
+  assert.equal(f.api.execution.details(run)?.completion, undefined);
+  await f.api.execution.settled({ thread, outcome: "cancelled", entry: queued } as never);
+  assert.equal(f.api.execution.details(run)?.completion?.queueId, queued.id);
+  assert.equal(f.api.execution.details(run)?.state, "cancelled");
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.saved().closed, undefined);
+  assert.equal(f.saved().writerEvidence.grants.length, 0);
+});
+
+test("reload can finish an exact saved acknowledgement after evidence becomes available", async t => {
+  const f = fixture(t);
+  let original: Events = [];
+  f.controls.reply = async () => {
+    original = f.events.get(workerId)!;
+    f.events.delete(workerId);
+  };
+  const first = (await f.api.start(parentId, request))!;
+  assert.equal(first.state, "held");
+  assert.equal(currentExecution(f.saved())?.acknowledgedWorker, workerId);
+  assert.equal(first.execution.workerId, undefined);
+  f.events.set(workerId, original);
+  const restored = await f.reload().status(parentId, first.runId);
+  assert.equal(restored?.runId, first.runId);
+  assert.equal(restored?.execution.workerId, workerId);
+  assert.equal(restored?.state, "running");
+  assert.equal(f.spawned.length, 1);
+});
+
+test("a late verified attachment restores quarantine proof while explicit resume controls the successor", async t => {
+  const f = fixture(t);
+  let original: Events = [];
+  f.controls.reply = async () => {
+    original = f.events.get(workerId)!;
+    f.events.delete(workerId);
+  };
+  const first = (await f.api.start(parentId, request))!;
+  f.expireLease(first.handoff);
+  const reloaded = f.reload();
+  assert.equal((await reloaded.status(parentId, first.runId))?.quarantine?.reason, "ambiguous-dispatch");
+  f.controls.reply = async () => {};
+  f.events.set(workerId, original);
+  const restored = await reloaded.status(parentId, first.runId);
+  assert.equal(restored?.execution.workerId, workerId);
+  assert.match(restored?.quarantine?.restored?.evidence ?? "", /Verified exact BB worker/);
+  assert.equal(restored?.execution.active, false);
+  await assert.rejects(f.begin(), /quarantined/);
+  f.finish(workerId);
+  await f.settle(workerId);
+  assert.equal((await reloaded.advance(parentId, first.runId)).runId, first.runId);
+  assert.equal(f.spawned.length, 1);
+  const resumed = await reloaded.resume(parentId, first.handoff);
+  assert.notEqual(resumed.runId, first.runId);
+  assert.equal(resumed.execution.predecessor, first.runId);
+  assert.equal(resumed.quarantine, undefined);
+  assert.equal(f.spawned.length, 2);
+});
+
+test("clearance rechecks hidden worker inventory and retains native permission denial on the saved result", async t => {
+  const f = fixture(t);
+  const started = (await f.api.start(parentId, request))!;
+  f.children.set(conflictingId, { ...f.children.get(workerId)! });
+  await assert.rejects(f.begin(), /conflicting BB identity/);
+  assert.equal(f.saved().writerEvidence.grants.length, 0);
+  f.children.delete(conflictingId);
+  await f.begin();
+  const rows = f.events.get(workerId)!;
+  rows.push({ ...rows.at(-1)!, seq: 4, createdAt: 4, type: "system/permissionGrant/lifecycle",
+    data: { interactionId: "fixture-denial", status: "resolved", resolution: { decision: "deny" } } as never });
+  await f.result();
+  const acceptance = f.api.execution.details({ ownerThreadId: parentId, runId: started.runId! })?.acceptance;
+  assert.equal(acceptance?.blocker?.kind, "permission");
+  assert.match(acceptance!.blocker!.evidence, /BB permission denied.*fixture-denial/);
+  assert.equal(acceptance?.stop, true);
+});
+
+
+test("only explicit resume can dispatch an expired untouched reservation after rechecking the plan", async t => {
+  const f = fixture(t);
+  f.hooks.intake = ({ identify }) => {
+    if (!identify) f.hooks.environment = () => ({ status: "provisioning" });
+    return { workspace: target.workspace, change: request.change, ...(identify ? {} : { handoff: target.admitted }) };
+  };
+  const started = (await f.api.start(parentId, request))!;
+  assert.equal(started.state, "reserved");
+  assert.match(started.submissionDiagnostic!, /environment is not ready/);
+  assert.equal(f.spawned.length, 0);
+  f.expireLease(started.handoff);
+  delete f.hooks.environment;
+  const previous = f.snapshots.value;
+  f.snapshots.value = { ...previous, mainSpecs: "changed" };
+  const reloaded = f.reload();
+  assert.equal((await reloaded.start(parentId, request))?.runId, started.runId);
+  assert.equal((await reloaded.advance(parentId, started.runId!)).runId, started.runId);
+  await assert.rejects(reloaded.resume(parentId, started.runId!), /admitted plan or canonical specs changed/);
+  assert.equal(f.spawned.length, 0);
+  f.snapshots.value = previous;
+  assert.equal((await reloaded.resume(parentId, started.runId!))?.runId, started.runId);
+  assert.equal(f.spawned.length, 1);
+  assert.equal(f.saved().boundRunId, started.runId);
+});

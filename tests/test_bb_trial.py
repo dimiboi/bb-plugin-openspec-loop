@@ -40,10 +40,10 @@ class FixtureTeardownFailure:
 
 def fail_revision(instance, report, timeout, **options):
     class FixtureDeliveryFailure(RuntimeError):
-        operation = "bb workflows list"
+        operation = "bb openspec-loop status"
 
     report["milestone"] = "waiting-for-apply"
-    report["delivery"] = dict(wait="apply-acceptance", phase="Review", stockStatus="succeeded",
+    report["delivery"] = dict(wait="apply-acceptance", phase="Review", executionState="completed",
         category="settlement", notice="observed", accepted="observed", fixtureReport="observed",
         reply="unavailable", successor="absent", injected="absent", checkoutReleased=False)
     instance.trial_parent = "thr_fixture_private"
@@ -52,22 +52,27 @@ def fail_revision(instance, report, timeout, **options):
     raise FixtureDeliveryFailure("settlement window expired: secret-fixture-credential")
 
 
+def attempt(run, owner="thr_fixture_parent", handoff="fixture-handoff", **fields):
+    return dict({"runId": run, "state": "completed", "handoffId": handoff,
+                 "ownerThreadId": owner, "attempt": run + "-attempt", "callId": run + "-call"}, **fields)
+
+
 class TrialTests(unittest.TestCase):
     def test_partial_trace_exposes_review_blocker_during_apply_wait_and_freeze(self):
-        run = "wfr_fixture_review"
+        run = "loop_fixture_review"
         parent = "thr_fixture_parent"
         handoff = "fixture-handoff"
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            instance = SimpleNamespace(root=root, bb=Mock(return_value=[dict(id=run, status="succeeded")]),
+            instance = SimpleNamespace(root=root, loop_attempts=Mock(return_value=[attempt(run, parent, handoff)]),
                                        thread_events=Mock(return_value=[]))
             report = {}
             delivery = ScriptedDelivery(instance, report, 1, fixture_events)
             delivery.parent = parent
-            (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+            (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, runId=run)))
             records = [dict(action="cleared", stage="Review", runId=run),
                        dict(action="parent-report", thread=parent, handoff=handoff, notification=run,
-                            workflowId=run, settlement="blocked", checkoutReleased=False)]
+                            runId=run, settlement="blocked", checkoutReleased=False)]
             (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records) + '{"action":')
             with patch("bb_scripted_delivery.time.sleep", side_effect=DeliveryFailure("timeout")) as sleep:
                 with self.assertRaises(DeliveryFailure) as raised:
@@ -114,19 +119,19 @@ class TrialTests(unittest.TestCase):
             self.assertEqual((data["wait"], data["category"]), ("submission", "timeout"))
 
     def test_completed_submission_transitions_before_processing_same_poll_failure(self):
-        run = "wfr_fixture_review"
+        run = "loop_fixture_review"
         parent = "thr_fixture_parent"
         handoff = "fixture-handoff"
         blocker = dict(action="parent-report", thread=parent, handoff=handoff, notification=run,
-                       workflowId=run, settlement="blocked", checkoutReleased=False)
+                       runId=run, settlement="blocked", checkoutReleased=False)
         for event, category in ((blocker, "settlement"), (dict(action="error"), "fixture")):
             with self.subTest(category=category), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                stock = [dict(id=run, status="succeeded", phase="Review")]
-                bb = Mock(side_effect=[{"id": parent}, stock, stock])
+                bb = Mock(return_value={"id": parent})
+                journal = Mock(return_value=[attempt(run, parent, handoff, phase="Review")])
                 instance = SimpleNamespace(root=root, checkout=root, project_id="fixture",
-                                           machine={"id": "fixture"}, bb=bb, thread_events=Mock(return_value=[]))
-                (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+                                           machine={"id": "fixture"}, bb=bb, loop_attempts=journal, thread_events=Mock(return_value=[]))
+                (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, runId=run)))
                 trace = [dict(action="cleared", stage="Review", runId=run), event]
                 (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trace))
                 report = {}
@@ -137,23 +142,23 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(raised.exception.category, category)
                 self.assertEqual(report["delivery"]["wait"], "archive-release")
                 self.assertEqual(report["delivery"]["phase"], "Review")
-                self.assertEqual([call.args[:2] for call in bb.call_args_list],
-                                 [("thread", "spawn")] + [("workflows", "list")] *
-                                 (2 if category == "settlement" else 1))
+                bb.assert_called_once()
+                self.assertEqual(journal.call_count, 2 if category == "settlement" else 1)
 
     def test_archive_wait_timeout_keeps_the_submitted_review_before_clearance(self):
-        run = "wfr_fixture_review"
+        run = "loop_fixture_review"
         parent = "thr_fixture_parent"
         handoff = "fixture-handoff"
-        unrelated = "wfr_fixture_unrelated"
-        for stock_available in (True, False):
-            with self.subTest(stock_available=stock_available), tempfile.TemporaryDirectory() as temp:
+        unrelated = "loop_fixture_unrelated"
+        for journal_available in (True, False):
+            with self.subTest(journal_available=journal_available), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                stock = [dict(id=unrelated, status="succeeded", phase="Verify"), dict(id=run, status="running")]
-                bb = Mock(side_effect=[{"id": parent}, stock if stock_available else TimeoutError()])
+                journal = Mock(return_value=[attempt(run, parent, handoff, state="running")],
+                               side_effect=None if journal_available else TimeoutError())
+                bb = Mock(return_value={"id": parent})
                 instance = SimpleNamespace(root=root, checkout=root, project_id="fixture",
-                                           machine={"id": "fixture"}, bb=bb, thread_events=Mock(return_value=[]))
-                (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, workflowId=run)))
+                                           machine={"id": "fixture"}, bb=bb, loop_attempts=journal, thread_events=Mock(return_value=[]))
+                (root / "submission.json").write_text(json.dumps(dict(handoff=handoff, runId=run)))
                 trace = [dict(action="waiting", stage="Review", runId=run, kind="pending"),
                          dict(action="waiting", stage="Verify", runId=unrelated, kind="pending")]
                 (root / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trace))
@@ -166,20 +171,19 @@ class TrialTests(unittest.TestCase):
                 data = report["delivery"]
                 self.assertEqual((data["wait"], data["category"], data["phase"]),
                                  ("archive-release", "timeout", "Review"))
-                self.assertEqual(data["stockStatus"], "running" if stock_available else "unavailable")
+                self.assertEqual(data["executionState"], "running" if journal_available else "unavailable")
                 self.assertEqual(data["notice"], "absent")
-                self.assertEqual([call.args[:2] for call in bb.call_args_list],
-                                 [("thread", "spawn"), ("workflows", "list")])
-                self.assertEqual(bb.call_args.kwargs["context"], {"BB_THREAD_ID": parent})
+                bb.assert_called_once()
+                journal.assert_called_once_with(parent, handoff)
 
     def test_archive_wait_keeps_later_clearance_and_specific_waits_keep_their_run(self):
-        review, apply = "wfr_fixture_review", "wfr_fixture_apply"
+        review, apply = "loop_fixture_review", "loop_fixture_apply"
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            instance = SimpleNamespace(root=root, bb=Mock(return_value=[
-                dict(id=review, status="succeeded"), dict(id=apply, status="running")]),
+            instance = SimpleNamespace(root=root, loop_attempts=Mock(return_value=[
+                attempt(review), attempt(apply, state="running")]),
                 thread_events=Mock(return_value=[]))
-            (root / "submission.json").write_text(json.dumps(dict(handoff="fixture-handoff", workflowId=review)))
+            (root / "submission.json").write_text(json.dumps(dict(handoff="fixture-handoff", runId=review)))
             events = [dict(action="cleared", stage="Review", runId=review),
                       dict(action="cleared", stage="Apply", runId=apply)]
             report = {}
@@ -188,14 +192,14 @@ class TrialTests(unittest.TestCase):
             delivery.wait("submission", lambda _: True)
             for name, run, phase, status in (
                     ("archive-release", None, "Apply", "running"),
-                    ("review-completion", review, "Review", "succeeded")):
+                    ("review-completion", review, "Review", "completed")):
                 with self.subTest(wait=name), patch("bb_scripted_delivery.time.sleep",
                                                      side_effect=DeliveryFailure("timeout")):
                     with self.assertRaisesRegex(DeliveryFailure, "^timeout$") as raised:
                         delivery.completion(name, run)
                     delivery.freeze(raised.exception)
                     data = report["delivery"]
-                    self.assertEqual((data["wait"], data["phase"], data["stockStatus"]), (name, phase, status))
+                    self.assertEqual((data["wait"], data["phase"], data["executionState"]), (name, phase, status))
 
     def test_seed_repeatable_and_json_requires_apply(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -285,8 +289,8 @@ class TrialTests(unittest.TestCase):
 
     def test_summary_allows_only_defined_values(self):
         report = {"status": "failed", "scenario": "scripted-apply-revision", "variant": "delivered",
-                  "failure": {"stage": "execution", "operation": "bb workflows list"},
-                  "delivery": {"wait": "owner-resume", "phase": "Apply", "stockStatus": "failed",
+                  "failure": {"stage": "execution", "operation": "bb openspec-loop status"},
+                  "delivery": {"wait": "owner-resume", "phase": "Apply", "executionState": "failed",
                                "category": "resume-refused", "fixtureReport": "observed", "accepted": "absent",
                                "reply": {"payload": "private-value"}, "successor": ["private-value"],
                                "injected": "private-value", "checkoutReleased": 1, "answerRecorded": True,
@@ -296,18 +300,18 @@ class TrialTests(unittest.TestCase):
         summary = failure_summary(report)
         self.assertEqual(summary, {"status": "failed", "scenario": "scripted-apply-revision", "variant": "delivered",
             "failureStage": "execution", "delivery": {"wait": "owner-resume", "phase": "Apply",
-                "stockStatus": "failed", "category": "resume-refused", "notice": "observed", "accepted": "absent",
+                "executionState": "failed", "category": "resume-refused", "notice": "observed", "accepted": "absent",
                 "fixtureReport": "observed", "reply": "unavailable", "successor": "unavailable",
                 "successorPhase": "unavailable", "successorStatus": "unavailable", "successorClearance": "unavailable",
                 "injected": "unavailable", "checkoutReleased": "unavailable", "answerRecorded": True},
             "cleanup": {"portsClosed": False, "servicesStopped": "unavailable", "temporaryRootRemoved": True},
             "secondaryFailures": ["service-teardown"]})
-        report["delivery"].update(wait="private-value", phase="private-value", stockStatus="private-value",
+        report["delivery"].update(wait="private-value", phase="private-value", executionState="private-value",
                                   successorPhase="private-value", successorStatus="private-value", successorClearance="private-value",
                                   category="settlement")
         delivery = failure_summary(report)["delivery"]
         self.assertEqual(delivery["category"], "settlement")
-        for key in ("wait", "phase", "stockStatus", "successorPhase", "successorStatus", "successorClearance"):
+        for key in ("wait", "phase", "executionState", "successorPhase", "successorStatus", "successorClearance"):
             self.assertEqual(delivery[key], "unavailable")
 
     def test_secondary_failure_after_success_has_a_summary(self):
@@ -327,7 +331,8 @@ class TrialTests(unittest.TestCase):
 
     def test_trial_command_scopes_the_failure_summary(self):
         for mode, name in (([], "scripted-greeting"), (["--brief-delivery"], "scripted-brief-delivery"),
-                           (["--brief-guidance-control"], None)):
+                           (["--brief-guidance-control"], "unpaid-parent-guidance-transport"),
+                           (["--same-call-validation"], "scripted-same-call-validation")):
             with self.subTest(mode=mode), patch("sys.stdout", new_callable=io.StringIO) as stdout, \
                     patch("sys.argv", ["bb_trial.py", "--report", "local-report.json", *mode]), \
                     patch("bb_trial.execute") as run:
@@ -358,7 +363,7 @@ class TrialTests(unittest.TestCase):
                 "try:\n"
                 "    import bb_test_instance, bb_scripted_revision\n"
                 "    from test_bb_trial import FixtureTeardownFailure, fail_revision\n"
-                "    bb_test_instance.DisposableBB = FixtureTeardownFailure\n"
+                "    bb_test_instance.TrialBB = FixtureTeardownFailure\n"
                 "    bb_scripted_revision.run_scripted_revision = fail_revision\n"
                 "except BaseException:\n"
                 "    os._exit(95)\n"
@@ -383,7 +388,7 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(summary["secondaryFailures"], ["service-teardown", "fixture-trace"])
         self.assertEqual(summary["cleanup"], {"portsClosed": True, "servicesStopped": False, "temporaryRootRemoved": True})
         self.assertEqual(local["failure"], {"type": "FixtureDeliveryFailure", "stage": "execution",
-                                           "lastMilestone": "waiting-for-apply", "operation": "bb workflows list"})
+                                           "lastMilestone": "waiting-for-apply", "operation": "bb openspec-loop status"})
         self.assertEqual(local["partialEvidence"]["fixtureEventCount"], "unavailable")
 
     def test_private_environment_filters_operator_provider_state(self):
@@ -401,8 +406,8 @@ class TrialTests(unittest.TestCase):
     def test_missing_child_history_cannot_report_zero_interventions(self):
         class Instance:
             trial_parent = "thr_fixture_parent"
-            def history(self, *args):
-                return [{"type": "call", "childThreadId": f"thr_fixture_child_{n}"} for n in range(4)]
+            def loop_attempts(self, *args):
+                return [{"workerId": f"thr_fixture_child_{n}"} for n in range(4)]
             def thread_events(self, thread):
                 if thread == "thr_fixture_child_3":
                     return []
@@ -412,7 +417,7 @@ class TrialTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             instance = Instance()
             instance.root = Path(temp)
-            (instance.root / "submission.json").write_text('{"workflowId":"wfr_fixture_run"}')
+            (instance.root / "submission.json").write_text('{"runId":"loop_fixture_run","handoff":"fixture-handoff"}')
             report = {}
             collect_scripted(instance, report)
             self.assertEqual(report["scripted"]["interventionCount"], "unknown")

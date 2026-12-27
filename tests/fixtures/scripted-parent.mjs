@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const settlementWindow = 10 * 60_000;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
-const active = receipt => ["queued", "running"].includes(receipt.stockStatus);
+const active = receipt => receipt.execution?.active === true;
 
 class Failure extends Error {
   constructor(category, uncertain = false) {
@@ -45,7 +45,8 @@ function readDeadline(root) {
 
 function receiptFor(value, handoff) {
   if (!object(value) || typeof value.handoff !== "string" || typeof value.attempt !== "string" ||
-      typeof value.stockStatus !== "string" || (value.workflowId != null && typeof value.workflowId !== "string"))
+      !object(value.execution) || typeof value.execution.state !== "string" ||
+      typeof value.runId !== "string" || value.execution.runId !== value.runId)
     throw new Failure("malformed");
   if (value.handoff !== handoff) throw new Failure("ambiguous");
   return value;
@@ -80,41 +81,41 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
   }
 
   async function successor(limit, handoff, notification, receipt) {
-    const rows = (await command(limit, ["workflows", "history", receipt.workflowId, "--limit", "100"])).trim().split("\n").map(parse);
-    const [bound] = rows;
-    return bound?.id === receipt.workflowId && bound.args?.handoff === handoff &&
-      bound.originThreadId === thread && bound.resumedFromRunId === notification;
+    const found = receiptFor(await json(limit, "openspec-loop", "status", receipt.runId), handoff);
+    const bound = found.execution;
+    return found.runId === receipt.runId && found.attempt === receipt.attempt &&
+      bound.handoffId === handoff && bound.ownerThreadId === thread && bound.predecessor === notification &&
+      bound.attempt === receipt.attempt && bound.callId === receipt.execution.callId;
   }
 
   async function choose(outcomes, limit, handoff, notification, injected) {
     const receipts = outcomes.flatMap(item => item.receipt ? [item.receipt] : []);
     const errors = outcomes.filter(item => item.failure);
-    const closed = receipts.find(receipt => receipt.workflowId === notification &&
+    const closed = receipts.find(receipt => receipt.runId === notification &&
       receipt.disposition === "confirmed-archive" && receipt.checkoutReleased === true);
     if (closed) return { receipt: closed };
-    const changed = receipts.filter(receipt => receipt.workflowId && receipt.workflowId !== notification);
+    const changed = receipts.filter(receipt => receipt.runId && receipt.runId !== notification);
     if (injected) {
       // A replay of an old notice can legitimately report a much later binding.
       const error = errors[0];
       return { receipt: changed[0] ?? receipts.find(r => r.disposition === "confirmed-archive") ?? receipts[0],
         ...(error && { failure: error.failure }) };
     }
-    const bindings = [...new Map(changed.map(receipt => [receipt.workflowId, receipt])).values()];
+    const bindings = [...new Map(changed.map(receipt => [receipt.runId, receipt])).values()];
     if (bindings.length) {
       for (const receipt of bindings) {
         try {
           if (await successor(limit, handoff, notification, receipt)) return { receipt };
         } catch (error) {
           if (!(error instanceof Failure)) throw error;
-          log("binding-failure", { handoff, notification, workflowId: receipt.workflowId,
+          log("binding-failure", { handoff, notification, runId: receipt.runId,
             failure: error.message, uncertain: error.uncertain });
           return { receipt, failure: error.message };
         }
       }
       return { receipt: bindings[0], failure: "ambiguous" };
     }
-    const pending = receipts.find(receipt => !receipt.workflowId || receipt.submissionHold ||
-      receipt.stockStatus === "submission-pending");
+    const pending = receipts.find(receipt => ["reserved", "dispatching", "held"].includes(receipt.execution?.state));
     if (pending) return { receipt: pending, failure: "pending" };
     const settlement = receipts.find(receipt => receipt.settlement);
     if (settlement) return { receipt: settlement, failure: "settlement" };
@@ -146,10 +147,10 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
   }
 
   async function notice(message, match) {
-    const [text, notification] = match;
+    const [text, , notification] = match;
     const handoff = submitted();
     const injected = message.includes("LOOP_FIXTURE_INJECTED_NOTICE");
-    const control = /LOOP_FIXTURE_INJECTED_NOTICE (\d+) (\[BB workflow finished [^\]\r\n]+\])/.exec(message);
+    const control = /LOOP_FIXTURE_INJECTED_NOTICE (\d+) (OpenSpec Loop [^\r\n]+? ended \(\w+\)\.)/.exec(message);
     const cliMode = revision?.cliMode ?? "json";
     const context = { handoff, notification, injected };
     let receipt, failure;
@@ -199,7 +200,7 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
       failure = error.message;
     }
     const report = { ...receipt, ...context, notice: text, ...(failure && { failure }) };
-    const reply = !injected && !failure && receipt?.workflowId && receipt.workflowId !== notification && active(receipt)
+    const reply = !injected && !failure && receipt?.runId && receipt.runId !== notification && active(receipt)
       ? launchReply("advance", receipt) : JSON.stringify(report);
     log("parent-report", { ...report, replyDigest: createHash("sha256").update(reply).digest("hex") });
     return reply;
@@ -212,14 +213,14 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
       const raw = /^LOOP_FIXTURE_SCOPE_REPLY ([^\r\n]+)$/m.exec(message)?.[1];
       if (!raw) throw new Failure("malformed");
       target = parse(raw);
-      if (!object(target) || !["handoff", "workflowId", "attempt", "decision"].every(key =>
+      if (!object(target) || !["handoff", "runId", "attempt", "decision"].every(key =>
         typeof target[key] === "string" && target[key]))
         throw new Failure("malformed");
       if (target.handoff !== handoff) throw new Failure("owner-stale");
       const limit = budget(readDeadline(root));
       const status = receiptFor(await json(limit, "openspec-loop", "status", handoff), handoff);
       const decision = status.decision;
-      if (status.workflowId !== target.workflowId || status.attempt !== target.attempt ||
+      if (status.runId !== target.runId || status.attempt !== target.attempt ||
           decision?.id !== target.decision || decision.kind !== "scope" || decision.planRevision !== true ||
           decision.answer || status.checkoutReleased || answered.has(decision.id))
         throw new Failure("owner-stale");
@@ -237,21 +238,21 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
         timeout, limit.category));
       if (ack?.accepted !== true) throw new Failure("answer-refused");
       answerRecorded = true;
-      log("owner-decision-answered", { decision: decision.id, runId: status.workflowId });
+      log("owner-decision-answered", { decision: decision.id, runId: status.runId });
       stage = "confirm-answer";
       const recorded = receiptFor(await json(limit, "openspec-loop", "status", handoff), handoff);
-      if (recorded.workflowId !== status.workflowId || recorded.attempt !== status.attempt ||
+      if (recorded.runId !== status.runId || recorded.attempt !== status.attempt ||
           recorded.decision?.id !== decision.id || recorded.decision.answer !== answer)
         throw new Failure("owner-stale");
       stage = "resume";
       const result = receiptFor(await json(limit, "openspec-loop", "resume", handoff), handoff);
-      if (!result.workflowId || result.workflowId === status.workflowId || result.attempt === status.attempt)
+      if (!result.runId || result.runId === status.runId || result.attempt === status.attempt)
         throw new Failure("resume-refused");
       return launchReply("resume", result);
     } catch (error) {
       if (!(error instanceof Failure)) throw error;
-      const workflowId = typeof target?.workflowId === "string" ? target.workflowId : null;
-      const report = { handoff, workflowId, failure: error.message, stage, answerRecorded, uncertain: error.uncertain };
+      const runId = typeof target?.runId === "string" ? target.runId : null;
+      const report = { handoff, runId, failure: error.message, stage, answerRecorded, uncertain: error.uncertain };
       log("owner-failure", report);
       return JSON.stringify(report);
     }

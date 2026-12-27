@@ -1,10 +1,10 @@
 # OpenSpec Loop
 
-Use one BB project thread to deliver an agreed OpenSpec change. The parent thread coordinates independent Review, Apply, independent Verify and native Archive. Each phase runs separately in BB Workflows. Loop keeps the checkout reserved across phases and records findings, decisions and evidence.
+Use one BB project thread to deliver an agreed OpenSpec change. The parent thread coordinates independent Review, Apply, independent Verify and native Archive. Loop runs each phase separately with its own BB worker. Loop keeps the checkout reserved across phases and records findings, decisions and evidence.
 
 ## Before you start
 
-Use a BB release from 0.52.0 onward with Plugin SDK 0.6.255 or newer and Workflows enabled. The macOS or Linux host needs Git, standalone OpenSpec 2.3.0 or newer, the phase skills and a Node runtime suitable for Archive. See [requirements](README.md#requirements).
+Use a BB release from 0.52.0 onward with Plugin SDK 0.6.255 or newer. The macOS or Linux host needs Git, standalone OpenSpec 2.3.0 or newer, the phase skills and a Node runtime suitable for Archive. See [requirements](README.md#requirements).
 
 ## In the parent thread
 

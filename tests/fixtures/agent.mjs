@@ -1,5 +1,5 @@
 // Deterministic ACP fixture. It runs only in the disposable BB project created
-// by stock-integration.py and uses the same bb commands as the packaged skill.
+// by the integration tests and uses the same bb commands as the packaged skill.
 import { scriptedParent } from "./scripted-parent.mjs";
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
@@ -7,7 +7,10 @@ import { appendFileSync, cpSync, existsSync, readFileSync, unlinkSync, writeFile
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout } from "node:timers/promises";
+// ACP input keeps the fixture alive while connected. Polling a fixture hold
+// must not keep the worker alive after its peer closes the connection.
+const delay = (ms) => setTimeout(ms, undefined, { ref: false });
 const root = process.env.LOOP_FIXTURE_ROOT;
 const revisionConfigPath = join(root, "revision-config.json");
 const revisionConfig = existsSync(revisionConfigPath) ? JSON.parse(readFileSync(revisionConfigPath, "utf8")) : undefined;
@@ -20,87 +23,40 @@ const trace = (entry) => appendFileSync(join(root, "events.jsonl"), JSON.stringi
 const send = (v) => {
   process.stdout.write(JSON.stringify(v) + "\n");
 };
+const permissionReplies = new Map();
 const text = (v) => ({ type: "text", text: v });
 const run = (args) =>
   execFileSync(process.env.BB_CLI || "bb", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const bb = (...args) => JSON.parse(run([...args, "--json"]));
 const id = randomUUID();
 let checkout;
-let mcpServers = [];
 let guidanceInSession = false;
 const guidanceControl = () => {
   const path = join(root, "brief-guidance-control.json");
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 };
-async function submitStockResult(value) {
-  const bridge = mcpServers.find(server => server.name === "bb-bridge");
-  if (!bridge) throw Error("Stock ACP tool bridge missing");
-  const child = spawn(bridge.command, bridge.args, {
-    env: { ...process.env, ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) },
-    stdio: ["pipe", "pipe", "ignore"],
-  });
-  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const timeout = setTimeout(() => child.kill(), 15_000);
-  let nextCallId = 1;
-  const call = async (name, args) => {
-    const requestId = nextCallId++;
-    child.stdin.write(JSON.stringify({
-      jsonrpc: "2.0", id: requestId, method: "tools/call", params: { name, arguments: args },
-    }) + "\n");
-    for (let reply = await replies.next(); !reply.done; reply = await replies.next()) {
-      const { id: replyId, result, error } = JSON.parse(reply.value);
-      if (replyId !== requestId) continue;
-      if (error || !result) throw Error("Stock MCP reply failed: " + JSON.stringify(error));
-      return result;
-    }
-    throw Error("Stock MCP bridge closed");
-  };
-  try {
-    await delay(50);
-    const valid = await call("bb_workflow_result", { value });
-    const accepted = !valid.isError && JSON.stringify(valid).includes("accepted");
-    if (!accepted) throw Error("Expected stock accepted structured result: " + JSON.stringify(valid));
-    await delay(50);
-    return value;
-  } finally {
-    clearTimeout(timeout);
-    child.stdin.end();
-    child.kill();
-  }
-}
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
 const completionFollowUp = "BB will wake this thread when this phase finishes. I’ll run advance and report the next fixed phase or the final archive and release status.";
-function launchReply(command, launch) {
-  const status = delivery || launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
-  const { workflowId, stockStatus, phase } = status;
-  if (!workflowId || !["queued", "running"].includes(stockStatus)) {
-    const report = delivery || command === "advance" || !workflowId ? status : bb("openspec-loop", "status", workflowId);
-    log("parent-launch-outcome", { command, handoff: report.handoff, workflowId, stockStatus: report.stockStatus });
-    return JSON.stringify(report);
-  }
-  const preview = `::workflow-preview{run="${workflowId}"}`;
-  const report = `${workflowId} is ${stockStatus} (${phase ?? "phase pending"}). ${completionFollowUp}`;
-  log("parent-receipt", { command, workflowId, stockStatus, phase, preview, report });
-  return report + "\n\n" + preview;
+function loopLaunchReply(command, launch) {
+  const { runId, phase, execution, previewDirective } = launch;
+  const report = `${runId} is ${execution.state} (${phase}). ${completionFollowUp}`;
+  if (!execution.workerId || !execution.active) return JSON.stringify(launch);
+  log("parent-receipt", { command, runId, phase, preview: previewDirective, report });
+  return report + "\n\n" + previewDirective;
 }
 const delivery = existsSync(join(root, "scripted-delivery")) && scriptedParent({
-  root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, revision: revisionConfig, log, launchReply,
+  root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, revision: revisionConfig, log, launchReply: loopLaunchReply,
 });
-async function turn(prompt, update) {
+async function turn(prompt, update, sessionId) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
   const guidance = guidanceControl();
-  if (guidance && (message.includes(guidance.brief) || message.includes("LOOP_GUIDANCE_CHILD_PROBE"))) {
-    // Transport observation only, before any fixture-authored planning/action.
-    log("guidance-observed", { role: message.includes(guidance.brief) ? "parent" : "workflow-child",
-      instructionsPresent: guidanceInSession || message.includes(guidance.marker),
-      receivedNaturalBrief: message.includes(guidance.brief),
-      transport: guidanceInSession ? "session" : "prompt" });
+  if (guidance && message.includes(guidance.brief)) {
+    log("guidance-observed", { role: "parent", instructionsPresent: guidanceInSession || message.includes(guidance.marker),
+      receivedNaturalBrief: true, transport: guidanceInSession ? "session" : "prompt" });
     return "Guidance transport observed by deterministic fixture.";
   }
-  if (message.includes("Structured result missing or invalid (") && /Corrective turn \d+ of \d+/.test(message))
-    log("result-correction");
   const match = /^Assignment (\{[^\n]+\})$/m.exec(message);
   if (!match) {
     if (message.includes("LOOP_FIXTURE_START")) {
@@ -114,11 +70,11 @@ async function turn(prompt, update) {
         "send the first report as a user-visible assistant message before calling a wait tool",
         "When a status read shows a phase the owner asked to hear about, your next action is to send that report as a user-visible assistant message"].every(rule => skill.includes(rule)))
         throw Error("Parent skill is missing the completion follow-up instructions.");
-      if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
-        throw Error("Parent skill is missing the stock reporting instructions.");
+      if (!["checkoutReleased", "execution.callId", "execution.workerId", "execution.completion.error", "execution.completion.providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
+        throw Error("Parent skill is missing the Loop reporting instructions.");
       if (!["Verify-only owner action", "--verify-only"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the Verify-only instructions.");
-      if (!["advance <completed-stock-run-id>", "three-destination"].some(rule => skill.includes(rule)))
+      if (!["advance <completed-run-id>", "three-destination"].some(rule => skill.includes(rule)))
         throw Error("Parent skill is missing Loop-owned transition instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
@@ -154,10 +110,11 @@ async function turn(prompt, update) {
       }) : await Promise.all(starts);
       if (submissions[0].handoff !== submissions[1].handoff || submissions.some(v => v.submit))
         throw Error("Concurrent submissions lost exclusivity.");
-      const out = submissions.find(v => v.workflowId);
-      if (!out) throw Error("Missing acknowledged stock run: " + JSON.stringify(submissions));
-      writeFileSync(join(root, "submission.json"), JSON.stringify(out));
-      return launchReply("start", out);
+      const launch = submissions.find(value => value.execution?.workerId);
+      if (!launch || submissions.some(value => value.runId !== launch.runId || value.attempt !== launch.attempt))
+        throw Error("Concurrent Loop start calls did not agree on the reservation.");
+      writeFileSync(join(root, "submission.json"), JSON.stringify(launch));
+      return loopLaunchReply("start", launch);
     }
     if (
       !existsSync(join(root, "owner")) ||
@@ -177,25 +134,26 @@ async function turn(prompt, update) {
           : "Reuse the existing formatter and preserve both greeting modes.";
       bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id, "--answer", answer);
       const answered = bb("openspec-loop", "status", handoff);
-      if (answered.workflowId !== status.workflowId || answered.decision?.id !== status.decision.id ||
+      if (answered.runId !== status.runId || answered.decision?.id !== status.decision.id ||
           answered.decision.answer !== answer)
-        throw Error("Expected an answered decision on the same stock run before resume");
-      log("owner-decision-answered", { decision: status.decision.id, runId: status.workflowId });
-      return launchReply("resume", bb("openspec-loop", "resume", handoff));
+        throw Error("Expected an answered decision on the same Loop attempt before resume");
+      log("owner-decision-answered", { decision: status.decision.id, runId: status.runId });
+      return loopLaunchReply("resume", bb("openspec-loop", "resume", handoff));
     }
     if (message.includes("LOOP_FIXTURE_RESUME")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
-      return launchReply("resume", bb("openspec-loop", "resume", handoff));
+      const receipt = bb("openspec-loop", "resume", handoff);
+      return loopLaunchReply("resume", receipt);
     }
     const oneOff = message.includes("How’s it going?");
     if (oneOff || message.includes("Send ongoing updates in chat while the run is active.")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
       const progress = () => bb("openspec-loop", "status", handoff);
-      const report = ({ workflowId, stockStatus, phase }) => `Workflow ${workflowId} is ${stockStatus} (${phase ?? "phase pending"}).`;
+      const report = ({ runId, execution, phase }) => `Loop ${runId} is ${execution.state} (${phase}).`;
       let status = progress();
       if (oneOff) return report(status);
       let previous;
-      while (["queued", "running"].includes(status.stockStatus)) {
+      while (status.execution?.active) {
         const current = report(status);
         if (current !== previous) {
           update({ sessionUpdate: "agent_message_chunk", content: text(current + "\n") });
@@ -206,36 +164,37 @@ async function turn(prompt, update) {
       }
       return report(status);
     }
-    const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
-    if (!notice) return "ready";
-    if (delivery) return delivery.notice(message, notice);
-    const [, notification] = notice;
-    // Only advance resolves historical completion IDs after their successor has been bound.
-    const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
-      ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
-      (error, stdout, stderr) => {
-        if (error) return reject(Error(stdout || stderr || error.message));
-        const receipt = JSON.parse(stdout);
-        log("advance-receipt", { notification, cliMode: revisionConfig?.cliMode ?? "json", receipt });
-        resolve(receipt);
-      }));
-    let receipts;
-    try {
-      receipts = await Promise.all(Array.from({ length: revisionConfig?.notices === "concurrent" ? 2 : 1 }, advance));
-    } catch (error) {
-      if (/Unknown Loop completion|Only the owning parent|Completed stock run does not match the current Loop reservation/.test(String(error))) {
-        log("parent-unmatched", { notification });
-        return "No matching Loop run.";
+    const loopNotice = /OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run (loop_[\w-]+) ended \(\w+\)\./.exec(message);
+    if (loopNotice) {
+      if (delivery) return delivery.notice(message, loopNotice);
+      const [, phase, runId] = loopNotice;
+      if (existsSync(join(root, "direct-delivery"))) {
+        // Force the driver to perform the explicit Archive observation in the interruption controls.
+        let receipt;
+        if (phase === "Review" && existsSync(join(root, "overlap-advance"))) {
+          const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
+            ["openspec-loop", "advance", runId, "--json"],
+            (error, stdout, stderr) => error ? reject(Error(stdout || stderr)) : resolve(JSON.parse(stdout))));
+          const results = await Promise.allSettled([advance(), advance()]);
+          const replies = results.filter(result => result.status === "fulfilled").map(result => result.value);
+          receipt = replies.find(value => value.execution?.workerId && value.execution.predecessor === runId);
+          const sameSuccessor = !!receipt && replies.every(value => value.handoff === receipt.handoff &&
+            (value.runId === runId || value.runId === receipt.runId && value.attempt === receipt.attempt));
+          log("overlapping-advances", { sameSuccessor, commandFailures: results.length - replies.length });
+          if (!sameSuccessor) throw Error("Overlapping advances did not establish one exact successor.");
+        } else if (phase !== "Archive" || !existsSync(join(root, "defer-archive-inspection"))) {
+          receipt = bb("openspec-loop", "advance", runId);
+        }
+        log("loop-phase-notice", { phase, runId, successor: receipt?.runId, receipt });
+        if (existsSync(join(root, "packaged-matrix")) && receipt?.runId !== runId && receipt?.execution?.active)
+          return loopLaunchReply("advance", receipt);
+        return JSON.stringify(receipt ?? { runId });
       }
-      throw error;
+      const status = bb("openspec-loop", "status", runId);
+      log("loop-review-notice", { runId, state: status.execution?.state, accepted: !!status.execution?.acceptance });
+      return JSON.stringify(status);
     }
-    const status = receipts.find(value => value.disposition === "confirmed-archive" && value.checkoutReleased) ??
-      receipts.find(value => value.disposition === "confirmed-archive") ??
-      receipts.find(value => value.workflowId && value.workflowId !== notification) ?? receipts[0];
-    log("parent-report", { ...status, notification, notice: notice[0],
-      injected: message.includes("LOOP_FIXTURE_INJECTED_NOTICE") });
-    return status.workflowId && ["queued", "running"].includes(status.stockStatus)
-      ? launchReply("advance", status) : JSON.stringify(status);
+    return "ready";
   }
   const args = JSON.parse(match[1]);
   const stage = message
@@ -246,7 +205,7 @@ async function turn(prompt, update) {
       ),
     )
     .split(" ")[0];
-  const runId = /run (wfr_[^\]]+)\]/.exec(message)?.[1];
+  const runId = /run (loop_[\w-]+)/.exec(message)?.[1];
   const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
   const phase = (action, more = {}) =>
     bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
@@ -280,14 +239,49 @@ async function turn(prompt, update) {
     await delay(250);
   }
   log("cleared", { stage, runId, nextAction: clearance.nextAction });
+  if (stage === "Review" && guidance) {
+    log("guidance-observed", { role: "phase-worker", runId,
+      instructionsPresent: guidanceInSession || message.includes(guidance.marker) });
+  }
+  if (stage === "Review" && existsSync(join(root, "same-call-validation"))) {
+    const corrected = { reason: "Fixture validated the plan.", checks: [], findings: [] };
+    const callId = /· call ([\w-]+)\]/.exec(message)?.[1];
+    try {
+      phase("result", { result: { ...corrected, destination: "invalid-fixture-destination" } });
+      throw Error("Invalid phase result was accepted");
+    } catch (error) {
+      if (!String(error.stderr).includes("destination")) throw error;
+      log("same-call-validation-rejected", { runId, callId });
+    }
+    const result = issuedResult(phase("result", { result: { ...corrected, destination: "next" } }));
+    log("same-call-validation-accepted", { runId, callId });
+    return { phaseResult: result, stage, runId };
+  }
   const { workspace } = clearance;
+  if (stage === "Review" && existsSync(join(root, "permission-probe"))) {
+    unlinkSync(join(root, "permission-probe"));
+    const id = "fixture-permission";
+    const toolCall = { toolCallId: id, title: "Fixture permission check", kind: "execute" };
+    update({ sessionUpdate: "tool_call", ...toolCall, status: "pending" });
+    const reply = new Promise(resolve => permissionReplies.set(id, resolve));
+    send({ jsonrpc: "2.0", id, method: "session/request_permission", params: {
+      sessionId, toolCall,
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    } });
+    log("permission-response", { runId, response: await reply });
+    update({ sessionUpdate: "tool_call_update", ...toolCall, status: "failed",
+      content: [{ type: "content", content: text("Denied before execution") }] });
+  }
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
     while (existsSync(join(root, "pause-first"))) await delay(250);
   }
   if (stage === "Review" && args.change === "reuse-checkout" && existsSync(join(root, "block-reuse")))
     { const reuse = phase("result", { result: {
       destination: "escalate", reason: "Reuse fixture blocked Review", checks: [], findings: [] } });
-      return { stockResult: issuedResult(reuse), stage, runId }; }
+      return { phaseResult: issuedResult(reuse), stage, runId }; }
   let evidence = stage + " complete";
   if (clearance.skill) {
     const expected = clearance.skill;
@@ -296,7 +290,7 @@ async function turn(prompt, update) {
         result: { destination: "escalate", reason: input.result.evidence, checks: [], findings: [] },
       }));
     if (read.blocked) {
-      return { stockResult: issuedResult(read.blocked), stage, runId };
+      return { phaseResult: issuedResult(read.blocked), stage, runId };
     }
     const content = read.bytes;
     log("opened", { stage, path: expected.path });
@@ -317,7 +311,7 @@ async function turn(prompt, update) {
     const testPreparation = [
       "select and verify the repository-declared runtime",
       "required dependencies are usable in the actual test environment",
-      "focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix",
+      "focused regression, direct reproduction, or targeted packaged case before starting an expensive test matrix",
     ];
     const expected = {
       Review: [
@@ -354,7 +348,7 @@ async function turn(prompt, update) {
     }));
     writeFileSync(join(root, "accepted-revision"), args.attempt);
     log("accepted-revision", { runId, destination: "escalate", planRevision: true });
-    // The driver can deliver an early duplicate while stock is still waiting for the worker to finish.
+    // The driver can deliver an early duplicate while Loop is still waiting for the worker to finish.
     while (existsSync(join(root, "hold-revision-response"))) await delay(50);
     return revisionConfig.delivery === "lost" ? lostRevisionResponse : "Plan revision requested.";
   }
@@ -383,7 +377,7 @@ async function turn(prompt, update) {
         result: {destination: "escalate", reason: "Authentication design pending", checks: [], findings: []},
         decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", kind: "scope", planRevision: false},
       });
-      return { stockResult: issuedResult(blockedResponse), stage, runId };
+      return { phaseResult: issuedResult(blockedResponse), stage, runId };
     }
     const file = join(workspace.changeDir, "tasks.md");
     const driftFlag = join(root, "apply-drift");
@@ -393,7 +387,7 @@ async function turn(prompt, update) {
       writeFileSync(file, "- [ ] Implement a different greeting\n");
       try {
         const response = phase("result", { result: { destination: "next", reason: evidence, checks: [], findings: [] } });
-        return { stockResult: issuedResult(response), stage, runId };
+        return { phaseResult: issuedResult(response), stage, runId };
       } finally {
         writeFileSync(file, reviewed);
       }
@@ -407,10 +401,11 @@ async function turn(prompt, update) {
   if (stage === "Revise" && existsSync(join(root, "revise-drift-plan")))
     appendFileSync(join(workspace.changeDir, "design.md"), "\nUse the approved Hello greeting as the fixture output.\n");
   if (stage === "Archive") {
+    while (existsSync(join(root, "pause-before-helper"))) await delay(100);
     if (existsSync(join(root, "close-archive"))) {
       const blockedArchive = phase("result", { result: {
         destination: "escalate", reason: "Stopped before authorization", checks: [], findings: [] } });
-      return { stockResult: issuedResult(blockedArchive), stage, runId };
+      return { phaseResult: issuedResult(blockedArchive), stage, runId };
     }
     let action = clearance.nextAction;
     const observe = () => phase("observe");
@@ -422,11 +417,12 @@ async function turn(prompt, update) {
     if (action.kind === "run-helper") {
       const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
       log("helper-launch", { handoff: action.handoff, attempt: action.attempt });
+      const drop = existsSync(join(root, "drop-response"));
       try {
         execFileSync(
           process.execPath,
           [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env,
+          { encoding: "utf8", stdio: ["ignore", drop ? "ignore" : "pipe", "pipe"], env: { ...process.env,
             NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
           } },
         );
@@ -436,13 +432,13 @@ async function turn(prompt, update) {
         const evidence = [status, error.stdout, error.stderr].filter(Boolean).join("\n");
         const reason = error.stdout || error.stderr ? evidence : evidence + "\n" + error.message;
         const response = phase("result", { result: { destination: "escalate", reason, checks: [], findings: [] } });
-        return { stockResult: issuedResult(response), stage, runId };
+        return { phaseResult: issuedResult(response), stage, runId };
       }
-      const drop = existsSync(join(root, "drop-response"));
       log("live-archive", { stage });
       while (existsSync(join(root, "pause-observe"))) await delay(100);
       if (drop) {
-        // Simulate loss between the completed move and a stock waiting result.
+        // The helper output was dropped and the worker cannot submit an observation.
+        log("archive-reply-dropped", { stage, runId });
         return JSON.stringify({
           kind: "blocked",
           checks: [],
@@ -501,11 +497,11 @@ async function turn(prompt, update) {
     return "Greeting verification complete.";
   }
   const response = phase("result", { result });
-  return { stockResult: issuedResult(response), stage, runId };
+  return { phaseResult: issuedResult(response), stage, runId };
 }
-// Local test signals. The worker ends the stock turn without forwarding a verdict.
+// Local test signals. The worker ends the worker turn without forwarding a verdict.
 function refusedResult(evidence, stage, runId) {
-  return { stockResult: { accepted: false, evidence }, stage, runId };
+  return { phaseResult: { accepted: false, evidence }, stage, runId };
 }
 function issuedResult(response) {
   if (response?.accepted !== true) throw Error("Loop did not accept the phase result: " + JSON.stringify(response));
@@ -513,6 +509,11 @@ function issuedResult(response) {
 }
 async function request(line) {
   const m = JSON.parse(line);
+  if (!m.method && permissionReplies.has(m.id)) {
+    permissionReplies.get(m.id)(m.result ?? m.error);
+    permissionReplies.delete(m.id);
+    return;
+  }
   if (m.id === undefined) return;
   let result = {};
   if (m.method === "initialize")
@@ -524,7 +525,6 @@ async function request(line) {
     };
   else if (["session/new", "session/load", "session/resume"].includes(m.method)) {
     checkout = m.params.cwd;
-    mcpServers = m.params.mcpServers ?? [];
     const guidance = guidanceControl();
     guidanceInSession = !!guidance && JSON.stringify(m.params).includes(guidance.marker);
     result = {
@@ -536,26 +536,8 @@ async function request(line) {
     result = { configOptions };
   } else if (m.method === "session/prompt") {
     const probeText = m.params.prompt.map(part => part.text || "").join("\n");
-    const stockCorrectionProbePath = join(root, "stock-correction-started-" + process.env.BB_THREAD_ID);
-    const stockCorrectionProbeStarted = existsSync(stockCorrectionProbePath);
-    const correctionProbe = existsSync(join(root, "stock-correction-probe")) &&
-      (stockCorrectionProbeStarted || probeText.includes("LOOP_FIXTURE_STOCK_CORRECTION"));
-    if (correctionProbe) {
-      if (!stockCorrectionProbeStarted) {
-        writeFileSync(stockCorrectionProbePath, "once\n");
-        log("stock-correction-ended-without-result");
-      } else {
-        if (!probeText.includes("Structured result missing or invalid (") ||
-            !probeText.includes("Corrective turn 1 of 2."))
-          throw Error("Expected the first genuine stock corrective input");
-        await submitStockResult({ receipt: "fixture-corrected" });
-        log("stock-correction-submitted");
-      }
-      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-      return;
-    }
     if (probeText.includes("LOOP_FIXTURE_HOLD")) {
-      // Hold a worker turn open so a stock run stays non-terminal until the flag is removed.
+      // Hold a worker turn open so a Loop execution stays non-terminal until the flag is removed.
       while (existsSync(join(root, "hold-worker"))) await delay(50);
       send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
       return;
@@ -578,14 +560,14 @@ async function request(line) {
     });
     let reply;
     try {
-      reply = await turn(m.params.prompt, update);
-      if (reply?.stockResult) {
-        log("phase-result-submitted", { runId: reply.runId, stage: reply.stage, accepted: reply.stockResult?.accepted !== false });
+      reply = await turn(m.params.prompt, update, m.params.sessionId);
+      if (reply?.phaseResult) {
+        log("phase-result-submitted", { runId: reply.runId, stage: reply.stage, accepted: reply.phaseResult?.accepted !== false });
         send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;
       }
       if (reply === lostRevisionResponse) {
-        log("response-dropped-before-stock");
+        log("response-dropped-after-acceptance");
         send({ jsonrpc: "2.0", id: m.id, error: { code: -32603,
           message: "Controlled response loss after Loop acceptance" } });
         return;
@@ -607,13 +589,13 @@ async function request(line) {
         title: "Check fixture evidence", kind: "other", status: "in_progress" });
       update({ sessionUpdate: "tool_call_update", toolCallId: "retention-fixture-tool", status: "completed" });
       update({ sessionUpdate: "agent_message_chunk", content: text(reply.slice(0, 1)) });
-      // The first delta has to reach stock before the next notification can be coalesced.
+      // The first delta has to reach BB before the next notification can be coalesced.
       for (let i = 0; i < 300 && existsSync(retentionProbe) && readFileSync(retentionProbe, "utf8") === "first"; i++)
         await delay(100);
     }
     update({ sessionUpdate: "agent_message_chunk", content: text(probe ? reply.slice(1) : reply) });
     if (probe) {
-      // Let the harness read the delta before the turn becomes eligible for stock pruning.
+      // Let the harness read the delta before the turn becomes eligible for BB pruning.
       for (let i = 0; i < 300 && existsSync(retentionProbe); i++) await delay(100);
       if (existsSync(retentionProbe)) throw Error("Retention fixture did not release the turn");
     }

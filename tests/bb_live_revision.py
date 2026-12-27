@@ -4,7 +4,6 @@ The driver observes; the native parent alone starts and advances Loop. Controlle
 fault workers are deterministic. Verify uses the exact economical native child.
 Imports, assessment, and unit tests launch no paid agents.
 """
-from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -14,10 +13,9 @@ import subprocess
 import time
 
 from bb_live_probe import (CHILD, PARENT, _access_problem, _before, _notice, _time,
-                           _turns, _usage,
+                           _turns, _usage, classify_interventions,
                            effective_selections, preflight)
 from bb_test_instance import NODE
-from bb_stock_corrections import classify_trial_interventions, may_resample_stock_proof
 
 FIXTURE_SELECTION = {"provider": "acp-loop-fixture", "model": "fixture", "reasoningLevel": "medium"}
 PHASES = ("Review", "Apply", "Verify", "Archive")
@@ -62,7 +60,7 @@ def prepare(instance, *, revision=True):
     skill = instance.checkout / ".agents/skills/openspec-verify-change/SKILL.md"
     skill.parent.mkdir(parents=True, exist_ok=True)
     skill.write_text("---\nname: openspec-verify-change\ndescription: Verify the greeting fixture independently.\n---\n"
-        "Follow the stock Verify assignment. "
+        "Follow the Loop Verify assignment. "
         "Use the supplied pinned Node executable: " + NODE + ". Run node --test greet.test.mjs, "
         "node greet.mjs Ada and node greet.mjs --json Ada. Require all tests pass, plain output Hello, Ada! "
         "and JSON {\"message\":\"Hello, Ada!\"}. Read the plan, delta and completed tracker and ensure "
@@ -74,9 +72,6 @@ def prepare(instance, *, revision=True):
     for phase in ("Review", "Apply", "Revise", "Verify", "Archive"):
         _rpc(instance, "savePreferences", {"projectId": instance.project_id, "phases": [phase],
              "selection": CHILD if phase == "Verify" else FIXTURE_SELECTION})
-    source = subprocess.check_output([NODE, "--input-type=module", "-e",
-        'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'], cwd=instance.package)
-    return hashlib.sha256(source).hexdigest()
 
 
 def assignment():
@@ -89,16 +84,34 @@ def canonical_digest(value):
                                     separators=(",", ":")).encode()).hexdigest()
 
 
+def native_phase_rows(instance, owner):
+    """Project the saved attempts and verified attachments for the native trial audit."""
+    runs, calls = [], []
+    for attempt in instance.loop_attempts(owner):
+        run_id = attempt["runId"]
+        worker = attempt["workerId"]
+        completion = attempt.get("completion", {})
+        state = attempt["state"]
+        runs.append(dict(id=run_id, originThreadId=attempt["ownerThreadId"], createdAt=attempt["reservedAt"],
+                         finishedAt=completion.get("at"), status=state, resumedFromRunId=attempt["predecessor"],
+                         args=dict(handoff=attempt["handoffId"], attempt=attempt["attempt"],
+                                   entry=attempt["phase"].lower(), answers=attempt["answers"]),
+                         notificationOutcome=attempt.get("notice", {}).get("state")))
+        if worker:
+            selection = attempt["selection"]
+            calls.append(dict(id=attempt["callId"], runId=run_id, childThreadId=worker, phase=attempt["phase"],
+                              source="live", status=state, startedAt=attempt.get("dispatchedAt"),
+                              finishedAt=completion.get("at"), resolvedProvider=selection["provider"],
+                              resolvedModel=selection["model"], resolvedReasoningLevel=selection["reasoningLevel"],
+                              attemptEvidence=attempt))
+    return runs, calls
+
+
 def capture_acceptances(instance, evidence):
-    """Read durable outcomes passively and bind them to live stock call identities."""
+    """Read durable outcomes passively and bind them to exact Loop execution identities."""
     from bb_scripted_revision import saved_acceptance
-    path = instance.root / "instance/plugins/openspec-loop/data.db"
-    if not path.is_file():
-        return {}
+    records = {record["id"]: record for record in instance.loop_records(evidence["parent"])}
     by_run = {run["id"]: run for run in evidence.get("runs", [])}
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        records = {record["id"]: record for (body,) in db.execute("SELECT body FROM workflow_handoffs")
-                   for record in [json.loads(body)]}
     captured = {}
     for call in evidence.get("calls", []):
         run = by_run.get(call.get("runId"))
@@ -107,7 +120,8 @@ def capture_acceptances(instance, evidence):
         record = records.get(run.get("args", {}).get("handoff"))
         if not record:
             continue
-        entry = saved_acceptance(record, run, call)
+        entry = saved_acceptance(record, dict(runId=run["id"], handoffId=record["id"],
+            attempt=run["args"]["attempt"], phase=call["phase"], callId=call["id"], workerId=call["childThreadId"]))
         if not entry:
             continue
         key = entry.get("acceptanceId", entry["call"])
@@ -118,7 +132,8 @@ def capture_acceptances(instance, evidence):
         current = (saved.get("acceptanceId", saved.get("call")) == key
                    and saved.get("attempt") == entry["attempt"] and saved.get("result") == entry["result"])
         decision = record.get("decision") or {}
-        pending = (record.get("workflowId") == run["id"] and not record.get("closed")
+        pending = (any(e["id"] == run["id"] and e["attempt"] == record["args"]["attempt"]
+                       for e in record.get("executions", [])) and not record.get("closed")
                    and bool(decision.get("id")) and decision["id"] == entry.get("revision", {}).get("id")
                    and not decision.get("answer"))
         captured[call["id"]] = {**entry, "handoff": record["id"], "acceptedAt": at,
@@ -175,7 +190,7 @@ def _objects(value, depth=0):
 
 def redact_diagnostic(value):
     # Only fixed plugin diagnostics may be copied into a portable report.
-    known = "Saved phase acceptance conflicts with the completed stock run."
+    known = "Saved phase acceptance conflicts with the completed Loop run."
     if known in value:
         return known
     opened_error = "changed since admission."
@@ -223,7 +238,7 @@ def public_outcome_evidence(evidence):
             message = error.get("message") if isinstance(error, dict) else error if isinstance(error, str) else None
             if message:
                 parent_refusals.append(redact_diagnostic(message))
-        for message in re.findall(r"Completed stock[^\n\r\"}]{1,250}", output):
+        for message in re.findall(r"Completed Loop[^\n\r\"}]{1,250}", output):
             parent_refusals.append(redact_diagnostic(message.rstrip("\\")))
     return {"workers": proof, "parentRefusals": list(dict.fromkeys(parent_refusals))}
 
@@ -291,7 +306,7 @@ def parent_wake_receipts(events, run_id, strict=False):
             continue
         output = item.get("aggregatedOutput", item.get("result"))
         for receipt in _objects(output):
-            if receipt.get("workflowId") == run_id and "disposition" in receipt:
+            if receipt.get("runId") == run_id and "disposition" in receipt:
                 receipts.append(receipt)
     return receipts
 
@@ -330,10 +345,10 @@ def terminal_settlement_blocker(evidence, threads, parent_queue_empty):
     if not parent_queue_empty or evidence.get("eventsComplete") is not True:
         return False
     runs = evidence.get("runs", [])
-    if not runs or not all(r.get("status") in ("succeeded", "failed", "cancelled") for r in runs):
+    if not runs or not all(r.get("status") in ("completed", "failed", "cancelled") for r in runs):
         return False
     latest = max(runs, key=lambda r:r.get("createdAt", 0))
-    if latest.get("notificationOutcome") != "delivered" or not threads:
+    if latest.get("notificationOutcome") != "sent" or not threads:
         return False
     for thread in threads:
         if (thread.get("status") not in ("idle", "error") or thread.get("queuedWork") != "none"
@@ -403,7 +418,7 @@ def assess(evidence):
     calls = sorted(evidence.get("calls", []), key=lambda c: (
         run_order.get(c.get("runId"), len(runs)), c.get("callIndex", c.get("startedAt", c.get("createdAt", 0)))))
     fault = evidence.get("fault", [])
-    interventions = classify_trial_interventions(evidence)
+    interventions = classify_interventions(events_by_thread)
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -423,15 +438,15 @@ def assess(evidence):
     check("oneLiveCallPerRun", len(calls) == len(runs) and all(
         run["id"] == call.get("runId") and call.get("source") == "live"
         and run.get("args", {}).get("entry") == phase.lower()
-        and run.get("status") == call.get("status") == ("failed" if revision and phase == "Apply" else "succeeded")
+        and run.get("status") == call.get("status") == ("failed" if revision and phase == "Apply" else "completed")
         for run, call, phase in zip(runs, calls, expected)))
     check("distinctWorkers", all(c.get("childThreadId") for c in calls)
           and len({c.get("childThreadId") for c in calls}) == len(calls))
     check("boundedParentTurns", 2 <= len(_turns(parent_events, "started")) <= evidence.get("parentTurnLimit", 8))
     check("noUnexpectedThreads", evidence.get("threadCount") == len(calls) + 1,
           evidence.get("threadCount") is not None)
-    check("selectedWorkflowSource", bool(runs) and bool(evidence.get("sourceHash"))
-          and all(r.get("sourceHash") == evidence["sourceHash"] for r in runs))
+    check("exactWorkerTurns", evidence.get("exactWorkerTurns") is True,
+          evidence.get("exactWorkerTurns") is not None)
     check("sameOwner", bool(runs) and all(r.get("originThreadId") == parent for r in runs))
     handoff = runs[0].get("args", {}).get("handoff") if runs else None
     check("sameHandoff", bool(handoff) and all(r.get("args", {}).get("handoff") == handoff for r in runs))
@@ -444,7 +459,7 @@ def assess(evidence):
     final_checks = final.get("outcome", {}).get("checks")
     if revision:
         accepted = [e for e in fault if e.get("action") == "accepted-revision"]
-        dropped = [e for e in fault if e.get("action") == "response-dropped-before-stock"]
+        dropped = [e for e in fault if e.get("action") == "response-dropped-after-acceptance"]
         apply = next((call for call in calls if call.get("phase") == "Apply"), {})
         check("acceptedApplyResponseLost", len(accepted) == len(dropped) == 1
               and accepted[0].get("destination") == "escalate" and accepted[0].get("planRevision") is True
@@ -471,8 +486,7 @@ def assess(evidence):
               and final_checks == checks, bool(verify and final))
     check("noFallback", not any(e.get("type") == "provider/modelFallback" for rows in events_by_thread.values() for e in rows))
     check("noDriverNudge", not evidence.get("driverNudges"))
-    check("noProviderRetries", all(not c.get("providerRetryAttempts") for c in calls)
-          and not any(event.get("data", {}).get("retryOfRequestId") is not None
+    check("noProviderRetries", not any(event.get("data", {}).get("retryOfRequestId") is not None
                       for rows in events_by_thread.values() for event in rows
                       if event.get("type") == "client/turn/requested"))
     permission_rows = []
@@ -508,7 +522,7 @@ def assess(evidence):
         wake, ended = (handling["start"], handling["end"]) if handling else (None, None)
         if wake:
             handling_turns.add(wake.get("scope", {}).get("turnId"))
-        chain = bool(handling and ended) and run.get("notificationOutcome") == "delivered"
+        chain = bool(handling and ended) and run.get("notificationOutcome") == "sent"
         if chain:
             chain = _before(run.get("finishedAt"), _time(handling["notice"]))
         if index + 1 < len(runs):
@@ -558,7 +572,7 @@ def assess(evidence):
               "failed" if any(value is False for value in assertions.values()) else "blocked" if revision else "passed")
     outcomes = [{"phase": call.get("phase") if call.get("phase") in PHASES else "unexpected",
                  "status": call.get("status") if call.get("status") in
-                 ("queued", "running", "succeeded", "failed", "cancelled") else "unavailable"} for call in calls]
+                 ("queued", "running", "completed", "failed", "cancelled") else "unavailable"} for call in calls]
     if status == "passed":
         cause = "completed"
     elif evidence.get("terminalBlocker"):
@@ -584,9 +598,9 @@ def assess(evidence):
             "verificationTiming": verification_timing(evidence),
             "permissionMode": PERMISSION_MODE, "appliedPermissions": permission_rows,
             "interventionCount": interventions["count"], "interventions": interventions,
-            "parentTurns": len(_turns(parent_events, "started")), "stockRuns": len(runs),
-            "stockCallsByRun": [sum(c.get("runId") == r["id"] for c in calls) for r in runs],
-            "deniedStockApplyRetries": sum(e.get("action") == "revision-retry-denied" for e in fault),
+            "parentTurns": len(_turns(parent_events, "started")), "executionCount": len(runs),
+            "workerCallsByRun": [sum(c.get("runId") == r["id"] for c in calls) for r in runs],
+            "deniedApplyRetries": sum(e.get("action") == "revision-retry-denied" for e in fault),
             "childDispatches": len(calls), "phaseOrder": [c.get("phase") if c.get("phase") in PHASES else "unexpected" for c in calls],
             "effectiveSelections": selections, "usage": _usage(events_by_thread)}
 
@@ -615,11 +629,10 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
     def assessment():
         value = assess(evidence)
         return delivery.assess(evidence, value) if delivery else value
-    parent, known_threads, known_runs, context = None, set(), set(), None
-    stock_proof_attempts, stock_proof_since = 0, None
+    parent, known_threads = None, set()
     operation = "prepare"
     try:
-        evidence["sourceHash"] = prepare(instance, revision=delivery is None)
+        prepare(instance, revision=delivery is None)
         if delivery:
             delivery.prepared(instance, evidence, live)
         live["permissionPreflight"] = permission_compatibility(instance)
@@ -627,11 +640,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             report["status"] = live["status"] = "blocked"
             live["blockedReason"] = "provider-permission-mode-unsupported"
             return
-        for key, value in (("maxActiveRuns", 1), ("maxAgentCalls", 7), ("maxConcurrentAgents", 1),
-                           ("totalRunTimeoutMs", int(timeout * 1000))):
-            instance.bb("plugin", "config", "workflows", "set", key, str(value))
-        # Settlement requires the stock handler's exact failed-request decline.
-        # Keeping the handler active does not authorize or hide provider retries.
+        # Require a retry decision for the exact failed request without authorizing any retry.
         instance.bb("plugin", "enable", "provider-retry")
         plugins = instance.bb("plugin", "list")
         if isinstance(plugins, dict):
@@ -656,7 +665,6 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
         parent = spawned.get("thread", spawned)["id"]
         evidence["parent"] = parent
         known_threads.add(parent)
-        context = {"BB_THREAD_ID": parent}
         queued = instance.bb("thread", "queue", "list", parent)
         if isinstance(queued, dict):
             queued = queued.get("messages", queued.get("items", []))
@@ -667,13 +675,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
         instance.bb("thread", "queue", "send", parent, queued[0]["id"])
         while time.monotonic() < deadline:
             operation = "passive-observation"
-            listed = instance.bb("workflows", "list", "--limit", "20", context=context)
-            evidence["runs"], evidence["calls"] = [], []
-            for run in listed:
-                known_runs.add(run["id"])
-                rows = instance.history(run["id"], context=context)
-                evidence["runs"].extend(r for r in rows if r.get("type") == "run")
-                evidence["calls"].extend(r for r in rows if r.get("type") == "call")
+            evidence["runs"], evidence["calls"] = native_phase_rows(instance, parent)
             threads = instance.bb("thread", "list", "--project", instance.project_id,
                                   "--include-hidden", "--include-archived", "--limit", "100")
             known_threads.update(t["id"] for t in threads)
@@ -682,6 +684,18 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             evidence["events"] = {thread: instance.thread_events(thread)
                                   for thread in [parent, *sorted(known_threads - {parent})]}
             evidence["eventsComplete"] = True
+            if evidence["runs"] and len(evidence["runs"]) == len(evidence["calls"]) and all(
+                    c.get("attemptEvidence") is not None and c["status"] in ("completed", "failed") for c in evidence["calls"]):
+                from bb_trial_evidence import phase_observation
+                try:
+                    for call in evidence["calls"]:
+                        rows = evidence["events"].get(call["childThreadId"], [])
+                        phase_observation(instance, call["attemptEvidence"], events=rows)
+                except AssertionError:
+                    evidence["exactWorkerTurns"] = False
+                else:
+                    evidence["exactWorkerTurns"] = True
+
             try:
                 evidence["acceptances"] = capture_acceptances(instance, evidence)
                 live.pop("acceptanceReadError", None)
@@ -717,7 +731,7 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
                 live["stopReason"] = "owner-decision-required"
                 break
             terminal_runs = (delivery is not None and len(evidence["runs"]) == len(PHASES) and all(
-                r.get("status") in ("succeeded", "failed", "cancelled") for r in evidence["runs"]))
+                r.get("status") in ("completed", "failed", "cancelled") for r in evidence["runs"]))
             if terminal_runs and parent_settled:
                 latest = max(evidence["runs"], key=lambda r: r.get("createdAt", 0))
                 # The completed advance provides closeout evidence without a driver status call.
@@ -751,21 +765,9 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
                     live["stopReason"] = "terminal-advance-blocker"
                     break
             phase_limit = len(PHASES if delivery else REVISION_PHASES)
-            excessive = (len(listed) > phase_limit or len(evidence["calls"]) > phase_limit
+            excessive = (len(evidence["runs"]) > phase_limit or len(evidence["calls"]) > phase_limit
                          or len(threads) > phase_limit + 1
                          or len(_turns(evidence["events"][parent], "started")) > evidence.get("parentTurnLimit", 8))
-            attribution = live["interventions"]
-            if attribution.get("pendingStockCorrectionProofCount", 0):
-                if stock_proof_since is None:
-                    stock_proof_since = time.monotonic()
-                if not excessive and may_resample_stock_proof(attribution, stock_proof_attempts,
-                                                              time.monotonic() - stock_proof_since):
-                    stock_proof_attempts += 1
-                    live["stockCorrectionProofResamples"] = live.get("stockCorrectionProofResamples", 0) + 1
-                    time.sleep(.25)
-                    continue
-            else:
-                stock_proof_attempts, stock_proof_since = 0, None
             if excessive or live["interventionCount"] or live["interventions"]["pendingCount"]:
                 live["stopReason"] = "excess-work" if excessive else "intervention-observed-or-needed"
                 break
@@ -795,11 +797,6 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
                 live["terminalEvidence"] = {"available": False, "errorType": type(error).__name__}
         # Control actions begin only once measurement has ended. They are teardown,
         # never a substitute for parent continuation or recovery.
-        for run in known_runs:
-            try:
-                instance.bb("workflows", "stop", run, context=context)
-            except Exception:
-                pass
         for thread in known_threads:
             try:
                 instance.bb("thread", "stop", thread)

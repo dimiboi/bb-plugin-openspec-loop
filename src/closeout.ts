@@ -4,7 +4,7 @@ import type { Preparation, Record } from "./handoffs.ts";
 
 export const reasons = [
   "decision", "archive-settling", "inspection", "archive-hold",
-  "submission-unproven", "owner-stopped", "delivery", "preparation",
+  "submission-unproven", "launch-rejected", "owner-stopped", "delivery", "preparation",
 ] as const;
 export const row = z.object({
   kind: z.enum(["handoff", "preparation"]),
@@ -29,8 +29,14 @@ function reason(r: Record): Pick<CloseoutRow, "reason" | "detail"> {
   if (r.outcome) return { reason: "archive-settling" };
   if (r.inspection) return { reason: "inspection", detail: r.inspection.differences[0] };
   if (r.intent) return { reason: "archive-hold" };
-  const savedDetail = r.quarantine ? "Quarantine: " + r.quarantine.reason : escalationReason(r);
-  if (!r.workflowId) return { reason: "submission-unproven", ...(savedDetail && { detail: savedDetail }) };
+  const execution = r.executions?.find(attempt => attempt.attempt === r.args.attempt);
+  if (execution?.completion?.kind === "rejected") {
+    const detail = execution.completion.error;
+    return { reason: "launch-rejected", ...(detail && { detail }) };
+  }
+  const savedDetail = r.quarantine ? "Quarantine: " + r.quarantine.reason
+    : execution?.diagnostic ?? escalationReason(r);
+  if (!r.boundRunId) return { reason: "submission-unproven", ...(savedDetail && { detail: savedDetail }) };
   if (r.ownerStopped) return { reason: "owner-stopped", ...(savedDetail && { detail: savedDetail }) };
   return { reason: "delivery", ...(savedDetail && { detail: savedDetail }) };
 }

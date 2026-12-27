@@ -90,36 +90,30 @@ class BriefDeliveryTests(unittest.TestCase):
             canonical = checkout / "openspec/specs/greeting/spec.md"
             canonical.write_text(canonical.read_text() + "\n" + delta)
             handoff = runs[0]["args"]["handoff"]
-            (root / "submission.json").write_text(json.dumps({"workflowId": runs[0]["id"], "handoff": handoff}))
-            source = b"fixture workflow source"
-            for run in runs:
-                run["sourceHash"] = hashlib.sha256(source).hexdigest()
-            database = root / "instance/plugins/openspec-loop/data.db"
-            database.parent.mkdir(parents=True)
-            with closing(sqlite3.connect(database)) as db, db:
-                db.execute("CREATE TABLE workflow_handoffs(id TEXT, body TEXT)")
-                db.execute("INSERT INTO workflow_handoffs VALUES (?, ?)", (
-                    handoff, json.dumps({"acceptances": list(observed["acceptances"].values())})))
-            closeout = dict(observed["final"], workflowId=runs[-1]["id"], action="parent-report", thread=parent,
+            (root / "submission.json").write_text(json.dumps({"runId": runs[0]["id"], "handoff": handoff}))
+            source = "Read-only fixture Review direction"
+            attempts = [dict(runId=run["id"], handoffId=handoff, ownerThreadId=parent,
+                             attempt=run["args"]["attempt"], callId=call["id"], workerId=call["childThreadId"],
+                             predecessor=run["resumedFromRunId"], state=run["status"], phase=call["phase"],
+                             selection={"provider": "acp-loop-fixture", "model": "fixture",
+                                        "reasoningLevel": "medium"}) for run, call in zip(runs, calls)]
+            record = {"id": handoff, "owner": parent, "acceptances": list(observed["acceptances"].values())}
+            closeout = dict(observed["final"], runId=runs[-1]["id"], action="parent-report", thread=parent,
                             handoff=handoff, notification=runs[-1]["id"], injected=False)
             closeout["outcome"]["archive"] = str(archive)
-            events = [{"action": "advance-receipt", "notification": prior["id"], "receipt": {"workflowId": run["id"]}}
+            events = [{"action": "advance-receipt", "notification": prior["id"], "receipt": {"runId": run["id"]}}
                       for prior, run in zip(runs, runs[1:])]
             events.extend([dict(action="cleared", stage="Archive", runId=runs[-1]["id"]),
                            {"action": "native-invocation"}, closeout])
 
-            def history(run_id, context):
-                index = next(i for i, run in enumerate(runs) if run["id"] == run_id)
-                return [dict(type="run", **runs[index]), dict(type="call", **calls[index], result="stock transport")]
-
-            for call in calls:
-                call.update(resolvedProvider="acp-loop-fixture", resolvedModel="fixture")
             instance = SimpleNamespace(root=root, checkout=checkout, package=checkout, project_id="fixture-project",
                 machine={"id": "fixture-machine"}, bb=lambda *args, **kwargs: {"id": parent},
-                history=history, thread_events=lambda _, **kwargs: observed["events"][parent])
+                loop_records=lambda owner: [record], loop_attempts=lambda owner, handoff: attempts,
+                thread_events=lambda _, **kwargs: observed["events"][parent])
             report = {}
             with patch("bb_trial.fixture_events", return_value=events), patch("bb_trial.subprocess.check_output",
-                    return_value=source), patch("bb_trial.greeting_outputs", return_value={"text": "Hello, Ada!\n"}):
+                    return_value=source), patch("bb_trial.greeting_outputs", return_value={"text": "Hello, Ada!\n"}), patch(
+                    "bb_trial_evidence.phase_observation", return_value=("header\n\nReview show-greeting\n" + source, {})):
                 run_scripted(instance, report)
             self.assertEqual(report["status"], "passed", report)
             self.assertTrue(report["assertions"]["savedOutcomes"])
@@ -319,14 +313,12 @@ class BriefDeliveryTests(unittest.TestCase):
                     sent = True
                     file = checkout / "greet.mjs"
                     file.write_text(file.read_text() + "\n// direct edit without Loop\n")
-                if args[:2] == ("workflows", "list"):
-                    return []
                 if args[:2] == ("thread", "list"):
                     return [{"id": parent, "status": "idle", "queuedWork": "none", "hasPendingInteraction": False}]
                 return {}
             instance = SimpleNamespace(root=root, checkout=checkout, env={}, project_id="fixture-project",
                 machine={"id": "fixture-machine"}, bb=bb, thread_events=lambda thread: rows)
-            with patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare", return_value="fixture-source"), patch(
+            with patch("bb_live_revision.native_phase_rows", return_value=([], [])) as read, patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
                     "bb_live_revision.effective_selections", return_value=[PARENT.copy()]), patch(
                     "bb_live_revision.capture_acceptances", return_value={}), patch(
                     "bb_brief_delivery.native_activation_witness", return_value={}), patch(
@@ -336,7 +328,7 @@ class BriefDeliveryTests(unittest.TestCase):
                 run_live_revision(instance, report, timeout=1, delivery=NativeBriefDelivery())
             self.assertEqual(report["status"], "failed", report)
             self.assertEqual(report["live"]["stopReason"], "direct-implementation-without-loop")
-            self.assertEqual(sum(call[:2] == ("workflows", "list") for call in calls), 1)
+            read.assert_called_once_with(instance, parent)
             self.assertFalse(any(call[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run")) for call in calls))
             terminal = report["live"]["terminalEvidence"]
             self.assertIn("greetingChecks", terminal, terminal)

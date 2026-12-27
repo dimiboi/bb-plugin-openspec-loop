@@ -7,7 +7,8 @@ Let contributors run reproducible trials on a disposable BB instance and inspect
 ## Requirements
 
 ### Requirement: Disposable trial environment
-A contributor SHALL be able to select a Loop package source and run a trial on a fresh fixture checkout with a private BB server, host, project and plugin installation. Trial teardown SHALL stop the services it started and report whether their ports closed.
+
+A contributor SHALL select a Loop package source and run a trial on a private BB server, host and fixture checkout. The default packaged delivery SHALL run with Workflows unavailable and detect attempts to use it. Trial teardown SHALL stop its services and report whether their ports closed.
 
 #### Scenario: Compare two package sources
 - **WHEN** a contributor runs the same scripted scenario against each of two selected package sources
@@ -18,8 +19,15 @@ A contributor SHALL be able to select a Loop package source and run a trial on a
 - **WHEN** a later setup step or a trial assertion fails
 - **THEN** the runner tears down the started services and reports both the failure and the cleanup outcome
 
+#### Scenario: Workflows is unavailable to the packaged plugin
+
+- **WHEN** the delivery matrix runs on the pinned packaged BB version
+- **THEN** the harness proves that Workflows has no running tool, CLI or RPC route and fails any attempt by Loop to invoke a stock runtime path
+- **AND** fresh delivery reaches confirmed native Archive and checkout release
+
 ### Requirement: Repeatable scripted delivery
-The default trial SHALL exercise a prepared OpenSpec change using scripted BB workers without paid model calls. The existing stock case selections and default matrix SHALL continue to use their scripted provider. The scripted greeting, brief delivery and revision trials SHALL follow Loop's completion and settlement rules for the exact completed run and distinguish genuine notifications from injected controls.
+
+The default trials SHALL exercise the packaged Loop through BB with deterministic workers and no paid model calls. The scripted greeting, brief and revision cases SHALL follow Loop's exact completion and settlement rules and distinguish genuine completion from injected controls.
 
 #### Scenario: Deliver JSON greetings
 - **WHEN** the default trial runs on the greeting fixture
@@ -68,7 +76,7 @@ The default trial SHALL exercise a prepared OpenSpec change using scripted BB wo
 - **AND** a missing or expired replay deadline produces a control timing failure without any new call
 
 #### Scenario: A genuine completion requires an owner decision
-- **WHEN** a Workflows-origin completion and matching parent report identify an unanswered plan decision, including after a lost Apply reply with failed stock status
+- **WHEN** a Loop-origin completion and matching parent report identify an unanswered plan decision, including after a lost Apply reply with failed execution status
 - **THEN** the scripted owner control may answer once only if the handoff, run, attempt and decision still match
 - **AND** a stale control cannot answer a later decision or trigger resume
 - **AND** if the authorized resume is refused, the driver reports the refusal and the recorded answer without repeating either action
@@ -80,16 +88,36 @@ The default trial SHALL exercise a prepared OpenSpec change using scripted BB wo
 - **AND** success requires a genuine report for the expected Archive run with both `confirmed-archive` and `checkoutReleased: true`
 
 #### Scenario: An owner resume fails before worker clearance
-- **WHEN** a parent reports a failed run after resume and stock history links it directly to the answered run, handoff and owning parent
+- **WHEN** a parent reports a failed run after resume and saved attempt records and BB evidence link it directly to the answered run, handoff and owning parent
 - **THEN** the driver surfaces the failure without waiting for worker clearance
 - **AND** an unrelated run cannot satisfy or interrupt the wait
 
+#### Scenario: Interruption, denial and explicit resume
+
+- **WHEN** the scripted cases exercise permission denial, interruption, reload or host restart, and competing stop and resume controls
+- **THEN** the harness checks the exact attempt and worker, the saved stop or denial and held claims, and one fresh spawn only after an eligible explicit resume
+- **AND** an unresolved dispatch, missing settlement evidence or a stale control cannot authorize launch or release
+
+#### Scenario: An Archive reply is lost
+
+- **WHEN** the reply is lost after the native helper may have run
+- **THEN** independent invocation and disk evidence establish one invocation for the intent and either confirmed archive with safe release or a held observation for inspection
+- **AND** no replay, resume or notification repeats that native invocation
+
+#### Scenario: Regression coverage survives the cutover
+
+- **WHEN** the hosted cases and contributor trials are updated for Loop-owned execution
+- **THEN** the aggregate verification still tests the existing delivery, model, content, permission, ownership, retention, recovery, native closeout, failure reporting and cleanup guarantees
+- **AND** the carry-forward checks retain mixed hidden and archived worker coverage, attribution and pagination negative controls and one successor under overlapping advances
+- **AND** cases whose premise was stock transport, corrective sends or Workflows retention exercise the corresponding Loop boundary or its proven absence
+
 ### Requirement: Opt-in live completion probe
-A contributor SHALL be able to request a bounded trial with an explicitly selected economical parent and two real BB workflow children. A positive result SHALL require that BB woke the original parent after its first turn ended, and that this parent dispatched the second child in response and obtained the expected fixture result without further instruction.
+
+A contributor SHALL be able to request a bounded trial with an explicitly selected economical parent and two real Loop phase workers. A positive result SHALL require that BB woke the original parent after its first turn ended, and that the parent used the exact completion to dispatch the next authorized phase without a nudge.
 
 #### Scenario: Observe the second dispatch
-- **WHEN** the parent receives one instruction authorizing both steps and its first child finishes after the launch turn ends
-- **THEN** the driver checks the completion event, the subsequent parent dispatch, distinct child identities, actual model selections and the observable result of both steps
+- **WHEN** the parent receives one instruction authorizing both steps and its first phase finishes after the launch turn ends
+- **THEN** the driver checks the completion event, the subsequent exact-ID advance and dispatch, distinct child identities, actual model selections and the observable result of both steps
 
 #### Scenario: Continuation cannot be established
 - **WHEN** the first step finishes but continuation needs a nudge, the event order cannot be established, or a run limit is reached
@@ -99,7 +127,91 @@ A contributor SHALL be able to request a bounded trial with an explicitly select
 - **WHEN** the disposable environment cannot authenticate or resolve a selected provider, model and reasoning level
 - **THEN** the trial reports the affected selection as blocked and dispatches no substitute model
 
-### Requirement: Local trial evidence
+### Requirement: Packaged Review and UI evidence
+
+The contributor trial SHALL demonstrate an actual Review through the standalone packaged Loop on disposable BB 0.52.0. It SHALL exercise the rendered attempt UI with Workflows unavailable and coexistence with Workflows running. Observations SHALL use exact attempts and workers.
+
+#### Scenario: Inspect a real Review with Workflows unavailable
+
+- **WHEN** a configured Review worker runs on the pinned packaged BB release
+- **THEN** the evidence shows a completed Review and accepted typed result, with the exact attempt, actual worker, model and inherited permission selection
+- **AND** the UI shows the preview, progress above the composer and details panel, refreshes as the worker progresses and navigates to the same worker after reload
+- **AND** BB wakes the original parent with the Loop completion ID after its launch turn, and the standalone build contains the full upstream license notice
+- **AND** separate held and failure controls show that panel Stop cancels only the exact active worker and that an execution error is attributed to its own attempt
+
+#### Scenario: Open an ordinary Workflows run alongside Loop
+
+- **WHEN** the disposable instance runs Workflows and Loop together
+- **THEN** each plugin's preview, progress and right-panel tab show its own run and worker without a picker
+- **AND** stopping or reopening a Loop attempt never targets the ordinary Workflows run
+
+#### Scenario: The UI or live provider cannot be exercised
+
+- **WHEN** the trial cannot observe actual rendering, worker execution or the parent wake-up
+- **THEN** it reports the unavailable evidence and cannot pass that observation
+
+#### Scenario: An attempt without a worker has an inspectable preview
+
+- **WHEN** a disposable dispatch control produces a proved rejection or an uncertain launch without a verified attachment
+- **THEN** the CLI receipt and rendered preview show the same reserved run ID and the distinct saved reason after reload
+- **AND** neither worker navigation nor Stop is available for that attempt
+
+#### Scenario: Wrong CLI contexts and RPC lookups cross no authority boundary
+
+- **WHEN** the packaged controls use a missing or different normal parent or worker CLI context for an owner command or native helper request, and use valid owner, run or worker IDs through the UI and direct Loop RPC
+- **THEN** wrong-context CLI controls fail while the UI and RPC can only read the scoped view or stop an eligible exact attached worker
+- **AND** the negative controls record no owner operation, helper authorization, native intent or invocation
+
+### Requirement: Settlement blockers in focused delivery cases
+The packaged delivery runner SHALL end the Archive waits in `archive-dispatch` and `apply-drift` when a genuine report shows an unresolved hard settlement blocker on the current run in the case's verified lineage. The runner SHALL preserve each case's expected outcome and SHALL issue no corrective command in response to a blocker.
+
+#### Scenario: Verify cannot dispatch Archive
+- **WHEN** `archive-dispatch` expects failed Archive dispatch and its linked Verify has a successful execution but reports `settlement` with the checkout held and no proven successor
+- **THEN** the wait fails promptly as blocked at Verify and retains failed Archive dispatch as the expected outcome
+
+#### Scenario: The resumed attempt cannot progress past Revise
+- **WHEN** `apply-drift` resumes the answered Apply run and its linked Revise has a successful execution but reports `settlement` with the checkout held and no proven successor
+- **THEN** the wait fails promptly as blocked at Revise and retains confirmed Archive with checkout release as the expected outcome
+
+#### Scenario: Progress or an unrelated report appears during a wait
+- **WHEN** the runner observes `settling` progress, a transient worker gate error, an injected or unrelated report, or a blocker superseded by a proven successor in the expected lineage
+- **THEN** those observations alone neither fail nor satisfy the wait, and the original deadline remains in effect
+- **AND** a successor can supersede a blocker only with a matching Loop binding, its own attempt and the exact recorded direct predecessor
+- **AND** incomplete or conflicting lineage cannot satisfy the wait, and optional evidence failure cannot replace a known blocker
+- **AND** a partial trace can establish a blocker, but success requires a complete read within the trace size limit
+
+#### Scenario: The focused delivery controls reach their expected outcomes
+- **WHEN** the case reaches its expected outcome on the verified run chain
+- **THEN** `archive-dispatch` requires `failedDispatch`, the distinct reserved Archive run ID and preview with its exact rejection diagnostic, zero live Archive worker calls, zero native invocations and a held checkout before explicit close
+- **AND** one explicit ordinary owner close after full settlement records `owner-closed` and releases the checkout with no workspace writes or additional dispatch, and that rejected run remains inspectable
+- **AND** `apply-drift` requires a genuine successful Archive report after the explicit resume with archive confirmation, checkout release and one native archive invocation
+- **AND** a held Archive reporting `settling` can reach success through a later release report for the same run and attempt
+- **AND** `close-archive` requires the saved Archive escalation for the current accepted call and bound run before the fixture move, then successful owner closure and release before any idempotent close control
+
+#### Scenario: Uncertainty or predecessor activity blocks ordinary close
+
+- **WHEN** a contrasting packaged control loses the Archive launch reply without proof of rejection or attachment, or a proved rejection still has an unsettled predecessor
+- **THEN** the report and preview retain the exact attempt ID and identify the unresolved launch or predecessor evidence, and ordinary close leaves the checkout held
+- **AND** an uncertain launch has no worker controls, cannot resume or advance to another phase, and remains held across reload without another dispatch, release or native invocation
+
+### Requirement: Focused delivery failure evidence
+For a failed focused delivery case, the runner SHALL preserve the first failure and emit a compact, allowlisted summary with the cleanup result. Evidence collection SHALL use bounded, passive observations and keep evidence at failure distinct from later observations.
+
+#### Scenario: Explicit close encounters a process scan denial
+- **WHEN** `close-archive` records the expected Archive escalation and its explicit close fails with an `EACCES` denial reading a Linux process's working-directory link during settlement
+- **THEN** the runner reports the command failure with the checkout held and the Archive escalation as prior progress
+- **AND** it preserves the nonzero result and never repeats close in response to the failure
+
+#### Scenario: A delivery case fails with incomplete evidence
+- **WHEN** a focused case fails and some trace or history observations are incomplete, unavailable or arrive after failure
+- **THEN** the summary gives the case, wait or command, expected result, last attributable phase and execution status, checkout release state, failure category and cleanup status
+- **AND** an unreadable poll preserves the last verified progress and marks the current trace unavailable
+- **AND** a timeout names the wait that expired, and a fixture move failure retains the preceding Archive escalation
+- **AND** it reports absence only where coverage is complete and keeps secondary collection and teardown errors from replacing the first failure
+- **AND** legacy procfs denials and structured Linux process coverage errors supply only optional allowlisted operation and error-code context
+- **AND** neither output stream contains raw diagnostics, transcripts, credentials, local paths, PIDs or private identifiers, including when a setup subprocess fails
+
+### Requirement: Local trial reports
 The runner SHALL retain a compact local report outside the disposable instance on success, failure and blocked execution. The report SHALL distinguish BB notifications, parent actions and driver or human interventions, and identify unavailable evidence explicitly. For failed scripted deliveries reaching reporting, the runner SHALL identify the last observed progress and expose a sanitized summary in the CI log.
 
 #### Scenario: Interpret a completed or interrupted trial
@@ -110,14 +222,14 @@ The runner SHALL retain a compact local report outside the disposable instance o
 
 #### Scenario: Identify where a scripted delivery stopped
 - **WHEN** a scripted delivery wait expires or the trial encounters a blocker
-- **THEN** the report and CI summary identify the scenario and variant, named wait, last observed phase, stock status, failure category and cleanup outcome
+- **THEN** the report and CI summary identify the scenario and variant, named wait, last observed phase, execution status, failure category and cleanup outcome
 - **AND** they distinguish a genuine request, accepted input, fixture report, reply delivery and direct successor binding for the relevant run, separately from injected controls
 - **AND** they mark evidence as observed, absent only after a complete read, or unavailable when inconclusive
 
 #### Scenario: Observations disagree
 - **WHEN** only an injected report exists, a genuine request lacks an accepted input, or an accepted input lacks a matching report
 - **THEN** the trial identifies each missing observation independently without inferring delivery from fixture output
-- **AND** a successor established by stock history remains observable even when its advance receipt is missing
+- **AND** a successor established by saved Loop attempt lineage and BB evidence remains observable even when its advance receipt is missing
 
 #### Scenario: Preserve the failure without exposing private data
 - **WHEN** a scripted trial fails on a disposable CI runner and reaches reporting
@@ -125,8 +237,8 @@ The runner SHALL retain a compact local report outside the disposable instance o
 - **AND** partial traces, unavailable history or cleanup failures cannot replace the original failure
 - **AND** the command exits nonzero and leaves a readable summary after teardown without raw diagnostics, transcripts, credentials, local paths or private identifiers
 
-#### Scenario: A stock lookup fails during a transition
-- **WHEN** a receipt names a new binding but a stock lookup times out or fails
+#### Scenario: An execution lookup fails during a transition
+- **WHEN** a receipt names a new binding but the exact attempt or BB evidence lookup times out or fails
 - **THEN** the driver distinguishes lookup failure from conflicting lineage and keeps the new run's phase and status separate from the predecessor's notice
 
 #### Scenario: A driver operation times out
@@ -149,45 +261,3 @@ The runner SHALL retain a compact local report outside the disposable instance o
 #### Scenario: A signal interrupts a revision
 - **WHEN** a revision receives a termination or interrupt signal before final evidence collection
 - **THEN** cleanup drops both worker holds and preserves the signal exit status
-
-### Requirement: Settlement blockers in focused stock cases
-The stock runner SHALL end the Archive waits in `archive-dispatch` and `apply-drift` when a genuine report shows an unresolved hard settlement blocker on the current run in the case's verified lineage. The runner SHALL preserve each case's expected outcome and SHALL issue no corrective command in response to a blocker.
-
-#### Scenario: Verify cannot dispatch Archive
-- **WHEN** `archive-dispatch` expects failed Archive dispatch and its linked Verify succeeds in stock but reports `settlement` with the checkout held and no proven successor
-- **THEN** the wait fails promptly as blocked at Verify and retains failed Archive dispatch as the expected outcome
-
-#### Scenario: The resumed attempt cannot progress past Revise
-- **WHEN** `apply-drift` resumes the answered Apply run and its linked Revise succeeds in stock but reports `settlement` with the checkout held and no proven successor
-- **THEN** the wait fails promptly as blocked at Revise and retains confirmed Archive with checkout release as the expected outcome
-
-#### Scenario: Progress or an unrelated report appears during a wait
-- **WHEN** the runner observes `settling` progress, a transient worker gate error, an injected or unrelated report, or a blocker superseded by a proven successor in the expected lineage
-- **THEN** those observations alone neither fail nor satisfy the wait, and the original deadline remains in effect
-- **AND** a successor can supersede a blocker only with a matching Loop binding, its own attempt and the exact stock predecessor
-- **AND** incomplete or conflicting lineage cannot satisfy the wait, and optional evidence failure cannot replace a known blocker
-- **AND** a partial trace can establish a blocker, but success requires a complete read within the trace size limit
-
-#### Scenario: The focused stock controls reach their expected outcomes
-- **WHEN** the case reaches its expected outcome on the verified run chain
-- **THEN** `archive-dispatch` requires `failedDispatch` with zero Archive calls and a held checkout
-- **AND** `apply-drift` requires a genuine successful Archive report after the explicit resume with archive confirmation, checkout release and one native archive invocation
-- **AND** a held Archive reporting `settling` can reach success through a later release report for the same run and attempt
-- **AND** `close-archive` requires the saved Archive escalation for the current accepted call and bound run before the fixture move, then successful owner closure and release before any idempotent close control
-
-### Requirement: Focused stock failure evidence
-For a failed focused stock case, the runner SHALL preserve the first failure and emit a compact, allowlisted summary with the cleanup result. Evidence collection SHALL use bounded, passive observations and keep evidence at failure distinct from later observations.
-
-#### Scenario: Explicit close encounters a process scan denial
-- **WHEN** `close-archive` records the expected Archive escalation and its explicit close fails with an `EACCES` denial reading a Linux process's working-directory link during settlement
-- **THEN** the runner reports the command failure with the checkout held and the Archive escalation as prior progress
-- **AND** it preserves the nonzero result and never repeats close in response to the failure
-
-#### Scenario: A stock case fails with incomplete evidence
-- **WHEN** a focused case fails and some trace or history observations are incomplete, unavailable or arrive after failure
-- **THEN** the summary gives the case, wait or command, expected result, last attributable phase and stock status, checkout release state, failure category and cleanup status
-- **AND** an unreadable poll preserves the last verified progress and marks the current trace unavailable
-- **AND** a timeout names the wait that expired, and a fixture move failure retains the preceding Archive escalation
-- **AND** it reports absence only where coverage is complete and keeps secondary collection and teardown errors from replacing the first failure
-- **AND** legacy procfs denials and structured Linux process coverage errors supply only optional allowlisted operation and error-code context
-- **AND** neither output stream contains raw diagnostics, transcripts, credentials, local paths, PIDs or private identifiers, including when a setup subprocess fails

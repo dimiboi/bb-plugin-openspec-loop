@@ -22,6 +22,8 @@ import { sameRecord } from "./src/preference-equality.ts";
 import { resolvePickerRoute, type PickerHost, type PickerProject } from "./src/picker-routing.ts";
 import { createPickGuard } from "./src/pick-guard.ts";
 import { phases, type Phase } from "./src/phases.ts";
+import { LoopPreview, LoopProgressBanner, LoopRunPanel } from "./src/execution-app.tsx";
+import { loopPreviewId, loopRunTabId } from "./src/ui-contract.ts";
 
 type Row = SavedPreference | { error: string } | undefined;
 type Project = PickerProject & { name: string };
@@ -218,7 +220,8 @@ const reasonLabels: Record<CloseoutRow["reason"], string> = {
   "archive-settling": "Archive confirmed, settling the checkout",
   inspection: "Inspection required",
   "archive-hold": "Holding for archive",
-  "submission-unproven": "Submission not yet bound to a run",
+  "submission-unproven": "Worker attachment unverified",
+  "launch-rejected": "Worker launch rejected",
   "owner-stopped": "Stopped by you",
   delivery: "Checkout held for delivery",
   preparation: "Held for plan preparation",
@@ -255,7 +258,15 @@ export default definePluginApp(app => {
   app.composer.customize({
     id: "openspec-loop-closeout",
     scopes: ["thread"],
-    banners: [{ id: "closeout", chrome: "bare", component: CloseoutBanner }],
+    banners: [
+      { id: "active-runs", chrome: "bare", component: LoopProgressBanner },
+      { id: "closeout", chrome: "bare", component: CloseoutBanner },
+    ],
+  });
+  app.slots.messageDirective({ id: loopPreviewId, component: LoopPreview });
+  app.slots.experimental_tab({
+    id: loopRunTabId, context: { kind: "thread" }, availability: "action",
+    title: "OpenSpec Loop run", icon: "Workflow", component: LoopRunPanel, layout: "flush",
   });
   app.slots.settingsSection({
     id: "phase-models",

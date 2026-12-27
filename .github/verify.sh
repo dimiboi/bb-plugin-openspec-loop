@@ -22,7 +22,17 @@ case "$1" in
     openspec validate --all --strict
     ;;
   harness) pinned npm run test:harness ;;
-  stock-*) pinned npm run test:stock -- --case "${1#stock-}" ;;
+  stock-*)
+    pinned npm run test:stock -- --case "${1#stock-}"
+    case "$1" in
+      stock-fresh)
+        pinned python3 tests/review-integration.py --case review
+        pinned python3 tests/review-integration.py --case matching
+        ;;
+      stock-content) pinned python3 tests/review-integration.py --case conflict ;;
+      stock-mode) pinned python3 tests/review-integration.py --case stop ;;
+    esac
+    ;;
   trial-greeting) trial ;;
   trial-brief-delivery) trial --brief-delivery ;;
   trial-brief-guidance)
@@ -30,7 +40,7 @@ case "$1" in
     ;;
   trial-revision-*) trial --revision "${1#trial-revision-}" ;;
   trial-stock-correction)
-    pinned python3 tests/bb_stock_correction_probe.py --source . --report "$RUNNER_TEMP/report.json"
+    trial --same-call-validation
     ;;
   *) echo "Unknown verification check $1" >&2; exit 1 ;;
 esac

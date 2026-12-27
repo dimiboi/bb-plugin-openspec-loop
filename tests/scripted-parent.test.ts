@@ -10,19 +10,24 @@ import { scriptedParent } from "./fixtures/scripted-parent.mjs";
 
 const handoff = "fixture-handoff";
 const thread = "thr_fixture_parent";
-const current = "wfr_fixture_current";
-const next = "wfr_fixture_successor";
+const current = "loop_fixture_current";
+const next = "loop_fixture_successor";
 const epoch = 1_800_000_000_000;
-const receipt = { handoff, workflowId: current, attempt: "fixture-attempt", stockStatus: "succeeded" };
-const successor = { ...receipt, workflowId: next, attempt: "fixture-new-attempt", stockStatus: "running" };
+function binding(runId: string, predecessor: string | null, state: string) {
+  const attempt = runId + "-attempt";
+  return { handoff, runId, attempt, execution: { runId, attempt, state, active: state === "running",
+    callId: runId + "-call", handoffId: handoff, ownerThreadId: thread, predecessor } };
+}
+const receipt = binding(current, null, "completed");
+const successor = binding(next, current, "running");
 const decision = { id: "fixture-decision", kind: "scope", planRevision: true };
-const notice = `[BB workflow finished ${current}]`;
-const matchNotice = (message: string) => /\[BB workflow finished (wfr_[\w-]+)\]/.exec(message)!;
+const notice = `OpenSpec Loop Review run ${current} ended (completed).`;
+const matchNotice = (message: string) => /OpenSpec Loop (\w+) run (loop_[\w-]+) ended \(\w+\)\./.exec(message)!;
 const finishing = { ...receipt, settling: { run: current, since: epoch } };
 const held = { ...finishing, disposition: "confirmed-archive", checkoutReleased: false, phase: "Archive" };
 const closed = { ...held, checkoutReleased: true, settling: undefined };
 const blocker = { ...held, settling: undefined, settlement: "Fixture process scan unavailable" };
-const history = { id: next, originThreadId: thread, args: { handoff }, resumedFromRunId: current };
+const history = successor;
 type Event = { action: string; [key: string]: unknown };
 type Response = object | string | ((clock: { now(ms: number): void; jumpWall(ms: number): void; arm(ms: number): void }) => object);
 
@@ -72,7 +77,7 @@ test("rechecks use the original deadline and exact ID, even after the wall clock
     return finishing;
   }, successor, history]);
   const report = await f.result();
-  assert.equal(report.workflowId, next);
+  assert.equal(report.runId, next);
   assert.equal(report.failure, undefined);
   assert.deepEqual(f.sleeps, [250]);
   assert.deepEqual(f.caps, [1_000, 2, 2]);
@@ -102,12 +107,12 @@ test("reconciles conflicting concurrent receipts in both orders", async t => {
   for (const reverse of [false, true]) {
     const ordered = (a: Response, b: Response) => reverse ? [b, a] : [a, b];
     const direct = fixture(t, [...ordered(finishing, successor), history], true);
-    assert.equal((await direct.result()).workflowId, next);
+    assert.equal((await direct.result()).runId, next);
     assert.deepEqual(direct.sleeps, []);
     assert.equal(direct.events.filter(e => e.action === "advance-receipt").length, 2);
     assert.equal(direct.events.filter(e => e.action === "parent-report").length, 1);
 
-    const pending = { ...receipt, workflowId: undefined, stockStatus: "submission-pending" };
+    const pending = binding(current, null, "dispatching");
     const unbound = fixture(t, ordered(finishing, pending), true);
     assert.equal((await unbound.result()).failure, "pending");
     assert.deepEqual(unbound.sleeps, []);
@@ -118,9 +123,9 @@ test("reconciles conflicting concurrent receipts in both orders", async t => {
     assert.equal(report.checkoutReleased, false);
     assert.deepEqual(archive.sleeps, []);
 
-    for (const mismatched of [{ resumedFromRunId: "wfr_fixture_other" },
-      { args: { handoff: "fixture-other-handoff" } }, { originThreadId: "thr_fixture_other" }]) {
-      const ambiguous = fixture(t, [...ordered(finishing, successor), { ...history, ...mismatched }], true);
+    for (const mismatched of [{ predecessor: "loop_fixture_other" },
+      { handoffId: "fixture-other-handoff" }, { ownerThreadId: "thr_fixture_other" }]) {
+      const ambiguous = fixture(t, [...ordered(finishing, successor), { ...history, execution: { ...history.execution, ...mismatched } }], true);
       assert.equal((await ambiguous.result()).failure, "ambiguous");
       assert.deepEqual(ambiguous.sleeps, []);
     }
@@ -149,7 +154,7 @@ test("tagged replay uses only its own cutoff and never polls or launches a previ
   for (const expected of [finishing, revising, closed]) {
     const report = await f.result(control);
     assert.equal(report.injected, true);
-    assert.equal(report.workflowId, expected.workflowId);
+    assert.equal(report.runId, expected.runId);
   }
   assert.equal(readFileSync(f.deadlines, "utf8"), String(epoch - 1));
   assert.deepEqual(f.caps, [2_000, 2_000, 2_000]);
@@ -162,24 +167,24 @@ test("tagged replay uses only its own cutoff and never polls or launches a previ
 });
 
 const owner = (id = decision.id) => "LOOP_FIXTURE_SCOPE_REPLY " + JSON.stringify({
-  handoff, workflowId: current, attempt: receipt.attempt, decision: id,
+  handoff, runId: current, attempt: receipt.attempt, decision: id,
 });
 const answer = "Reuse the existing formatter and preserve both greeting modes.";
 
-test("owner control answers the exact decision once for either Apply stock outcome", async t => {
-  for (const stockStatus of ["succeeded", "failed"]) {
-    const waiting = { ...receipt, stockStatus, decision, stopReason: { kind: "failed-call" } };
+test("owner control answers the exact decision once for either Apply execution outcome", async t => {
+  for (const state of ["completed", "failed"]) {
+    const waiting = { ...binding(current, null, state), decision, stopReason: { kind: "failed-call" } };
     const recorded = { ...waiting, decision: { ...decision, answer } };
-    const afterRevise = "wfr_fixture_after_revise";
+    const afterRevise = "loop_fixture_after_revise";
     const f = fixture(t, [waiting, waiting, { accepted: true }, recorded, successor,
-      { ...successor, stockStatus: "succeeded", settling: { run: next, since: epoch }, decision: recorded.decision },
-      { ...successor, workflowId: afterRevise }, { ...history, id: afterRevise, resumedFromRunId: next }]);
+      { ...binding(next, current, "completed"), settling: { run: next, since: epoch }, decision: recorded.decision },
+      binding(afterRevise, next, "running"), binding(afterRevise, next, "running")]);
     assert.equal((await f.result()).failure, undefined);
     assert.equal(await f.parent.owner(owner()), "resume");
-    assert.equal((await f.result(`[BB workflow finished ${next}]`)).workflowId, afterRevise);
+    assert.equal((await f.result(`OpenSpec Loop Review run ${next} ended (completed).`)).runId, afterRevise);
     assert.deepEqual(f.sleeps, [250]);
     assert.deepEqual(f.calls.map(args => args[1]),
-      ["advance", "status", "answer", "status", "resume", "advance", "advance", "history"]);
+      ["advance", "status", "answer", "status", "resume", "advance", "advance", "status"]);
     assert.equal(f.events.filter(e => e.action === "owner-decision-answered").length, 1);
   }
 });
@@ -192,7 +197,7 @@ test("stale owner control and a refused resume end without repeating any action"
   await f.parent.owner(owner(waiting.decision.id));
   await f.parent.owner(owner(waiting.decision.id));
   assert.deepEqual(f.events.filter(e => e.action === "owner-failure").map(e =>
-    [e.workflowId, e.failure, e.answerRecorded]), [
+    [e.runId, e.failure, e.answerRecorded]), [
     [current, "owner-stale", false], [current, "resume-refused", true], [current, "owner-stale", false],
   ]);
   assert.equal(f.events.filter(e => e.action === "owner-decision-answered").length, 1);
@@ -231,12 +236,10 @@ const root = process.env.LOOP_FIXTURE_ROOT;
 const scenario = process.env.LOOP_TEST_SCENARIO;
 fs.appendFileSync(path.join(root, "calls.jsonl"), JSON.stringify({ args, pid: process.pid }) + "\\n");
 if (args[1] === "status") {
-  console.log(${JSON.stringify(JSON.stringify({ ...receipt, decision }))});
+  console.log(args[2] === ${JSON.stringify(next)} ? ${JSON.stringify(JSON.stringify(history))} : ${JSON.stringify(JSON.stringify({ ...receipt, decision }))});
 } else if (scenario === "owner-timeout" && args[1] === "answer") {
   fs.writeFileSync(path.join(root, "saved-answer"), args[6]);
   setTimeout(() => {}, 5_000);
-} else if (args[1] === "history") {
-  console.log(${JSON.stringify(JSON.stringify(history))});
 } else if (scenario === "hung") {
   process.on("SIGTERM", () => {});
   setTimeout(() => {}, 5_000);
@@ -281,7 +284,7 @@ if (args[1] === "status") {
   };
   const events = lines<Event>("events.jsonl");
   assert.match(stdout, /end_turn/);
-  const action = ownerTimeout ? "owner-failure" : "parent-report";
+  const action = ownerTimeout ? "owner-failure" : marked ? "parent-report" : "loop-review-notice";
   assert.equal(events.filter(e => e.action === action).length, 1);
   return { events, report: events.find(e => e.action === action)!, root,
     calls: lines<{ args: string[]; pid: number }>("calls.jsonl") };
@@ -305,32 +308,30 @@ test("a real hung CLI is killed, reaped and never resent", async t => {
   assert.throws(() => process.kill(result.calls[0].pid, 0), { code: "ESRCH" });
 });
 
-test("retains a real nonzero sibling exit when passive history proves the successor", async t => {
+test("retains a real nonzero sibling exit when exact attempt status proves the successor", async t => {
   for (const order of ["siblings-failure-first", "siblings-receipt-first"]) {
     const result = await replay(t, order);
     assert.equal(result.report.failure, undefined);
-    assert.equal(result.report.workflowId, next);
+    assert.equal(result.report.runId, next);
     assert.equal(result.events.find(e => e.action === "advance-failure")?.failure, "command");
     assert.equal(result.events.find(e => e.action === "advance-receipt")?.injected, false);
     assert.deepEqual(result.calls.slice(0, 2).map(c => c.args), [
       ["openspec-loop", "advance", current], ["openspec-loop", "advance", current],
     ]);
-    assert.equal(result.calls.at(-1)?.args[1], "history");
+    assert.equal(result.calls.at(-1)?.args[1], "status");
   }
 });
 
 test("a real nonzero exit during the second settlement check ends handling", async t => {
   const result = await replay(t, "second-fails");
   assert.equal(result.report.failure, "command");
-  assert.equal(result.report.workflowId, current);
+  assert.equal(result.report.runId, current);
   assert.equal(result.calls.length, 2);
   assert.ok(result.calls.every(call => call.args[2] === current));
 });
 
-test("an unmarked ACP parent keeps the legacy advance receipt and report", async t => {
-  const result = await replay(t, "legacy", false);
-  assert.equal(result.report.failure, undefined);
-  assert.equal(result.report.workflowId, next);
-  assert.equal(result.events.find(e => e.action === "advance-receipt")?.injected, undefined);
-  assert.equal(result.calls.length, 1);
+test("an unmarked ACP parent reports its exact Review completion without advancing", async t => {
+  const result = await replay(t, "unmarked", false);
+  assert.equal(result.report.runId, current);
+  assert.deepEqual(result.calls.map(call => call.args[1]), ["status"]);
 });

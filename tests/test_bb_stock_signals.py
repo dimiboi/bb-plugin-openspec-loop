@@ -1,13 +1,15 @@
-"""SIGTERM during a stock case stops its disposable BB and removes its scratch folder."""
+"""Process shutdown checks for the packaged BB harness and its ACP fixture."""
+import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from bb_test_instance import REPO, until
+from bb_test_instance import NODE, REPO, until
 
 
 def descendants(root_pid):
@@ -31,7 +33,41 @@ def alive(group):
         return False
 
 
-class StockSignalTests(unittest.TestCase):
+class PackagedSignalTests(unittest.TestCase):
+    def test_acp_hold_releases_on_command_and_exits_when_peer_closes_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            flag = Path(temp) / "hold-worker"
+            with subprocess.Popen([NODE, str(REPO / "tests/fixtures/agent.mjs")],
+                                  env={**os.environ, "LOOP_FIXTURE_ROOT": temp},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as agent:
+                def send(request_id, method, params):
+                    agent.stdin.write(json.dumps(dict(jsonrpc="2.0", id=request_id, method=method, params=params)) + "\n")
+                    agent.stdin.flush()
+
+                def receive():
+                    self.assertTrue(select.select([agent.stdout], [], [], 5)[0], "No ACP reply")
+                    return json.loads(agent.stdout.readline())
+
+                def hold(request_id):
+                    flag.touch()
+                    send(request_id, "session/prompt", {"prompt": [{"text": "LOOP_FIXTURE_HOLD"}]})
+                    send(request_id + 1, "initialize", {})
+                    # The next request was handled while the held prompt stayed open.
+                    self.assertEqual(receive()["id"], request_id + 1)
+
+                try:
+                    hold(1)
+                    flag.unlink()
+                    self.assertEqual(receive(), {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}})
+                    hold(3)
+                    agent.stdin.close()
+                    self.assertEqual(agent.wait(3), 0)
+                    self.assertTrue(flag.exists())
+                    self.assertEqual(agent.stdout.read(), "")
+                finally:
+                    if agent.poll() is None:
+                        agent.kill()
+
     def test_sigterm_stops_services_and_removes_scratch_folder(self):
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "harness.log"
@@ -49,7 +85,7 @@ class StockSignalTests(unittest.TestCase):
                 try:
                     tree = until(services, 90)
                 except RuntimeError:
-                    self.fail("Stock services never started:\n" + log.read_text(errors="replace")[-2000:])
+                    self.fail("Disposable BB services never started:\n" + log.read_text(errors="replace")[-2000:])
                 groups = {group for _, group, _ in tree if group != harness.pid}
                 self.assertTrue(groups)
                 os.killpg(harness.pid, signal.SIGTERM)

@@ -8,18 +8,18 @@ const usages = {
   prepare: "<change> --brief <agreed-brief-text> [--existing-plan] [--store <id>] [--checkout <path>]",
   release: "<preparation-id>",
   start: "[<change>] [--store <id>] [--checkout <path>]",
-  status: "[<handoff-or-run>] [--workflow <run-id>]",
+  status: "[<handoff-or-run>]",
   close: "<handoff-or-run> [--abandon-unbound <attempt>]",
   stop: "<handoff-or-run>",
   resume: "<handoff-or-run> [--verify-only]",
-  advance: "<completed-stock-run-id>",
+  advance: "<completed-run-id>",
   answer: "<handoff> <attempt> <decision> --answer <text>",
   resolve: "<handoff> <intent> --observation <digest>",
   phase: "<operation-json>",
 };
 export const registration = {
   name: "openspec-loop",
-  summary: "Hand an agreed change to stock Workflows and inspect native archive evidence",
+  summary: "Run an agreed OpenSpec change through independent checks and native archive",
   commands: Object.entries(usages).map(([name, args]) => ({
     name,
     summary: name + " an OpenSpec Loop handoff",
@@ -44,7 +44,6 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           "existing-plan": { type: "boolean" },
           store: { type: "string" },
           checkout: { type: "string" },
-          workflow: { type: "string" },
           answer: { type: "string" },
           observation: { type: "string" },
           "abandon-unbound": { type: "string" },
@@ -76,7 +75,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           break;
         case "status":
           if (positionals.length > 1) throw new Error(help);
-          result = api.preparationStatus(owner, id) ?? await api.status(owner, id, v.workflow, id !== undefined);
+          result = api.preparationStatus(owner, id) ?? await api.status(owner, id, id !== undefined);
           break;
         case "close":
           if (positionals.length !== 1) throw new Error(help);
