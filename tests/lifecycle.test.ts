@@ -944,6 +944,53 @@ test("releasing a preparation during admission prevents promotion and frees its 
   assert.equal(f.dispatches.length, 1);
 });
 
+test("Verify-only requires a failed live Verify even after an accepted Apply with a late denial", async t => {
+  const { f, id } = await reviewed(t);
+  await advanceTo(f, id, "apply");
+  const apply = await runPhase(f, id, accepted);
+  f.hooks.events = worker => worker === apply.thread ? [{
+    id: "fixture-late-denial", seq: 1, threadId: worker, type: "system/permissionGrant/lifecycle", createdAt: 3,
+    scope: lifecycleEvents(worker)[1].scope,
+    data: { interactionId: "fixture-late-denial", status: "resolved", resolution: { decision: "deny" } },
+  }] : [];
+  const blocked = await f.api.advance("parent", apply.h.run.id);
+  assert.equal(blocked.stopReason?.kind, "permission");
+  assert.equal(f.dispatches.length, 2);
+  const before = current(f, id);
+  await assert.rejects(f.reload().resume("parent", id, true), /failed live Verify/);
+  assert.deepEqual(current(f, id), before);
+  assert.equal(f.dispatches.length, 2);
+});
+
+test("owner Stop before dispatch keeps ordinary close and resume subject to predecessor settlement", async t => {
+  for (const action of ["close", "resume"] as const) await t.test(action, async t => {
+    const f = harness(t);
+    const initial = (await f.api.start("parent", request))!;
+    const review = await runPhase(f, initial.handoff);
+    review.h.calls[0].status = "cancelled";
+    await f.api.status("parent", initial.runId);
+    f.hooks.environment = () => ({ status: "provisioning" });
+    const reserved = await f.api.resume("parent", initial.handoff);
+    assert.equal(reserved.state, "reserved");
+    const stopped = await f.api.stop("parent", reserved.runId);
+    assert.equal(stopped.state, "cancelled");
+    assert.equal(stopped.execution.dispatchedAt, undefined);
+    assert.equal(stopped.execution.workerId, undefined);
+    assert.equal(stopped.checkoutReleased, false);
+    delete f.hooks.environment;
+    f.expireLease(initial.handoff);
+    const reloaded = f.reload();
+    f.hooks.queue = worker => worker === review.thread ? [{ id: "fixture-queued-work" }] : [];
+    await assert.rejects(reloaded[action]("parent", reserved.runId), /queued work or retry/);
+    assert.equal(f.dispatches.length, 1);
+    delete f.hooks.queue;
+    const next = await reloaded[action]("parent", reserved.runId);
+    assert.equal(next.checkoutReleased, action === "close");
+    if (action === "resume") assert.equal(next.execution.predecessor, reserved.runId);
+    assert.equal(f.dispatches.length, action === "close" ? 1 : 2);
+  });
+});
+
 test("Verify-only resume refuses drift from the saved Apply checkpoint before dispatch", async t => {
   const { f, id } = await reviewed(t);
   await advanceTo(f, id, "apply");

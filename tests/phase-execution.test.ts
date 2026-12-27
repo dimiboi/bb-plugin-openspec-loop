@@ -47,6 +47,7 @@ function fixture(t: TestContext) {
     reply: async () => {},
     notice: async () => {},
     stop: async () => {},
+    archive: async () => {},
   };
   function dispatch(input: Spawn, id: string, outcome?: string) {
     assert.ok(input.prompt);
@@ -127,6 +128,7 @@ function fixture(t: TestContext) {
     archive: async ({ threadId }: { threadId: string }) => {
       archived.push(threadId);
       children.get(threadId)!.archivedAt = 2;
+      await controls.archive();
     },
   });
   const saved = () => f.store.latest(parentId)!;
@@ -353,6 +355,161 @@ test("panel Stop and owner stop make one cancellation request regardless of the 
     assert.equal(f.saved().executions?.[0].cancellation?.source, winner);
     assert.equal(f.saved().closed, undefined);
     assert.deepEqual(f.stopped, [workerId]);
+  });
+});
+
+test("panel Stop with a missed settlement event leaves completed Review eligible for advance", async t => {
+  const f = fixture(t);
+  const started = (await f.api.start(parentId, request))!;
+  await f.begin();
+  await f.result();
+  f.finish(workerId);
+  const reloaded = f.reload();
+  const ui = uiClient(reloaded);
+  assert.equal((await ui.details(started.runId))?.canStop, true);
+  assert.deepEqual(await ui.stop(started.runId), { cancellationRecorded: false });
+  assert.equal(currentExecution(f.saved())?.cancellation, undefined);
+  assert.deepEqual(f.stopped, []);
+  const next = await reloaded.advance(parentId, started.runId);
+  assert.equal(next.phase, "Apply");
+  assert.equal(f.spawned.length, 2);
+});
+
+test("a notice reply during advance qualification or successor launch preserves the one Apply dispatch", async t => {
+  for (const during of ["snapshot", "selection"] as const) await t.test(during, async t => {
+    const f = fixture(t);
+    const review = (await f.api.start(parentId, request))!;
+    await f.begin();
+    await f.result();
+    f.finish(workerId);
+    // Isolate notice bookkeeping from the separate cleanup acknowledgement.
+    f.children.get(workerId)!.archivedAt = 2;
+    const entered = deferred(), release = deferred();
+    f.controls.notice = async () => { entered.done(); await release.promise; };
+    const settlement = f.settle(workerId);
+    try {
+      await entered.promise;
+      if (during === "snapshot") f.hooks.snapshot = async () => {
+        release.done();
+        await settlement;
+        return f.snapshots.value;
+      };
+      else f.hooks.providers = async () => {
+        if (currentExecution(f.saved())?.phase === "Apply") {
+          release.done();
+          await settlement;
+        }
+        return [provider];
+      };
+      const reloaded = f.reload();
+      const next = await reloaded.advance(parentId, review.runId);
+      assert.equal(next.execution.state, "running");
+      assert.equal(next.phase, "Apply");
+      assert.equal(next.execution.predecessor, review.runId);
+      assert.equal(f.spawned.length, 2);
+      assert.equal(f.store.execution(review.runId)?.attempt.notice?.state, "sent");
+      assert.equal((await reloaded.advance(parentId, review.runId)).runId, next.runId);
+      assert.equal(f.spawned.length, 2);
+      assert.equal(f.notices.length, 1);
+    } finally {
+      release.done();
+      await settlement;
+    }
+  });
+});
+
+test("a cleanup reply during overlapping advances preserves the one Apply dispatch and checkout claim", async t => {
+  for (const during of ["snapshot", "selection"] as const) await t.test(during, async t => {
+    const f = fixture(t);
+    const review = (await f.api.start(parentId, request))!;
+    await f.begin();
+    await f.result();
+    f.finish(workerId);
+    const archivedInBb = deferred(), acknowledge = deferred();
+    f.controls.archive = async () => { archivedInBb.done(); await acknowledge.promise; };
+    const settlement = f.settle(workerId);
+    const advances: ReturnType<typeof f.api.advance>[] = [];
+    const reached = deferred(), proceed = deferred();
+    try {
+      await archivedInBb.promise;
+      const before = f.store.execution(review.runId)!.attempt;
+      assert.equal(before.cleanup?.state, "archiving");
+      assert.equal(before.notice?.state, "sent");
+      assert.equal(f.children.get(workerId)?.archivedAt, 2);
+      let snapshots = 0;
+      if (during === "snapshot") f.hooks.snapshot = async () => {
+        if (++snapshots === 2) reached.done();
+        await proceed.promise;
+        return f.snapshots.value;
+      };
+      else f.hooks.providers = async () => {
+        if (currentExecution(f.saved())?.phase === "Apply") {
+          reached.done();
+          await proceed.promise;
+        }
+        return [provider];
+      };
+
+      const reloaded = f.reload();
+      advances.push(reloaded.advance(parentId, review.runId));
+      if (during === "snapshot") advances.push(reloaded.advance(parentId, review.runId));
+      await reached.promise;
+      if (during === "selection") {
+        advances.push(reloaded.advance(parentId, review.runId));
+        assert.equal((await advances[1]).state, "reserved");
+      }
+      acknowledge.done();
+      await settlement;
+      const retired = f.store.execution(review.runId)!.attempt;
+      assert.equal(retired.cleanup?.state, "archived");
+      assert.deepEqual(retired, { ...before, cleanup: retired.cleanup });
+      proceed.done();
+      const receipts = await Promise.all(advances);
+      const next = await reloaded.status(parentId, review.handoff);
+      assert.equal(next?.state, "running");
+      assert.equal(next?.phase, "Apply");
+      assert.equal(next?.execution.predecessor, review.runId);
+      assert.equal(next?.checkoutReleased, false);
+      assert.ok(receipts.every(receipt => receipt.runId === next?.runId && !receipt.checkoutReleased));
+      assert.equal(f.store.held(parentId).handoffs[0]?.id, review.handoff);
+      assert.deepEqual(f.store.execution(review.runId)!.attempt, retired);
+      assert.equal(f.spawned.length, 2);
+      assert.equal(f.notices.length, 1);
+      assert.deepEqual(f.archived, [workerId]);
+    } finally {
+      acknowledge.done();
+      proceed.done();
+      await settlement;
+      await Promise.allSettled(advances);
+    }
+  });
+});
+
+test("successor reservation and dispatch still fence changed acceptance and settlement evidence", async t => {
+  for (const during of ["snapshot", "selection"] as const) await t.test(during, async t => {
+    const f = fixture(t);
+    const review = (await f.api.start(parentId, request))!;
+    await f.begin();
+    await f.result();
+    f.finish(workerId);
+    await f.settle(workerId);
+    if (during === "snapshot") f.hooks.snapshot = () => {
+      f.store.update(f.saved(), row => { row.latest!.fingerprint = "fixture-changed"; });
+      return f.snapshots.value;
+    };
+    else f.hooks.providers = () => {
+      if (currentExecution(f.saved())?.phase === "Apply") {
+        f.store.updateExecution(review.runId, (_row, old) => {
+          old.completion!.at++;
+          return true;
+        });
+      }
+      return [provider];
+    };
+    const advance = f.reload().advance(parentId, review.runId);
+    if (during === "snapshot") await assert.rejects(advance, /evidence changed concurrently/);
+    else assert.equal((await advance).state, "reserved");
+    assert.equal(f.spawned.length, 1);
   });
 });
 
@@ -586,6 +743,41 @@ test("a late acknowledgement after Stop or exact initial abandonment cannot gran
   });
 });
 
+test("owner Stop races the dispatch claim without treating a lost in-flight reply as cancelled", async t => {
+  for (const during of ["selection", "spawn"] as const) await t.test(during, async t => {
+    const f = fixture(t);
+    const entered = deferred(), release = deferred();
+    if (during === "selection") f.hooks.providers = async () => {
+      if (f.store.latest(parentId)) { entered.done(); await release.promise; }
+      return [provider];
+    };
+    else f.controls.reply = async () => {
+      entered.done();
+      await release.promise;
+      throw new Error("fixture lost spawn reply");
+    };
+    const pending = f.api.start(parentId, request);
+    try {
+      await entered.promise;
+      const e = currentExecution(f.saved())!;
+      const stopped = await f.api.stop(parentId, e.id);
+      assert.equal(stopped.state, during === "selection" ? "cancelled" : "held");
+      assert.equal(!!stopped.execution.dispatchedAt, during === "spawn");
+      if (during === "spawn") await assert.rejects(f.api.close(parentId, e.id), /Missing or conflicting BB identity/);
+    } finally {
+      release.done();
+      await pending;
+    }
+    const saved = currentExecution(f.saved())!;
+    assert.equal(saved.completion?.kind, during === "selection" ? "cancelled" : undefined);
+    assert.equal(f.spawned.length, during === "selection" ? 0 : 1);
+    if (during === "spawn") {
+      assert.equal((await f.reload().resume(parentId, saved.id)).state, "held");
+      assert.equal(f.spawned.length, 1);
+    } else assert.equal((await f.reload().close(parentId, saved.id)).checkoutReleased, true);
+  });
+});
+
 test("a conflicting child defeats attachment and a child in a different environment cannot substitute", async t => {
   for (const control of ["duplicate", "environment"]) await t.test(control, async t => {
     const f = fixture(t);
@@ -602,6 +794,35 @@ test("a conflicting child defeats attachment and a child in a different environm
     assert.equal(f.saved().writerEvidence.grants.length, 0);
     assert.equal((await f.reload().status(parentId, started.runId))?.execution.workerId, undefined);
     assert.equal(f.spawned.length, 1);
+  });
+});
+
+test("fresh admission accounts for exact initial abandonment before quarantine", async t => {
+  for (const conflicting of [false, true]) await t.test(conflicting ? "conflicting metadata" : "exact metadata", async t => {
+    const f = fixture(t);
+    f.controls.reply = async () => { throw new Error("fixture lost spawn reply"); };
+    const old = (await f.api.start(parentId, request))!;
+    f.finish(workerId);
+    const closed = await f.api.close(parentId, old.handoff, old.attempt);
+    assert.equal(closed.checkoutReleased, true);
+    const previous = f.store.execution(old.runId)!;
+    assert.equal(previous.handoff.quarantine, undefined);
+    assert.equal(previous.attempt.attachment, undefined);
+    await assert.rejects(f.begin(), /bound Loop submission/);
+    if (conflicting) f.children.get(workerId)!.metadata.callId = "fixture-conflicting-call";
+    f.controls.reply = async () => {};
+    const reloaded = f.reload();
+    const fresh = (await reloaded.start(parentId, request))!;
+    assert.notEqual(fresh.handoff, old.handoff);
+    assert.equal(fresh.state, conflicting ? "held" : "running");
+    if (conflicting) assert.match(fresh.execution.diagnostic!, /conflicting BB identity/);
+    else {
+      assert.ok(fresh.execution.workerId);
+      await f.begin(fresh.execution.workerId);
+    }
+    assert.equal(f.store.execution(old.runId)?.attempt.attachment, undefined);
+    assert.equal(f.store.get(old.handoff).writerEvidence.grants.length, 0);
+    assert.equal(f.spawned.length, 2);
   });
 });
 
@@ -715,6 +936,15 @@ test("queued cancellation requires the exact attached first message", async t =>
   const run = { ownerThreadId: parentId, runId: started.runId! };
   assert.equal(f.api.execution.details(run)?.workerId, workerId);
   assert.equal(currentExecution(f.saved())?.attachment?.queueId, queued.id);
+  f.queue.set(workerId, [{ ...queued, id: "another-queue-row" }]);
+  assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: false });
+  assert.deepEqual(f.stopped, []);
+  f.queue.set(workerId, [queued]);
+  f.events.set(workerId, lifecycleEvents(workerId, "another-turn").slice(0, -1));
+  assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: false });
+  f.events.delete(workerId);
+  assert.deepEqual(await uiClient(f.api).stop(started.runId), { cancellationRecorded: true });
+  assert.deepEqual(f.stopped, [workerId]);
   f.queue.delete(workerId);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: { ...queued, id: "another-queue-row" } } as never);
   assert.equal(f.api.execution.details(run)?.completion, undefined);

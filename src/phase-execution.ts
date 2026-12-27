@@ -95,6 +95,13 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     return executionEvents(sdk, workerId).then(events => dispatchEvidence(events, pluginId, e));
   }
 
+  async function originalQueuedMessage(e: PhaseExecution, workerId: string) {
+    const queue = await threads.queue.list({ threadId: workerId, signal: signal() });
+    const [item] = queue;
+    if (queue.length === 1 && item.threadId === workerId && item.originPluginId === pluginId && item.payload.kind === "inline" &&
+        exactInput(item.content, e.promptDigest) && matchesExecution(item, e)) return item;
+  }
+
   function quarantineLaunch(r: Handoff, e: PhaseExecution, conflict = false) {
     if (r.closed || currentExecution(r)?.id !== e.id || r.quarantine || !e.dispatchedAt || e.attachment || e.completion ||
         (!conflict && (r.submission?.leaseUntil ?? Infinity) > Date.now())) return false;
@@ -117,11 +124,10 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       const dispatch = await readDispatch(e, workerId);
       requestId = dispatch?.requestId;
       if (!requestId) {
-        const queue = await threads.queue.list({ threadId: workerId, signal: signal() });
-        if (queue.length !== 1 || queue[0].originPluginId !== pluginId || queue[0].payload.kind !== "inline" ||
-            !exactInput(queue[0].content, e.promptDigest) || !matchesExecution(queue[0], e))
+        const queued = await originalQueuedMessage(e, workerId);
+        if (!queued)
           throw new Error("BB original request or queue evidence is unavailable for worker " + workerId);
-        queueId = queue[0].id;
+        queueId = queued.id;
       }
       await checks.inventory(r, e, workerId);
     } catch (error) {
@@ -267,14 +273,42 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       return saved;
   }
 
+  function canCancelExternal(r: Handoff, e: PhaseExecution, ownerThreadId: string, workerId: string) {
+    return r.owner === ownerThreadId && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.cancellation &&
+      currentExecution(r)?.id === e.id && r.boundRunId === e.id && e.attachment?.workerId === workerId;
+  }
+
+  async function cancelExternal({ ownerThreadId, runId, workerId }: Lookup & { workerId: string }) {
+    const row = records.execution(runId);
+    if (!row || !canCancelExternal(row.handoff, row.attempt, ownerThreadId, workerId)) return false;
+    const { handoff, attempt } = row;
+    const attached = attempt.attachment!;
+    try {
+      const thread = await verifyWorker(handoff, attempt, workerId);
+      if (thread.archivedAt != null) return false;
+      const dispatch = await readDispatch(attempt, workerId);
+      if (dispatch) {
+        if (!dispatch.live || !["starting", "active"].includes(thread.status)) return false;
+      } else {
+        if (!attached.queueId || (await originalQueuedMessage(attempt, workerId))?.id !== attached.queueId) return false;
+        const events = await executionEvents(sdk, workerId);
+        if (events.some(event => event.type === "client/turn/requested" || event.type === "turn/started")) return false;
+      }
+    } catch {
+      return false;
+    }
+    return requestStop(runId, workerId, "external", { ownerThreadId, attached });
+  }
+
   async function requestStop(runId: string, workerId: string, source: NonNullable<PhaseExecution["cancellation"]>["source"],
-      ownerThreadId?: string, retry?: PhaseExecution["cancellation"]) {
+      external?: { ownerThreadId: string; attached: NonNullable<PhaseExecution["attachment"]> }, retry?: PhaseExecution["cancellation"]) {
     const token = randomUUID();
     const claim = records.updateExecution(runId, (r, e) => {
       if (e.attachment?.workerId !== workerId || e.completion || !isDeepStrictEqual(e.cancellation, retry) ||
           (retry && !canRecheckStop(r, e))) return false;
       const current = currentExecution(r)?.id === runId;
-      const allowed = source === "external" ? current && r.owner === ownerThreadId && !r.closed && !r.ownerStopped && !r.quarantine
+      const allowed = source === "external" ? external && canCancelExternal(r, e, external.ownerThreadId, workerId) &&
+          isDeepStrictEqual(e.attachment, external.attached)
         : source === "abandoned" ? r.closed : current && r.ownerStopped && !r.closed;
       if (!allowed) return false;
       const at = Date.now();
@@ -373,8 +407,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   }
 
   return { active, details, launch, live, inspect, settled, waitForAttachment, verifyWorker,
-    cancelExternal: ({ ownerThreadId, runId, workerId }: Lookup & { workerId: string }) =>
-      requestStop(runId, workerId, "external", ownerThreadId),
+    cancelExternal,
     retryEvidence,
     async stop(r: Handoff, e: PhaseExecution) {
       if (!e.attachment) return false;

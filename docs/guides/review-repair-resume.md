@@ -43,6 +43,8 @@ bb openspec-loop stop <handoff-or-run> --json
 
 `stop` accepts the handoff or its current run ID. It saves the stop before requesting cancellation, including during a peer's archive hold. It retains the claim and blocks clearance and successor dispatch. Loop retains a late attachment for inspection and cancellation. Read `execution.cancellation` for the exact worker and request outcome.
 
+If Stop wins before dispatch, `execution.state` becomes `cancelled` with no worker ID or dispatch time. Explicit ordinary resume or close still requires all predecessors and processes to settle. If dispatch entered BB and its outcome is uncertain, the attempt stays held for inspection.
+
 If a cancellation is uncertain, run status. When status supplies `execution.cancellation.retry`, the owner can issue that command to retry Stop on the same worker. Loop checks that the original turn is still active and that the preceding request no longer holds the cancellation claim. Panel Stop also blocks normal continuation. An existing archive intent still follows the [closeout path](close-out.md#read-the-native-archive-outcome).
 
 ## Resume ordinary work

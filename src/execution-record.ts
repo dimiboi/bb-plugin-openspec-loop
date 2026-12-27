@@ -56,6 +56,16 @@ export function currentExecution(r: Handoff) {
   return r.executions?.find(e => e.attempt === r.args.attempt);
 }
 
+export function neverDispatched(e: PhaseExecution) {
+  return e.dispatchedAt === undefined && !e.acknowledgedWorker && !e.attachment && !e.launchHeld && !e.cancellation;
+}
+
+export function completedWithoutDispatch(e: PhaseExecution) {
+  const c = e.completion;
+  return neverDispatched(e) && !!c && (c.kind === "rejected" || c.kind === "cancelled") &&
+    !c.requestId && !c.turnId && !c.queueId;
+}
+
 export function workerMetadata(r: Handoff, e: PhaseExecution) {
   return { loopWorker: 1, handoffId: r.id, attemptId: e.attempt, callId: e.call, runId: e.id, ownerThreadId: r.owner };
 }

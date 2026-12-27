@@ -7,7 +7,7 @@ import type { Selections } from "./phase-skills.ts";
 import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys, type ProcessIdentity } from "./host-contract.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
-import { currentExecution, reserveExecution, type PhaseExecution } from "./execution-record.ts";
+import { completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution, type PhaseExecution } from "./execution-record.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export interface Request {
@@ -253,6 +253,11 @@ export interface Record {
 // Closed handoffs are deleted this long after they close.
 const retention = 30 * 24 * 60 * 60 * 1000;
 const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
+export function isAbandoned(r: Record) {
+  return r.closed === true && r.ownerClosure?.reason === abandoned &&
+    r.ownerClosure.phase === null && r.ownerClosure.child === null;
+}
+
 function hasExecutionEvidence(r: Record) {
   return !!(r.clearance || r.latest ||
     r.started || r.revisedDecision || r.reviewedDecision || r.reviewed || r.applied || r.decision ||
@@ -443,17 +448,24 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     },
   );
   // Whole-row comparison that ignores the quarantine record, which status may write on its own.
-  function sameRow(row: Record, expected: Record, allowTeardownWitness = false) {
+  function sameRow(row: Record, expected: Record, options?: { allowTeardownWitness?: boolean; ignoreNoticeAndCleanup?: boolean }) {
     const bare = (r: Record) => {
       const c = JSON.parse(JSON.stringify(r)) as Record;
       delete c.quarantine;
-      if (allowTeardownWitness) for (const attempt of c.executions ?? []) delete attempt.deletionProof;
+      for (const attempt of c.executions ?? []) {
+        if (options?.allowTeardownWitness) delete attempt.deletionProof;
+        if (options?.ignoreNoticeAndCleanup) {
+          // Delivery receipts do not change the BB evidence used to settle or dispatch a run.
+          delete attempt.notice;
+          delete attempt.cleanup;
+        }
+      }
       return c;
     };
     return isDeepStrictEqual(bare(row), bare(expected));
   }
-  function current(expected: Record, r = get(expected.id)) {
-    if (!sameRow(r, expected))
+  function current(expected: Record, r = get(expected.id), options?: { ignoreNoticeAndCleanup?: boolean }) {
+    if (!sameRow(r, expected, options))
       throw new EvidenceConflict("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
     return r;
   }
@@ -467,10 +479,10 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     };
     return isDeepStrictEqual(bare(row), bare(expected));
   }
-  function update<T>(expected: Record, fn: (r: Record) => T) {
+  function update<T>(expected: Record, fn: (r: Record) => T, options?: { ignoreNoticeAndCleanup?: boolean }) {
     return db
       .transaction(() => {
-        const r = current(expected);
+        const r = current(expected, undefined, options);
         peer(r.hostId, r.workspace.planningRoot, r.id);
         const result = fn(r);
         save(r);
@@ -549,7 +561,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // Closes a deleted parent's handoff after settlement. No closeout happened, so the root generation stays.
     staleRelease: db.transaction((expected: Record, by: string, reason: string) => {
       const row = find(expected.id);
-      if (!row || row.closed || row.intent || row.quarantine || !sameRow(row, expected, true) ||
+      if (!row || row.closed || row.intent || row.quarantine || !sameRow(row, expected, { allowTeardownWitness: true }) ||
           archiveHold(row.hostId, row.workspace.planningRoot)?.handoff === row.id) return;
       row.closed = true;
       row.closedAt = Date.now();
@@ -579,7 +591,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     submission: db.transaction((expected: Record, change: (r: Record) => Record | void, lenient = false) => {
       const row = get(expected.id);
       if (row.closed || row.boundRunId || row.args.attempt !== expected.args.attempt ||
-          !(lenient ? sameBesidesStop(row, expected) : sameRow(row, expected))) return row;
+          !(lenient ? sameBesidesStop(row, expected) : sameRow(row, expected, { ignoreNoticeAndCleanup: true }))) return row;
       const next = change(row) ?? row;
       save(next);
       return next;
@@ -590,7 +602,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       const row = get(expected.id);
       if (row.quarantine) throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine.reason + "). Nothing is dispatched.");
       if (row.closed || row.ownerStopped || row.boundRunId || row.submission?.state !== "reserved" ||
-          !sameRow(row, expected) ||
+          !sameRow(row, expected, { ignoreNoticeAndCleanup: true }) ||
           (expired && row.submission.leaseUntil > Date.now())) return undefined;
       const attempt = currentExecution(row);
       if (!attempt || !permissionMode || attempt.dispatchedAt !== undefined || attempt.completion) return undefined;
@@ -607,6 +619,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       if (id !== row.id && id !== currentExecution(row)?.id) throw new Error("Stop requires the current Loop run.");
       if (!row.closed && !row.ownerStopped) {
         row.ownerStopped = true;
+        const attempt = currentExecution(row);
+        if (row.submission?.state === "reserved" && attempt && !attempt.completion && neverDispatched(attempt)) {
+          attempt.completion = { kind: "cancelled", at: Date.now() };
+          attempt.diagnostic = "The owner stopped this attempt before BB dispatch.";
+        }
         save(row);
       }
       return row;
@@ -623,12 +640,14 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       const row = get(id);
       if (row.owner !== owner || row.id !== id || row.args.attempt !== attempt)
         throw new Error("Abandonment requires the owning parent and exact handoff and attempt.");
-      if (row.closed && row.ownerClosure?.reason === abandoned)
+      if (isAbandoned(row))
         return row;
       const execution = currentExecution(row);
       if (!execution) throw new Error("Abandonment requires the exact Loop attempt.");
       if (execution.completion?.kind === "rejected")
         throw new Error("This Loop launch was rejected before spawn. Use ordinary close to check settlement.");
+      if (completedWithoutDispatch(execution))
+        throw new Error("This Loop launch was cancelled before spawn. Use ordinary close to check settlement.");
       if (row.closed || row.boundRunId || row.predecessor || execution.attachment || hasExecutionEvidence(row))
         throw new Error("Only an initial unbound submission without execution evidence can be abandoned.");
       row.closed = true;
@@ -656,7 +675,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       current(expected, row);
       const e = currentExecution(row);
       if (row.closed || (row.quarantine && !row.quarantine.restored) ||
-          !e?.completion || (e.completion.kind !== "rejected" && !e.attachment) || row.intent ||
+          !e?.completion || (!completedWithoutDispatch(e) && !e.attachment) || row.intent ||
           archiveHold(row.hostId, row.workspace.planningRoot))
         throw new Error("Handoff is no longer eligible for close: " + row.id);
       row.closed = true;

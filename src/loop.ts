@@ -21,6 +21,7 @@ import {
   type Preparation,
   ClaimConflict,
   EvidenceConflict,
+  isAbandoned,
   reserveAttempt,
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
@@ -30,7 +31,7 @@ import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
-import { currentExecution, executionView, workerMetadata, type PhaseExecution } from "./execution-record.ts";
+import { completedWithoutDispatch, currentExecution, executionView, workerMetadata, type PhaseExecution } from "./execution-record.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { phaseExecution } from "./phase-execution.ts";
 
@@ -228,11 +229,14 @@ function verifyRetryCheckpoint(r: Handoff, chain: SettledAttempt[]): VerifyCheck
       applied.completion?.kind !== "completed")
     throw new Error("Verify-only resume requires the current accepted Apply checkpoint and completed execution.");
   checkVerdict("Apply", result);
+  if (appliedIndex === 0)
+    throw new Error("Verify-only resume requires a failed live Verify execution after the accepted Apply.");
   let historyDigest = evidenceDigest(accepted);
-  for (const { attempt } of chain.slice(0, appliedIndex).reverse()) {
+  for (const { attempt, permissionWindow } of chain.slice(0, appliedIndex).reverse()) {
     if (!isDeepStrictEqual(attempt.answers, ownerAnswers(r)))
       throw new Error("Owner decisions changed. Use ordinary resume to deliver them.");
-    if (attempt.phase !== "Verify" || attempt.completion?.kind !== "failed" || !attempt.attachment)
+    if (attempt.phase !== "Verify" || attempt.completion?.kind !== "failed" || !attempt.attachment ||
+        permissionWindow?.startedAt === undefined)
       throw new Error("Verify-only resume requires a failed live Verify execution.");
     historyDigest = evidenceDigest([historyDigest, attempt.id, attempt.call, attempt.completion]);
   }
@@ -822,9 +826,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           if (owner !== r.owner) continue;
           if (typeof metadata?.runId === "string") {
             const previous = records.execution(metadata.runId);
+            const abandonedInitial = previous && isAbandoned(previous.handoff) && previous.attempt.predecessor === null &&
+              previous.handoff.environmentId === r.environmentId && previous.handoff.hostId === r.hostId &&
+              (!previous.attempt.acknowledgedWorker || previous.attempt.acknowledgedWorker === id);
             if (previous?.handoff.owner === owner && previous.handoff.projectId === r.projectId &&
                 previous.handoff.id !== r.id && previous.attempt.dispatchedAt !== undefined &&
-                (previous.attempt.attachment?.workerId === id || (previous.handoff.quarantine && !previous.attempt.attachment)) &&
+                (previous.attempt.attachment?.workerId === id || (!previous.attempt.attachment &&
+                  (previous.handoff.quarantine || abandonedInitial))) &&
                 Object.entries(workerMetadata(previous.handoff, previous.attempt)).every(([key, value]) => metadata[key] === value)) continue;
             // Closed handoffs can expire while BB retains their archived workers and private plugin metadata.
             if (!previous && archivedAt != null && metadata.loopWorker === 1 && metadata.ownerThreadId === owner &&
@@ -1083,9 +1091,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         head.attachment?.workerId !== r.clearance.child)) throw new Error("Saved clearance conflicts with the exact Loop attempt");
     for (const attempt of chain) {
       let permissionWindow: PermissionWindow | undefined;
-      if (attempt.completion?.kind === "rejected" && attempt.dispatchedAt === undefined &&
-          !attempt.acknowledgedWorker && !attempt.attachment && !attempt.launchHeld) {
-        // The reservation transaction recorded rejection before entering BB spawn.
+      if (completedWithoutDispatch(attempt)) {
+        // The reservation transaction recorded a terminal outcome before entering BB spawn.
       } else if (deletedOwner && attempt === chain[0] && attempt.dispatchedAt === undefined && !attempt.completion &&
           !attempt.acknowledgedWorker && !attempt.attachment && r.submission?.state === "reserved") {
         // Parent deletion and a never-dispatched journal close the remaining authority to spawn.
@@ -1467,7 +1474,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           ...(resumeInputs && { resumeFingerprint: resumeInputs.full }),
         });
         return v;
-      });
+      }, { ignoreNoticeAndCleanup: true });
     } catch (error) {
       // Another trigger already reserved this transition's successor: report it, never reserve a second.
       const latest = records.get(r.id);
