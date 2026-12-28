@@ -11,12 +11,13 @@ import shutil
 import subprocess
 import time
 
-from bb_test_instance import NODE
+from bb_test_instance import NODE, time_left
 
 FIXTURE = Path(__file__).parent / "fixtures" / "bb-live"
 PARENT = {"provider": "codex", "model": "gpt-6-luna", "reasoningLevel": "medium"}
 CHILD = {**PARENT, "reasoningLevel": "low"}
 PHASES = ("Review", "Apply")
+SKILL_WORKFLOWS = {"Revise": "update", "Apply": "apply", "Verify": "verify"}
 
 
 def classify_interventions(events_by_thread, *, parent=None, scripted_notice_ids=()):
@@ -406,6 +407,22 @@ def _seed(instance):
     return barrier
 
 
+def _generate_skills(instance, deadline):
+    """Generate in a separate project without the live Codex home or the greeting plan."""
+    root = instance.root / "skill-setup"
+    home, project = root / "home", root / "project"
+    config = home / ".config/openspec/config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"profile": "custom", "workflows": list(SKILL_WORKFLOWS.values())}))
+    project.mkdir()
+    env = {"PATH": instance.env["PATH"], "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
+           "OPENSPEC_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+    subprocess.run(["openspec", "init", "--scope", "project", "--tools", "codex",
+                    "--profile", "custom", "--no-animation"], cwd=project, env=env,
+                   stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=time_left(deadline))
+    return project / ".agents/skills"
+
+
 def _fixture_result(checkout):
     from bb_trial import greeting_outputs
     try:
@@ -441,6 +458,18 @@ def run_live(instance, report, timeout=180):
     operation = "seed-fixture"
     try:
         barrier = _seed(instance)
+        operation = "generate-skills"
+        generated = _generate_skills(instance, deadline)
+        operation = "provision-skills"
+        for phase, workflow in SKILL_WORKFLOWS.items():
+            name = f"openspec-{workflow}-change"
+            target = instance.checkout / ".agents/skills" / name
+            try:
+                shutil.copytree(generated / name, target)
+                (target / "SKILL.md").read_bytes()
+            except OSError:
+                live.update(failedPhase=phase, failedSkill=name)
+                raise
         operation = "configure-loop"
         instance.bb("plugin", "disable", "provider-retry")
         for phase in PHASES:
@@ -457,6 +486,8 @@ def run_live(instance, report, timeout=180):
         prepared = instance.bb("environment", "create", "--project", instance.project_id,
                                "--machine", instance.machine["id"], "--provider", "project-checkout",
                                "--inputs", json.dumps({"path": str(instance.checkout)}))
+        operation = "check-launch-deadline"
+        time_left(deadline)
         operation = "launch-parent"
         spawned = instance.bb("thread", "spawn", "--project", instance.project_id,
                               "--environment", prepared.get("environment", prepared)["id"],
@@ -522,8 +553,9 @@ def run_live(instance, report, timeout=180):
     except Exception as error:
         evidence["eventsComplete"] = None
         live.update(assess(evidence))
+        reason = "setup-timeout" if operation == "check-launch-deadline" else "probe-observation-unavailable"
         live.update(status="inconclusive", outcome="blocked/inconclusive", lastOperation=operation,
-                    exceptionType=type(error).__name__, stopReason="probe-observation-unavailable")
+                    exceptionType=type(error).__name__, stopReason=reason)
         report["status"] = "inconclusive"
     finally:
         for thread in sorted(known_threads, key=lambda thread: thread != evidence.get("parent")):
