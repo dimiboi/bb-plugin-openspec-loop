@@ -1,6 +1,7 @@
 """Focused, unpaid evidence and boundary tests for the opt-in live probe."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,10 +9,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from bb_live_probe import (CHILD, PARENT, FIXTURE, _fixture_result, _seed, assess,
+from bb_live_probe import (CHILD, PARENT, FIXTURE, _fixture_result, _generate_skills, _seed, assess,
                            classify_interventions, effective_selections, preflight, run_live)
 from bb_test_instance import NODE, REPO
-from bb_trial import execute
+from bb_trial import execute, fingerprint, seed
 
 
 def event(kind, when, turn="turn-fixture-1", **data):
@@ -455,6 +456,20 @@ class BoundaryTests(unittest.TestCase):
     def test_full_driver_orchestration_is_unpaid_and_never_nudges_parent(self):
         with tempfile.TemporaryDirectory() as root:
             instance = self.instance(root)
+            instance.checkout = instance.root / "checkout"
+            instance.env.update(HOME=str(instance.root / "home"), PATH=os.environ["PATH"])
+            seed(instance.checkout)
+            user = Path(instance.env["CODEX_HOME"])
+            user.mkdir()
+            (user / "config.toml").write_text("# existing user settings")
+            before = fingerprint(user)
+            plan = instance.checkout / "openspec"
+
+            def seed_with_snapshot(instance):
+                barrier = _seed(instance)
+                instance.plan_snapshot = fingerprint(plan)
+                return barrier
+
             observed = valid_evidence()
             parent = observed["parent"]
             observed["events"][parent].extend([
@@ -474,6 +489,9 @@ class BoundaryTests(unittest.TestCase):
                 if args[:2] == ("environment", "create"):
                     return {"id": "fixture-environment"}
                 if args[:2] == ("thread", "spawn"):
+                    subprocess.run([NODE, str(REPO / "tests/fixtures/live-probe-skills.mjs"), str(instance.checkout),
+                                    str(instance.root / "skill-setup/project/.agents/skills")],
+                                   env=instance.env, check=True, timeout=10)
                     setup.append(("spawn", args))
                     self.assertEqual(args[args.index("--environment") + 1], "fixture-environment")
                     self.assertNotIn("--machine", args)
@@ -487,13 +505,16 @@ class BoundaryTests(unittest.TestCase):
             instance.thread_events = lambda t, **kwargs: observed["events"][t]
             instance.loop_attempts = lambda owner: observed["attempts"]
             instance.loop_records = lambda owner: [{"id": "fixture-handoff"}]
-            with patch("bb_live_probe.preflight", return_value=None), patch("bb_live_probe._seed", return_value=Path(root) / "release"), patch(
+            with patch("bb_live_probe.preflight", return_value=None), patch(
+                    "bb_live_probe._seed", side_effect=seed_with_snapshot), patch(
                     "bb_live_probe.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                     "bb_live_probe._fixture_result", return_value=True), patch("bb_live_probe.time.time_ns", return_value=35_000_000), patch(
                     "bb_trial_evidence.phase_observation"), patch(
                     "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}):
                 report = {}
                 run_live(instance, report)
+            self.assertEqual(fingerprint(plan), instance.plan_snapshot)
+            self.assertEqual(fingerprint(user), before)
             subprocess.run([NODE, str(REPO / "tests/fixtures/live-probe-preferences.mjs")],
                            cwd=REPO, check=True, timeout=10,
                            input=json.dumps({"projectId": instance.project_id, "selection": CHILD,
@@ -513,64 +534,113 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(len([c for c in calls if c[:2] == ("thread", "stop")]), 3)
             self.assertNotIn("thr_fixture", json.dumps(report))
 
+    def check_setup_failure(self, failed_save=None, clock=None):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "source"
+            source.mkdir()
+            (source / "package.json").write_text("{}")
+            report_path = Path(temp) / "report.json"
+            calls, requests, exited = [], [], []
+
+            class FixtureInstance:
+                def __init__(self, root, source, extra_env):
+                    self.root, self.package = root, source
+                    self.checkout = root / "checkout"
+                    self.env = {"PATH": os.environ["PATH"], "CODEX_HOME": str(root / "native")}
+                    self.machine = {"id": "fixture-machine"}
+                    self.project_id = "fixture-project"
+                    self.cleanup = {}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    exited.append(self)
+                    self.cleanup.update(portsClosed=True, servicesStopped=True)
+
+                def install(self):
+                    pass
+
+                def bb(self, *args):
+                    calls.append(args)
+                    if args[:5] == ("plugin", "rpc", "call", "openspec-loop", "savePreferences"):
+                        requests.append(json.loads(Path(args[args.index("--input-file") + 1]).read_text()))
+                        if len(requests) == failed_save:
+                            raise RuntimeError(f"private-diagnostic for {self.project_id} at {self.root}")
+                    if args[:2] == ("environment", "create"):
+                        if clock is not None:
+                            clock.return_value = 180
+                        return {"id": "fixture-environment"}
+                    return {}
+
+            with patch("bb_live_probe.preflight", return_value=None):
+                report = execute(source, report_path, live=True, instance_factory=FixtureInstance)
+            self.assertEqual(len(exited), 1)
+            instance = exited[0]
+            self.assertEqual(report["status"], "inconclusive")
+            live = report["live"]
+            self.assertEqual(live["outcome"], "blocked/inconclusive")
+            self.assertEqual(live["parentTurns"], 0)
+            self.assertEqual(live["childDispatches"], 0)
+            self.assertEqual(live["controls"], [])
+            self.assertIn("continuationChain", live["missingEvidence"])
+            self.assertEqual(report["cleanup"], {"portsClosed": True, "servicesStopped": True,
+                                                 "temporaryRootRemoved": True})
+            self.assertFalse(instance.root.exists())
+            persisted = report_path.read_text()
+            for private in ("private-diagnostic", instance.project_id, str(instance.root)):
+                self.assertNotIn(private, persisted)
+            self.assertFalse(any(args[:2] == ("thread", "spawn") for args in calls))
+            return live, instance, calls, requests
+
+    def test_setup_deadline_at_environment_creation_prevents_paid_launch(self):
+        with patch("bb_live_probe.time.monotonic", return_value=0) as clock:
+            live, instance, calls, requests = self.check_setup_failure(clock=clock)
+        self.assertEqual(requests, self.expected_preference_requests(instance))
+        self.assertEqual(calls[-1][:2], ("environment", "create"))
+        self.assertEqual(live["lastOperation"], "check-launch-deadline")
+        self.assertEqual(live["stopReason"], "setup-timeout")
+
     def test_failed_preference_save_stops_setup_and_runs_disposable_teardown(self):
         for failed_save, phase in enumerate(("Review", "Apply"), start=1):
-            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temp:
-                source = Path(temp) / "source"
-                source.mkdir()
-                (source / "package.json").write_text("{}")
-                report_path = Path(temp) / "report.json"
-                calls, requests, exited = [], [], []
-
-                class FixtureInstance:
-                    def __init__(self, root, source, extra_env):
-                        self.root, self.package = root, source
-                        self.checkout = root / "checkout"
-                        self.project_id = "fixture-project"
-                        self.cleanup = {}
-
-                    def __enter__(self):
-                        return self
-
-                    def __exit__(self, *args):
-                        exited.append(self)
-                        self.cleanup.update(portsClosed=True, servicesStopped=True)
-
-                    def install(self):
-                        pass
-
-                    def bb(self, *args):
-                        calls.append(args)
-                        if args[:5] == ("plugin", "rpc", "call", "openspec-loop", "savePreferences"):
-                            requests.append(json.loads(Path(args[args.index("--input-file") + 1]).read_text()))
-                            if len(requests) == failed_save:
-                                raise RuntimeError(f"private-diagnostic for {self.project_id} at {self.root}")
-                        return {}
-
-                with patch("bb_live_probe.preflight", return_value=None):
-                    report = execute(source, report_path, live=True, instance_factory=FixtureInstance)
-                self.assertEqual(len(exited), 1)
-                instance = exited[0]
+            with self.subTest(phase=phase):
+                live, instance, calls, requests = self.check_setup_failure(failed_save)
                 self.assertEqual(requests, self.expected_preference_requests(instance)[:failed_save])
                 self.assertEqual(calls[0], ("plugin", "disable", "provider-retry"))
                 self.assertEqual([args[:5] for args in calls[1:]],
                                  [("plugin", "rpc", "call", "openspec-loop", "savePreferences")] * failed_save)
-                self.assertEqual(report["status"], "inconclusive")
-                live = report["live"]
-                self.assertEqual(live["outcome"], "blocked/inconclusive")
                 self.assertEqual(live["lastOperation"], "configure-loop")
                 self.assertEqual(live["exceptionType"], "RuntimeError")
                 self.assertEqual(live["stopReason"], "probe-observation-unavailable")
-                self.assertEqual(live["parentTurns"], 0)
-                self.assertEqual(live["childDispatches"], 0)
-                self.assertEqual(live["controls"], [])
-                self.assertIn("continuationChain", live["missingEvidence"])
-                self.assertEqual(report["cleanup"], {"portsClosed": True, "servicesStopped": True,
-                                                     "temporaryRootRemoved": True})
-                self.assertFalse(instance.root.exists())
-                persisted = report_path.read_text()
-                for private in ("private-diagnostic", instance.project_id, str(instance.root)):
-                    self.assertNotIn(private, persisted)
+
+    def test_generator_failure_prevents_launch(self):
+        with patch("bb_live_probe._generate_skills", side_effect=RuntimeError("private-diagnostic")):
+            live, _, calls, _ = self.check_setup_failure()
+        self.assertEqual(live["lastOperation"], "generate-skills")
+        self.assertNotIn("failedSkill", live)
+        self.assertEqual(calls, [])
+
+    def test_each_project_skill_must_be_readable_even_with_a_user_copy(self):
+        for phase, workflow in (("Revise", "update"), ("Apply", "apply"), ("Verify", "verify")):
+            name = f"openspec-{workflow}-change"
+            for failure in ("missing", "unreadable"):
+                def broken_skills(instance, deadline):
+                    generated = _generate_skills(instance, deadline)
+                    skill = generated / name / "SKILL.md"
+                    user = Path(instance.env["CODEX_HOME"]) / "skills" / name
+                    user.mkdir(parents=True)
+                    skill.rename(user / "SKILL.md")
+                    if failure == "unreadable":
+                        skill.mkdir()  # A directory cannot be read as a file, even as root.
+                    return generated
+
+                with self.subTest(phase=phase, failure=failure), patch(
+                        "bb_live_probe._generate_skills", side_effect=broken_skills):
+                    live, _, calls, _ = self.check_setup_failure()
+                    self.assertEqual(live["lastOperation"], "provision-skills")
+                    self.assertEqual(live["failedPhase"], phase)
+                    self.assertEqual(live["failedSkill"], name)
+                    self.assertEqual(calls, [])
 
     def test_usage_when_available_is_sanitized_and_missing_is_distinct(self):
         observed = valid_evidence()
@@ -585,7 +655,6 @@ class BoundaryTests(unittest.TestCase):
 
 
     def test_review_barrier_is_read_only_and_greeting_outputs_are_independent(self):
-        from bb_trial import seed
         from shutil import copyfile
         with tempfile.TemporaryDirectory() as root:
             instance = self.instance(root)

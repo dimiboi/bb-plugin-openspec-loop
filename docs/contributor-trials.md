@@ -138,6 +138,20 @@ authorizes one Review and its first Apply successor. A bounded fixture barrier
 releases the Review check only after the parent ends its launch turn and BB observes the worker start the check. The driver sends one initial parent assignment. The driver stops excess dispatches or a timed-out trial.
 `--timeout` accepts 10–300 seconds. These work limits are not a monetary ceiling.
 
+Loop resolves skills for Revise, Apply and Verify before admitting Review.
+The probe uses the standalone OpenSpec CLI with a private custom profile to
+generate all three skills. It copies them into the disposable checkout's
+`.agents/skills/` and checks that each `SKILL.md` is readable there. This leaves
+the greeting plan and your installed skills and settings alone.
+
+If generation fails, the report shows `live.lastOperation` as `generate-skills`.
+If a skill cannot be copied or read, it shows `provision-skills` and identifies
+the affected `live.failedPhase` and `live.failedSkill`. Immediately before
+launch, the driver checks the original deadline. If time has run out,
+`live.lastOperation` is `check-launch-deadline` and `live.stopReason` is
+`setup-timeout`. In each case the result is inconclusive, with zero parent
+turns and child dispatches. Wake-up remains untested and teardown runs as usual.
+
 Before launching the parent, the driver saves the child selection for Review and
 then for Apply in two separate saves scoped to the disposable project. If either
 save fails, the report is inconclusive with `live.lastOperation` set to

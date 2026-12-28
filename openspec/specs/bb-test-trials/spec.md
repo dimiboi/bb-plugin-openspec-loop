@@ -115,14 +115,33 @@ The default trials SHALL exercise the packaged Loop through BB with deterministi
 
 A contributor SHALL be able to request a bounded trial with an explicitly selected economical parent and two real Loop phase workers. A positive result SHALL require that BB woke the original parent after its first turn ended, and that the parent used the exact completion to dispatch the next authorized phase without a nudge.
 
-The probe SHALL launch the parent only after separate project saves for Review and Apply succeed.
+Launch SHALL require verified project-local phase skills, successful separate project saves for Review and Apply, and time remaining before the original probe deadline.
+
+#### Scenario: A clean checkout supplies all skills required at admission
+- **GIVEN** the stock `--live` probe has no user-installed OpenSpec skills
+- **WHEN** it prepares the disposable Codex checkout
+- **THEN** it generates native OpenSpec skills for Revise (`openspec-update-change`), Apply (`openspec-apply-change`) and Verify (`openspec-verify-change`) and verifies that Codex can resolve and read all three from that checkout before parent launch
+- **AND** provisioning leaves the greeting plan, operator settings and installed user skills unchanged
+- **AND** the single parent assignment still authorizes only Review and its first Apply successor, with the same Review barrier and wake-up evidence requirements
+
+#### Scenario: Native skill setup fails
+- **WHEN** generation fails or any required skill is missing or unreadable in the disposable checkout, even if a user copy exists
+- **THEN** the probe starts no parent or workers and uses no substitute skill or provider
+- **AND** the report identifies the failed setup step and the affected phase and skill when known, records zero parent turns and child dispatches, and leaves wake-up untested with an inconclusive outcome
+- **AND** ordinary teardown removes temporary generation output and the checkout, and the report excludes raw diagnostics, private paths and identifiers
 
 #### Scenario: Both worker preferences are saved
 - **GIVEN** preflight succeeds and the disposable fixture is ready
 - **WHEN** the probe configures the project
 - **THEN** it saves the selected provider, model and reasoning level once for Review and then once for Apply
 - **AND** other phase preferences and all-project settings remain unchanged
-- **AND** when the remaining setup succeeds, the probe launches the parent once after both saves succeed
+- **AND** when the remaining setup succeeds and time remains at launch, the probe launches the parent once after both saves succeed
+
+#### Scenario: Setup consumes the observation window
+- **GIVEN** skill checks, both preference saves and environment creation succeeded
+- **WHEN** the probe checks the original deadline immediately before parent launch and finds no time remaining
+- **THEN** it launches no parent or workers and reports an inconclusive setup timeout with zero parent turns and child dispatches
+- **AND** wake-up remains untested and the runner performs ordinary teardown
 
 #### Scenario: A preference save fails
 - **WHEN** the Review or Apply save fails
