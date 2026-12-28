@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 from bb_live_probe import (CHILD, PARENT, FIXTURE, _fixture_result, _seed, assess,
                            classify_interventions, effective_selections, preflight, run_live)
-from bb_test_instance import NODE
+from bb_test_instance import NODE, REPO
+from bb_trial import execute
 
 
 def event(kind, when, turn="turn-fixture-1", **data):
@@ -322,6 +323,10 @@ class BoundaryTests(unittest.TestCase):
         return SimpleNamespace(root=Path(root), checkout=Path(root), env={"CODEX_HOME": str(Path(root) / "native")},
                                machine={"id": "fixture-machine"}, project_id="fixture-project")
 
+    def expected_preference_requests(self, instance):
+        return [{"projectId": instance.project_id, "phases": [phase], "selection": CHILD}
+                for phase in ("Review", "Apply")]
+
     def test_missing_native_context_blocks_before_any_launch(self):
         with tempfile.TemporaryDirectory() as root:
             instance = self.instance(root)
@@ -461,11 +466,15 @@ class BoundaryTests(unittest.TestCase):
                 event("turn/completed", 130, "turn-fixture-3", status="completed")])
             observed["effective"][parent].append(PARENT.copy())
             calls = []
+            setup = []
             def bb(*args, **kwargs):
                 calls.append(args)
+                if args[:5] == ("plugin", "rpc", "call", "openspec-loop", "savePreferences"):
+                    setup.append(("save", json.loads(Path(args[args.index("--input-file") + 1]).read_text())))
                 if args[:2] == ("environment", "create"):
                     return {"id": "fixture-environment"}
                 if args[:2] == ("thread", "spawn"):
+                    setup.append(("spawn", args))
                     self.assertEqual(args[args.index("--environment") + 1], "fixture-environment")
                     self.assertNotIn("--machine", args)
                     return {"thread": {"id": parent}}
@@ -481,16 +490,87 @@ class BoundaryTests(unittest.TestCase):
             with patch("bb_live_probe.preflight", return_value=None), patch("bb_live_probe._seed", return_value=Path(root) / "release"), patch(
                     "bb_live_probe.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                     "bb_live_probe._fixture_result", return_value=True), patch("bb_live_probe.time.time_ns", return_value=35_000_000), patch(
-                    "bb_trial_evidence.phase_observation"), patch("bb_live_revision._rpc"), patch(
+                    "bb_trial_evidence.phase_observation"), patch(
                     "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}):
                 report = {}
                 run_live(instance, report)
+            subprocess.run([NODE, str(REPO / "tests/fixtures/live-probe-preferences.mjs")],
+                           cwd=REPO, check=True, timeout=10,
+                           input=json.dumps({"projectId": instance.project_id, "selection": CHILD,
+                                             "requests": [payload for kind, payload in setup if kind == "save"]}),
+                           text=True)
+            self.assertEqual(setup[:2], [("save", request) for request in self.expected_preference_requests(instance)])
+            self.assertEqual([kind for kind, _ in setup], ["save", "save", "spawn"])
+            spawn = setup[2][1]
+            for flag, value in (("--project", instance.project_id), ("--provider", PARENT["provider"]),
+                                ("--model", PARENT["model"]), ("--reasoning-level", PARENT["reasoningLevel"]),
+                                ("--service-tier", "default"), ("--permission-mode", "accept-edits")):
+                self.assertEqual(spawn[spawn.index(flag) + 1], value)
+            self.assertEqual(calls[0], ("plugin", "disable", "provider-retry"))
             self.assertEqual(report["status"], "inconclusive", report)
             self.assertFalse(any(c[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run")) for c in calls))
             self.assertFalse(any(c[0] == "workflows" for c in calls))
             self.assertEqual(len([c for c in calls if c[:2] == ("thread", "stop")]), 3)
-            self.assertEqual(len([c for c in calls if c[:2] == ("thread", "spawn")]), 1)
             self.assertNotIn("thr_fixture", json.dumps(report))
+
+    def test_failed_preference_save_stops_setup_and_runs_disposable_teardown(self):
+        for failed_save, phase in enumerate(("Review", "Apply"), start=1):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temp:
+                source = Path(temp) / "source"
+                source.mkdir()
+                (source / "package.json").write_text("{}")
+                report_path = Path(temp) / "report.json"
+                calls, requests, exited = [], [], []
+
+                class FixtureInstance:
+                    def __init__(self, root, source, extra_env):
+                        self.root, self.package = root, source
+                        self.checkout = root / "checkout"
+                        self.project_id = "fixture-project"
+                        self.cleanup = {}
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        exited.append(self)
+                        self.cleanup.update(portsClosed=True, servicesStopped=True)
+
+                    def install(self):
+                        pass
+
+                    def bb(self, *args):
+                        calls.append(args)
+                        if args[:5] == ("plugin", "rpc", "call", "openspec-loop", "savePreferences"):
+                            requests.append(json.loads(Path(args[args.index("--input-file") + 1]).read_text()))
+                            if len(requests) == failed_save:
+                                raise RuntimeError(f"private-diagnostic for {self.project_id} at {self.root}")
+                        return {}
+
+                with patch("bb_live_probe.preflight", return_value=None):
+                    report = execute(source, report_path, live=True, instance_factory=FixtureInstance)
+                self.assertEqual(len(exited), 1)
+                instance = exited[0]
+                self.assertEqual(requests, self.expected_preference_requests(instance)[:failed_save])
+                self.assertEqual(calls[0], ("plugin", "disable", "provider-retry"))
+                self.assertEqual([args[:5] for args in calls[1:]],
+                                 [("plugin", "rpc", "call", "openspec-loop", "savePreferences")] * failed_save)
+                self.assertEqual(report["status"], "inconclusive")
+                live = report["live"]
+                self.assertEqual(live["outcome"], "blocked/inconclusive")
+                self.assertEqual(live["lastOperation"], "configure-loop")
+                self.assertEqual(live["exceptionType"], "RuntimeError")
+                self.assertEqual(live["stopReason"], "probe-observation-unavailable")
+                self.assertEqual(live["parentTurns"], 0)
+                self.assertEqual(live["childDispatches"], 0)
+                self.assertEqual(live["controls"], [])
+                self.assertIn("continuationChain", live["missingEvidence"])
+                self.assertEqual(report["cleanup"], {"portsClosed": True, "servicesStopped": True,
+                                                     "temporaryRootRemoved": True})
+                self.assertFalse(instance.root.exists())
+                persisted = report_path.read_text()
+                for private in ("private-diagnostic", instance.project_id, str(instance.root)):
+                    self.assertNotIn(private, persisted)
 
     def test_usage_when_available_is_sanitized_and_missing_is_distinct(self):
         observed = valid_evidence()

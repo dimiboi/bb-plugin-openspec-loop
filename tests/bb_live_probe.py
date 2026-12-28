@@ -443,8 +443,9 @@ def run_live(instance, report, timeout=180):
         barrier = _seed(instance)
         operation = "configure-loop"
         instance.bb("plugin", "disable", "provider-retry")
-        _rpc(instance, "savePreferences", {"projectId": instance.project_id, "phases": list(PHASES),
-                                            "selection": CHILD})
+        for phase in PHASES:
+            _rpc(instance, "savePreferences", {"projectId": instance.project_id, "phases": [phase],
+                                                "selection": CHILD})
         assignment = instance.root / "live-assignment.txt"
         assignment.write_text(
             "Use the installed openspec-loop skill. Start Review once for the prepared show-greeting change. "

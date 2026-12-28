@@ -138,6 +138,13 @@ authorizes one Review and its first Apply successor. A bounded fixture barrier
 releases the Review check only after the parent ends its launch turn and BB observes the worker start the check. The driver sends one initial parent assignment. The driver stops excess dispatches or a timed-out trial.
 `--timeout` accepts 10–300 seconds. These work limits are not a monetary ceiling.
 
+Before launching the parent, the driver saves the child selection for Review and
+then for Apply in two separate saves scoped to the disposable project. If either
+save fails, the report is inconclusive with `live.lastOperation` set to
+`configure-loop` and zero parent turns and child dispatches. Wake-up is untested
+in that case. The runner tears down the disposable instance even if Review was
+already saved.
+
 Interpret a positive result only with the full event chain: the original parent's
 ended launch turn, BB completion notice, second dispatch by that parent, distinct
 children, effective model evidence and independently checked fixture outputs. A
