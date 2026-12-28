@@ -115,6 +115,21 @@ The default trials SHALL exercise the packaged Loop through BB with deterministi
 
 A contributor SHALL be able to request a bounded trial with an explicitly selected economical parent and two real Loop phase workers. A positive result SHALL require that BB woke the original parent after its first turn ended, and that the parent used the exact completion to dispatch the next authorized phase without a nudge.
 
+The probe SHALL launch the parent only after separate project saves for Review and Apply succeed.
+
+#### Scenario: Both worker preferences are saved
+- **GIVEN** preflight succeeds and the disposable fixture is ready
+- **WHEN** the probe configures the project
+- **THEN** it saves the selected provider, model and reasoning level once for Review and then once for Apply
+- **AND** other phase preferences and all-project settings remain unchanged
+- **AND** when the remaining setup succeeds, the probe launches the parent once after both saves succeed
+
+#### Scenario: A preference save fails
+- **WHEN** the Review or Apply save fails
+- **THEN** the probe makes no further preference writes and launches no parent or substitute
+- **AND** the report identifies `configure-loop` as the last operation and records an inconclusive outcome without raw diagnostics or private identifiers
+- **AND** the runner performs ordinary teardown, including when the Review save already succeeded
+
 #### Scenario: Observe the second dispatch
 - **WHEN** the parent receives one instruction authorizing both steps and its first phase finishes after the launch turn ends
 - **THEN** the driver checks the completion event, the subsequent exact-ID advance and dispatch, distinct child identities, actual model selections and the observable result of both steps
