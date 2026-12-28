@@ -22,7 +22,9 @@ Generate in an empty directory under the trial root. Give that subprocess privat
 
 Check that each generated skill is readable at its expected project path. Keep the check local to the fixture. A user copy must never mask a missing project file. Exercise the real Codex resolver and phase mapping in an unpaid control to prove the source and content selected. Leave admission and digest checks to Loop.
 
-Use the existing setup deadline, reporting and teardown. Bound the generator by the remaining time. Record a safe operation label and, on a specific skill failure, its known phase and name. A generator failure can affect the whole set. Avoid inferring a particular skill from diagnostic text.
+Bound the generator by the time remaining in the probe. Record a safe operation label and, on a specific skill failure, its known phase and name. A generator failure can affect the whole set. Avoid inferring a particular skill from diagnostic text.
+
+Preference saves and environment creation can consume the remaining observation time after skill generation succeeds. Immediately before `thread spawn`, compare the monotonic clock with the original probe deadline. If the clock has reached or passed it, skip the paid launch, report an inconclusive setup timeout and run ordinary teardown.
 
 ## Risks / Trade-offs
 
