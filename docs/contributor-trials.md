@@ -53,7 +53,11 @@ disposable root. Choose a different filename when retaining several comparisons.
 `--source` selects the package bytes to copy and install, including local edits.
 Reports fingerprint the fixture, source and installed copy, record external CLI
 assertions, native archive count, canonical specification update, checkout release,
-BB version and service teardown. The greeting trial compares the installed Review assignment with the actual BB spawn input and records a digest of its Review directions. Scratch repositories and logs are removed even on
+BB version and service teardown. The greeting trial compares the installed Review
+assignment with the actual BB spawn input and records a digest of its Review
+directions. For all four phases it checks each saved send sequence against the
+matching parent request and acceptance, alongside the fixture payload checks.
+Scratch repositories and logs are removed even on
 failure. The report retains compact partial evidence without provider transcripts,
 credentials or local filesystem paths. A failure returns exit code 1. Blocked or
 inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
@@ -165,18 +169,34 @@ children, effective model evidence and independently checked fixture outputs. A
 human tool approval in either parent or child counts as an intervention, including
 an approval with no follow-up message. Provider interaction events may establish
 an automatic resolution. Live notice attribution requires a structured link
-between the exact completion send and the accepted BB request. The current BB
-send evidence lacks that link, so otherwise complete records leave wake-up
-attribution and intervention count unknown. Loop origin, turn acceptance and an
-exact advance can be observed independently. To attribute a dispatch to that
-advance, pair the command start and completion by item on the same parent turn
-and check that the dispatch occurred within the command. An access refusal
+between the exact completion send and the accepted BB request. Each saved send
+sequence must identify one original Loop request with a unique acceptance on
+the owning parent. The request must be recorded at or after both the attempt's
+completion and its send claim. The revision and brief-delivery trials use these matches to
+classify delivery and exempt only the matched inputs from intervention counts.
+An accepted steer establishes delivery during an active turn. Owner decisions
+and Archive release still require their own command and receipt evidence.
+
+The stock probe requires Review to be the unique starting input of the next turn
+after the parent yields. The exact Review advance must start on that turn after
+acceptance, succeed with exit code zero and no error, and dispatch Apply within
+the paired command start and completion. The probe ends observation when the
+turn that accepted the matched Apply notice ends and both workers have been
+observed. If the thread inventory lags behind the notice, the probe checks it
+again within the original deadline. Apply can steer the Review
+turn or start a third turn. A competing or ambiguous starting input leaves
+Review wake-up unknown while command and dispatch observations remain visible.
+When Review wake-up is proven but Apply has no unique match, the verdict is
+inconclusive and the total intervention count is unknown. Independently
+identified human inputs, approvals and pending interactions still appear.
+
+An access refusal
 requires an ordered request, turn start, acceptance, structured error and a
 unique failed completion consistent with the recorded outcome. Contradictory
 terminal evidence leaves attribution unknown.
 Deterministic controls check the expected fixture payload after checking BB
-origin and acceptance. The persisted summaries omit raw events, diagnostics and
-private identifiers.
+origin and acceptance. The persisted summaries omit event sequences, raw events,
+diagnostics and private identifiers.
 
 A catalog selection alone does not prove access or provider-effective reasoning.
 Missing events, provider access, usage or attribution stay explicit. A behavioral

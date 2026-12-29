@@ -94,7 +94,8 @@ function fixture(t: TestContext) {
     reply: async () => {},
     inventory: async () => {},
     queue: async () => {},
-    notice: async () => {},
+    notice: async (): Promise<{ delivery: "sent"; messageSequence: number | null } | { delivery: "queued" }> =>
+      ({ delivery: "sent", messageSequence: 42 }),
     stop: async () => {},
     archive: async () => {},
   };
@@ -177,7 +178,7 @@ function fixture(t: TestContext) {
       await controls.queue();
       return entries;
     } },
-    send: async (input: Send) => { notices.push(input); await controls.notice(); },
+    send: async (input: Send) => { notices.push(input); return controls.notice(); },
     stop: async ({ threadId }: { threadId: string }) => { stopped.push(threadId); await controls.stop(); },
     archive: async ({ threadId }: { threadId: string }) => {
       archived.push(threadId);
@@ -440,7 +441,11 @@ test("a notice reply during advance qualification or successor launch preserves 
     // Isolate notice bookkeeping from the separate cleanup acknowledgement.
     f.children.get(workerId)!.archivedAt = 2;
     const entered = deferred(), release = deferred();
-    f.controls.notice = async () => { entered.done(); await release.promise; };
+    f.controls.notice = async () => {
+      entered.done();
+      await release.promise;
+      return { delivery: "sent", messageSequence: 42 };
+    };
     const settlement = f.settle(workerId);
     try {
       await entered.promise;
@@ -463,6 +468,8 @@ test("a notice reply during advance qualification or successor launch preserves 
       assert.equal(next.execution.predecessor, review.runId);
       assert.equal(f.spawned.length, 2);
       assert.equal(f.store.execution(review.runId)?.attempt.notice?.state, "sent");
+      assert.equal(f.store.execution(review.runId)?.attempt.notice?.messageSequence, 42);
+      assert.equal(f.store.execution(next.runId)?.attempt.notice, undefined);
       assert.equal((await reloaded.advance(parentId, review.runId)).runId, next.runId);
       assert.equal(f.spawned.length, 2);
       assert.equal(f.notices.length, 1);
@@ -884,10 +891,12 @@ test("fresh admission accounts for exact initial abandonment before quarantine",
 });
 
 test("completion before attachment or missed during restart emits one exact notice and preserves navigation", async t => {
-  for (const control of ["early", "missed", "notice-loss"]) await t.test(control, async t => {
+  for (const control of ["early", "missed", "queued", "null-sequence", "notice-loss"]) await t.test(control, async t => {
     const f = fixture(t);
     if (control === "early") f.controls.reply = async () => { f.finish(workerId); await f.settle(workerId); };
     if (control === "notice-loss") f.controls.notice = async () => { throw new Error("lost notification reply"); };
+    if (control === "queued") f.controls.notice = async () => ({ delivery: "queued" });
+    if (control === "null-sequence") f.controls.notice = async () => ({ delivery: "sent", messageSequence: null });
     const started = (await f.api.start(parentId, request))!;
     if (control !== "early") f.finish(workerId);
     const reloaded = f.reload();
@@ -898,6 +907,8 @@ test("completion before attachment or missed during restart emits one exact noti
     assert.equal(result?.execution?.completion?.kind, "completed");
     const settled = reloaded.execution.details({ ownerThreadId: parentId, runId: started.runId! })!;
     assert.equal(settled.notice?.state, control === "notice-loss" ? "uncertain" : "sent");
+    const status = await reloaded.status(parentId, started.runId);
+    assert.equal(status?.execution?.notice?.messageSequence, ["early", "missed"].includes(control) ? 42 : undefined);
     assert.equal(settled.workerId, workerId);
     assert.equal(settled.acceptance, undefined);
     assert.equal(f.notices.length, 1);

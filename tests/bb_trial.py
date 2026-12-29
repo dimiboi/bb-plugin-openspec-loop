@@ -145,12 +145,17 @@ def _deliver_greeting(instance, report, delivery):
     outcomes = [saved_acceptance(record, a) for a in attempts[:-1]]
     require(report, "savedOutcomes", all(entry and entry["result"]["destination"] == "next" for entry in outcomes))
     assertions["ordinaryChecksPreserved"] = result["outcome"]["checks"] == outcomes[-1]["result"]["checks"]
-    from bb_scripted_delivery import notice_evidence
+    from bb_live_probe import completion_notices
+    from bb_scripted_delivery import fixture_notice, notice_evidence
     reports = delivery.reports()
     history = instance.thread_events(parent_id)
     notices = [notice_evidence(history, a["runId"], next((e.get("replyDigest") for e in reports
                if e["notification"] == a["runId"] and not e["injected"]), None)) for a in attempts]
     assertions["genuineAcceptedNotices"] = all(e.get("accepted") == "observed" for e in notices)
+    matches = completion_notices(history, parent_id, attempts)
+    assertions["savedNoticeSequencesMatchAcceptedRequests"] = all(
+        match and fixture_notice(match["notice"], attempt["runId"])
+        for match, attempt in zip(matches, attempts))
     report["scripted"]["completionNotices"] = notices
     report["scripted"]["outputs"] = verify_greeting(instance.checkout, report)
     report["milestone"] = "greeting-outputs-verified"
@@ -200,7 +205,7 @@ def collect_scripted(instance, report):
         from bb_scripted_delivery import fixture_notice_ids
         run_ids = {run_id for call in calls if (run_id := call.get("runId"))}
         notices = fixture_notice_ids(events["parent"], run_ids)
-        attribution = classify_interventions(events, scripted_notice_ids=notices)
+        attribution = classify_interventions(events, notice_ids=notices)
         summary["interventions"] = attribution
         summary["interventionCount"] = attribution["count"]
         complete = (len(threads) == len(calls) + 1 and len(run_ids) == len(calls) == 4

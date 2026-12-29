@@ -55,7 +55,183 @@ def valid_evidence():
                 effective={parent: [PARENT.copy(), PARENT.copy()], c1: [CHILD.copy()], c2: [CHILD.copy()]})
 
 
+def attributed_evidence(*, steer_apply=False):
+    evidence = valid_evidence()
+    parent = evidence["parent"]
+    rows = evidence["events"][parent]
+    rows[0]["data"].update(requestId="fixture-launch", target={"kind": "thread-start"})
+    rows.append(event("turn/input/accepted", 11, clientRequestId="fixture-launch"))
+    rows[3]["data"]["target"] = {"kind": "new-turn"}
+    apply_turn = "turn-fixture-2" if steer_apply else "turn-fixture-3"
+    incoming = notice("loop_fixture_second", 110)
+    incoming["data"]["target"] = ({"kind": "steer", "expectedTurnId": apply_turn}
+                                  if steer_apply else {"kind": "new-turn"})
+    rows.extend([incoming, event("turn/input/accepted", 122, apply_turn,
+                                 clientRequestId="fixture-notice-loop_fixture_second")])
+    if steer_apply:
+        rows[8].update(createdAt=130, seq=130)
+    else:
+        rows.extend([event("turn/started", 120, apply_turn),
+                     event("turn/completed", 130, apply_turn, status="completed")])
+        evidence["effective"][parent].append(PARENT.copy())
+    rows.sort(key=lambda row: row["seq"])
+    for attempt, sequence in zip(evidence["attempts"], (50, 110)):
+        attempt["notice"].update(at=sequence - 5, messageSequence=sequence)
+    return evidence
+
+
 class EvidenceTests(unittest.TestCase):
+    def test_attributed_review_wakeup_and_apply_delivery(self):
+        for steer in (False, True):
+            with self.subTest(steer=steer):
+                evidence = attributed_evidence(steer_apply=steer)
+                result = assess(evidence)
+                self.assertEqual(result["status"], "passed", result)
+                self.assertTrue(result["assertions"]["reviewWakeUp"])
+                self.assertEqual(result["interventionCount"], 0)
+                for row in evidence["events"][evidence["parent"]]:
+                    if row["type"] == "client/turn/requested":
+                        row["data"]["input"] = [{"type": "text", "text": "Different prose"}]
+                self.assertEqual(assess(evidence), result)
+
+    def test_unproven_receipts_do_not_exempt_a_parent_request(self):
+        for defect in ("missing", "wrong-sequence", "wrong-owner", "retry", "retry-attempt",
+                       "reused", "duplicate-sequence", "duplicate-request", "wrong-acceptance"):
+            with self.subTest(defect=defect):
+                observed = attributed_evidence()
+                review, apply = observed["attempts"]
+                rows = observed["events"][observed["parent"]]
+                request = next(row for row in rows if row["seq"] == 50)
+                if defect == "missing":
+                    review["notice"].pop("messageSequence")
+                elif defect == "wrong-sequence":
+                    review["notice"]["messageSequence"] = 60
+                elif defect == "wrong-owner":
+                    review["ownerThreadId"] = "thr_fixture_other"
+                elif defect == "retry":
+                    request["data"]["retryOfRequestId"] = "fixture-earlier-request"
+                elif defect == "retry-attempt":
+                    request["data"]["retryAttempt"] = 1
+                elif defect == "reused":
+                    apply["notice"]["messageSequence"] = 50
+                elif defect == "duplicate-sequence":
+                    rows.append(event("item/started", 50))
+                elif defect == "duplicate-request":
+                    rows.append({**request, "seq": 200, "createdAt": 200})
+                else:
+                    next(row for row in rows if row["seq"] == 61)["data"]["clientRequestId"] = "fixture-other"
+                result = assess(observed)
+                self.assertIsNone(result["assertions"]["completionNoticeAttribution"])
+                self.assertIsNone(result["assertions"]["reviewWakeUp"])
+                self.assertEqual(result["interventionCount"], "unknown")
+                self.assertGreaterEqual(result["interventions"]["unknownCount"], 1)
+
+    def test_awakened_turn_must_have_one_proven_starting_request(self):
+        for defect in ("competing-start", "unresolved-request", "unlinked-acceptance", "steered"):
+            with self.subTest(defect=defect):
+                observed = attributed_evidence(steer_apply=True)
+                rows = observed["events"][observed["parent"]]
+                if defect in ("competing-start", "unresolved-request"):
+                    rows.append(event("client/turn/requested", 45, requestId="fixture-competitor",
+                                      initiator="user", target={"kind": "new-turn"}))
+                    if defect == "competing-start":
+                        rows.append(event("turn/input/accepted", 60.5, "turn-fixture-2",
+                                          clientRequestId="fixture-competitor"))
+                elif defect == "unlinked-acceptance":
+                    rows.append(event("turn/input/accepted", 62.5, "turn-fixture-2", clientRequestId="fixture-missing"))
+                else:
+                    request = next(row for row in rows if row["seq"] == 50)
+                    request.update(seq=60.5, createdAt=60.5)
+                    request["data"]["target"] = {"kind": "steer", "expectedTurnId": "turn-fixture-2"}
+                    observed["attempts"][0]["notice"]["messageSequence"] = 60.5
+                    # BB sequences are integers even if event times fall within the same millisecond.
+                    for row in rows:
+                        row["seq"] = int(row["seq"] * 2)
+                    for attempt in observed["attempts"]:
+                        attempt["notice"]["messageSequence"] = int(attempt["notice"]["messageSequence"] * 2)
+                rows.sort(key=lambda row: row["seq"])
+                result = assess(observed)
+                self.assertTrue(result["assertions"]["completionNoticeAttribution"])
+                self.assertTrue(result["assertions"]["dispatchInsideExactAdvance"])
+                self.assertTrue(result["assertions"]["dispatchingAdvanceSucceeded"])
+                self.assertIsNone(result["assertions"]["reviewWakeUp"])
+                self.assertNotEqual(result["status"], "passed")
+
+    def test_resolved_or_separately_targeted_requests_do_not_obscure_the_start(self):
+        for route in ("accepted-before-yield", "rejected-before-start", "targeted-prior-turn"):
+            with self.subTest(route=route):
+                observed = attributed_evidence()
+                rows = observed["events"][observed["parent"]]
+                request_id = "fixture-earlier-input"
+                when = 15 if route == "accepted-before-yield" else 45
+                target = {"kind": "new-turn"} if route == "rejected-before-start" else {
+                    "kind": "steer", "expectedTurnId": "turn-fixture-1"}
+                rows.append(event("client/turn/requested", when, requestId=request_id, target=target))
+                if route == "accepted-before-yield":
+                    rows.append(event("turn/input/accepted", 16, clientRequestId=request_id))
+                elif route == "rejected-before-start":
+                    rows.append(event("client/turn/rejected", 46, requestId=request_id))
+                rows.sort(key=lambda row: row["seq"])
+                self.assertTrue(assess(observed)["assertions"]["reviewWakeUp"])
+
+    def test_advance_must_succeed_after_review_acceptance_on_the_awakened_turn(self):
+        for defect in ("early", "other-turn", "failed", "error", "no-exit-code"):
+            with self.subTest(defect=defect):
+                observed = attributed_evidence()
+                rows = observed["events"][observed["parent"]]
+                start = next(row for row in rows if row["seq"] == 62)
+                end = next(row for row in rows if row["seq"] == 80)
+                if defect == "early":
+                    start.update(seq=61, createdAt=60.5)
+                    next(row for row in rows if row["type"] == "turn/input/accepted"
+                         and row["data"]["clientRequestId"] == "fixture-notice-loop_fixture_first").update(seq=62)
+                elif defect == "other-turn":
+                    for row, when in ((start, 123), (end, 128)):
+                        row.update(seq=when, createdAt=when, scope={"turnId": "turn-fixture-3"})
+                    request = next(row for row in rows if row["seq"] == 110)
+                    request["data"] = {"requestId": "fixture-follow-up", "initiator": "user", "target": {"kind": "new-turn"}}
+                    next(row for row in rows if row["seq"] == 122)["data"]["clientRequestId"] = "fixture-follow-up"
+                    observed["attempts"][1].update(dispatchedAt=125, completion={"at": 140}, notice={})
+                elif defect == "failed":
+                    end["data"]["item"].update(status="failed", exitCode=1)
+                elif defect == "error":
+                    end["data"]["item"]["error"] = {"message": "fixture error"}
+                else:
+                    end["data"]["item"].pop("exitCode")
+                rows.sort(key=lambda row: row["seq"])
+                result = assess(observed)
+                self.assertTrue(result["assertions"]["dispatchInsideExactAdvance"])
+                self.assertFalse(result["assertions"]["advanceAfterReviewOnAwakenedTurn"])
+                self.assertNotEqual(result["status"], "passed")
+
+    def test_missing_or_ambiguous_apply_keeps_review_and_known_interventions(self):
+        for defect in ("no-request", "ambiguous"):
+            for known in (False, True):
+                with self.subTest(defect=defect, known=known):
+                    observed = attributed_evidence()
+                    parent = observed["parent"]
+                    rows = observed["events"][parent]
+                    if defect == "no-request":
+                        rows[:] = [row for row in rows if row["seq"] < 110]
+                    else:
+                        rows.append(event("turn/input/accepted", 124, "turn-fixture-3",
+                                          clientRequestId="fixture-notice-loop_fixture_second"))
+                    if known:
+                        rows.append(event("client/turn/requested", 135, initiator="user"))
+                        rows.append(event("system/interaction/lifecycle", 140, interaction={
+                            "id": "fixture-approval", "resolution": {"actor": {"kind": "user"}}}))
+                        rows.append(event("system/interaction/lifecycle", 141, interaction={
+                            "id": "fixture-pending", "status": "pending"}))
+                    result = assess(observed)
+                    self.assertTrue(result["assertions"]["reviewWakeUp"])
+                    self.assertTrue(result["assertions"]["advanceAfterReviewOnAwakenedTurn"])
+                    self.assertEqual(result["status"], "inconclusive")
+                    self.assertEqual(result["interventionCount"], "unknown")
+                    self.assertEqual(result["interventions"]["unknownCount"], int(defect == "ambiguous"))
+                    self.assertEqual(result["interventions"]["knownHumanCount"], 2 if known else 0)
+                    self.assertEqual(result["interventions"]["knownInterventionCount"], 2 if known else 0)
+                    self.assertEqual(result["interventions"]["pendingCount"], int(known))
+
     def test_complete_execution_facts_leave_notice_attribution_unknown(self):
         result = assess(valid_evidence())
         self.assertEqual(result["status"], "inconclusive", result)
@@ -454,6 +630,17 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual((home / "auth.json").read_text(), "must never be opened")
 
     def test_full_driver_orchestration_is_unpaid_and_never_nudges_parent(self):
+        for steer_apply in (False, True):
+            with self.subTest(steer_apply=steer_apply):
+                self.check_driver_orchestration(steer_apply)
+
+    def test_driver_reconciles_stale_inventory_after_apply_notice_turn_ends(self):
+        self.check_driver_orchestration(steer_apply=True, stale_inventory=True)
+
+    def test_driver_stops_journal_worker_when_intervention_precedes_inventory_refresh(self):
+        self.check_driver_orchestration(steer_apply=True, stale_inventory=True, intervention=True)
+
+    def check_driver_orchestration(self, steer_apply, *, stale_inventory=False, intervention=False):
         with tempfile.TemporaryDirectory() as root:
             instance = self.instance(root)
             instance.checkout = instance.root / "checkout"
@@ -470,18 +657,14 @@ class BoundaryTests(unittest.TestCase):
                 instance.plan_snapshot = fingerprint(plan)
                 return barrier
 
-            observed = valid_evidence()
+            observed = attributed_evidence(steer_apply=steer_apply)
             parent = observed["parent"]
-            observed["events"][parent].extend([
-                notice("loop_fixture_second", 110),
-                event("turn/started", 120, "turn-fixture-3"),
-                event("turn/input/accepted", 122, "turn-fixture-3", clientRequestId="fixture-notice-loop_fixture_second"),
-                event("item/completed", 125, "turn-fixture-3", item={
-                    "type": "commandExecution", "command": "bb openspec-loop status loop_fixture_second --json"}),
-                event("turn/completed", 130, "turn-fixture-3", status="completed")])
-            observed["effective"][parent].append(PARENT.copy())
+            apply_worker = observed["attempts"][1]["workerId"]
             calls = []
             setup = []
+            all_threads = [{"id": t} for t in observed["events"]]
+            stale_threads = [thread for thread in all_threads if thread["id"] != apply_worker]
+            inventories = iter([stale_threads, stale_threads, all_threads] if stale_inventory else [all_threads] * 2)
             def bb(*args, **kwargs):
                 calls.append(args)
                 if args[:5] == ("plugin", "rpc", "call", "openspec-loop", "savePreferences"):
@@ -497,20 +680,29 @@ class BoundaryTests(unittest.TestCase):
                     self.assertNotIn("--machine", args)
                     return {"thread": {"id": parent}}
                 if args[:2] == ("thread", "list"):
-                    return [{"id": t} for t in observed["events"]]
+                    return next(inventories)
                 return {}
             instance.bb = bb
             observed["events"]["thr_fixture_first"].append(event("item/started", 24,
                 item={"command": "node tests/fixtures/bb-live/step.mjs fixture-release"}))
-            instance.thread_events = lambda t, **kwargs: observed["events"][t]
-            instance.loop_attempts = lambda owner: observed["attempts"]
+            final_history = observed["events"][parent]
+            first_history = final_history[:-1]
+            if intervention:
+                final_history.insert(-1, event("client/turn/requested", 125, "turn-fixture-2",
+                                               initiator="user", requestId="fixture-human-steer"))
+            parent_histories = iter([first_history, final_history] + ([final_history] if stale_inventory else []))
+            instance.thread_events = lambda t, **kwargs: next(parent_histories) if t == parent else observed["events"][t]
+            attempts = observed["attempts"]
+            attempt_snapshots = iter([attempts[:1], attempts, attempts])
+            instance.loop_attempts = lambda owner: next(attempt_snapshots)
             instance.loop_records = lambda owner: [{"id": "fixture-handoff"}]
             with patch("bb_live_probe.preflight", return_value=None), patch(
                     "bb_live_probe._seed", side_effect=seed_with_snapshot), patch(
                     "bb_live_probe.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                     "bb_live_probe._fixture_result", return_value=True), patch("bb_live_probe.time.time_ns", return_value=35_000_000), patch(
-                    "bb_trial_evidence.phase_observation"), patch(
-                    "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}):
+                    "bb_trial_evidence.phase_observation") as phase_observation, patch(
+                    "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}), patch(
+                    "bb_live_probe.time.sleep") as wait:
                 report = {}
                 run_live(instance, report)
             self.assertEqual(fingerprint(plan), instance.plan_snapshot)
@@ -528,10 +720,25 @@ class BoundaryTests(unittest.TestCase):
                                 ("--service-tier", "default"), ("--permission-mode", "accept-edits")):
                 self.assertEqual(spawn[spawn.index(flag) + 1], value)
             self.assertEqual(calls[0], ("plugin", "disable", "provider-retry"))
-            self.assertEqual(report["status"], "inconclusive", report)
+            live = report["live"]
+            self.assertTrue(live["assertions"]["applyNoticeTurnEnded"])
+            self.assertEqual(live["parentTurns"], 2 if steer_apply else 3)
+            self.assertEqual(live["childDispatches"], 2)
+            if intervention:
+                self.assertEqual(live["stopReason"], "intervention-observed-or-needed")
+                self.assertEqual(live["interventions"]["knownHumanCount"], 1)
+                self.assertEqual(sum(c[:2] == ("thread", "list") for c in calls), 2)
+            else:
+                self.assertEqual(report["status"], "passed", report)
+                self.assertEqual(wait.call_count, 2 if stale_inventory else 1)
+                self.assertTrue(live["assertions"]["noUnexpectedThreads"])
+                self.assertTrue(live["assertions"]["fixtureResult"])
+                self.assertIn(apply_worker, [call.args[1]["workerId"] for call in phase_observation.call_args_list])
+                self.assertEqual(live["interventionCount"], 0)
             self.assertFalse(any(c[:2] in (("thread", "tell"), ("thread", "retry"), ("workflows", "run")) for c in calls))
             self.assertFalse(any(c[0] == "workflows" for c in calls))
-            self.assertEqual(len([c for c in calls if c[:2] == ("thread", "stop")]), 3)
+            stops = [c[2] for c in calls if c[:2] == ("thread", "stop")]
+            self.assertCountEqual(stops, observed["events"].keys())
             self.assertNotIn("thr_fixture", json.dumps(report))
 
     def check_setup_failure(self, failed_save=None, clock=None):

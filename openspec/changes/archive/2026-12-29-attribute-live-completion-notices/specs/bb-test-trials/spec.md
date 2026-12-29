@@ -84,6 +84,7 @@ Launch SHALL require verified project-local phase skills, successful separate pr
 #### Scenario: Review wakes the parent and the stock probe passes
 - **GIVEN** the parent ended its launch turn before the Review barrier was released and Review then completed
 - **WHEN** the matched Review request starts the next parent turn and the parent accepts it before issuing the exact Review advance on that turn
+- **AND** the structured parent request and acceptance history uniquely identifies Review as the starting input
 - **AND** that command succeeds and dispatches exactly one Apply successor within its observed command interval
 - **AND** the parent accepts the separately matched Apply notice during that same second turn or in a new third turn
 - **AND** there are no other follow-up inputs or interventions and all other probe checks pass
@@ -94,7 +95,12 @@ Launch SHALL require verified project-local phase skills, successful separate pr
 - **WHEN** the parent advances Review before accepting its notice or on a different turn, or the notice steers an active turn
 - **THEN** the stock probe preserves independent command and dispatch evidence and cannot pass the idle wake-up check
 
+#### Scenario: Another input starts the advancing turn
+- **WHEN** another request starts the next parent turn, or the structured history leaves its starting input ambiguous, and the parent accepts Review on that turn before a successful exact Review advance dispatches Apply
+- **THEN** the stock probe preserves independent command and dispatch evidence and withholds Review wake-up attribution
+
 #### Scenario: An extra input remains unexplained
 - **WHEN** the Review wake-up is proven but the Apply request lacks a unique receipt or acceptance, or another input has unknown origin
 - **THEN** the stock probe retains the Review evidence and reports an unknown intervention count and an inconclusive verdict
+- **AND** an absent or ambiguous Apply match makes the total unknown even if no unmatched request appears in the event history
 - **AND** any independently identified human input or approval remains visible in the intervention counts

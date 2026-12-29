@@ -17,7 +17,7 @@ from bb_live_revision import PERMISSION_MODE, ROLE_PROVIDERS, PARENT, assess, ru
 from bb_test_instance import NODE
 from bb_trial import FIXTURE, canonical_greeting_contract, fingerprint, run_scripted
 from test_bb_live_probe import event
-from test_bb_live_revision import command, valid_evidence
+from test_bb_live_revision import add_notice_receipts, command, valid_evidence
 
 
 def native_evidence():
@@ -43,6 +43,30 @@ def native_evidence():
 
 
 class BriefDeliveryTests(unittest.TestCase):
+    def test_attributed_notices_allow_native_brief_delivery_to_pass(self):
+        evidence = add_notice_receipts(native_evidence())
+        result = NativeBriefDelivery.assess(evidence, assess(evidence))
+        self.assertEqual(result["status"], "passed", result)
+        self.assertTrue(result["assertions"]["parentConfirmedBeforeObserver"])
+        self.assertEqual(result["interventionCount"], 0)
+        for forbidden in ("messageSequence", "thr_fixture", "loop_fixture", "creq_fixture", "createdAt"):
+            self.assertNotIn(forbidden, json.dumps(result))
+
+    def test_contradictory_notice_times_leave_attribution_unknown(self):
+        for defect in ("exchanged-sequences", "request-before-claim"):
+            with self.subTest(defect=defect):
+                evidence = add_notice_receipts(native_evidence())
+                review, apply = [call["attemptEvidence"]["notice"] for call in evidence["calls"][:2]]
+                if defect == "exchanged-sequences":
+                    review["messageSequence"], apply["messageSequence"] = apply["messageSequence"], review["messageSequence"]
+                else:
+                    apply["at"] = apply["messageSequence"] + 1
+                result = NativeBriefDelivery.assess(evidence, assess(evidence))
+                self.assertEqual(result["status"], "inconclusive", result)
+                self.assertIsNone(result["assertions"]["completionNoticeAttribution"])
+                self.assertEqual(result["interventionCount"], "unknown")
+                self.assertGreaterEqual(result["interventions"]["unknownCount"], 1)
+
     def test_seed_has_working_baseline_and_no_active_change_or_parent_prompt(self):
         with tempfile.TemporaryDirectory() as root:
             a, b = Path(root) / "a", Path(root) / "b"
@@ -77,7 +101,7 @@ class BriefDeliveryTests(unittest.TestCase):
             self.assertFalse(plan_scope(change)["noNewDependencies"])
 
     def test_scripted_brief_artifacts_pass_the_ordinary_saved_outcome_driver(self):
-        observed = valid_evidence()
+        observed = add_notice_receipts(valid_evidence())
         runs, calls = observed["runs"], observed["calls"]
         parent = observed["parent"]
         with tempfile.TemporaryDirectory() as root:
@@ -95,6 +119,7 @@ class BriefDeliveryTests(unittest.TestCase):
             attempts = [dict(runId=run["id"], handoffId=handoff, ownerThreadId=parent,
                              attempt=run["args"]["attempt"], callId=call["id"], workerId=call["childThreadId"],
                              predecessor=run["resumedFromRunId"], state=run["status"], phase=call["phase"],
+                             completion=call["attemptEvidence"]["completion"], notice=call["attemptEvidence"]["notice"],
                              selection={"provider": "acp-loop-fixture", "model": "fixture",
                                         "reasoningLevel": "medium"}) for run, call in zip(runs, calls)]
             record = {"id": handoff, "owner": parent, "acceptances": list(observed["acceptances"].values())}

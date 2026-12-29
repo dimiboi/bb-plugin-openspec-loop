@@ -87,6 +87,15 @@ def valid_evidence(*, revision=False):
         final=final, fault=fault, revisionProbe=revision)
 
 
+def add_notice_receipts(evidence):
+    for call in evidence["calls"]:
+        call["attemptEvidence"] = {
+            "runId": call["runId"], "ownerThreadId": evidence["parent"],
+            "completion": {"at": call["finishedAt"]},
+            "notice": {"state": "sent", "at": call["finishedAt"] + 5, "messageSequence": call["finishedAt"] + 10}}
+    return evidence
+
+
 def coalesced_evidence():
     observed=valid_evidence()
     parent=observed['parent']
@@ -109,6 +118,15 @@ def coalesced_evidence():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_revision_notices_are_attributed_without_resolving_the_owner_gate(self):
+        evidence = add_notice_receipts(valid_evidence(revision=True))
+        result = assess(evidence)
+        self.assertTrue(result["assertions"]["completionNoticeAttribution"])
+        self.assertEqual(result["interventionCount"], 0)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["observedCause"], "owner-decision-required")
+        self.assertTrue(result["assertions"]["unansweredOwnerDecisionHeld"])
+
     def assert_loses_evidence(self, assertion, mutate):
         evidence = valid_evidence()
         self.assertIs(assess(evidence)["assertions"][assertion], True)

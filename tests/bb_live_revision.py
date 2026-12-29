@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from bb_live_probe import (CHILD, PARENT, _before, _event_before, _time, _turns, _usage,
-                           classify_interventions, effective_selections,
+                           classify_interventions, completion_notices, effective_selections, notice_request_ids,
                            preflight, provider_access)
 from bb_test_instance import NODE
 
@@ -402,7 +402,14 @@ def assess(evidence):
     calls = sorted(evidence.get("calls", []), key=lambda c: (
         run_order.get(c.get("runId"), len(runs)), c.get("callIndex", c.get("startedAt", c.get("createdAt", 0)))))
     fault = evidence.get("fault", [])
-    interventions = classify_interventions(events_by_thread, parent=parent)
+    complete = evidence.get("eventsComplete") is True
+    saved_attempts = [call.get("attemptEvidence") or {} for call in calls]
+    matches = completion_notices(parent_events, parent, saved_attempts) if complete else [None] * len(calls)
+    match_counts = Counter(call.get("runId") for call in calls)
+    by_run = {call["runId"]: match for call, attempt, match in zip(calls, saved_attempts, matches)
+              if match and match_counts[call["runId"]] == 1 and attempt.get("runId") == call["runId"]
+              and any(run["id"] == call["runId"] and run.get("originThreadId") == parent for run in runs)}
+    interventions = classify_interventions(events_by_thread, parent=parent, notice_ids=notice_request_ids(by_run.values()))
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -412,7 +419,6 @@ def assess(evidence):
 
     revision = evidence.get("revisionProbe") is True
     expected = REVISION_PHASES if revision else PHASES
-    complete = evidence.get("eventsComplete") is True
     check("completeEventHistory", complete, evidence.get("eventsComplete") is not None)
     check("noInterventions", interventions["count"] == 0, interventions["count"] != "unknown")
     check("noPendingInteractions", interventions["pendingCount"] == 0)
@@ -502,9 +508,12 @@ def assess(evidence):
     completion_proof = []
     for index, run in enumerate(runs):
         advanced = any(successful_parent_advance_commands(parent_events, run, parent))
-        completion_proof.append({"ordinal": index + 1, "delivery": "unavailable", "advanceObserved": advanced})
+        match = by_run.get(run["id"])
+        delivery = ("steered" if match["steered"] else "accepted") if match else "unavailable"
+        completion_proof.append({"ordinal": index + 1, "delivery": delivery, "advanceObserved": advanced})
     if runs:
-        check("completionNoticeAttribution", False, False)
+        attributed = all(run["id"] in by_run for run in runs)
+        check("completionNoticeAttribution", attributed, attributed)
     check("parentAdvancesEachExactCompletedRun", len(completion_proof) == len(expected)
           and all(proof["advanceObserved"] for proof in completion_proof), complete)
     selections = []

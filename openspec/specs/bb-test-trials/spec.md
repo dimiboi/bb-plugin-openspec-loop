@@ -184,6 +184,36 @@ Launch SHALL require verified project-local phase skills, successful separate pr
 - **THEN** it uses the latest attributable command outcome and retains the earlier failure as history
 - **AND** a current attributable blocker still prevents settlement, and an unrelated or ambiguous command or receipt cannot establish current release
 
+#### Scenario: A live trial attributes a completion to an accepted request
+- **WHEN** the stock, revision or brief-delivery trial assesses a completed run with a sent notice and a recorded sequence
+- **THEN** it attributes delivery only if that sequence identifies one original Loop notice request on the owning parent and its request ID identifies one acceptance on a specific parent turn
+- **AND** each request accounts for at most one completion and only matched requests are exempt from additional input counts
+- **AND** acceptance during an active turn can establish delivery but cannot establish an idle wake-up
+
+#### Scenario: Review wakes the parent and the stock probe passes
+- **GIVEN** the parent ended its launch turn before the Review barrier was released and Review then completed
+- **WHEN** the matched Review request starts the next parent turn and the parent accepts it before issuing the exact Review advance on that turn
+- **AND** the structured parent request and acceptance history uniquely identifies Review as the starting input
+- **AND** that command succeeds and dispatches exactly one Apply successor within its observed command interval
+- **AND** the parent accepts the separately matched Apply notice during that same second turn or in a new third turn
+- **AND** there are no other follow-up inputs or interventions and all other probe checks pass
+- **THEN** the stock probe ends observation when the turn that accepted Apply ends, without waiting for another turn
+- **AND** it reports attributed Review wake-up, zero interventions and a passing verdict in both cases
+
+#### Scenario: A command cannot establish which input woke the parent
+- **WHEN** the parent advances Review before accepting its notice or on a different turn, or the notice steers an active turn
+- **THEN** the stock probe preserves independent command and dispatch evidence and cannot pass the idle wake-up check
+
+#### Scenario: Another input starts the advancing turn
+- **WHEN** another request starts the next parent turn, or the structured history leaves its starting input ambiguous, and the parent accepts Review on that turn before a successful exact Review advance dispatches Apply
+- **THEN** the stock probe preserves independent command and dispatch evidence and withholds Review wake-up attribution
+
+#### Scenario: An extra input remains unexplained
+- **WHEN** the Review wake-up is proven but the Apply request lacks a unique receipt or acceptance, or another input has unknown origin
+- **THEN** the stock probe retains the Review evidence and reports an unknown intervention count and an inconclusive verdict
+- **AND** an absent or ambiguous Apply match makes the total unknown even if no unmatched request appears in the event history
+- **AND** any independently identified human input or approval remains visible in the intervention counts
+
 ### Requirement: Packaged Review and UI evidence
 
 The contributor trial SHALL demonstrate an actual Review through the standalone packaged Loop on disposable BB 0.52.0. It SHALL exercise the rendered attempt UI with Workflows unavailable and coexistence with Workflows running. Observations SHALL use exact attempts and workers.

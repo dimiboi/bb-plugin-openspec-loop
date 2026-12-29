@@ -288,7 +288,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
                 excluded += control == "replay"
                 owner_inputs += control == "answer"
             evidence[role] = kept
-        attribution = classify_interventions(evidence, scripted_notice_ids=fixture_notice_ids(genuine, [run["runId"] for run in runs]))
+        attribution = classify_interventions(evidence, notice_ids=fixture_notice_ids(genuine, [run["runId"] for run in runs]))
         complete = bool(children) and all(any(e.get("type") == "client/turn/requested" for e in rows)
             and any(e.get("type") == "turn/completed" for e in rows) for rows in evidence.values())
         count = attribution["count"] + owner_inputs if complete and isinstance(attribution["count"], int) else "unknown"
