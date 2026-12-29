@@ -41,6 +41,8 @@ A pending or uncertain resume keeps the claim and predecessor evidence. A confir
 
 BB sends the completion notice to the parent. Loop has no background dispatcher. The parent runs `bb openspec-loop advance <completed-run-id> --json` for that notice, even if a newer phase is already visible. Repeating the same ID cannot start a second successor.
 
+One preview follows the handoff. Its history keeps each attempt in predecessor order, including revisions, repairs and failed launches. Selecting a run keeps its evidence in view while the current phase moves on. Two deliveries of the same change have separate histories.
+
 Loop matches the saved acceptance to the exact run, attempt, phase, call and worker. It checks that the acceptance is still current, the workspace matches and the previous work has settled. A completed worker turn also needs the saved phase acceptance before a successor can start.
 
 - **`next` or `iterate`** follows the [phase table](reference/phases.md#three-destination-outcome) if the [launch gate](reference/status.md#launch-gate) allows it.

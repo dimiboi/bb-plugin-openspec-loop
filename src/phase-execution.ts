@@ -13,6 +13,7 @@ type Event = Parameters<Parameters<BbPluginApi["events"]["on"]>[1]>[0];
 type Settled = Extract<Event, { outcome: "completed" | "failed" | "cancelled" | "archived" | "deleted"; thread: unknown }>;
 type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 type Lookup = { ownerThreadId: string; runId: string };
+type ExternalStop = Lookup & { workerId: string; handoffId: string; target: "queued" | "running" };
 const diagnostic = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 1000);
 const missingThread = (error: unknown) => error instanceof experimental_BbHttpError &&
   error.status === 404 && error.code === "thread_not_found";
@@ -28,6 +29,11 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   const { sdk, pluginId } = bb;
   const { threads } = sdk;
   const signal = () => AbortSignal.timeout(5_000);
+
+  function delivery({ ownerThreadId, handoffId }: { ownerThreadId: string; handoffId: string }) {
+    const saved = records.find(handoffId);
+    return saved?.id === handoffId && saved.owner === ownerThreadId ? saved : null;
+  }
 
   function details({ ownerThreadId, runId }: Lookup) {
     const row = records.execution(runId);
@@ -307,14 +313,15 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       currentExecution(r)?.id === e.id && r.boundRunId === e.id && e.attachment?.workerId === workerId;
   }
 
-  async function cancelExternal({ ownerThreadId, runId, workerId }: Lookup & { workerId: string }) {
+  async function cancelExternal(input: ExternalStop) {
+    const { ownerThreadId, runId, workerId } = input;
     const row = records.execution(runId);
-    if (!row || !canCancelExternal(row.handoff, row.attempt, ownerThreadId, workerId)) return false;
-    return requestStop(runId, workerId, "external", ownerThreadId);
+    if (!row || row.handoff.id !== input.handoffId || !canCancelExternal(row.handoff, row.attempt, ownerThreadId, workerId)) return false;
+    return requestStop(runId, workerId, "external", input);
   }
 
   async function requestStop(runId: string, workerId: string, source: NonNullable<PhaseExecution["cancellation"]>["source"],
-      externalOwner?: string, retry?: PhaseExecution["cancellation"]) {
+      external?: ExternalStop, retry?: PhaseExecution["cancellation"]) {
     const row = records.execution(runId);
     if (!row) return false;
     const attached = row.attempt.attachment;
@@ -341,12 +348,13 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     } finally {
       rememberDispatch(runId, workerId, inspected);
     }
+    if (external && (external.target === "queued") !== (proof.target.kind === "queued")) return false;
     const token = randomUUID();
     const claim = records.updateExecution(runId, (r, e) => {
       if (!matchesDispatchTarget(e, proof) || !isDeepStrictEqual(e.cancellation, retry) ||
           (retry && !canRecheckStop(r, e))) return false;
       const current = currentExecution(r)?.id === runId;
-      const allowed = source === "external" ? externalOwner && canCancelExternal(r, e, externalOwner, workerId)
+      const allowed = source === "external" ? external && r.id === external.handoffId && canCancelExternal(r, e, external.ownerThreadId, workerId)
         : source === "abandoned" ? r.closed : current && r.ownerStopped && !r.closed;
       if (!allowed) return false;
       const at = Date.now();
@@ -455,6 +463,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   }
 
   return { active, details, launch, live, inspect, settled, waitForAttachment, verifyWorker,
+    delivery,
     cancelExternal,
     retryEvidence,
     async stop(r: Handoff, e: PhaseExecution) {

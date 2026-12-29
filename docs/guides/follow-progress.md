@@ -6,18 +6,20 @@ Track delivery in the [owning parent](../concepts.md#terms), the BB project thre
 | --- | --- | --- |
 | Preparation ID | `id` from `prepare` | `status` and `release` during planning. This becomes the handoff ID on admission. |
 | Handoff ID | `handoff` from Loop | Prefer it for `status`, `stop`, `resume` and `close`. It stays stable through delivery. |
-| Loop run ID | `runId` in the receipt or the exact run ID in a BB completion notice | Open its preview or query `bb openspec-loop status <run-id> --json`. Use the notice ID for `advance`. |
+| Loop run ID | `runId` in the receipt or the exact run ID in a BB completion notice | Select it in **Attempt history** or query `bb openspec-loop status <run-id> --json`. Use the notice ID for `advance`. |
 | Attempt and decision IDs | `attempt` and `decision.id` from Loop status | Use both with the handoff ID to [record the owner's answer](review-repair-resume.md#answer-a-decision-or-stop-a-run). |
 
 ## Read the launch receipt
 
-For a Loop execution, report the receipt's `handoff`, `runId`, `phase` and `execution.state`. Emit its `previewDirective` once for that attempt on its own line, including on an error response that identifies a reservation.
+Only the `start` that first reserves a delivery returns `previewDirective`, including promotion from a preparation and launch errors after reservation. Emit the returned line once on its own.
 
 ```text
-::openspec-loop-preview{run="<run-id>"}
+::openspec-loop-preview{handoff="<handoff-id>"}
 ```
 
-With a verified active worker, tell the owner to expect a BB completion notice in this parent. Read the next disposition or start the authorized successor through `bb openspec-loop advance <completed-run-id> --json`. For a workerless rejection or hold, report the saved diagnostic and checkout claim without expecting a worker completion. If a launch reply is lost, inspect the existing reservation with Loop status. A refusal before reservation has no preview.
+Replays, status, advance and resume keep exact attempt fields without another directive. Keep routine progress in the preview. Report `handoff`, `runId`, `phase` and `execution.state` when requested or explaining a problem.
+
+With a verified active worker, tell the owner to expect a BB completion notice in this parent. Read the next disposition or start the authorized successor through `bb openspec-loop advance <completed-run-id> --json`. For a workerless rejection or hold, report the saved diagnostic and checkout claim without expecting a worker completion. If a launch reply is lost, open the saved delivery above the parent composer and inspect the existing reservation with Loop status. Never resubmit to recreate a preview. A refusal before reservation has no preview.
 
 End the turn after the receipt by default, including when asked to follow through to the final outcome. If the notice is unavailable and the parent later finds an exact terminal attempt during authorized follow-through, use `advance` on that run ID under the normal gates. The owner can direct the parent to run `bb openspec-loop stop <handoff> --json` to request cancellation and keep the checkout claim.
 
@@ -28,7 +30,7 @@ End the turn after the receipt by default, including when asked to follow throug
 
 ## Check on demand or monitor continuously
 
-Use the handoff ID for the current delivery and the run ID for an exact attempt. Check its preview for live progress. Run the status commands in the owning parent.
+Use the handoff ID for the current delivery and the run ID for an exact attempt. The delivery preview follows the current run. Run the status commands in the owning parent.
 
 ```text
 bb openspec-loop status <handoff> --json
@@ -37,17 +39,21 @@ bb openspec-loop status <run-id> --json
 
 For “how's it going?”, give one current progress report and end the turn. For explicit ongoing updates in chat, post the current progress before the first wait. Use a short wait followed by a separate status read. As soon as status shows a requested phase, post it before waiting again, even if `disposition` is still `pending`. After the requested updates, yield to BB's completion notice.
 
-Live [worker](../concepts.md#terms) and panel titles use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair. The owning parent handles archive reconciliation.
+Live [worker](../concepts.md#terms) titles and attempt labels use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair. The owning parent handles archive reconciliation.
 
 ## Inspect a Loop attempt in BB
 
-Active runs appear above the parent's composer. Expand a run to see its phase and worker, or open it in the right panel. A message preview and its panel stay attached to the original run ID after reload, settlement or a successor launch for as long as Loop retains the handoff. Select the worker row to open its BB thread when a verified attachment exists. The panel distinguishes a queued first message, attachment and running work. Running duration starts at the observed turn start. The saved typed outcome and any blocker appear alongside execution state, including a permission blocker saved after the outcome. Archive confirmation and checkout release are separate facts.
+Choose **Open in right panel** on the preview or open the change above the composer. Both routes use the same delivery tab. Expand **Attempt history** for calls in order, including revisions, failed launches and repairs. Use **Show more attempts** for older deliveries with many steps. Select an attempt to keep it visible as work advances. **Follow current work** clears the selection. The browser remembers the selected run in this session across reloads when storage is available. If a selection is unavailable, check its exact ID in the owning parent. Refresh stale evidence before acting.
 
-**Stop worker** in the panel requests external cancellation of the exact current eligible queued or running worker. For a queued message, Loop rereads BB dispatch activity after checking the queue before it claims cancellation. If a newer observation makes a saved panel ineligible for Stop, use the displayed exact status command in the owning parent. If BB cannot confirm the cancellation request, the panel shows uncertainty against the same attempt. The checkout claim and any archive hold remain in place. Use the owning parent's CLI for delivery controls such as owner stop, answers, advance, resume, close, release or resolution.
+The panel distinguishes queued, attached and running work. Elapsed time starts at the observed turn start. A completed worker can still await confirmation. Check saved outcomes, clearance refusals and blockers alongside current activity and remaining checks. **Open worker** goes to a verified worker when available. Archive confirmation and checkout release are separate facts.
+
+Use **Draft inspection request** with an empty parent composer or **Copy inspection request** if you already have a draft. Review and send the request yourself. It names the exact delivery and run. The parent can inspect private details without advancing the delivery.
+
+**Stop worker** in the panel requests external cancellation of the exact current eligible queued message or running turn. A queued click cannot stop a turn that has since started. Loop rechecks the delivery, run, worker and target. On refusal or uncertain acknowledgement inspect the same attempt in the owning parent. Never replay a stale click. The checkout claim and any archive hold remain. Use the owning parent's CLI for owner stop, answers, advance, resume, close, release or resolution.
 
 ### Local client access
 
-BB applies its local access policy to plugin RPC. Under SDK 0.6.255, app, agent and CLI RPC calls share a client kind without a trusted caller thread. A local client with the matching parent and run IDs can read the attempt's scoped view and request cancellation of an eligible exact worker. These IDs select saved records. The attempt UI exposes state, selection, timing, verified worker and a typed outcome or blocker. Full diagnostics, accepted result contents, workspace and native Archive evidence are available through the applicable CLI paths.
+BB applies its local access policy to plugin RPC. Under SDK 0.6.255, app, agent and CLI RPC calls share a client kind without a trusted caller thread. A local client with matching selectors can read the saved view or request cancellation of an eligible exact worker. These IDs select records. The view exposes typed progress and blockers. Use the owning parent for private results and exact diagnostics.
 
 BB's CLI route passes the request-supplied thread context under its local access policy. Loop checks the owning parent and the applicable project, environment and target for delivery operations. The native Archive helper checks the assigned worker context and its exact current handoff, attempt, call, phase, attachment, clearance and native intent gates. These checks coordinate cooperating participants. A local client able to supply a false thread context falls outside that trust model. UI and RPC lookups confer no CLI or Archive helper authority.
 
@@ -57,8 +63,8 @@ The OpenSpec Loop card above the parent thread's composer lists each open handof
 
 ## Read completion and failure evidence
 
-1. **Advance the completed run.** In the parent that BB wakes, run `bb openspec-loop advance <completed-run-id> --json` with the exact ID from the notice. Loop uses its saved outcome to launch the fixed successor or report the current blocker or disposition. Give the receipt for any newly reported successor, then yield. Repeating the notice reports the existing successor or disposition. On an unrelated ID or ownership refusal, report the error and end handling of that notice.
-2. **Wait for a finishing worker.** While Loop reports `settling`, tell the owner that the worker is finishing. Wait briefly and repeat `advance` with the same completed ID within the 10-minute window from the run's finish. If Loop reports a `settlement` blocker, report the identified run, call, worker, task or process and the held checkout. Recheck after the reported work settles. Use the current `settlement` field for blockers and treat IDs in `processes` as recorded evidence. See [settlement details](../concepts.md#settlement).
+1. **Advance the completed run.** In the parent that BB wakes, run `bb openspec-loop advance <completed-run-id> --json` with the exact ID from the notice. Loop uses its saved outcome to launch the fixed successor or report the current blocker or disposition. Yield quietly on a routine successor. A duplicate notice returns the existing successor or disposition. Avoid duplicate announcements. On an unrelated ID or ownership refusal, report the error and end handling of that notice.
+2. **Wait for a finishing worker.** While Loop reports `settling`, describe the finishing worker on request. Wait briefly and repeat `advance` with the same completed ID within the 10-minute window from the run's finish. If Loop reports a `settlement` blocker, report the identified run, call, worker, task or process and the held checkout. Recheck after the reported work settles. Use the current `settlement` field for blockers and treat IDs in `processes` as recorded evidence. See [settlement details](../concepts.md#settlement).
 3. **Handle a decision or failure.** Present a pending owner decision once. After the owner answers, [record it and resume](review-repair-resume.md#answer-a-decision-or-stop-a-run). Use the original worker interaction for native BB permissions. For a failed or escalated phase, read `stopReason`, `execution.acceptance` and any recovery advice. Follow the [resume guide](review-repair-resume.md#resume-ordinary-work) or [Verify-only guidance](review-repair-resume.md#recover-a-failed-verify) as applicable. A stopped handoff requires an explicit resume.
 4. **Verify closeout.** Lead with `disposition` and any `inspectionReason`. A successful delivery through archive and release has `disposition: "confirmed-archive"` and `checkoutReleased: true`. Report `outcome.archive`, `outcome.checks` and `outcome.gitStatus` when confirmed. If the checkout is held, report the current blocker. For inspection, preserve the full `inspection.differences` and name the held checkout and spec root. If `settlement` is absent, end automatic settlement polling and direct the owner to [inspect the closeout](close-out.md). Show `execution.state` separately from the Loop disposition.
 

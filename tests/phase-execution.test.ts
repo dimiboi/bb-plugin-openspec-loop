@@ -5,7 +5,7 @@ import registerPlugin, { agentConfiguration } from "../server.ts";
 import { loopCommand } from "../src/cli.ts";
 import { closeoutContract } from "../src/closeout.ts";
 import { registerExecutionUi } from "../src/execution-ui.ts";
-import { directiveRunId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelRunId } from "../src/ui-contract.ts";
+import { directiveHandoffId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelHandoffId } from "../src/ui-contract.ts";
 import { currentExecution, mergeDispatch, reserveExecution, type DispatchObservation } from "../src/execution-record.ts";
 import { phaseInput } from "../src/loop.ts";
 import { checkDispatches } from "../src/worker-settlement.ts";
@@ -220,25 +220,32 @@ function uiClient(api: ReturnType<typeof fixture>["api"]) {
       .parse(await call("loopActiveRuns", { ownerThreadId })).runs,
     details: async (runId: string, ownerThreadId = parentId) => loopUiRpcContract.loopRunView.output
       .parse(await call("loopRunView", { ownerThreadId, runId })).run,
-    stop: (runId: string, worker = workerId, ownerThreadId = parentId) =>
-      call("loopStopRun", { ownerThreadId, runId, workerId: worker }),
+    delivery: async (handoffId: string, runId?: string, cursor?: string, ownerThreadId = parentId) =>
+      loopUiRpcContract.loopDeliveryView.output.parse(await call("loopDeliveryView",
+        { ownerThreadId, handoffId, runId, cursor })).delivery,
+    stop: (runId: string, worker = workerId, ownerThreadId = parentId) => {
+      const shown = api.execution.details({ ownerThreadId, runId })!;
+      return call("loopStopRun", { ownerThreadId, runId, workerId: worker, handoffId: shown.handoffId,
+        target: shown.state === "queued" ? "queued" : "running" });
+    },
     call,
   };
 }
 
-test("Loop preview and panel parsers bind only exact Loop run IDs", () => {
-  const runId = "loop_12345678-4321-4321-8321-123456789abc";
-  assert.equal(loopPreviewDirective(runId), '::openspec-loop-preview{run="' + runId + '"}');
+test("Loop preview and panel parsers bind only exact handoff IDs", () => {
+  const handoffId = "12345678-4321-4321-8321-123456789abc";
+  const runId = "loop_" + handoffId;
+  assert.equal(loopPreviewDirective(handoffId), '::openspec-loop-preview{handoff="' + handoffId + '"}');
   assert.equal(loopRunTabId, "openspec-loop-run");
-  assert.equal(directiveRunId({ run: runId }), runId);
-  assert.equal(panelRunId({ runId }), runId);
-  for (const invalid of ["wfr_12345678-4321-4321-8321-123456789abc", "loop_1234", " " + runId, ""]) {
-    assert.equal(directiveRunId({ run: invalid }), undefined);
-    assert.equal(panelRunId({ runId: invalid }), undefined);
+  assert.equal(directiveHandoffId({ handoff: handoffId }), handoffId);
+  assert.equal(panelHandoffId({ handoffId }), handoffId);
+  for (const invalid of [runId, "wfr_other", " " + handoffId, ""]) {
+    assert.equal(directiveHandoffId({ handoff: invalid }), undefined);
+    assert.equal(panelHandoffId({ handoffId: invalid }), undefined);
   }
-  assert.equal(directiveRunId({ run: runId, ownerThreadId: parentId }), undefined);
-  assert.equal(panelRunId({ runId, workerId }), undefined);
-  assert.equal(panelRunId(null), undefined);
+  assert.equal(directiveHandoffId({ handoff: handoffId, ownerThreadId: parentId }), undefined);
+  assert.equal(panelHandoffId({ handoffId, workerId }), undefined);
+  assert.equal(panelHandoffId(null), undefined);
   assert.deepEqual(loopUiRpcContract.loopRunView.tags?.({ ownerThreadId: parentId, runId }, { run: null }),
     [ownerExecutionsTag(parentId), executionTag(runId)]);
 });
@@ -268,7 +275,8 @@ test("saved active and exact historical views follow verified attachment and acc
     release.done();
     await launch;
   }
-  assert.equal((await launch)?.previewDirective, loopPreviewDirective(runId!));
+  const receipt = (await launch)!;
+  assert.equal("previewDirective" in receipt && receipt.previewDirective, loopPreviewDirective(receipt.handoff));
   const attached = (await ui.details(runId!))!;
   assert.equal(attached.state, "running");
   assert.equal(attached.workerId, workerId);
@@ -319,7 +327,7 @@ test("workerless rejection and hold both keep their receipt and expose only scop
     assert.equal(result.exitCode, 0);
     assert.equal(receipt.execution.state, state);
     assert.ok(receipt.execution.diagnostic.includes(privateText));
-    assert.equal(receipt.previewDirective, loopPreviewDirective(receipt.runId));
+    assert.equal(receipt.previewDirective, loopPreviewDirective(receipt.handoff));
     assert.equal(receipt.failedDispatch === true, state === "rejected");
     const reloaded = f.reload();
     const ui = uiClient(reloaded);
@@ -328,7 +336,7 @@ test("workerless rejection and hold both keep their receipt and expose only scop
     assert.equal(run.workerId, null);
     assert.equal(run.canStop, false);
     assert.ok(run.diagnostic);
-    assert.doesNotMatch(JSON.stringify(run), /fixture@example.invalid|promptDigest|permissionMode|workspace|acknowledgedWorker|attemptId|callId/);
+    assert.doesNotMatch(JSON.stringify(run), /fixture@example.invalid|promptDigest|permissionMode|workspace|acknowledgedWorker|attemptId/);
     let readCloseout: ((input: { threadId: string }) => unknown) | undefined;
     registerPlugin({
       ...f.bb,
@@ -351,7 +359,7 @@ test("workerless rejection and hold both keep their receipt and expose only scop
     assert.match(JSON.parse(status.stdout!).execution.diagnostic, /fixture@example.invalid/);
     assert.deepEqual(await ui.active(), []);
     assert.deepEqual(await ui.stop(receipt.runId), { cancellationRecorded: false });
-    assert.equal((await reloaded.status(parentId, receipt.runId))?.previewDirective, receipt.previewDirective);
+    assert.equal("previewDirective" in JSON.parse(status.stdout!), false);
     if (state === "rejected") {
       await reloaded.close(parentId, receipt.runId);
       assert.deepEqual(await ui.details(receipt.runId), run);
@@ -753,7 +761,7 @@ test("a selection rejected after reservation keeps its exact workerless receipt 
   const reloaded = f.reload();
   assert.equal((await reloaded.status(parentId, started.runId))?.state, "rejected");
   assert.equal((await reloaded.start(parentId, request))?.runId, started.runId);
-  assert.equal(await reloaded.execution.cancelExternal({ ownerThreadId: parentId, runId: started.runId!, workerId }), false);
+  assert.equal(await reloaded.execution.cancelExternal({ ownerThreadId: parentId, runId: started.runId!, workerId, handoffId: started.handoff, target: "running" as const }), false);
   await assert.rejects(reloaded.close("wrong-parent", started.runId!), /owning parent/);
   await assert.rejects(reloaded.close(parentId, started.handoff, started.attempt), /rejected before spawn/);
   const closed = await reloaded.close(parentId, started.runId!);
@@ -1233,7 +1241,7 @@ test("owner Stop uses individual evidence during an inventory outage", async t =
 test("external cancellation is exact, leaves owner stop unset, and fences a stale attempt", async t => {
   const f = fixture(t);
   const started = (await f.api.start(parentId, request))!;
-  const input = { ownerThreadId: parentId, runId: started.runId!, workerId };
+  const input = { ownerThreadId: parentId, runId: started.runId!, workerId, handoffId: started.handoff, target: "running" as const };
   assert.equal(await f.api.execution.cancelExternal({ ...input, ownerThreadId: "other" }), false);
   assert.equal(await f.api.execution.cancelExternal({ ...input, workerId: conflictingId }), false);
   const entered = deferred(), release = deferred();
@@ -1278,17 +1286,19 @@ test("Loop offers the direct phase tool only to its own seeded worker origin", (
 
 async function queuedFixture(t: TestContext) {
   const f = fixture(t);
+  let original: Events = [];
   const queued = { id: "queued-fixture", threadId: workerId, originPluginId: f.bb.pluginId,
     payload: { kind: "inline" }, model: reviewModel.model, reasoningLevel: reviewModel.reasoningLevel,
     permissionMode, content: [{ type: "text", text: "", mentions: [] }] };
   f.controls.reply = async () => {
+    original = f.events.get(workerId)!;
     queued.content[0].text = f.spawned[0].prompt!;
     f.events.delete(workerId);
     f.queue.set(workerId, [queued]);
     f.children.get(workerId)!.status = "pending";
   };
   const started = (await f.api.start(parentId, request))!;
-  return { f, queued, started };
+  return { f, queued, started, original };
 }
 
 test("queued cancellation requires the exact attached first message", async t => {
@@ -1581,6 +1591,7 @@ test("a native denial discovered at advance is retained on its exact attempt wit
       assert.equal(blocker?.kind, "permission");
       assert.ok(blocker && "interactionId" in blocker);
       assert.equal(blocker.interactionId, "fixture-private-denial");
+      assert.deepEqual((await ui.delivery(handoff, runId))?.remaining, []);
       assert.equal(blocker.worker, apply.thread);
       assert.equal(blocker.call, apply.h.calls[0].id);
       await f.reload().resume(parentId, handoff);
@@ -1692,4 +1703,97 @@ test("recovery of an expired ordinary resume rechecks the exact workspace inputs
   assert.equal(recovered.execution.predecessor, started.runId);
   assert.equal(f.spawned.length, 2);
   assert.equal(f.saved().boundRunId, reserved.runId);
+});
+
+test("delivery pages follow predecessor order and pin an exact selection without live reads", async t => {
+  const f = fixture(t);
+  const started = (await f.api.start(parentId, request))!;
+  const id = started.handoff;
+  const ids = [started.runId];
+  f.store.update(f.saved(), r => {
+    for (let i = 1; i <= 21; i++) {
+      r.args.attempt = "fixture-attempt-" + i;
+      r.predecessor = ids.at(-1)!;
+      const next = reserveExecution(r, "Apply");
+      ids.push(next.id);
+      r.executions!.unshift(next);
+    }
+    r.decision = { id: "fixture", question: "private question", evidence: "private evidence",
+      consequence: "private consequence", planRevision: true, answer: "private answer" };
+    r.beginRefusal = { attempt: r.args.attempt, worker: workerId, call: "private call", phase: "Apply",
+      at: 1, error: "private refusal" };
+  });
+  const ui = uiClient(f.reload());
+  const before = f.saved();
+  f.reads.length = 0;
+  const noLive = () => { throw Error("unexpected BB read"); };
+  Object.assign(f.bb.sdk.threads, { get: noLive, list: noLive, spawn: noLive });
+  const first = (await ui.delivery(id, started.runId))!;
+  assert.equal(first.incomplete, false);
+  assert.equal(first.current.runId, ids.at(-1));
+  assert.equal(first.selected.runId, started.runId);
+  assert.equal(first.selected.canStop, false);
+  assert.equal(first.decision, "answered");
+  assert.doesNotMatch(JSON.stringify(first), /private|permissionMode|workspace|promptDigest/);
+  assert.equal(first.nextCursor, ids[20]);
+  const last = (await ui.delivery(id, started.runId, first.nextCursor!))!;
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual([...first.history, ...last.history].map(e => e.runId), ids);
+  assert.deepEqual(await ui.details(started.runId), first.selected);
+  assert.equal(await ui.delivery(id, undefined, undefined, conflictingId), null);
+  assert.equal(await ui.delivery(id, "loop_12345678-4321-4321-8321-123456789abc"), null);
+  await assert.rejects(ui.delivery("other"), { code: "invalid_input" });
+  assert.deepEqual(f.saved(), before);
+  assert.deepEqual(f.reads, []);
+  assert.equal(f.spawned.length, 1);
+  assert.deepEqual(f.stopped, []);
+});
+
+test("incomplete or conflicting delivery history cannot fabricate order or select a sibling", async t => {
+  const f = fixture(t);
+  const first = (await f.api.start(parentId, request))!;
+  const next = reserveExecution({ ...f.saved(), predecessor: first.runId,
+    args: { ...f.saved().args, attempt: "second" } }, "Verify");
+  const ui = uiClient(f.api);
+  for (const corrupt of ["missing", "cycle", "disconnected", "duplicate"]) {
+    f.store.update(f.saved(), r => {
+      const original = r.executions!.find(e => e.id === first.runId)!;
+      r.args.attempt = next.attempt;
+      r.predecessor = corrupt === "cycle" ? next.id : corrupt === "missing" ? "missing" :
+        corrupt === "disconnected" ? null : first.runId;
+      r.executions = [original, { ...next, predecessor: r.predecessor }];
+      if (corrupt === "duplicate") r.executions.push({ ...original });
+    });
+    const view = (await ui.delivery(first.handoff))!;
+    assert.equal(view.incomplete, true);
+    assert.deepEqual(view.history, []);
+    assert.equal(view.current.canStop, false);
+    const detail = await ui.delivery(first.handoff, first.runId);
+    if (corrupt === "duplicate") assert.equal(detail, null);
+    else assert.equal(detail?.selected.runId, first.runId);
+  }
+  f.store.quarantine(first.handoff, r => {
+    r.quarantine = { at: 1, reason: "ambiguous-dispatch", missing: ["private"],
+      recheck: { command: "private command", instruction: "private instruction" } };
+  });
+  const other = f.store.create({ ...target, workspace: { ...target.workspace, checkout: "/other",
+    planningRoot: "/other", changeDir: "/other/feature" } }, { ...request, checkout: "/other" }).record;
+  assert.notEqual(other.id, first.handoff);
+  assert.equal(await ui.delivery(other.id, first.runId), null);
+  assert.equal(await ui.delivery(first.handoff, currentExecution(other)!.id), null);
+  assert.equal((await ui.delivery(other.id))!.current.handoffId, other.id);
+});
+
+test("a click on the original queue cannot cancel the now running turn", async t => {
+  const { f, started, original } = await queuedFixture(t);
+  f.events.set(workerId, original);
+  f.queue.delete(workerId);
+  f.children.get(workerId)!.status = "active";
+  const input = { ownerThreadId: parentId, runId: started.runId, workerId, handoffId: started.handoff };
+  const ui = uiClient(f.api);
+  assert.deepEqual(await ui.call("loopStopRun", { ...input, target: "queued" }), { cancellationRecorded: false });
+  assert.equal(currentExecution(f.saved())!.cancellation, undefined);
+  assert.deepEqual(f.stopped, []);
+  assert.deepEqual(await ui.call("loopStopRun", { ...input, target: "running" }), { cancellationRecorded: true });
+  assert.deepEqual(f.stopped, [workerId]);
 });

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from bb_test_instance import NODE, REPO
-from bb_scripted_delivery import ScriptedDelivery, remaining
+from bb_scripted_delivery import ScriptedDelivery, remaining, verify_delivery
 from bb_trial_evidence import failed_turn_proof, phase_observation
 from bb_trial import fixture_events, greeting_outputs, require
 
@@ -259,12 +259,13 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
               for key in ("attempt", "callId", "workerId")))
         evidence = {"parent": instance.thread_events(parent_id)}
         evidence.update({f"child-{i}": worker_events[child] for i, child in enumerate(sorted(children))})
-        from bb_scripted_delivery import fixture_notice, fixture_notice_ids, notice_evidence
+        from bb_scripted_delivery import fixture_notice, fixture_notice_ids
         genuine = evidence["parent"]
-        genuine_notices = sum(fixture_notice(row) for row in genuine)
-        check("genuineCompletionNotices", genuine_notices == len(runs) and all(
-            sum(fixture_notice(row, run["runId"]) for row in genuine) == 1
-            and notice_evidence(genuine, run["runId"], None).get("accepted") == "observed" for run in runs))
+        counts = report["deliveryCounts"] = verify_delivery(events, genuine, parent_id, submission, runs,
+                                                             decisions=expected_decisions,
+                                                             concurrent={run["runId"] for run in runs})
+        genuine_notices = counts["acceptedNotices"]
+        check("genuineCompletionNotices", genuine_notices == len(runs))
         excluded, owner_inputs = 0, 0
         for role, rows in evidence.items():
             kept = []
@@ -296,6 +297,10 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             interventionEvidence="complete" if complete else "incomplete", injectedNoticeInputs=excluded,
             scriptedOwnerAnswerInputs=owner_inputs, genuineCompletionNotices=genuine_notices,
             parentTurns=sum(e.get("type") == "turn/started" for e in evidence["parent"]))
+        check("injectedBatchesOnly", counts["injectedReports"] == excluded and counts["injectedAdvances"] == 2 * excluded)
+        counts.update(interventionCount=count, workerTurns=sum(e["type"] == "turn/completed"
+                      for rows in worker_events.values() for e in rows))
+        summary["parentWakeUps"] = counts["parentWakeUps"]
         check("noUnplannedInterventions", complete and attribution["count"] == 0
             and owner_inputs == expected_decisions and excluded == len(summary["controls"]) - owner_inputs)
         report["status"] = "passed"

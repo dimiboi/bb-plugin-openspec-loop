@@ -30,7 +30,7 @@ Save the question, evidence, answer, source and timing against the exact deliver
 
 Aim for one live chat widget per delivery that remains easy to find after reload and in long conversations. Show completed phases and outcomes, current work and elapsed time, what remains, holds, decisions and final disposition. Distinguish queued from running work, waiting for an answer, confirmed archive and checkout release.
 
-Let the user answer in context and expand the history to inspect each step in order, including revisions and repairs, exact evidence and links to verified workers. Keep concurrent deliveries distinct. Users should be able to follow progress without opening worker threads or reading a new card or message for each phase. Evaluate a compact composer summary and a single delivery panel with attempt details as possible ways to keep that history accessible.
+Let the user answer in context and expand the history to inspect each step in order, including revisions and repairs, exact evidence and links to verified workers. Keep concurrent deliveries distinct. Users should be able to follow progress without opening worker threads or reading a new card or message for each phase. Keep open work accessible in long conversations.
 
 ## Why this matters
 
@@ -73,7 +73,7 @@ Loop combines deterministic checks and instructions for fallible agents. Code ca
 
 ## Runs and the parent today
 
-Today the parent [reports a preview for each reserved attempt](guides/follow-progress.md#read-the-launch-receipt). The panel tracks that exact run and a separate card shows open holds. Loop has no background dispatcher. Each Loop run performs one phase. On completion the parent calls `advance` with that exact run ID. Loop uses the saved acceptance and [fixed transition table](reference/phases.md#three-destination-outcome). Archive success comes from observed disk state and settlement.
+Today the parent [emits one preview on admission](guides/follow-progress.md#read-the-launch-receipt). The composer lists open work. The delivery panel follows current work and lets you select exact attempts. The owning parent still handles decisions in chat. Loop has no background dispatcher. Each Loop run performs one phase. On completion the parent calls `advance` with that exact run ID. Loop uses the saved acceptance and [fixed transition table](reference/phases.md#three-destination-outcome). Archive success comes from observed disk state and settlement.
 
 - **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop accounts for any BB retry or additional dispatch in clearance and settlement. An answer requires explicit resume. The owner can direct a fresh attempt after settlement. Limit identical repeats to one after a failure that provides no information.
 - **Keep choices with the owner.** The parent reports evidence and uses the authorized command. Beyond-scope changes and irreversible choices go to the human. The parent's confidence cannot grant authority.

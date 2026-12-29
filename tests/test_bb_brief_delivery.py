@@ -15,6 +15,7 @@ from unittest.mock import patch
 from bb_brief_delivery import BRIEF, GUIDANCE_MARKER, NativeBriefDelivery, native_activation_witness, plan_scope, run_native_brief, seed_brief
 from bb_live_revision import PERMISSION_MODE, ROLE_PROVIDERS, PARENT, assess, run_live_revision
 from bb_test_instance import NODE
+from bb_scripted_delivery import directive, verify_delivery
 from bb_trial import FIXTURE, canonical_greeting_contract, fingerprint, run_scripted
 from test_bb_live_probe import event
 from test_bb_live_revision import add_notice_receipts, command, valid_evidence
@@ -114,7 +115,8 @@ class BriefDeliveryTests(unittest.TestCase):
             canonical = checkout / "openspec/specs/greeting/spec.md"
             canonical.write_text(canonical.read_text() + "\n" + delta)
             handoff = runs[0]["args"]["handoff"]
-            (root / "submission.json").write_text(json.dumps({"runId": runs[0]["id"], "handoff": handoff}))
+            submission = dict(runId=runs[0]["id"], handoff=handoff, previewDirective=directive(handoff))
+            (root / "submission.json").write_text(json.dumps(submission))
             source = "Read-only fixture Review direction"
             attempts = [dict(runId=run["id"], handoffId=handoff, ownerThreadId=parent,
                              attempt=run["args"]["attempt"], callId=call["id"], workerId=call["childThreadId"],
@@ -123,18 +125,30 @@ class BriefDeliveryTests(unittest.TestCase):
                              selection={"provider": "acp-loop-fixture", "model": "fixture",
                                         "reasoningLevel": "medium"}) for run, call in zip(runs, calls)]
             record = {"id": handoff, "owner": parent, "acceptances": list(observed["acceptances"].values())}
-            closeout = dict(observed["final"], runId=runs[-1]["id"], action="parent-report", thread=parent,
-                            handoff=handoff, notification=runs[-1]["id"], injected=False)
-            closeout["outcome"]["archive"] = str(archive)
-            events = [{"action": "advance-receipt", "notification": prior["id"], "receipt": {"runId": run["id"]}}
-                      for prior, run in zip(runs, runs[1:])]
-            events.extend([dict(action="cleared", stage="Archive", runId=runs[-1]["id"]),
-                           {"action": "native-invocation"}, closeout])
+            history = observed["events"][parent]
+            acknowledgement = f"Expect a completion notice. bb openspec-loop advance {runs[0]['id']} --json\n\n{directive(handoff)}"
+            final = "Archive confirmed. Checkout released."
+            history.extend([event("item/completed", 9, item=dict(type="agentMessage", text=acknowledgement)),
+                            event("item/completed", 365, "turn-fixture-5", item=dict(type="agentMessage", text=final))])
+            history.sort(key=lambda e: e["seq"])
+            events = [dict(submission, thread=parent, action="start-receipt"), {"action": "native-invocation"}]
+            for i, current in enumerate(attempts):
+                run = current["runId"]
+                target = attempts[min(i + 1, len(attempts) - 1)]
+                context = dict(handoff=handoff, notification=run, thread=parent, injected=False)
+                receipt = dict(runId=target["runId"], attempt=target["attempt"], execution=target)
+                if i == len(attempts) - 1:
+                    receipt.update(observed["final"])
+                    receipt["outcome"]["archive"] = str(archive)
+                    receipt["replyDigest"] = hashlib.sha256(final.encode()).hexdigest()
+                events.extend([dict(action="cleared", stage=current["phase"], runId=run),
+                    dict(context, action="advance-receipt", receipt=receipt, batch=0),
+                    dict(context, **receipt, action="parent-report", notice=f"run {run} ended (completed).")])
 
             instance = SimpleNamespace(root=root, checkout=checkout, package=checkout, project_id="fixture-project",
                 machine={"id": "fixture-machine"}, bb=lambda *args, **kwargs: {"id": parent},
                 loop_records=lambda owner: [record], loop_attempts=lambda owner, handoff: attempts,
-                thread_events=lambda _, **kwargs: observed["events"][parent])
+                thread_events=lambda thread, **kwargs: observed["events"][thread])
             report = {}
             with patch("bb_trial.fixture_events", return_value=events), patch("bb_trial.subprocess.check_output",
                     return_value=source), patch("bb_trial.greeting_outputs", return_value={"text": "Hello, Ada!\n"}), patch(
@@ -143,6 +157,19 @@ class BriefDeliveryTests(unittest.TestCase):
             self.assertEqual(report["status"], "passed", report)
             self.assertTrue(report["assertions"]["savedOutcomes"])
             self.assertTrue(report["scripted"]["assertions"]["ordinaryChecksPreserved"])
+            counts = report["deliveryCounts"]
+            self.assertEqual((counts["receivedDirectives"], counts["assistantDirectives"], counts["finalDispositions"]), (1, 1, 1))
+            self.assertEqual((counts["workerTurns"], counts["advanceReceipts"], counts["fixtureReports"]), (4, 4, 4))
+            self.assertEqual((counts["assistantMessages"], counts["renderedPreviews"]), (2, "unavailable"))
+            self.assertEqual((counts["acceptedNotices"], counts["parentWakeUps"], counts["interventionCount"]), (4, 0, 0))
+            extra = event("item/completed", 65, "turn-fixture-2", item=dict(type="agentMessage", text="Apply started"))
+            for trace, transcript in [(events, history + [extra]), (events[1:], history), (events, history[:-2]),
+                                      (events, []), (events + [events[-1]], history)]:
+                with self.assertRaises(AssertionError):
+                    verify_delivery(trace, transcript, parent, submission, attempts)
+            events[-2]["notification"] = "loop_fixture_stale"
+            with self.assertRaises(AssertionError):
+                verify_delivery(events, history, parent, submission, attempts)
 
     def test_parent_provenance_and_meaningful_receipt_without_product_wording(self):
         evidence = native_evidence()

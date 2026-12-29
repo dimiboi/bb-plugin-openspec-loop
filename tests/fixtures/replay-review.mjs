@@ -42,7 +42,6 @@ for (const state of ["idle", "finishing", "scan-error", "overlap"]) {
     const parent = scriptedParent({
       root, thread: "parent", revision: { notices: "concurrent" },
       log: (action, data) => events.push({ action, ...data, thread: "parent" }),
-      launchReply: () => "started",
       sleep: async () => { delete f.hooks.listed; },
       run: async (_, [command, verb, id]) => {
         assert.equal(command, "openspec-loop");

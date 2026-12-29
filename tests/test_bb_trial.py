@@ -1,5 +1,6 @@
 """Focused lifecycle, seed, report and source-selection checks; never paid models."""
 from contextlib import nullcontext
+import importlib.util
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery
+from bb_scripted_delivery import DeliveryFailure, ScriptedDelivery, delivery_counts
 from bb_scripted_revision import wait_for_apply
 from bb_test_instance import DisposableBB, NODE, REPO, WaitTimeout, copy_package
 from bb_trial import (collect_scripted, execute, failure_summary, fingerprint, fixture_events,
@@ -46,6 +47,8 @@ def fail_revision(instance, report, timeout, **options):
     report["delivery"] = dict(wait="apply-acceptance", phase="Review", executionState="completed",
         category="settlement", notice="observed", accepted="observed", fixtureReport="observed",
         reply="unavailable", successor="absent", injected="absent", checkoutReleased=False)
+    report["deliveryCounts"] = dict(assistantDirectives=1, assistantMessages="private-count",
+                                     renderedPreviews=False, unknown="private-count")
     instance.trial_parent = "thr_fixture_private"
     (instance.root / "events.jsonl").write_text(
         '{"action":"cleared","stage":"Review"}\n{"message":"private-trace-sentinel')
@@ -314,6 +317,48 @@ class TrialTests(unittest.TestCase):
         for key in ("wait", "phase", "executionState", "successorPhase", "successorStatus", "successorClearance"):
             self.assertEqual(delivery[key], "unavailable")
 
+    def test_packaged_review_failure_reports_cleanup_without_command_payloads(self):
+        spec = importlib.util.spec_from_file_location("review", REPO / "tests/review-integration.py")
+        review = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(review)
+
+        def fail(root, case, cleanup):
+            cleanup.update(servicesStopped=True, portsClosed=False, errors=["private"])
+            raise AssertionError("private receipt")
+
+        with patch.object(review, "run", fail), patch.object(review, "disposable_workers_stopped", return_value=True), \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(review.main(["--case", "lost-admission"]), 1)
+        self.assertNotIn("private", stdout.getvalue())
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["category"], "assertion")
+        self.assertEqual(result["cleanup"], {"servicesStopped": True, "portsClosed": False,
+                                             "workersStopped": True, "temporaryRootRemoved": True})
+
+    def test_missing_transcript_and_partial_items_do_not_count_as_silence(self):
+        for history in (None, [], [{"type": "turn/completed"},
+            {"type": "item/started", "data": {"item": {"type": "agentMessage"}}}]):
+            counts = delivery_counts(None, "thr_fixture_parent", "fixture", history)
+            self.assertTrue(all(n == "unavailable" for n in counts.values()))
+        trace = [dict(action="start-receipt", thread="thr_fixture_parent", handoff="fixture",
+                      previewDirective="private-payload")]
+        counts = delivery_counts(trace, "thr_fixture_parent", "fixture")
+        self.assertEqual(counts["receivedDirectives"], 1)
+        self.assertEqual(counts["assistantDirectives"], "unavailable")
+        self.assertNotIn("private-payload", json.dumps(counts))
+
+    def test_success_summary_allowlists_counts_independently_of_rendering(self):
+        trial = dict(status="passed", scenario="scripted-greeting", cleanup={"portsClosed": True},
+                     deliveryCounts=dict(receivedDirectives=1, assistantMessages=2, workerTurns=4,
+                                         renderedPreviews=True, injectedReports=-1, other="private"))
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout, patch("bb_trial.execute", return_value=trial), \
+                patch("sys.argv", ["bb_trial.py", "--report", "private-report.json"]):
+            self.assertEqual(main(), 0)
+        self.assertNotIn("private", stdout.getvalue())
+        counts = json.loads(stdout.getvalue())["deliveryCounts"]
+        self.assertEqual((counts["receivedDirectives"], counts["assistantMessages"], counts["workerTurns"]), (1, 2, 4))
+        self.assertEqual((counts["renderedPreviews"], counts["injectedReports"]), ("unavailable", "unavailable"))
+
     def test_secondary_failure_after_success_has_a_summary(self):
         def finish(instance, report, timeout):
             report["status"] = "passed"
@@ -330,7 +375,8 @@ class TrialTests(unittest.TestCase):
         self.assertIs(summary["cleanup"]["temporaryRootRemoved"], True)
 
     def test_trial_command_scopes_the_failure_summary(self):
-        for mode, name in (([], "scripted-greeting"), (["--brief-delivery"], "scripted-brief-delivery"),
+        for mode, name in (([], "scripted-greeting"), (["--repair"], "scripted-greeting"),
+                           (["--brief-delivery"], "scripted-brief-delivery"),
                            (["--brief-guidance-control"], "unpaid-parent-guidance-transport"),
                            (["--same-call-validation"], "scripted-same-call-validation")):
             with self.subTest(mode=mode), patch("sys.stdout", new_callable=io.StringIO) as stdout, \
@@ -343,7 +389,7 @@ class TrialTests(unittest.TestCase):
                 printed = json.loads(stdout.getvalue())
                 if name:
                     self.assertEqual(printed["scenario"], name)
-                    self.assertEqual(printed["variant"], "default")
+                    self.assertEqual(printed["variant"], "repair" if "--repair" in mode else "default")
                     self.assertNotIn("report", printed)
                 else:
                     self.assertEqual(printed, {"status": "failed", "report": "local-report.json"})
@@ -375,12 +421,14 @@ class TrialTests(unittest.TestCase):
             summary = json.loads(result.stdout.splitlines()[-1])
             report_path = root / "report.json"
             local = json.loads(report_path.read_text())
-            for sentinel in (str(report_path), "private-report-sentinel", "private-trace-sentinel",
+            for sentinel in (str(report_path), "private-report-sentinel", "private-count", "private-trace-sentinel",
                              "private-cleanup-sentinel", "secret-fixture-credential", "thr_fixture_private",
                              "fixture@example.invalid"):
                 self.assertNotIn(sentinel, result.stdout + result.stderr)
                 self.assertNotIn(sentinel, report_path.read_text())
         self.assertEqual(summary, failure_summary(local))
+        self.assertEqual(summary["deliveryCounts"]["assistantDirectives"], 1)
+        self.assertEqual(summary["deliveryCounts"]["renderedPreviews"], "unavailable")
         self.assertEqual(summary["scenario"], "scripted-apply-revision")
         self.assertEqual(summary["variant"], "within")
         self.assertEqual(summary["delivery"]["wait"], "apply-acceptance")

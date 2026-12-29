@@ -7,7 +7,7 @@ import subprocess
 import time
 from urllib.error import URLError
 
-from bb_live_probe import accepted_notice, original_notice_request
+from bb_live_probe import accepted_notice, completion_notices, original_notice_request, starting_notice
 from bb_test_instance import fixture_event_prefix
 
 
@@ -38,6 +38,124 @@ def fixture_notice(event, run_id=None):
     return (original_notice_request(event) and len(inputs) == 1
             and inputs[0].get("visibility") == "agent-only" and inputs[0].get("type") == "text"
             and bool(re.match(pattern, inputs[0].get("text", ""))))
+
+
+def assistant_messages(events):
+    # BB persists one completed item per assistant message, independently of streaming chunks.
+    return [event for event in events if event["type"] == "item/completed"
+            and event["data"]["item"]["type"] == "agentMessage"]
+
+
+def directive(handoff):
+    return '::openspec-loop-preview{handoff="' + handoff + '"}'
+
+
+COUNT_FIELDS = ("receivedDirectives", "assistantMessages", "assistantDirectives", "renderedPreviews",
+                "finalDispositions", "fixtureReports", "advanceReceipts", "advanceFailures",
+                "settlementRechecks", "injectedReports", "injectedAdvances", "ownerResumes",
+                "acceptedNotices", "parentWakeUps", "workerTurns", "interventionCount")
+
+
+def safe_counts(values):
+    result = dict.fromkeys(COUNT_FIELDS, "unavailable")
+    if isinstance(values, dict):
+        for key in COUNT_FIELDS:
+            n = values.get(key)
+            if type(n) is int and n >= 0:
+                result[key] = n
+    return result
+
+
+def delivery_counts(trace, parent, handoff, history=None):
+    """Count complete independent sources only. CLI and ACP never witness rendering."""
+    counts = safe_counts({})
+    if trace is not None and parent and handoff:
+        rows = [e for e in trace if e.get("thread") == parent and e.get("handoff") == handoff]
+        advances = [e for e in rows if e["action"] in ("advance-receipt", "advance-failure")]
+        ordinary = [e for e in rows if not e.get("injected")]
+        counts.update(receivedDirectives=sum("previewDirective" in e.get("receipt", e) for e in rows
+                           if e["action"] in ("start-receipt", "advance-receipt", "resume-receipt")),
+                      fixtureReports=sum(e["action"] == "parent-report" for e in ordinary),
+                      advanceReceipts=sum(e["action"] == "advance-receipt" for e in ordinary),
+                      advanceFailures=sum(e["action"] == "advance-failure" for e in ordinary),
+                      settlementRechecks=sum(not e["injected"] and e["batch"] > 0 for e in advances),
+                      injectedReports=sum(e["action"] == "parent-report" and e.get("injected") is True for e in rows),
+                      injectedAdvances=sum(e["injected"] for e in advances),
+                      ownerResumes=sum(e["action"] == "resume-receipt" for e in ordinary))
+    if history and any(e["type"] == "turn/completed" for e in history):
+        messages = assistant_messages(history)
+        texts = [e["data"]["item"].get("text") for e in messages]
+        started = [e for e in history if e["type"] == "item/started" and e["data"]["item"]["type"] == "agentMessage"]
+        if len(started) <= len(messages) and all(isinstance(text, str) for text in texts):
+            counts.update(assistantMessages=len(texts),
+                          assistantDirectives=sum(t.count("::openspec-loop-preview") for t in texts),
+                          finalDispositions=texts.count("Archive confirmed. Checkout released."))
+    return counts
+
+
+def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0, updates=False, concurrent=()):
+    """Join exact commands and messages to independently witnessed BB notices and saved runs."""
+    handoff = submission["handoff"]
+    counts = delivery_counts(trace, parent, handoff, history)
+    assert counts["receivedDirectives"] == counts["assistantDirectives"] == counts["finalDispositions"] == 1
+    assert submission["previewDirective"] == directive(handoff)
+    messages = assistant_messages(history)
+    launch = next(e for e in history if e["type"] == "turn/started")
+    assert messages[0]["scope"]["turnId"] == launch["scope"]["turnId"]
+    initial = messages[0]["data"]["item"]["text"]
+    assert initial.splitlines()[-1] == directive(handoff)
+    assert "completion notice" in initial and f"bb openspec-loop advance {submission['runId']} --json" in initial
+    if updates:
+        assert all(e["data"]["item"]["text"].startswith("Loop ") for e in messages[1:-1])
+    else:
+        assert len(messages) == 2 + decisions
+    assert counts["fixtureReports"] == len(attempts) and counts["ownerResumes"] == decisions
+    rows = [e for e in trace if e.get("thread") == parent and e.get("handoff") == handoff and not e.get("injected")]
+    winners = [e for e in rows if e["action"] == "start-receipt" and "previewDirective" in e]
+    assert len(winners) == 1 and winners[0]["previewDirective"] == directive(handoff)
+    assert winners[0]["runId"] == submission["runId"] == attempts[0]["runId"]
+    matches = completion_notices(history, parent, attempts)
+    assert sum(fixture_notice(e) for e in history) == len(attempts)
+    assert counts["advanceReceipts"] + counts["advanceFailures"] == len(attempts) + len(concurrent) + counts["settlementRechecks"]
+    for index, (attempt, match) in enumerate(zip(attempts, matches)):
+        run = attempt["runId"]
+        assert match and fixture_notice(match["notice"], run) and match["end"]
+        assert attempt["handoffId"] == handoff
+        related = [e for e in rows if e.get("notification") == run]
+        report, = [e for e in related if e["action"] == "parent-report"]
+        commands = [e for e in related if e["action"] in ("advance-receipt", "advance-failure")]
+        assert commands and "failure" not in report and related[-1] == report
+        assert report["notice"] in match["notice"]["data"]["input"][0]["text"]
+        # Only the initial batch may overlap. Each recheck follows same-run settling.
+        first = 2 if run in concurrent else 1
+        rechecks = len(commands) - first
+        assert [e["batch"] for e in commands] == [0] * first + list(range(1, rechecks + 1))
+        if rechecks:
+            assert all(e.get("receipt", {}).get("settling", {}).get("run") == run for e in commands[:-1])
+        assert any(all(receipt.get(key) == report.get(key) for key in
+                       ("runId", "attempt", "execution", "decision", "disposition", "checkoutReleased"))
+                   for e in commands if (receipt := e.get("receipt")))
+        decision = report.get("decision")
+        question = bool(decision and not decision.get("answer"))
+        final = index == len(attempts) - 1
+        target = attempt if question or final else attempts[index + 1]
+        assert report["runId"] == target["runId"] and report["attempt"] == target["attempt"]
+        assert report["execution"]["callId"] == target["callId"]
+        if final:
+            assert report["disposition"] == "confirmed-archive" and report["checkoutReleased"] is True
+        if question:
+            resume, = [e["receipt"] for e in rows if e["action"] == "resume-receipt" and e["predecessor"] == run]
+            assert resume["runId"] == attempts[index + 1]["runId"]
+        if final or question:
+            reply, = [e for e in messages if e["scope"]["turnId"] == match["start"]["scope"]["turnId"]
+                      and match["accepted"]["seq"] < e["seq"] < match["end"]["seq"]
+                      and hashlib.sha256(e["data"]["item"]["text"].encode()).hexdigest() == report["replyDigest"]]
+            assert reply["data"]["item"]["text"] == ("Archive confirmed. Checkout released." if final
+                                                     else f"Decision needed for {run}. {decision['question']}")
+        else:
+            assert "replyDigest" not in report
+    counts.update(acceptedNotices=len(matches), parentWakeUps=sum(starting_notice(history, m) for m in matches))
+    return counts
 
 
 def notice_evidence(events, run, digest):
@@ -270,8 +388,12 @@ class ScriptedDelivery:
                     continue
                 self.run = event["notification"]
                 history = self.instance.thread_events(self.parent, deadline=self.deadline)
-                if notice_evidence(history, event["notification"], event.get("replyDigest")).get("accepted") == "observed":
-                    return event
+                attempts = self.instance.loop_attempts(self.parent, self.handoff)
+                for attempt, handling in zip(attempts, completion_notices(history, self.parent, attempts)):
+                    if (handling and attempt["runId"] == self.run and attempt["attempt"] == event.get("attempt")
+                            and attempt["callId"] == event.get("execution", {}).get("callId")
+                            and fixture_notice(handling["notice"], self.run)):
+                        return event
             return None
         return self.wait(name, match, run)
 
@@ -297,6 +419,13 @@ class ScriptedDelivery:
         last = next((e for e in reversed(self.events) if e.get("action") == "cleared"
                      and e.get("runId") in self.runs), {})
         run = self.run or last.get("runId") or self.submitted_run
+        counts = self.report.setdefault("deliveryCounts", safe_counts({}))
+        if complete:
+            try:
+                observed = delivery_counts(self.events, self.parent, self.handoff)
+                counts.update({k: n for k, n in observed.items() if isinstance(n, int)})
+            except (KeyError, TypeError):
+                pass
         if not run:
             return
         reports = [e for e in self.reports() if e.get("notification") == run]
@@ -334,8 +463,10 @@ class ScriptedDelivery:
                 data[key] = presence(seen)
         try:
             history = self.instance.thread_events(self.parent, deadline=deadline)
-            data.update(notice_evidence([e for e in history if e["createdAt"] <= before], run,
-                                        receipt.get("replyDigest")))
+            history = [e for e in history if e["createdAt"] <= before]
+            data.update(notice_evidence(history, run, receipt.get("replyDigest")))
+            observed = delivery_counts(None, self.parent, self.handoff, history)
+            counts.update({k: n for k, n in observed.items() if isinstance(n, int)})
         except Exception:
             pass  # Keep unknown observations unavailable.
         try:

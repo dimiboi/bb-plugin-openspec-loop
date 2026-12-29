@@ -30,6 +30,8 @@ Drift in reviewed planning content beyond task checkbox state, or in relevant ma
 
 ## Answer a decision or stop a run
 
+Open **Attempt history** to trace the finding, revision or repair and fresh independent check. **Follow current work** returns to the latest attempt. A waiting decision and a recorded answer awaiting resume are separate states.
+
 For a Loop decision, present its question, evidence and consequence once. Use the current `attempt` and `decision.id` from status with the handoff ID. For native BB permission, use the original interaction in the worker identified by `execution.workerId`, or follow the applicable permission policy.
 
 When BB records **Deny** before a command runs, Loop can treat that operation as settled. It requires the exact approval lifecycle and pending command to match the denied, interrupted completion in the same worker turn. A later start, an exit code, duration, output or missing or conflicting approval evidence defeats that proof. An interrupted command without an exit or exact proof of denial before execution remains a settlement blocker.
@@ -73,7 +75,7 @@ Read exact owner status and inspect the edits associated with `interruptedBaseli
 bb openspec-loop answer <handoff> <attempt> <decision> --adopt <fingerprint> [--answer <explanation>] --json
 ```
 
-The optional explanation is recorded as evidence. Loop checks the fingerprint at adoption, ordinary resume and the first clearance of the resumed attempt. The closeout card distinguishes a saved adoption awaiting resume or clearance from a pending decision. If the inputs changed before clearance, the decision remains available for inspection and the worker receives no grant. Inspect the new candidate before obtaining fresh authorization. The owner can leave the hold pending or restore the exact trusted inputs and resume once the usual checks pass. Adoption still requires fresh independent Review and Verify.
+The optional explanation is recorded as evidence. Loop checks the fingerprint at adoption, ordinary resume and the first clearance of the resumed attempt. The composer list distinguishes a saved adoption awaiting resume or clearance from a pending decision. If the inputs changed before clearance, the decision remains available for inspection and the worker receives no grant. Inspect the new candidate before obtaining fresh authorization. The owner can leave the hold pending or restore the exact trusted inputs and resume once the usual checks pass. Adoption still requires fresh independent Review and Verify.
 
 Fresh Review compares the live plan and partial work against the trusted inputs and write grants. The checker records checked tasks it cannot verify as evidence for Apply. Apply inspects the existing diff and verifies or redoes partial work before relying on it. Independent Verify then checks the result. If another interruption occurs while that work is still untrusted, Loop carries the original trusted inputs forward across resumes.
 

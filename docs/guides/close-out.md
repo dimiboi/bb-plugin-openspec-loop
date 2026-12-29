@@ -59,7 +59,7 @@ bb openspec-loop close <handoff> --abandon-unbound <attempt> --json
 
 Loop records `owner-closed` with the submission outcome unknown. A delayed launch cannot bind or obtain clearance after abandonment. This command applies only to initial reservations.
 
-For `owner-closed`, report the change, attempt, last phase, any escalated outcome or failure, and any unanswered decision. Use `ownerClosure.phase`, `ownerClosure.reason` and `execution.completion` for a failed dispatch. An uncertain dispatch holds the checkout. A missing reply or worker does not prove rejection. Repeated close and ordinary resume on a closed handoff return the saved evidence. Use the original handoff or run ID within the 30-day retention period.
+For `owner-closed`, report the change, attempt, last phase, any escalated outcome or failure, and any unanswered decision. Use `ownerClosure.phase`, `ownerClosure.reason` and `execution.completion` for a failed dispatch. An uncertain dispatch holds the checkout. A missing reply or worker does not prove rejection. Repeated close and ordinary resume on a closed handoff return the saved evidence. Released work leaves the composer list. Open the original preview or inspect the original handoff or run ID within the 30-day retention period. History keeps the exact calls, including superseded evidence. Use the owning parent for [private inspection](follow-progress.md#inspect-a-loop-attempt-in-bb). An open hold survives pruning.
 
 ### A deleted parent
 

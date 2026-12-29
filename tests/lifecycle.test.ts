@@ -22,6 +22,36 @@ async function reviewed(t: TestContext) {
   return { f, id, review };
 }
 
+test("exact evidence expires with its closed handoff after 30 days unless an archive hold protects it", async t => {
+  const { f, id, review } = await reviewed(t);
+  const run = review.h.run.id;
+  const inspect = async () => (await f.reload().status("parent", run))!.execution.acceptance;
+  const result = await inspect();
+  assert.deepEqual(result?.result, accepted);
+  const retention = 30 * 24 * 60 * 60 * 1000;
+  let now = Date.now() + retention + 1;
+  t.mock.method(Date, "now", () => now);
+  assert.deepEqual(await inspect(), result);
+  await f.api.close("parent", id);
+  const closed = current(f, id);
+  now = closed.closedAt! + retention;
+  assert.deepEqual(await inspect(), result);
+  f.db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)")
+    .run(closed.hostId, closed.workspace.planningRoot, id, "fixture-intent");
+  now++;
+  assert.deepEqual(await inspect(), result);
+  f.db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=?").run(id);
+  f.invalidated.length = 0;
+  await assert.rejects(inspect(), /Unknown Loop handoff/);
+  assert.ok(f.invalidated.some(tags => tags.includes("loop-executions:parent")));
+  assert.equal(f.api.execution.delivery({ ownerThreadId: "parent", handoffId: id }), null);
+  const later = (await f.api.start("parent", request))!;
+  assert.notEqual(later.handoff, id);
+  assert.equal(f.api.execution.details({ ownerThreadId: "parent", runId: run }), null);
+  assert.equal(f.store.find(id), undefined);
+  assert.equal(f.dispatches.length, 2);
+});
+
 test("a workerless Archive rejection survives reload and requires predecessor settlement for owner close", async t => {
   const { f, id, review } = await reviewed(t);
   await advanceTo(f, id, "apply");

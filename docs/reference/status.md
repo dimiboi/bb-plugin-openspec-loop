@@ -23,7 +23,7 @@ An omitted key is absent from JSON. A nullable key can be present as JSON `null`
 | `attempt` | Attempt ID for the returned run. | Always | No |
 | `runId` | Exact Loop run ID for the returned execution. | Always | No |
 | `execution` | Saved phase, selection, verified worker attachment, completion, cancellation and related evidence for this run. | Always | No |
-| `previewDirective` | Standalone BB preview for this exact Loop run. | Always | No |
+| `previewDirective` | Standalone instruction to display the delivery. | Only on the first successful reservation by `start`, including promotion or a subsequent launch failure. Absent from status. | No |
 | `phase` | Phase of the returned run. | Always | No |
 | `disposition` | Loop closeout result. See [Disposition](#disposition). | Always | No |
 | `checkoutReleased` | Whether this handoff released its checkout claim. | Always | No |
@@ -83,7 +83,7 @@ The report’s `execution` describes the exact run. Its `predecessor` is the pre
 | `deleted` | The worker was deleted before Loop saved an exact outcome. Checkout release requires the separate deleted-worker teardown proof. |
 | `rejected` | Loop proved rejection before worker creation. `failedDispatch` is true in the delivery report. |
 
-`execution.acceptance` is the saved result for this exact run and call, when accepted. `execution.notice` records Loop's notice delivery state and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
+`execution.acceptance` is the saved result for this exact run and call, when accepted. Use `execution.superseded` for later non-authoritative submissions. `execution.clearanceRefused` flags a saved refusal and `execution.beginRefusal` preserves its detail even after later clearance. Historical evidence does not grant permission to continue. `execution.notice` records Loop's notice delivery state and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
 
 `execution.notice.messageSequence` is the optional parent thread event sequence returned by BB for a sent notice. Use it to match the parent request and look up its acceptance separately. Queued sends, null sequences and lost replies leave the field absent.
 
@@ -113,7 +113,7 @@ After a failed live Verify before archive, `recovery.kind` can be `verify-only` 
 
 ## Held submission and quarantine
 
-`runId` and `previewDirective` identify a reserved Loop execution even when the worker never attaches. `execution.state` identifies that attempt's saved execution state. An exact older run lookup keeps that run's state and attachment. The parent emits the returned directive once per attempt. `failedDispatch` is set for a proved Loop rejection before worker creation. See [launch receipts](../guides/follow-progress.md#read-the-launch-receipt) and [the attempt UI](../guides/follow-progress.md#inspect-a-loop-attempt-in-bb).
+`runId` identifies a reserved Loop execution even when the worker never attaches. `execution.state` identifies that attempt's saved execution state. An exact older run lookup keeps that run's state and attachment. `failedDispatch` is set for a proved Loop rejection before worker creation. See [launch receipts](../guides/follow-progress.md#read-the-launch-receipt) and [the attempt UI](../guides/follow-progress.md#inspect-a-loop-attempt-in-bb).
 
 Read `execution.diagnostic` for an unproven launch. Uncertain dispatch retains the reservation and claims, and blocks redispatch and clearance. Exact abandonment applies only to an eligible initial reservation without execution evidence.
 
@@ -146,7 +146,7 @@ The card above the owning parent's composer reads saved records. For each handof
 7. Baseline adopted and awaiting resume or resumed clearance
 8. Checkout held for delivery
 
-A preparation shows as held for plan preparation. The card refreshes on saved changes and is hidden when there are no open records. The card and its RPC expose selectors, change names and typed hold reasons. Use exact owner status for questions, result details and inspection differences, and use the owning parent's CLI for controls.
+A preparation shows as held for plan preparation. The card refreshes on saved changes and is hidden when there are no open records. Promotion replaces the preparation in this list. The delivery view reads saved evidence in pages of up to 20 attempts. A missing or ambiguous link can leave history incomplete. Its local RPC checks owner, handoff and selected run together. These selectors cannot authenticate the viewing thread. The view omits briefs, questions, answers, original diagnostics, private results and permission details. See [local access](../guides/follow-progress.md#local-client-access). Use exact owner status for questions, result details and inspection differences, and use the owning parent's CLI for controls.
 
 ## Launch gate
 

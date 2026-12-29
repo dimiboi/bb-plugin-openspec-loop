@@ -465,3 +465,13 @@ fb00:fflig fb01:filig fb02:fllig fb03:ffilig fb04:ffllig 1d49c:Ascr 1d49e:Cscr 1
   const value = String.fromCodePoint(...codePoints.split(",").map((hex) => Number.parseInt(hex, 16)));
   for (const name of names) namedReferences.set(name, value);
 }
+
+test("parent guidance keeps delivery previews distinct from exact advance", () => {
+  const skill = readDoc("skills/openspec-loop/SKILL.md");
+  for (const phrase of ["winning start returns `previewDirective`", "once as a standalone line",
+    "Never invent or repeat a directive", "advance <completed-run-id>", "Yield quietly", "Do not resubmit",
+    "Report actionable holds, decisions and final disposition once", "explicitly asks for ongoing updates"])
+    assert.ok(skill.includes(phrase), phrase);
+  assert.match(readDoc("docs/reference/cli.md"), /Only the winning `start` returns `previewDirective`/);
+  assert.match(readDoc("docs/guides/start.md"), /open the saved delivery above the parent composer/);
+});

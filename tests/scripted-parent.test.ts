@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 // @ts-expect-error The ACP fixture is standalone Node JavaScript.
-import { scriptedParent } from "./fixtures/scripted-parent.mjs";
+import { admission, scriptedParent } from "./fixtures/scripted-parent.mjs";
 
 const handoff = "fixture-handoff";
 const thread = "thr_fixture_parent";
@@ -51,7 +51,6 @@ function fixture(t: TestContext, responses: Response[], concurrent = false) {
     wall: () => epoch + elapsed + wallDelta, clock: () => elapsed,
     sleep: async (ms: number) => { sleeps.push(ms); now(ms); },
     log: (action: string, value: Record<string, unknown>) => events.push({ action, ...value }),
-    launchReply: (action: string) => action,
     run: async (_cli: string, args: string[], ms: number) => {
       calls.push(args);
       caps.push(ms);
@@ -180,7 +179,7 @@ test("owner control answers the exact decision once for either Apply execution o
       { ...binding(next, current, "completed"), settling: { run: next, since: epoch }, decision: recorded.decision },
       binding(afterRevise, next, "running"), binding(afterRevise, next, "running")]);
     assert.equal((await f.result()).failure, undefined);
-    assert.equal(await f.parent.owner(owner()), "resume");
+    assert.equal(await f.parent.owner(owner()), undefined);
     assert.equal((await f.result(`OpenSpec Loop Review run ${next} ended (completed).`)).runId, afterRevise);
     assert.deepEqual(f.sleeps, [250]);
     assert.deepEqual(f.calls.map(args => args[1]),
@@ -207,12 +206,15 @@ test("stale owner control and a refused resume end without repeating any action"
 test("owner distinguishes a lost acknowledgement from expiry before dispatch", async t => {
   const waiting = { ...receipt, decision };
   const lost = fixture(t, [waiting, "{", waiting]);
-  assert.equal(JSON.parse(await lost.parent.owner(owner())).answerRecorded, "unavailable");
-  assert.equal(JSON.parse(await lost.parent.owner(owner())).failure, "owner-stale");
+  await lost.parent.owner(owner());
+  await lost.parent.owner(owner());
+  assert.equal(lost.events[0].answerRecorded, "unavailable");
+  assert.equal(lost.events[1].failure, "owner-stale");
   assert.deepEqual(lost.calls.map(args => args[1]), ["status", "answer", "status"]);
 
   const expired = fixture(t, [({ now }) => { now(1_000); return waiting; }]);
-  const report = JSON.parse(await expired.parent.owner(owner()));
+  await expired.parent.owner(owner());
+  const report = expired.events[0];
   assert.equal(report.failure, "deadline");
   assert.equal(report.answerRecorded, false);
   assert.deepEqual(expired.calls.map(args => args[1]), ["status"]);
@@ -284,6 +286,7 @@ if (args[1] === "status") {
   };
   const events = lines<Event>("events.jsonl");
   assert.match(stdout, /end_turn/);
+  if (scenario.startsWith("siblings")) assert.doesNotMatch(stdout, /agent_message_chunk/);
   const action = ownerTimeout ? "owner-failure" : marked ? "parent-report" : "loop-review-notice";
   assert.equal(events.filter(e => e.action === action).length, 1);
   return { events, report: events.find(e => e.action === action)!, root,
@@ -334,4 +337,38 @@ test("an unmarked ACP parent reports its exact Review completion without advanci
   const result = await replay(t, "unmarked", false);
   assert.equal(result.report.runId, current);
   assert.deepEqual(result.calls.map(call => call.args[1]), ["status"]);
+});
+
+test("admission emits only the winning delivery line even when replay also saw attachment", () => {
+  const replay = { ...successor, phase: "Review", execution: { ...successor.execution, workerId: "thr_fixture_child" } };
+  const previewDirective = `::openspec-loop-preview{handoff="${handoff}"}`;
+  const winner = { ...replay, previewDirective };
+  for (const pair of [[replay, winner], [winner, replay]]) {
+    const { launch, reply } = admission(pair, () => {});
+    assert.equal(launch, winner);
+    assert.deepEqual(reply.split("\n").filter((line: string) => line.includes("::")), [previewDirective]);
+  }
+  for (const state of ["held", "rejected"]) {
+    const { reply } = admission([{ ...winner, execution: { state, diagnostic: "Fixture diagnostic" } }], () => {});
+    assert.match(reply, /Checkout held. Fixture diagnostic/);
+    assert.doesNotMatch(reply, /Expect a BB completion notice/);
+    assert.equal(reply.split("\n").at(-1), previewDirective);
+  }
+  for (const pair of [[winner, winner], [replay, replay], [{ ...winner, previewDirective: "wrong" }, replay]])
+    assert.throws(() => admission(pair, () => {}), /one delivery directive/);
+});
+
+test("quiet successors and injected duplicates keep exact reports outside chat", async t => {
+  const f = fixture(t, [finishing, successor, history, closed, closed]);
+  const respond = (message: string) => f.parent.notice(message, matchNotice(message));
+  assert.equal(await respond(notice), undefined);
+  const control = `LOOP_FIXTURE_INJECTED_NOTICE ${epoch + 2_000} ${notice}`;
+  assert.equal(await respond(control), undefined);
+  assert.equal(await respond(notice), "Archive confirmed. Checkout released.");
+  assert.deepEqual(f.events.filter(e => e.action === "parent-report").map(e =>
+    [e.notification, e.runId, e.injected, !!e.replyDigest]), [
+    [current, next, false, false], [current, current, true, false], [current, current, false, true],
+  ]);
+  assert.deepEqual(f.calls.filter(args => args[1] === "advance").map(args => args[2]),
+    [current, current, current, current]);
 });

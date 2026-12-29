@@ -125,6 +125,8 @@ export interface PhaseExecution {
     error?: string;
     providerCause?: string;
   };
+  // Once the live refusal clears, keep it only as a diagnostic on its execution.
+  beginRefusal?: Handoff["beginRefusal"];
   latePermission?: PermissionBlocker;
   cancellation?: { workerId: string; at: number; source: "external" | "owner" | "abandoned";
     state: "requested" | "acknowledged" | "uncertain"; error?: string; claim?: { token: string; until: number } };
@@ -181,8 +183,14 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     e.dispatchedAt !== undefined ? "dispatching" : "reserved");
   const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.cancellation;
   const evidenceGap = e.cancellation && queueUnproven && !e.completion ? "queue-cancellation-unproven" : undefined;
-  const acceptance = r.acceptances?.filter(a => !a.superseded && a.run === e.id && a.attempt === e.attempt &&
-    a.call === e.call && a.phase === e.phase && a.child === workerId).at(-1);
+  const refusal = current && r.beginRefusal ? r.beginRefusal : e.beginRefusal;
+  const beginRefusal = workerId && refusal?.attempt === e.attempt && refusal.phase === e.phase &&
+    refusal.call === e.call && refusal.worker === workerId ? refusal : undefined;
+  const entries = r.acceptances?.filter(a => workerId && a.run === e.id && a.attempt === e.attempt &&
+    a.call === e.call && a.phase === e.phase && a.child === workerId);
+  const accepted = entries?.filter(a => !a.superseded);
+  const acceptance = accepted?.length === 1 ? accepted[0] : undefined;
+  const superseded = entries?.filter(a => a.superseded);
   const { claim, ...cancellation } = e.cancellation ?? {} as NonNullable<PhaseExecution["cancellation"]>;
   return {
     runId: e.id, handoffId: r.id, phase: e.phase, title: e.title, attempt: e.attempt, callId: e.call, predecessor: e.predecessor,
@@ -199,6 +207,8 @@ export function executionView(r: Handoff, e: PhaseExecution) {
       { archiveConfirmed: !!r.outcome, checkoutReleased: r.closed === true } : undefined,
     cancellation: e.cancellation && { ...cancellation, ...(claim && { leaseUntil: claim.until }) },
     notice: e.notice, cleanup: e.cleanup, acceptance,
+    ...(superseded?.length && { superseded }),
+    clearanceRefused: !!beginRefusal, beginRefusal,
     blocker: savedLaterPermission(r, e)?.kind ?? acceptance?.blocker?.kind,
     selection: e.selection, permissionMode: e.permissionMode,
   };

@@ -1,6 +1,6 @@
 // Deterministic ACP fixture. It runs only in the disposable BB project created
 // by the integration tests and uses the same bb commands as the packaged skill.
-import { scriptedParent } from "./scripted-parent.mjs";
+import { admission, scriptedParent } from "./scripted-parent.mjs";
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
 import { appendFileSync, cpSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -38,16 +38,9 @@ const guidanceControl = () => {
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
-function loopLaunchReply(command, launch) {
-  const { runId, phase, execution, previewDirective } = launch;
-  if (!execution.workerId || !execution.active) return JSON.stringify(launch);
-  const report = `${runId} is ${execution.state} (${phase}). Expect a BB completion notice. `
-    + `The owning parent uses bb openspec-loop advance ${runId} --json after completion.`;
-  log("parent-receipt", { command, runId, phase, preview: previewDirective, report });
-  return report + "\n\n" + previewDirective;
-}
 const delivery = existsSync(join(root, "scripted-delivery")) && scriptedParent({
-  root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, revision: revisionConfig, log, launchReply: loopLaunchReply,
+  root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, log,
+  revision: existsSync(join(root, "overlap-advance")) ? { notices: "review-pair" } : revisionConfig,
 });
 async function turn(prompt, update, sessionId) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
@@ -65,7 +58,7 @@ async function turn(prompt, update, sessionId) {
       const skill = (await invoke("skill", "show", own.id)).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
-      if (!["completion notice", "bb openspec-loop advance <completed-run-id> --json",
+      if (!["previewDirective", "completion notice", "bb openspec-loop advance <completed-run-id> --json",
         "End the turn after the receipt by default", "follow it through",
         "give one current progress report and end the turn", "explicitly asks for ongoing updates in chat",
         "send the first report as a user-visible assistant message before calling a wait tool",
@@ -94,6 +87,13 @@ async function turn(prompt, update, sessionId) {
         writeFileSync(delta, readFileSync(delta, "utf8").replaceAll("JSON greeting", "Structured greeting output"));
         log("scripted-parent-planned");
       }
+      if (existsSync(join(root, "drop-admission-reply"))) {
+        // Discard the real CLI response before the fixture can read any part of it.
+        execFileSync(process.env.BB_CLI || "bb", ["openspec-loop", "start", "show-greeting", "--json"],
+          { stdio: "ignore", timeout: 55_000 });
+        log("admission-reply-dropped");
+        return;
+      }
       // One named and one bare start: the bare form resolves the only active change and must replay the named one.
       const prepare = delivery ? (...name) => invoke("openspec-loop", "start", ...name) : (...name) =>
         new Promise((resolve, reject) =>
@@ -103,19 +103,16 @@ async function turn(prompt, update, sessionId) {
             (e, stdout, stderr) => (e ? reject(Error(stderr || e.message)) : resolve(JSON.parse(stdout))),
           ),
         );
-      const starts = [prepare("show-greeting"),
-        existsSync(join(root, "brief-control.json")) ? prepare("show-greeting") : prepare()];
+      const starts = [prepare("show-greeting")];
+      if (!existsSync(join(root, "review-only")))
+        starts.push(existsSync(join(root, "brief-control.json")) ? prepare("show-greeting") : prepare());
       const submissions = delivery ? (await Promise.allSettled(starts)).map(result => {
         if (result.status === "rejected") throw result.reason;
         return result.value;
       }) : await Promise.all(starts);
-      if (submissions[0].handoff !== submissions[1].handoff || submissions.some(v => v.submit))
-        throw Error("Concurrent submissions lost exclusivity.");
-      const launch = submissions.find(value => value.execution?.workerId);
-      if (!launch || submissions.some(value => value.runId !== launch.runId || value.attempt !== launch.attempt))
-        throw Error("Concurrent Loop start calls did not agree on the reservation.");
+      const { launch, reply } = admission(submissions, log);
       writeFileSync(join(root, "submission.json"), JSON.stringify(launch));
-      return loopLaunchReply("start", launch);
+      return reply;
     }
     if (
       !existsSync(join(root, "owner")) ||
@@ -139,12 +136,14 @@ async function turn(prompt, update, sessionId) {
           answered.decision.answer !== answer)
         throw Error("Expected an answered decision on the same Loop attempt before resume");
       log("owner-decision-answered", { decision: status.decision.id, runId: status.runId });
-      return loopLaunchReply("resume", bb("openspec-loop", "resume", handoff));
+      log("resume-receipt", { handoff, receipt: bb("openspec-loop", "resume", handoff) });
+      return;
     }
     if (message.includes("LOOP_FIXTURE_RESUME")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
       const receipt = bb("openspec-loop", "resume", handoff);
-      return loopLaunchReply("resume", receipt);
+      log("resume-receipt", { handoff, receipt });
+      return;
     }
     const oneOff = message.includes("How’s it going?");
     if (oneOff || message.includes("Send ongoing updates in chat while the run is active.")) {
@@ -172,28 +171,15 @@ async function turn(prompt, update, sessionId) {
       if (existsSync(join(root, "direct-delivery"))) {
         // Force the driver to perform the explicit Archive observation in the interruption controls.
         let receipt;
-        if (phase === "Review" && existsSync(join(root, "overlap-advance"))) {
-          const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
-            ["openspec-loop", "advance", runId, "--json"],
-            (error, stdout, stderr) => error ? reject(Error(stdout || stderr)) : resolve(JSON.parse(stdout))));
-          const results = await Promise.allSettled([advance(), advance()]);
-          const replies = results.filter(result => result.status === "fulfilled").map(result => result.value);
-          receipt = replies.find(value => value.execution?.workerId && value.execution.predecessor === runId);
-          const sameSuccessor = !!receipt && replies.every(value => value.handoff === receipt.handoff &&
-            (value.runId === runId || value.runId === receipt.runId && value.attempt === receipt.attempt));
-          log("overlapping-advances", { sameSuccessor, commandFailures: results.length - replies.length });
-          if (!sameSuccessor) throw Error("Overlapping advances did not establish one exact successor.");
-        } else if (phase !== "Archive" || !existsSync(join(root, "defer-archive-inspection"))) {
+        if (phase !== "Archive" || !existsSync(join(root, "defer-archive-inspection"))) {
           receipt = bb("openspec-loop", "advance", runId);
         }
         log("loop-phase-notice", { phase, runId, successor: receipt?.runId, receipt });
-        if (existsSync(join(root, "packaged-matrix")) && receipt?.runId !== runId && receipt?.execution?.active)
-          return loopLaunchReply("advance", receipt);
-        return JSON.stringify(receipt ?? { runId });
+        return;
       }
       const status = bb("openspec-loop", "status", runId);
       log("loop-review-notice", { runId, state: status.execution?.state, accepted: !!status.execution?.acceptance });
-      return JSON.stringify(status);
+      return;
     }
     return "ready";
   }
@@ -399,7 +385,9 @@ async function turn(prompt, update, sessionId) {
     writeFileSync(file, readFileSync(file, "utf8").replaceAll("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
     if (existsSync(join(root, "greeting-control"))) {
-      writeFileSync(join(checkout, "greet.mjs"), readFileSync(new URL("./greeting-applied.mjs", import.meta.url)));
+      const source = readFileSync(new URL("./greeting-applied.mjs", import.meta.url), "utf8");
+      writeFileSync(join(checkout, "greet.mjs"), existsSync(join(root, "repair-greeting"))
+        ? source.replace("{ message }", "{ greeting: message }") : source);
     }
   }
   if (stage === "Revise" && existsSync(join(root, "revise-drift-plan")))
@@ -451,7 +439,17 @@ async function turn(prompt, update, sessionId) {
   let greetingChecks;
   if (stage === "Verify" && existsSync(join(root, "greeting-control"))) {
     const output = (...args) => execFileSync(process.execPath, ["greet.mjs", ...args], { cwd: checkout, encoding: "utf8" });
-    if (output("Ada") !== "Hello, Ada!\n" || JSON.stringify(JSON.parse(output("--json", "Ada"))) !== JSON.stringify({message: "Hello, Ada!"}))
+    const json = JSON.parse(output("--json", "Ada"));
+    if (existsSync(join(root, "repair-greeting"))) {
+      if (json.greeting !== "Hello, Ada!" || Object.hasOwn(json, "message"))
+        throw Error("The control did not reproduce the incorrect JSON key.");
+      unlinkSync(join(root, "repair-greeting"));
+      const response = phase("result", { result: { destination: "iterate", reason: "JSON output violates the plan.",
+        checks: ["node greet.mjs --json Ada"], findings: [{ location: "greet.mjs",
+          evidence: "The JSON object uses greeting.", expected: "Return the greeting under message." }] } });
+      return { phaseResult: issuedResult(response), stage, runId };
+    }
+    if (output("Ada") !== "Hello, Ada!\n" || JSON.stringify(json) !== JSON.stringify({message: "Hello, Ada!"}))
       throw Error("Greeting acceptance failed");
     execFileSync(process.execPath, ["--test", "greet.test.mjs"], { cwd: checkout });
     if (revisionConfig) {

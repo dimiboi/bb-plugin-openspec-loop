@@ -236,7 +236,7 @@ export interface Record {
   latest?: Omit<Acceptance, "run"> & {
     at?: number;
   };
-  // Latest accepted verdicts and earlier verdicts referenced by decisions, newest last.
+  // Exact results and blocked resubmissions in acceptance order, retained with this handoff.
   acceptances?: Acceptance[];
   // Each checker's last findings round. `repaired` is set once a writer accepted a repair after those findings.
   progress?: { [stage in "Review" | "Verify"]?: { rounds: number; fingerprint: string; repaired: boolean } };
@@ -317,9 +317,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   };
   // Rows without closedAt never match, and a hold keeps its handoff.
   const prune = () => {
-    db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
-      AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)`)
-      .run(Date.now() - retention);
+    const removed = db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
+      AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)
+      RETURNING json_extract(body,'$.owner') AS owner`)
+      .all(Date.now() - retention) as { owner: string }[];
+    for (const owner of new Set(removed.map(row => row.owner))) onChange?.(owner);
     db.prepare(`DELETE FROM workflow_preparations WHERE
       (json_extract(body,'$.released')=1 AND json_extract(body,'$.releasedAt')<?)
       OR (json_extract(body,'$.promoted')=1 AND id NOT IN (SELECT id FROM workflow_handoffs))`)

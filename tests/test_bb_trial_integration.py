@@ -36,6 +36,12 @@ class TrialIntegrationTests(unittest.TestCase):
             self.assertNotEqual(first["scripted"]["reviewDirectionSha256"], second["scripted"]["reviewDirectionSha256"])
             for report in (first, second):
                 self.assertEqual(report["package"]["sha256"], report["package"]["installedSha256"])
+                counts = report["deliveryCounts"]
+                self.assertEqual((counts["receivedDirectives"], counts["assistantDirectives"]), (1, 1))
+                self.assertEqual((counts["assistantMessages"], counts["finalDispositions"]), (2, 1))
+                self.assertEqual((counts["workerTurns"], counts["fixtureReports"], counts["acceptedNotices"]), (4, 4, 4))
+                self.assertEqual((counts["renderedPreviews"], counts["interventionCount"]), ("unavailable", 0))
+                self.assertEqual(counts["advanceReceipts"], 4 + counts["settlementRechecks"])
                 self.assertTrue(report["cleanup"]["portsClosed"])
                 self.assertTrue(report["cleanup"]["servicesStopped"])
             def broken(instance, report, timeout):

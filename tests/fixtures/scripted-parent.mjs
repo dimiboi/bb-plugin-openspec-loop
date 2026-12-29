@@ -6,7 +6,6 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const settlementWindow = 10 * 60_000;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
-const active = receipt => receipt.execution?.active === true;
 
 class Failure extends Error {
   constructor(category, uncertain = false) {
@@ -52,7 +51,25 @@ function receiptFor(value, handoff) {
   return value;
 }
 
-export function scriptedParent({ root, cli, thread, revision, log, launchReply,
+export function admission(submissions, log) {
+  const winners = submissions.filter(value => Object.hasOwn(value, "previewDirective"));
+  for (const { handoff, runId, attempt, previewDirective } of submissions)
+    log("start-receipt", { handoff, runId, attempt, previewDirective });
+  const launch = winners[0];
+  if (winners.length !== 1 || launch.previewDirective !== `::openspec-loop-preview{handoff="${launch.handoff}"}` ||
+      !launch.runId || !launch.execution || submissions.some(v => v.submit || v.handoff !== launch.handoff ||
+        v.runId !== launch.runId || v.attempt !== launch.attempt))
+    throw Error("Expected one delivery directive and one shared Review reservation.");
+  const { runId, phase, execution, previewDirective } = launch;
+  const progress = execution.workerId
+    ? (execution.active ? "Expect a BB completion notice." : "Check the BB completion notice.")
+      + ` The owning parent uses bb openspec-loop advance ${runId} --json after completion.`
+    : `Checkout held. ${execution.diagnostic ?? execution.completion?.error ?? "Inspect exact owner status."}`;
+  const report = `${runId} is ${execution.state} (${phase}). ${progress}`;
+  return { launch, reply: report + "\n\n" + previewDirective };
+}
+
+export function scriptedParent({ root, cli, thread, revision, log,
   wall = Date.now, clock = () => performance.now(), sleep = delay, run = execute }) {
   const submitted = () => JSON.parse(readFileSync(join(root, "submission.json"), "utf8")).handoff;
   const answered = new Set();
@@ -147,7 +164,7 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
   }
 
   async function notice(message, match) {
-    const [text, , notification] = match;
+    const [text, phase, notification] = match;
     const handoff = submitted();
     const injected = message.includes("LOOP_FIXTURE_INJECTED_NOTICE");
     const control = /LOOP_FIXTURE_INJECTED_NOTICE (\d+) (OpenSpec Loop [^\r\n]+? ended \(\w+\)\.)/.exec(message);
@@ -158,21 +175,23 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
       const limit = injected
         ? budget(control?.[2] === text ? control[1] : undefined, "control-deadline")
         : budget(readDeadline(root));
+      let batch = 0;
       const advance = async () => {
         try {
           const output = await command(limit, ["openspec-loop", "advance", notification,
             ...(cliMode === "text" ? [] : ["--json"])]);
           const receipt = receiptFor(parse(output), handoff);
-          log("advance-receipt", { ...context, cliMode, receipt });
+          log("advance-receipt", { ...context, batch, cliMode, receipt });
           return { receipt };
         } catch (error) {
           if (!(error instanceof Failure)) throw error;
-          log("advance-failure", { ...context, cliMode, failure: error.message, uncertain: error.uncertain });
+          log("advance-failure", { ...context, batch, cliMode, failure: error.message, uncertain: error.uncertain });
           return { failure: error.message };
         }
       };
 
-      let attempts = revision?.notices === "concurrent" ? 2 : 1;
+      const concurrent = revision?.notices === "concurrent" || (revision?.notices === "review-pair" && phase === "Review");
+      let attempts = concurrent ? 2 : 1;
       let firstSince;
       for (;;) {
         const outcomes = await Promise.all(Array.from({ length: attempts }, advance));
@@ -193,6 +212,7 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
         }
         await sleep(Math.min(250, remaining(limit)));
         remaining(limit);
+        batch++;
         attempts = 1;
       }
     } catch (error) {
@@ -200,9 +220,15 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
       failure = error.message;
     }
     const report = { ...receipt, ...context, notice: text, ...(failure && { failure }) };
-    const reply = !injected && !failure && receipt?.runId && receipt.runId !== notification && active(receipt)
-      ? launchReply("advance", receipt) : JSON.stringify(report);
-    log("parent-report", { ...report, replyDigest: createHash("sha256").update(reply).digest("hex") });
+    let reply;
+    if (!injected) {
+      if (failure) reply = `Loop needs inspection for ${notification} (${failure}).`;
+      else if (receipt.runId === notification && receipt.disposition === "confirmed-archive" && receipt.checkoutReleased)
+        reply = "Archive confirmed. Checkout released.";
+      else if (receipt.runId === notification && receipt.decision && !receipt.decision.answer)
+        reply = `Decision needed for ${notification}. ${receipt.decision.question}`;
+    }
+    log("parent-report", { ...report, ...(reply && { replyDigest: createHash("sha256").update(reply).digest("hex") }) });
     return reply;
   }
 
@@ -248,13 +274,13 @@ export function scriptedParent({ root, cli, thread, revision, log, launchReply,
       const result = receiptFor(await json(limit, "openspec-loop", "resume", handoff), handoff);
       if (!result.runId || result.runId === status.runId || result.attempt === status.attempt)
         throw new Failure("resume-refused");
-      return launchReply("resume", result);
+      log("resume-receipt", { handoff, predecessor: target.runId, receipt: result });
     } catch (error) {
       if (!(error instanceof Failure)) throw error;
       const runId = typeof target?.runId === "string" ? target.runId : null;
       const report = { handoff, runId, failure: error.message, stage, answerRecorded, uncertain: error.uncertain };
       log("owner-failure", report);
-      return JSON.stringify(report);
+      return `Loop needs inspection after ${stage} (${error.message}).`;
     }
   }
 

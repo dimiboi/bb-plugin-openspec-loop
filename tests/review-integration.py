@@ -5,13 +5,17 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 
-from bb_test_instance import (DisposableBB, WaitTimeout, archive_closeout, bounded_cli, copy_package,
+from bb_test_instance import (DisposableBB, WaitTimeout, archive_closeout, bounded_cli, copy_package, rpc,
                               disposable_workers_stopped, fixture_events, packaged_boundaries, packaged_observer,
                               qualify_stock_guard, stop_on_signals, time_left, until)
-from bb_trial import configure_greeting_fixture, seed
+from bb_trial import cleanup_details, configure_greeting_fixture, seed
+from bb_live_probe import classify_interventions, completion_notices, notice_request_ids, starting_notice
+from bb_scripted_delivery import assistant_messages, delivery_counts, directive, fixture_notice
+from bb_trial_evidence import phase_observation
 
 
 def milestone_package(root):
@@ -24,8 +28,10 @@ def milestone_package(root):
     return package
 
 
-def run(root, case="review"):
+def run(root, case="review", cleanup=None):
     instance = DisposableBB(root, enable_workflows=False, extra_env=packaged_observer(root))
+    if cleanup is not None:
+        instance.cleanup = cleanup
     seed(instance.checkout)
     with instance:
         bb = instance.bb
@@ -33,15 +39,23 @@ def run(root, case="review"):
         qualify_stock_guard(instance)
         package = milestone_package(root)
         bb("plugin", "install", str(package), "--yes")
+        review = case in ("review", "lost-admission")
+        if review:
+            (root / "review-only").touch()
+            (root / "pause-first").touch()
+            if case == "lost-admission":
+                (root / "drop-admission-reply").touch()
         parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
                     "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",
-                    "--prompt", "Ready")
+                    "--prompt", "LOOP_FIXTURE_START" if review else "Ready")
         owner = parent.get("thread", parent)["id"]
         (root / "owner").write_text(owner)
         context = {"BB_THREAD_ID": owner}
         bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s", context=context)
         environment = bb("thread", "show", owner)["environment"]["id"]
-        if case != "review":
+        if case == "lost-admission":
+            evidence = lost_admission(instance, context)
+        elif not review:
             evidence = direct_delivery(instance, context, case)
         else:
             evidence = review_only(instance, context, environment)
@@ -55,11 +69,56 @@ def run(root, case="review"):
     return {**evidence, "workflows": "disabled", "stockAttempts": 0, "cleanup": instance.cleanup}
 
 
+def review_counts(instance, owner, history):
+    attempt, = instance.loop_attempts(owner)
+    matches = completion_notices(history, owner, [attempt])
+    handling, = matches
+    assert handling and fixture_notice(handling["notice"], attempt["runId"]) and starting_notice(history, handling)
+    worker = instance.thread_events(attempt["workerId"])
+    phase_observation(instance, attempt, events=worker)
+    counts = delivery_counts(fixture_events(instance.root), owner, attempt["handoffId"], history)
+    interventions = classify_interventions({"parent": history, "worker": worker}, notice_ids=notice_request_ids(matches))
+    assert interventions["count"] == 0
+    counts.update(parentWakeUps=1, acceptedNotices=1, interventionCount=interventions["count"],
+                  workerTurns=sum(e["type"] == "turn/completed" for e in worker))
+    return counts
+
+
+def lost_admission(instance, context):
+    root, bb, owner = instance.root, instance.bb, context["BB_THREAD_ID"]
+    dropped, = [e for e in fixture_events(root) if e["action"] == "admission-reply-dropped"]
+    assert dropped["thread"] == owner and not (root / "submission.json").exists()
+    attempt, = instance.loop_attempts(owner)
+    assert attempt["phase"] == "Review" and attempt["workerId"]
+    (root / "pause-first").unlink()
+    until(lambda: any(e["action"] == "loop-review-notice" and e["runId"] == attempt["runId"]
+                      for e in fixture_events(root)), timeout=45)
+    bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s")
+    instance.restart()
+    row, = rpc(bb, root, "closeout", {"threadId": owner})["rows"]
+    assert row["kind"] == "handoff" and row["id"] == attempt["handoffId"]
+    view = rpc(bb, root, "loopDeliveryView", dict(ownerThreadId=owner, handoffId=row["id"]))["delivery"]
+    assert view["current"]["runId"] == attempt["runId"]
+    receipt = bb("openspec-loop", "status", row["id"], context=context)
+    assert receipt["runId"] == attempt["runId"] and "previewDirective" not in receipt
+    assert receipt["execution"]["workerId"] == attempt["workerId"] and not receipt["checkoutReleased"]
+    history = instance.thread_events(owner)
+    counts = review_counts(instance, owner, history)
+    assert counts["receivedDirectives"] == counts["assistantDirectives"] == counts["assistantMessages"] == 0
+    assert not any(e["action"] == "start-receipt" for e in fixture_events(root))
+    assert len(instance.loop_attempts(owner)) == 1
+    spawn, = [e for e in packaged_boundaries(root) if e["action"] == "spawn-request"]
+    assert spawn["metadata"]["runId"] == attempt["runId"]
+    return dict(case="lost-admission", deliveryCounts=counts, childDispatches=1, recoveredAfterRestart=True)
+
+
 def review_only(instance, context, environment):
     root, bb, owner = instance.root, instance.bb, context["BB_THREAD_ID"]
-    (root / "pause-first").touch()
-    launch = bb("openspec-loop", "start", "show-greeting", context=context)
+    launch = json.loads((root / "submission.json").read_text())
     run_id = launch["runId"]
+    assert launch["previewDirective"] == directive(launch["handoff"])
+    message, = assistant_messages(instance.thread_events(owner))
+    assert message["data"]["item"]["text"].splitlines()[-1] == launch["previewDirective"]
     try:
         assert run_id.startswith("loop_") and launch["phase"] == "Review", launch
         until(lambda: any(row.get("action") == "cleared" and row.get("runId") == run_id
@@ -72,16 +131,8 @@ def review_only(instance, context, environment):
     finally:
         (root / "pause-first").unlink(missing_ok=True)
     # Await the real lifecycle notice without polling Loop status to drive reconciliation.
-    try:
-        until(lambda: any(row.get("action") == "loop-review-notice" and row.get("runId") == run_id
-                          for row in fixture_events(root)), timeout=25)
-    except WaitTimeout as error:
-        requests = [event for event in instance.thread_events(owner) if event["type"] in
-                    ("client/turn/requested", "client/turn/rejected", "turn/input/accepted", "turn/completed")]
-        trace = [{"type": event["type"], "data": {key: event["data"][key] for key in
-                  ("originPluginId", "requestId", "clientRequestId", "status", "reason", "input") if key in event["data"]}}
-                 for event in requests]
-        raise AssertionError(f"Parent did not act on the completion notice. Turn evidence: {trace}") from error
+    until(lambda: any(row.get("action") == "loop-review-notice" and row.get("runId") == run_id
+                      for row in fixture_events(root)), timeout=25)
     bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s", context=context)
     receipt = bb("openspec-loop", "status", run_id, context=context)
     saved = receipt["execution"]
@@ -99,7 +150,14 @@ def review_only(instance, context, environment):
     assert len(notices) == 1 and notices[0]["thread"] == owner and notices[0]["accepted"] is True, notices
     assert receipt["checkoutReleased"] is False
     assert (instance.checkout / "openspec/changes/show-greeting").is_dir()
-    return {"review": "accepted", "parentNotice": "sent"}
+    history = instance.thread_events(owner)
+    assert assistant_messages(history) == [message] and "previewDirective" not in receipt
+    view = rpc(bb, root, "loopDeliveryView", dict(ownerThreadId=owner, handoffId=launch["handoff"],
+                                               runId=run_id))["delivery"]
+    assert view["selected"]["workerId"] == worker and view["selected"]["outcome"] == "next"
+    counts = review_counts(instance, owner, history)
+    assert counts["receivedDirectives"] == counts["assistantDirectives"] == counts["assistantMessages"] == 1
+    return dict(review="accepted", parentNotice="sent", deliveryCounts=counts)
 
 
 def prepared_review(instance, context):
@@ -148,6 +206,10 @@ def prepared_review(instance, context):
     def loop(*args):
         reply = bb("openspec-loop", *args, context=context)
         without_brief(reply)
+        if args[0] == "start":
+            assert reply["previewDirective"] == directive(handoff)
+        else:
+            assert "previewDirective" not in reply
         return reply
 
     preparation = bb("openspec-loop", "prepare", "show-greeting", "--existing-plan", "--brief", brief, context=context)
@@ -200,6 +262,11 @@ def prepared_review(instance, context):
     for index, direction in enumerate(directions):
         decision = complete(before, "Revise" if index == 0 else "Review", "escalate", escalation, request)
         assert decision["decision"]["evidence"] == request["evidence"]
+        view = rpc(bb, root, "loopDeliveryView", dict(ownerThreadId=owner, handoffId=handoff,
+                                                    runId=decision["runId"]))["delivery"]
+        without_brief(view)
+        assert view["selected"]["runId"] == decision["runId"]
+        assert not any(text in json.dumps(view) for text in [request["question"], request["evidence"], *directions])
         decision_id = decision["decision"]["id"]
         assert loop("answer", handoff, decision["attempt"], decision_id, "--answer", direction) == {"accepted": True}
         answers.append({"id": decision_id, "answer": direction})
@@ -307,11 +374,31 @@ def direct_delivery(instance, context, case):
             "nativeInvocations": invocations}
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=("review", "lost-admission", "matching", "conflict", "stop"), default="review")
+    case = parser.parse_args(argv).case
+    cleanup = {}
+    root = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="loop-review-") as temporary:
+            root = Path(temporary)
+            result = run(root, case, cleanup)
+    except Exception as error:
+        # CLI errors and failed assertions can contain entire private receipts.
+        if root is not None:
+            cleanup.setdefault("workersStopped", None)
+            with contextlib.suppress(OSError, WaitTimeout, subprocess.SubprocessError):
+                cleanup["workersStopped"] = disposable_workers_stopped(root)
+        category = "timeout" if isinstance(error, (WaitTimeout, TimeoutError, subprocess.TimeoutExpired)) else (
+            "assertion" if isinstance(error, AssertionError) else "command")
+        cleanup["temporaryRootRemoved"] = root is None or not root.exists()
+        print(json.dumps(dict(case=case, status="failed", category=category, cleanup=cleanup_details(cleanup))))
+        return 1
+    print(json.dumps({**result, "temporaryRootRemoved": not root.exists()}))
+    return 0
+
+
 if __name__ == "__main__":
     stop_on_signals()
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("review", "matching", "conflict", "stop"), default="review")
-    case = parser.parse_args().case
-    with tempfile.TemporaryDirectory(prefix="loop-review-") as temporary:
-        result = run(Path(temporary), case)
-    print(json.dumps({**result, "temporaryRootRemoved": not Path(temporary).exists()}))
+    raise SystemExit(main())

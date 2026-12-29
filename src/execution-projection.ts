@@ -1,8 +1,29 @@
 import type { PhaseExecution } from "./execution-record.ts";
-import type { Record as Handoff } from "./handoffs.ts";
+import type { Answer, Record as Handoff } from "./handoffs.ts";
 
 export function currentExecution(r: Handoff) {
   return r.executions?.find(e => e.attempt === r.args.attempt);
+}
+
+export function ownerAnswers(r: Handoff): Answer[] {
+  const answers = [...(r.answers ?? r.args.answers ?? [])];
+  if (r.decision?.answer && !answers.some((a) => a.id === r.decision!.id))
+    answers.push({ ...r.decision, answer: r.decision.answer });
+  return answers;
+}
+
+export function pendingRevision(r: Handoff) {
+  const revision = r.decision?.planRevision
+    ? r.decision
+    : ownerAnswers(r)
+        .reverse()
+        .find((a) => a.planRevision);
+  return revision?.id !== r.reviewedDecision ? revision : undefined;
+}
+
+export function deliveryDisposition(r: Handoff) {
+  return r.outcome ? "confirmed-archive" : r.staleRelease ? "stale-released" : r.ownerClosure ? "owner-closed"
+    : r.closed ? "owner-resolved" : r.inspection ? "inspection" : "pending";
 }
 
 export function savedLaterPermission(r: Handoff, e: PhaseExecution) {
@@ -14,4 +35,29 @@ export function savedLaterPermission(r: Handoff, e: PhaseExecution) {
     entry.call === e.call && entry.phase === e.phase && entry.child === workerId &&
     entry.blocker?.kind === "permission" && entry.blocker.interactionId)?.blocker;
   if (blocker?.kind === "permission") return blocker;
+}
+
+export class AncestryConflict extends Error {}
+
+export function attemptChain(r: Handoff, runId: string): PhaseExecution[] {
+  const executions = r.executions ?? [];
+  const head = currentExecution(r);
+  const byId = new Map(executions.map(e => [e.id, e]));
+  const unique = (values: string[]) => new Set(values).size === executions.length;
+  if (!head || head.predecessor !== r.predecessor || byId.size !== executions.length ||
+      !unique(executions.map(e => e.call)) || !unique(executions.map(e => e.attempt)))
+    throw new AncestryConflict("Conflicting Loop attempt ancestry for " + r.id);
+  const ordered: PhaseExecution[] = [];
+  const seen = new Set<string>();
+  for (let cursor: string | null = head.id; cursor !== null;) {
+    const attempt = byId.get(cursor);
+    if (!attempt || seen.has(cursor)) throw new AncestryConflict("Missing or conflicting predecessor attempt " + cursor);
+    seen.add(cursor);
+    ordered.push(attempt);
+    cursor = attempt.predecessor;
+  }
+  if (ordered.length !== executions.length) throw new AncestryConflict("Unaccounted Loop attempts for " + r.id);
+  const offset = ordered.findIndex(e => e.id === runId);
+  if (offset < 0) throw new AncestryConflict("Missing exact Loop attempt " + runId);
+  return ordered.slice(offset);
 }
