@@ -83,7 +83,7 @@ The report’s `execution` describes the exact run. Its `predecessor` is the pre
 | `deleted` | The worker was deleted before Loop saved an exact outcome. Checkout release requires the separate deleted-worker teardown proof. |
 | `rejected` | Loop proved rejection before worker creation. `failedDispatch` is true in the delivery report. |
 
-`execution.workerDeleted` is true when Loop observes worker deletion. The panel removes the worker link. Status preserves the verified worker ID, any saved completion, result and timing. Settlement still requires separate teardown proof.
+`execution.workerDeleted` is true when Loop observes worker deletion. Loop refuses further live actions for that worker, including Stop and native Archive authorization. The panel removes the worker link and stops the running clock. Status preserves the verified worker ID, any saved completion, result and timing. Without a saved completion, the view shows `deleted` and leaves the finish time unknown. Settlement still requires separate teardown proof.
 
 `execution.acceptance` is the saved result for this exact run and call, when accepted. Use `execution.superseded` for later non-authoritative submissions. `execution.clearanceRefused` flags a saved refusal and `execution.beginRefusal` preserves its detail even after later clearance. Historical evidence does not grant permission to continue. `execution.notice` records Loop's notice delivery state and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
 

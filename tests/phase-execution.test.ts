@@ -1055,6 +1055,53 @@ test("an acceptance missing its request link cannot supply fresh clearance", asy
   assert.equal(f.saved().writerEvidence.grants.length, 1);
 });
 
+// A second panel's failed Stop can prove deletion without recording a terminal outcome.
+async function observeDeletion(f: ReturnType<typeof harness>, runId: string, worker: string) {
+  f.hooks.thread = id => {
+    if (id === worker) throw new experimental_BbHttpError({
+      status: 404, code: "thread_not_found", message: "Thread not found", body: null,
+    });
+  };
+  try {
+    assert.deepEqual(await uiClient(f.reload()).stop(runId, worker), { cancellationRecorded: false });
+  } finally {
+    delete f.hooks.thread;
+  }
+}
+
+test("deletion after the final dispatch read blocks live Review actions and panel Stop", async t => {
+  for (const action of ["begin", "result", "queued", "running"] as const) await t.test(action, async t => {
+    const f = action === "queued" ? (await queuedFixture(t)).f : fixture(t);
+    if (action !== "queued") await f.api.start(parentId, request);
+    if (action === "result") await f.begin();
+    const runId = f.saved().boundRunId!;
+    const before = currentExecution(f.saved())!;
+    afterDispatchRead(f, workerId, action === "running" ? 1 : 2, () => observeDeletion(f, runId, workerId));
+    if (action === "begin" || action === "result") await assert.rejects(f[action](), liveRefusal);
+    else assert.deepEqual(await uiClient(f.api).stop(runId), { cancellationRecorded: false });
+    const saved = f.saved();
+    const attempt = currentExecution(saved)!;
+    assert.equal(attempt.workerDeleted, true);
+    assert.deepEqual(attempt.dispatch, before.dispatch);
+    assert.equal(attempt.completion, undefined);
+    assert.equal(attempt.deletionProof, undefined);
+    assert.equal(attempt.cancellation, undefined);
+    assert.equal(saved.writerEvidence.grants.length, Number(action === "result"));
+    assert.equal(saved.acceptances?.length ?? 0, 0);
+    assert.equal(saved.closed, undefined);
+    assert.deepEqual(f.stopped, []);
+    const reloaded = uiClient(f.reload());
+    const view = (await reloaded.details(runId))!;
+    assert.equal(view.workerDeleted, true);
+    assert.equal(view.state, "deleted");
+    assert.equal(view.active, false);
+    assert.equal(view.canStop, false);
+    assert.equal(view.startedAt, before.dispatch?.startedAt ?? null);
+    assert.equal(view.finishedAt, null);
+    assert.deepEqual(await reloaded.active(), []);
+  });
+});
+
 test("live Review actions use current dispatch evidence at commit", async t => {
   for (const action of ["begin", "result", "stop"] as const) {
     for (const history of ["unchanged", "request only", ...competingHistories] as const) await t.test(`${action} / ${history}`, async t => {
@@ -1161,7 +1208,7 @@ test("sparse session observations fence Review grants and results", async t => {
 });
 
 test("native Archive can authorize only with the same unique live dispatch", async t => {
-  const histories = ["matching start", "matching request", "missing start", "request only", ...competingHistories,
+  const histories = ["matching start", "matching request", "missing start", "request only", "deleted", ...competingHistories,
     "partial competing start", "duplicate acceptance", "matching sessions without request", "provider contradiction without request"] as const;
   for (const history of histories) await t.test(history, async t => {
     const f = harness(t);
@@ -1181,6 +1228,12 @@ test("native Archive can authorize only with the same unique live dispatch", asy
     let inspected = false;
     if (history === "request only") {
       f.hooks.rewriteEvents = ({ threadId, rows }) => threadId === thread ? rows.slice(0, 1) : rows;
+    } else if (history === "deleted") {
+      f.hooks.processIdentity = async () => {
+        await observeDeletion(f, h.run.id, thread);
+        inspected = true;
+        return {};
+      };
     } else {
       f.hooks.processIdentity = async () => {
         if (history === "matching request" || history === "partial competing start" || history === "duplicate acceptance" ||
@@ -1210,6 +1263,11 @@ test("native Archive can authorize only with the same unique live dispatch", asy
     else await assert.rejects(authorize(), liveRefusal);
     assert.equal(inspected, history !== "request only");
     const saved = f.store.get(handoff);
+    if (history === "deleted") {
+      assert.equal(currentExecution(saved)?.workerDeleted, true);
+      assert.equal(currentExecution(saved)?.completion, undefined);
+      assert.equal(currentExecution(saved)?.cancellation, undefined);
+    }
     assert.equal(!!saved.intent, eligible);
     assert.equal(saved.nativePid, eligible ? 4321 : undefined);
     assert.equal(f.store.archiveHold(saved.hostId, saved.workspace.planningRoot)?.handoff, eligible ? handoff : undefined);

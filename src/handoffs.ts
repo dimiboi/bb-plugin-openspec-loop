@@ -466,7 +466,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return { record: r, submit: true };
     },
   );
-  // Quarantine has operation-specific guards. Notice, cleanup and worker navigation are independent of authority.
+  // Quarantine has operation-specific guards. Historical updates can merge worker deletion
+  // alongside notice and cleanup. matchesDispatchTarget checks deletion for the exact live action.
   function sameRow(row: Record, expected: Record, options?: {
     allowTeardownWitness?: boolean; allowStop?: boolean;
   }) {

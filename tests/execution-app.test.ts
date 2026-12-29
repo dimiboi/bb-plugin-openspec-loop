@@ -343,7 +343,7 @@ test("Loop delivery preview, composer and action tab", async t => {
     ] as const) {
       value = delivery({
         ...completed, state, workerId: state === "deleted" ? worker : null, workerDeleted: state === "deleted",
-        startedAt: null, outcome: null,
+        startedAt: state === "deleted" ? completed.startedAt : null, finishedAt: null, outcome: null,
         diagnostic: state === "held" ? "Attachment is unverified." : null,
       });
       assert.match(preview(), new RegExp(label));

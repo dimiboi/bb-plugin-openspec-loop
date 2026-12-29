@@ -88,7 +88,7 @@ export function sameLiveDispatch(before: LiveDispatch, after: LiveDispatch) {
 }
 
 export function matchesDispatchTarget(e: PhaseExecution, { runId, workerId, target }: InspectedDispatch) {
-  if (e.id !== runId || e.attachment?.workerId !== workerId || e.completion || e.workerArchivedAt != null)
+  if (e.id !== runId || e.attachment?.workerId !== workerId || e.completion || e.workerDeleted || e.workerArchivedAt != null)
     return false;
   return target.kind === "queued" ? target.queueId === e.attachment.queueId && !e.dispatchObservation
     : liveObservation(mergeDispatch(e.dispatchObservation, target.observation));
@@ -114,7 +114,7 @@ export interface PhaseExecution {
   dispatch?: OriginalDispatch;
   dispatchObservation?: DispatchObservation;
   workerArchivedAt?: number;
-  // Navigation only. Settlement requires independent teardown proof.
+  // Deletion rules out a live target. Settlement requires independent teardown proof.
   workerDeleted?: true;
   diagnostic?: string;
   launchHeld?: true;
@@ -179,11 +179,11 @@ export function executionView(r: Handoff, e: PhaseExecution) {
   const queued = queueUnproven && !e.dispatchObservation;
   const expiredDispatch = current && e.dispatchedAt !== undefined && (r.submission?.leaseUntil ?? Infinity) <= Date.now();
   const held = !workerId && (e.launchHeld || expiredDispatch || (current && (r.closed || r.ownerStopped)));
-  const state: ExecutionState = e.completion?.kind ?? (e.cancellation ? "cancelling" :
+  const state: ExecutionState = e.completion?.kind ?? (e.workerDeleted ? "deleted" : e.cancellation ? "cancelling" :
     e.workerArchivedAt !== undefined ? "archived" : held ? "held" :
     startedAt !== undefined ? "running" : queued ? "queued" : workerId ? "attached" :
     e.dispatchedAt !== undefined ? "dispatching" : "reserved");
-  const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.cancellation;
+  const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.workerDeleted && !e.cancellation;
   const evidenceGap = e.cancellation && queueUnproven && !e.completion ? "queue-cancellation-unproven" : undefined;
   const refusal = current && r.beginRefusal ? r.beginRefusal : e.beginRefusal;
   const beginRefusal = workerId && refusal?.attempt === e.attempt && refusal.phase === e.phase &&
