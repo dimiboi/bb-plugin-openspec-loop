@@ -2,6 +2,15 @@
 
 These instructions apply when changing this repository. For running Loop in a project, read the [parent skill](skills/openspec-loop/SKILL.md) and [operator guides](README.md#documentation-map).
 
+## Design for autonomous delivery within granted authority
+
+Read and apply the [design principles](docs/design-principles.md) across delivery, orchestration, prompts, reviews and UX. Aim for one agreed change that the user can start, watch if desired and return to for the result. The [canonical spec](openspec/specs/openspec-change-loop/spec.md) governs current behavior. Change it explicitly before changing delivery authority.
+
+- Code owns durable facts, identity, permissions, settlement and safe transitions. Validate structured results, enforce independent checks and never interpret prose or ask agents to reproduce known facts.
+- Agents judge the work and revise the means within scope. Give them general operations to revisit phases and surface exceptions to the parent. Keep one history, invalidate affected proof and require fresh independent checks. Bound stalled work.
+- Humans decide intent, scope, consequential tradeoffs and irreversible actions. Pause dependent work, offer options and a recommendation, accept a custom answer and retain the exact decision across resume. Silence grants nothing.
+- Design for one live progress view per delivery with decisions in context and exact attempts available on demand. Keep routine progress quiet.
+
 ## Before editing
 
 - Prefer a BB-managed worktree. Check the target branch and base. Start a descriptive branch from current `main`. Leave checkouts held by active deliveries alone because Loop treats edits as drift.
@@ -20,8 +29,6 @@ These instructions apply when changing this repository. For running Loop in a pr
 See the [contributor source map](CONTRIBUTING.md#source-and-spec) for the full layout.
 
 ## Keep delivery proportional
-
-Loop should take an agreed OpenSpec change through review, implementation, verification and archive with as little manual intervention as the required safeguards allow.
 
 - Reuse BB SDK capabilities and the adapted Workflows implementation where they meet Loop's requirements. Change only what a requirement or demonstrated failure demands. Plan with the BB capabilities available today.
 - Before adding a check, setting or recovery path, identify the delivery problem it solves. Prefer deleting or simplifying existing logic. For example, trace an unusual worker status to a stalled delivery or unsafe action before adding recovery logic.
@@ -48,13 +55,10 @@ Follow the [pull request process](CONTRIBUTING.md#deliver-through-a-pull-request
 
 After a human merges the PR, fast-forward the clean local `main` checkout from `origin/main` and verify the main push checks.
 
-## Code enforces, agents judge
+## Preserve current execution safeguards
 
-Workers and the owning parent thread are models: their output varies between runs. Read [design principles](docs/design-principles.md) before adding a check, retry, recovery branch, limit or setting, or before editing a worker prompt or result schema.
-
-- Code enforces invariants, produces its own facts and validates each worker result against its schema. It never interprets model-written text or makes a judgement call. Never ask a worker to copy or report something Loop already has.
-- The independent checker judges correctness. Each run performs one phase. The parent calls `advance` on completion and Loop follows the fixed table from the saved outcome. When a choice is required, end the run and have the parent select one allowed action. Beyond-scope and irreversible decisions go to the human.
-- Validation errors from Loop's tool go back to the same worker in the same call. Otherwise the run ends and the parent decides. Limit any repeat to one identical attempt after a failure that carries no information. Never add automatic retries. No normalising or fallbacks in code.
+- Today each run performs one phase. The parent calls `advance` on completion and Loop follows the fixed table from the saved outcome. When a choice is required, end the run and have the parent select one allowed action.
+- Return validation errors to the same worker in the same call. If the call ends without a valid result, the parent decides. Limit any repeat to one identical attempt after a failure that carries no information. Never add automatic retries, normalise results or supply fallback verdicts.
 - In claim, handoff and archive code, catch only the conflict you expect and let anything else surface.
 
 ## Review state transitions
