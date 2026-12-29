@@ -1575,6 +1575,17 @@ The originating parent SHALL report each reserved attempt's run ID, phase, state
 - **AND** when exact terminal evidence becomes available, callback or reload can record the first terminal outcome without overwriting a true terminal result or cancellation
 - **AND** that terminal evidence can trigger at most one completion notice, and full writer settlement still governs continuation and release
 
+#### Scenario: BB returns a completion notice sequence
+- **WHEN** BB reports a sent completion notice with a non-null parent thread event sequence
+- **THEN** Loop retains that sequence on the exact completed run and exposes it as `execution.notice.messageSequence` in that run’s status
+- **AND** a reply concurrent with advance stays on the predecessor and leaves the single successor and its launch unchanged
+- **AND** the sequence alone proves neither acceptance nor wake-up and grants no authority to advance or release the checkout
+
+#### Scenario: The send has no usable sequence
+- **WHEN** BB queues a notice, returns a null sequence or the send reply is lost
+- **THEN** the notice has no recorded event sequence and the saved completion remains available for inspection and authorized advance
+- **AND** Loop does not resend the notice or infer a sequence from nearby events
+
 ### Requirement: Open handoff closeout card
 Loop SHALL show a card above the composer of a parent thread that owns at least one open handoff or active preparation. The card SHALL list each one with its change name and a single reason it is held, using only saved records. Loop SHALL hide the card when the thread owns none.
 

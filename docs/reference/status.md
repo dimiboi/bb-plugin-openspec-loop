@@ -85,6 +85,8 @@ The report’s `execution` describes the exact run. Its `predecessor` is the pre
 
 `execution.acceptance` is the saved result for this exact run and call, when accepted. `execution.notice` records Loop's notice delivery state and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
 
+`execution.notice.messageSequence` is the optional parent thread event sequence returned by BB for a sent notice. Use it to match the parent request and look up its acceptance separately. Queued sends, null sequences and lost replies leave the field absent.
+
 ## Settling
 
 A terminal run can still have a worker finishing its reporting turn. When settlement evidence supports that state, Loop reports `settling` for up to 10 minutes from the run’s `execution.completion.at`. The object contains `run`, `since` and the `call` and `worker` IDs when available. Treat this as progress and recheck with `status` or by retrying `advance` on the same completed run. Conflicting evidence or an incomplete check after the window produces a `settlement` blocker.

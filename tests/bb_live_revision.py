@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from bb_live_probe import (CHILD, PARENT, _before, _event_before, _time, _turns, _usage,
-                           classify_interventions, effective_selections,
+                           classify_interventions, completion_notices, effective_selections, notice_request_ids,
                            preflight, provider_access)
 from bb_test_instance import NODE
 
@@ -402,7 +402,14 @@ def assess(evidence):
     calls = sorted(evidence.get("calls", []), key=lambda c: (
         run_order.get(c.get("runId"), len(runs)), c.get("callIndex", c.get("startedAt", c.get("createdAt", 0)))))
     fault = evidence.get("fault", [])
-    interventions = classify_interventions(events_by_thread, parent=parent)
+    complete = evidence.get("eventsComplete") is True
+    saved_attempts = [call.get("attemptEvidence") or {} for call in calls]
+    matches = completion_notices(parent_events, parent, saved_attempts) if complete else [None] * len(calls)
+    match_counts = Counter(call.get("runId") for call in calls)
+    by_run = {call["runId"]: match for call, attempt, match in zip(calls, saved_attempts, matches)
+              if match and match_counts[call["runId"]] == 1 and attempt.get("runId") == call["runId"]
+              and any(run["id"] == call["runId"] and run.get("originThreadId") == parent for run in runs)}
+    interventions = classify_interventions(events_by_thread, parent=parent, notice_ids=notice_request_ids(by_run.values()))
     assertions, missing = {}, []
 
     def check(name, value, available=True):
@@ -412,7 +419,6 @@ def assess(evidence):
 
     revision = evidence.get("revisionProbe") is True
     expected = REVISION_PHASES if revision else PHASES
-    complete = evidence.get("eventsComplete") is True
     check("completeEventHistory", complete, evidence.get("eventsComplete") is not None)
     check("noInterventions", interventions["count"] == 0, interventions["count"] != "unknown")
     check("noPendingInteractions", interventions["pendingCount"] == 0)
@@ -502,9 +508,12 @@ def assess(evidence):
     completion_proof = []
     for index, run in enumerate(runs):
         advanced = any(successful_parent_advance_commands(parent_events, run, parent))
-        completion_proof.append({"ordinal": index + 1, "delivery": "unavailable", "advanceObserved": advanced})
+        match = by_run.get(run["id"])
+        delivery = ("steered" if match["steered"] else "accepted") if match else "unavailable"
+        completion_proof.append({"ordinal": index + 1, "delivery": delivery, "advanceObserved": advanced})
     if runs:
-        check("completionNoticeAttribution", False, False)
+        attributed = all(run["id"] in by_run for run in runs)
+        check("completionNoticeAttribution", attributed, attributed)
     check("parentAdvancesEachExactCompletedRun", len(completion_proof) == len(expected)
           and all(proof["advanceObserved"] for proof in completion_proof), complete)
     selections = []
@@ -636,7 +645,6 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
         instance.bb("thread", "queue", "send", parent, queued[0]["id"])
         while time.monotonic() < deadline:
             operation = "passive-observation"
-            evidence["runs"], evidence["calls"] = native_phase_rows(instance, parent)
             threads = instance.bb("thread", "list", "--project", instance.project_id,
                                   "--include-hidden", "--include-archived", "--limit", "100")
             known_threads.update(t["id"] for t in threads)
@@ -645,6 +653,8 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             evidence["events"] = {thread: instance.thread_events(thread)
                                   for thread in [parent, *sorted(known_threads - {parent})]}
             evidence["eventsComplete"] = True
+            # Read receipts after the parent history that may already show their acceptance.
+            evidence["runs"], evidence["calls"] = native_phase_rows(instance, parent)
             if evidence["runs"] and len(evidence["runs"]) == len(evidence["calls"]) and all(
                     c.get("attemptEvidence") is not None and c["status"] in ("completed", "failed") for c in evidence["calls"]):
                 from bb_trial_evidence import phase_observation
@@ -676,9 +686,17 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             parent_info = next((thread for thread in threads if thread.get("id") == parent), {})
             starts = _turns(evidence["events"][parent], "started")
             ends = _turns(evidence["events"][parent], "completed")
+            # Either read can be ahead. A completed turn before the newest
+            # saved request cannot establish that the parent has settled.
+            receipts = ((call.get("attemptEvidence") or {}).get("notice", {}) for call in evidence["calls"])
+            latest_send = max((notice["messageSequence"] for notice in receipts
+                               if notice.get("state") == "sent" and type(notice.get("messageSequence")) is int),
+                              default=0)
             parent_settled = (bool(starts) and parent_info.get("status") == "idle" and
                 parent_info.get("queuedWork") == "none" and parent_info.get("hasPendingInteraction") is False and
-                any(end.get("scope", {}).get("turnId") == starts[-1].get("scope", {}).get("turnId") for end in ends))
+                not any(run.get("notificationOutcome") == "sending" for run in evidence["runs"]) and
+                any(end["seq"] > latest_send and end.get("scope", {}).get("turnId") ==
+                    starts[-1].get("scope", {}).get("turnId") for end in ends))
             if parent_settled:
                 queue = instance.bb("thread", "queue", "list", parent)
                 if isinstance(queue, dict):

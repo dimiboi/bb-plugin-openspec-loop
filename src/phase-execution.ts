@@ -61,10 +61,11 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
           owner.environmentId !== r.environmentId || fresh.closed || currentExecution(fresh)?.id !== runId) {
         notice.state = "unavailable";
       } else {
-        await threads.send({ threadId: r.owner, mode: "steer-if-active", input: [{ type: "text", mentions: [],
+        const reply = await threads.send({ threadId: r.owner, mode: "steer-if-active", input: [{ type: "text", mentions: [],
           visibility: "agent-only", text: `OpenSpec Loop ${e.phase} run ${e.id} ended (${e.completion!.kind}). ` +
             `Inspect the saved attempt with bb openspec-loop status ${e.id} --json. ` +
             `Use bb openspec-loop advance ${e.id} --json for the saved outcome in this parent.` }] });
+        if (reply?.delivery === "sent" && reply.messageSequence !== null) notice.messageSequence = reply.messageSequence;
       }
     } catch (error) {
       notice = { ...notice, state: missingThread(error) ? "unavailable" : "uncertain", error: diagnostic(error) };

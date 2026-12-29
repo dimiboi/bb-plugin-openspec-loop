@@ -129,7 +129,7 @@ export interface PhaseExecution {
   cancellation?: { workerId: string; at: number; source: "external" | "owner" | "abandoned";
     state: "requested" | "acknowledged" | "uncertain"; error?: string; claim?: { token: string; until: number } };
   deletionProof?: { workerId: string; checkedAt: number };
-  notice?: { state: "sending" | "sent" | "uncertain" | "unavailable"; at: number; error?: string };
+  notice?: { state: "sending" | "sent" | "uncertain" | "unavailable"; at: number; error?: string; messageSequence?: number };
   cleanup?: { state: "archiving" | "archived" | "uncertain"; at: number; error?: string };
 }
 
