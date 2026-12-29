@@ -8,7 +8,7 @@
 ## 2. Attribute live inputs and wake-up
 
 - [ ] 2.1 Add failing positive controls for the stock, revision and brief-delivery assessors. Share the structured request and acceptance checks and use the matched IDs for intervention counting. Verify missing, mismatched, retried, reused or ambiguous requests cannot exempt an input and that message wording has no effect.
-- [ ] 2.2 Bind the stock Review wake-up to the next new parent turn and its successful exact advance after acceptance. Test a passing two-notice trace with one Apply dispatch and zero interventions. Verify steering, a different turn, early or failed advance, and missing Apply attribution cannot pass. Keep observed actions, approvals and unrelated inputs independently visible.
+- [ ] 2.2 Require Review to wake a new parent turn and the exact advance to succeed on that turn after acceptance. End normal observation when the turn that accepted the matched Apply notice ends. Preserve the deadline, excess-work limits and intervention checks. Test both paths through the unpaid stock driver, with Apply steering turn two or starting turn three. Each must pass with one Apply dispatch and zero interventions. Verify that steering Review, advancing early or on another turn, a failed advance or missing Apply attribution prevents a pass. Keep observed actions, approvals and unrelated inputs independently visible.
 - [ ] 2.3 Update `docs/contributor-trials.md` with the evidence needed for each verdict. Run `npm run test:harness` and the documentation tests. Check that summaries omit event sequences, private IDs and raw events and that owner decisions and Archive receipts retain their existing checks.
 
 ## 3. Verify the packaged integration

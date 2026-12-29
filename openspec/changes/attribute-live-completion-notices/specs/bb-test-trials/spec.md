@@ -85,8 +85,10 @@ Launch SHALL require verified project-local phase skills, successful separate pr
 - **GIVEN** the parent ended its launch turn before the Review barrier was released and Review then completed
 - **WHEN** the matched Review request starts the next parent turn and the parent accepts it before issuing the exact Review advance on that turn
 - **AND** that command succeeds and dispatches exactly one Apply successor within its observed command interval
-- **AND** the Apply notice has its own accepted request, there are no other follow-up inputs or interventions and all other probe checks pass
-- **THEN** the stock probe reports attributed wake-up, zero interventions and a passing verdict
+- **AND** the parent accepts the separately matched Apply notice during that same second turn or in a new third turn
+- **AND** there are no other follow-up inputs or interventions and all other probe checks pass
+- **THEN** the stock probe ends observation when the turn that accepted Apply ends, without waiting for another turn
+- **AND** it reports attributed Review wake-up, zero interventions and a passing verdict in both cases
 
 #### Scenario: A command cannot establish which input woke the parent
 - **WHEN** the parent advances Review before accepting its notice or on a different turn, or the notice steers an active turn
