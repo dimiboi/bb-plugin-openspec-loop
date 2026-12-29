@@ -344,6 +344,31 @@ test("historical Review retains its outcome and timestamps when its verified wor
   });
 });
 
+test("only exact worker deletion during cleanup removes navigation", async t => {
+  for (const source of ["lookup", "deletedAt", "archive", "environment", "metadata"]) await t.test(source, async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    const missing = () => { throw new experimental_BbHttpError({
+      status: 404, code: "thread_not_found", message: "Thread not found", body: null,
+    }); };
+    f.controls.notice = async () => {
+      if (source === "lookup") f.hooks.thread = id => { if (id === workerId) missing(); };
+      if (source === "deletedAt") f.children.get(workerId)!.deletedAt = Date.now();
+      if (source === "archive") f.controls.archive = missing;
+      if (source === "environment") f.hooks.environment = missing;
+      if (source === "metadata") f.bb.sdk.threads.getPluginMetadata = async () => missing();
+      return { delivery: "sent", messageSequence: 42 };
+    };
+    f.finish(workerId);
+    await f.settle(workerId);
+    const review = (await uiClient(f.reload()).details(runId))!;
+    assert.equal(review.state, "completed");
+    assert.equal(review.workerDeleted, ["lookup", "deletedAt", "archive"].includes(source));
+    assert.deepEqual(f.archived, source === "archive" ? [workerId] : []);
+    assert.equal(f.notices.length, 1);
+  });
+});
+
 test("workerless rejection and hold both keep their receipt and expose only scoped diagnostics", async t => {
   for (const state of ["rejected", "held"]) await t.test(state, async t => {
     const f = fixture(t);

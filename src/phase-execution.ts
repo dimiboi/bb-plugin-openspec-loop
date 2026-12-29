@@ -83,9 +83,30 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     });
   }
 
+  // Keep the worker lookup separate from environment and metadata failures.
+  // A prior deletion can suppress navigation but never replaces a fresh read.
+  async function lookupWorker(e: PhaseExecution, workerId: string, signal?: AbortSignal) {
+    function deleted() {
+      if (e.workerDeleted) return;
+      records.updateExecution(e.id, (_r, v) => {
+        if (v.attachment?.workerId !== workerId || v.workerDeleted) return false;
+        v.workerDeleted = true;
+        return true;
+      });
+    }
+    let thread: Thread;
+    try { thread = await threads.get({ threadId: workerId, signal }); }
+    catch (error) {
+      if (missingThread(error)) deleted();
+      throw error;
+    }
+    if (thread.id === workerId && thread.deletedAt != null) deleted();
+    return thread;
+  }
+
   async function verifyWorker(r: Handoff, e: PhaseExecution, workerId: string) {
     const [thread, environment, metadata] = await Promise.all([
-      threads.get({ threadId: workerId, signal: signal() }),
+      lookupWorker(e, workerId, signal()),
       sdk.environments.get({ environmentId: r.environmentId, signal: signal() }),
       threads.getPluginMetadata({ threadId: workerId, signal: signal() }),
     ]);
@@ -388,11 +409,16 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     });
     if (!claim) return;
     let state: "archived" | "uncertain" = "archived";
+    let deleted = false;
     let error: string | undefined;
     try { await threads.archive({ threadId: thread.id, signal: signal() }); }
-    catch (failure) { if (!missingThread(failure)) { state = "uncertain"; error = diagnostic(failure); } }
+    catch (failure) {
+      if (missingThread(failure)) deleted = true;
+      else { state = "uncertain"; error = diagnostic(failure); }
+    }
     records.updateExecution(e.id, (_r, v) => {
       if (v.attachment?.workerId !== thread.id || v.cleanup?.state !== "archiving") return false;
+      if (deleted) v.workerDeleted = true;
       v.cleanup = { ...v.cleanup, state, ...(error && { error }) };
       return true;
     });
@@ -464,7 +490,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     if (found) await inspect(found.attempt.id, event);
   }
 
-  return { active, details, launch, live, inspect, settled, waitForAttachment, verifyWorker,
+  return { active, details, launch, live, inspect, settled, waitForAttachment, lookupWorker, verifyWorker,
     delivery,
     cancelExternal,
     retryEvidence,

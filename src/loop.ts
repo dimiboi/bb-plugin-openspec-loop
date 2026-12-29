@@ -900,15 +900,15 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       }
     }
     for (const [workerId, attempt] of missing) {
-      if (workerId !== attaching && await isDeletedWorker(workerId)) continue;
+      if (workerId !== attaching && await isDeletedWorker(attempt, workerId)) continue;
       throw new Error("BB worker inventory omits worker " + workerId + " for Loop run " + attempt.id);
     }
     return new Map(listed.map(worker => [worker.id, worker]));
   }
 
-  async function isDeletedWorker(workerId: string) {
+  async function isDeletedWorker(attempt: PhaseExecution, workerId: string) {
     try {
-      const thread = await bb.sdk.threads.get({ threadId: workerId });
+      const thread = await execution.lookupWorker(attempt, workerId);
       return thread.id === workerId && thread.deletedAt != null;
     } catch (error) {
       if (error instanceof experimental_BbHttpError && error.status === 404 && error.code === "thread_not_found") return true;
@@ -1063,7 +1063,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const workerId = e.attachment?.workerId;
     if (!workerId || workerId !== e.acknowledgedWorker || e.dispatchedAt === undefined || !e.completion)
       throw new Error("Missing exact terminal dispatch or verified attachment");
-    if (await isDeletedWorker(workerId)) {
+    if (await isDeletedWorker(e, workerId)) {
       await checkDeletedWorker(r, e, workerId, true);
       return;
     }
@@ -1157,7 +1157,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           await checkListedWorker(r, attempt, worker);
           await checkTerminals(workerId);
         } else {
-          if (!await isDeletedWorker(workerId)) throw new Error("BB no longer proves worker deletion");
+          if (!await isDeletedWorker(attempt, workerId)) throw new Error("BB no longer proves worker deletion");
           await checkDeletedWorker(r, attempt, workerId, true);
         }
       } catch (error) {

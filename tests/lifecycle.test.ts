@@ -7,8 +7,10 @@ import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
 import Database from "better-sqlite3";
 
 import { currentExecution } from "../src/execution-record.ts";
+import { deliveryView } from "../src/execution-ui.ts";
 import { loopCommand } from "../src/cli.ts";
 import { isAbandoned } from "../src/handoffs.ts";
+import { executionTag } from "../src/ui-contract.ts";
 import {
   advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase, target, workspace,
 } from "./fixtures/workflow-harness.ts";
@@ -1075,15 +1077,17 @@ test("missing command exit holds advance and the claim until the same operation 
   await advanceTo(f, id, "apply");
 });
 
-test("stale release after worker deletion requires covering terminal evidence in both passes", async t => {
-  for (const control of ["settled", "qualified purge", "purged during recheck", "pending teardown", "purged without proof", "unconfirmed terminal exit",
+test("advance and stale release after worker deletion require covering terminal evidence in both passes", async t => {
+  for (const control of ["advance after missed deletion", "settled", "qualified purge", "purged during recheck",
+    "pending teardown", "purged without proof", "unconfirmed terminal exit",
     "owner lookup unavailable", "live terminal", "late terminal", "live database thread", "unknown deletion",
     "unavailable registry", "recorded process", "detached process", "other worker"]) await t.test(control, async t => {
     const { f, id, review } = await reviewed(t);
-    if (control === "other worker") {
+    const advance = control === "advance after missed deletion";
+    if (advance || control === "other worker") {
       await advanceTo(f, id, "apply");
       const { thread } = await runPhase(f, id, accepted);
-      f.hooks.queue = worker => worker === thread ? [{ id: "fixture-queue" }] : [];
+      if (!advance) f.hooks.queue = worker => worker === thread ? [{ id: "fixture-queue" }] : [];
     }
     await f.api.status("parent", id);
     const serverData = mkdtempSync(join(tmpdir(), "loop-terminal-proof-"));
@@ -1106,7 +1110,7 @@ test("stale release after worker deletion requires covering terminal evidence in
       status: 404, code, message: "Thread not found", body: null,
     });
     f.hooks.thread = thread => {
-      if (thread === "parent") {
+      if (!advance && thread === "parent") {
         if (control === "owner lookup unavailable") throw new experimental_BbHttpError({
           status: 503, code: "service_unavailable", message: "Thread not found", body: null,
         });
@@ -1120,6 +1124,21 @@ test("stale release after worker deletion requires covering terminal evidence in
       if (thread === review.thread) throw missing("thread_not_found");
       return { sessions: [] };
     };
+    if (advance) {
+      // The Review worker was deleted during downtime. No lifecycle event or exact Review inspection follows.
+      f.api = f.reload();
+      const selected = () => deliveryView(current(f, id), review.h.run.id)!.selected;
+      const before = selected();
+      assert.equal(before.workerDeleted, false);
+      assert.equal(before.state, "completed");
+      f.invalidated.length = 0;
+      await advanceTo(f, id, "verify");
+      assert.deepEqual(selected(), { ...before, workerDeleted: true });
+      assert.equal(f.invalidated.filter(tags => tags.includes(executionTag(review.h.run.id))).length, 1);
+      assert.equal(f.store.execution(review.h.run.id)!.attempt.deletionProof, undefined);
+      assert.equal(f.dispatches.length, 3);
+      return;
+    }
     if (control === "live terminal") terminal.run("fixture-live", review.thread, "running", null);
     if (control === "late terminal") f.hooks.detached = () => {
       terminal.run("fixture-late", review.thread, "running", null);
@@ -1163,6 +1182,8 @@ test("stale release after worker deletion requires covering terminal evidence in
       };
       await assert.rejects(f.api.start("sibling", request), diagnostics[control]);
       assert.equal(current(f, id).closed, undefined);
+      if (control === "pending teardown" || control === "unknown deletion")
+        assert.equal(!!f.store.execution(review.h.run.id)!.attempt.workerDeleted, control === "pending teardown");
       assert.equal(f.dispatches.length, control === "other worker" ? 2 : 1);
     }
   });
