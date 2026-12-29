@@ -174,9 +174,10 @@ sequence must identify one original Loop request with a unique acceptance on
 the owning parent. The request must be recorded at or after both the attempt's
 completion and its send claim. The revision and brief-delivery trials use these matches to
 classify delivery and exempt only the matched inputs from intervention counts.
-An accepted steer establishes delivery during an active turn. If Loop is
-still saving a send receipt, these trials keep observing within the original
-deadline. Owner decisions and Archive release still require their own
+An accepted steer establishes delivery during an active turn. These trials
+keep observing within the original deadline while Loop saves a send receipt
+or the last completed parent turn predates the newest saved request.
+Owner decisions and Archive release still require their own
 command and receipt evidence.
 
 The stock probe requires Review to be the unique starting input of the next turn

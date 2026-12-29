@@ -686,12 +686,17 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             parent_info = next((thread for thread in threads if thread.get("id") == parent), {})
             starts = _turns(evidence["events"][parent], "started")
             ends = _turns(evidence["events"][parent], "completed")
-            # The parent can finish before Loop saves the send reply. Let the
-            # next observation refresh both the journal and the parent history.
+            # Either read can be ahead. A completed turn before the newest
+            # saved request cannot establish that the parent has settled.
+            receipts = ((call.get("attemptEvidence") or {}).get("notice", {}) for call in evidence["calls"])
+            latest_send = max((notice["messageSequence"] for notice in receipts
+                               if notice.get("state") == "sent" and type(notice.get("messageSequence")) is int),
+                              default=0)
             parent_settled = (bool(starts) and parent_info.get("status") == "idle" and
                 parent_info.get("queuedWork") == "none" and parent_info.get("hasPendingInteraction") is False and
                 not any(run.get("notificationOutcome") == "sending" for run in evidence["runs"]) and
-                any(end.get("scope", {}).get("turnId") == starts[-1].get("scope", {}).get("turnId") for end in ends))
+                any(end["seq"] > latest_send and end.get("scope", {}).get("turnId") ==
+                    starts[-1].get("scope", {}).get("turnId") for end in ends))
             if parent_settled:
                 queue = instance.bb("thread", "queue", "list", parent)
                 if isinstance(queue, dict):

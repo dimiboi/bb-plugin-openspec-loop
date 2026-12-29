@@ -6,7 +6,7 @@ import tempfile
 import sqlite3
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bb_live_revision import (PHASES, CHILD, PARENT, FIXTURE_SELECTION, PERMISSION_MODE, ROLE_PROVIDERS,
                               assess, assignment, parent_archive_receipt, permission_compatibility, run_live_revision,
@@ -438,17 +438,27 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn(internal, text)
 
     def test_revision_driver_stops_at_gate_without_answer_resume_or_status(self):
-        self.check_revision_driver()
+        self.check_native_driver()
 
     def test_revision_driver_waits_for_inflight_receipt_at_owner_gate(self):
-        self.check_revision_driver(receipt="sending")
+        self.check_native_driver(receipt="sending")
 
     def test_revision_driver_reads_receipt_saved_during_parent_history_read(self):
-        self.check_revision_driver(receipt="before-claim")
+        self.check_native_driver(receipt="before-claim")
 
-    def check_revision_driver(self, *, receipt=None):
-        observed = valid_evidence(revision=True)
-        if receipt:
+    def test_brief_driver_waits_for_parent_history_to_reach_archive_receipt(self):
+        self.check_native_driver(brief=True)
+
+    def check_native_driver(self, *, receipt=None, brief=False):
+        observed = valid_evidence(revision=not brief)
+        delivery = None
+        if brief:
+            add_notice_receipts(observed)
+            delivery = Mock(timeout_limit=480, parent_turn_limit=10)
+            delivery.assignment.return_value = assignment()
+            delivery.finished_without_workflow.return_value = False
+            delivery.assess.side_effect = lambda evidence, base: base
+        elif receipt:
             add_notice_receipts(observed)
             pending = copy.deepcopy(observed)
             attempt = pending["calls"][-1]["attemptEvidence"]
@@ -502,7 +512,8 @@ class BoundaryTests(unittest.TestCase):
                 if thread == observed["parent"]:
                     parent_reads += 1
                     if parent_reads == 1:
-                        return rows[:-2]
+                        # Brief delivery initially looks idle after Verify, before the Archive notice.
+                        return rows[:-5] if brief else rows[:-2]
                 return rows
 
             instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project",
@@ -511,19 +522,27 @@ class BoundaryTests(unittest.TestCase):
                 "bb_live_revision.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                 "bb_trial.fixture_events", return_value=observed["fault"]), patch(
                 "bb_live_revision.capture_acceptances", return_value=observed["acceptances"]), patch(
-                "bb_trial_evidence.phase_observation"), patch("bb_live_revision.time.sleep") as waits:
+                "bb_trial_evidence.phase_observation"), patch("bb_trial.greeting_outputs"), patch(
+                "bb_live_revision.time.sleep") as waits:
                 report = {}
-                run_live_revision(instance, report, timeout=3)
-            if receipt:
+                run_live_revision(instance, report, timeout=3, delivery=delivery)
+            if brief:
+                self.assertEqual(parent_reads, 2)
+                for check in ("completionNoticeAttribution", "parentConfirmedBeforeObserver",
+                              "confirmedArchive", "checkoutReleased"):
+                    self.assertTrue(report["live"]["assertions"][check], check)
+                self.assertEqual(report["live"]["interventionCount"], 0)
+            elif receipt:
                 self.assertEqual(report["status"], "blocked", report)
                 self.assertTrue(report["live"]["assertions"]["completionNoticeAttribution"])
                 self.assertEqual(report["live"]["interventionCount"], 0)
             else:
                 waits.assert_called_once_with(.25)
                 self.assertEqual(report["status"], "inconclusive", report)
-            self.assertEqual(report["live"]["stopReason"], "owner-decision-required")
-            self.assertTrue(report["live"]["assertions"]["unansweredOwnerDecisionHeld"])
+            if not brief:
+                self.assertEqual(report["live"]["stopReason"], "owner-decision-required")
+                self.assertTrue(report["live"]["assertions"]["unansweredOwnerDecisionHeld"])
             self.assertEqual(sum(c[:3] == ("thread", "queue", "send") for c in calls), 1)
             self.assertFalse(any(c[0] == "openspec-loop" or c[:2] == ("thread", "tell") for c in calls))
-            self.assertEqual(sum(c[:2] == ("thread", "stop") for c in calls), 3)
+            self.assertEqual(sum(c[:2] == ("thread", "stop") for c in calls), len(observed["events"]))
             self.assertFalse(any(c[0] == "workflows" for c in calls))
