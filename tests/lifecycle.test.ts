@@ -1077,6 +1077,16 @@ test("missing command exit holds advance and the claim until the same operation 
   await advanceTo(f, id, "apply");
 });
 
+test("deletion finalization updates closed history without granting teardown proof", async t => {
+  const { f, id, review } = await reviewed(t);
+  await f.api.close("parent", id);
+  const before = current(f, id);
+  assert.equal(before.closed, true);
+  await f.api.observeWorkerPurge({ threadId: review.thread, projectId: target.projectId });
+  currentExecution(before)!.workerDeleted = true;
+  assert.deepEqual(current(f, id), before);
+});
+
 test("advance and stale release after worker deletion require covering terminal evidence in both passes", async t => {
   for (const control of ["advance after missed deletion", "settled", "qualified purge", "purged during recheck",
     "pending teardown", "purged without proof", "unconfirmed terminal exit",
@@ -1155,6 +1165,9 @@ test("advance and stale release after worker deletion require covering terminal 
     if (control === "detached process") f.hooks.detached = () => [{ pid: 4321, command: "fixture writer", path: workspace.checkout }];
     const purge = async () => {
       assert.deepEqual(await f.api.observeWorkerPurge({ threadId: review.thread, projectId: target.projectId }), { action: "proceed" });
+      const saved = f.store.execution(review.h.run.id)!.attempt;
+      assert.equal(saved.workerDeleted, true);
+      assert.equal(saved.deletionProof?.workerId, review.thread);
       db.prepare("DELETE FROM threads WHERE id=?").run(review.thread);
       db.prepare("DELETE FROM terminal_sessions WHERE thread_id=?").run(review.thread);
     };

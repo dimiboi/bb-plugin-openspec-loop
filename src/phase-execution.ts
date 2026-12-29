@@ -21,6 +21,12 @@ const missingThread = (error: unknown) => error instanceof experimental_BbHttpEr
 const stopClaimMs = 10_000;
 class WorkerIdentityConflict extends Error {}
 
+function markDeleted(e: PhaseExecution, workerId: string) {
+  if (e.attachment?.workerId !== workerId || e.workerDeleted) return false;
+  e.workerDeleted = true;
+  return true;
+}
+
 export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   launchGate(r: Handoff): Promise<string | undefined>;
   inventory(r: Handoff, e: PhaseExecution, workerId?: string): Promise<void>;
@@ -88,11 +94,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   async function lookupWorker(e: PhaseExecution, workerId: string, signal?: AbortSignal) {
     function deleted() {
       if (e.workerDeleted) return;
-      records.updateExecution(e.id, (_r, v) => {
-        if (v.attachment?.workerId !== workerId || v.workerDeleted) return false;
-        v.workerDeleted = true;
-        return true;
-      });
+      records.updateExecution(e.id, (_r, v) => markDeleted(v, workerId));
     }
     let thread: Thread;
     try { thread = await threads.get({ threadId: workerId, signal }); }
@@ -385,11 +387,13 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     });
     if (!claim) return false;
     let state: "acknowledged" | "uncertain" = "acknowledged";
+    let deleted = false;
     let error: string | undefined;
     try { await threads.stop({ threadId: workerId, signal: signal() }); }
-    catch (failure) { state = "uncertain"; error = diagnostic(failure); }
+    catch (failure) { deleted = missingThread(failure); state = "uncertain"; error = diagnostic(failure); }
     records.updateExecution(runId, (_r, e) => {
-      if (e.cancellation?.workerId !== workerId || e.cancellation.claim?.token !== token) return false;
+      const newDeletion = deleted && markDeleted(e, workerId);
+      if (e.cancellation?.workerId !== workerId || e.cancellation.claim?.token !== token) return newDeletion;
       const { at, source } = e.cancellation;
       e.cancellation = { workerId, at, source, state, ...(error && { error }) };
       return true;
@@ -418,7 +422,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     }
     records.updateExecution(e.id, (_r, v) => {
       if (v.attachment?.workerId !== thread.id || v.cleanup?.state !== "archiving") return false;
-      if (deleted) v.workerDeleted = true;
+      if (deleted) markDeleted(v, thread.id);
       v.cleanup = { ...v.cleanup, state, ...(error && { error }) };
       return true;
     });
@@ -443,7 +447,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     let completion: PhaseExecution["completion"];
     let dispatch: Awaited<ReturnType<typeof readDispatch>> | undefined;
     try {
-      thread = await threads.get({ threadId: workerId, signal: signal() });
+      thread = await lookupWorker(e, workerId, signal());
       if (thread.id !== workerId) return;
       if (!e.completion) {
         const events = await executionEvents(sdk, workerId);
@@ -472,10 +476,9 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       const newDispatch = recordDispatch(v, dispatch?.observation, dispatch?.original);
       const newCompletion = !v.completion && exactCompletion && completion;
       const newArchive = !v.completion && archivedAt != null && v.workerArchivedAt !== archivedAt;
-      const newDeletion = !v.workerDeleted && (thread?.deletedAt != null || completion?.kind === "deleted");
+      const newDeletion = (thread?.deletedAt != null || completion?.kind === "deleted") && markDeleted(v, workerId);
       if (newCompletion) v.completion = newCompletion;
       if (newArchive) v.workerArchivedAt = archivedAt;
-      if (newDeletion) v.workerDeleted = true;
       return !!(newCompletion || newDispatch || newArchive || newDeletion);
     });
     const fresh = records.execution(runId);
@@ -484,14 +487,23 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     if (thread) await cleanup(fresh.handoff, fresh.attempt, thread);
   }
 
+  // Both lifecycle hooks can establish deletion before any asynchronous inspection or teardown check.
+  function observeWorker(threadId: string, projectId: string, deleted: boolean) {
+    const found = records.executionForWorker(threadId);
+    if (!found || found.handoff.projectId !== projectId) return;
+    if (deleted && !found.attempt.workerDeleted)
+      records.updateExecution(found.attempt.id, (r, e) => r.projectId === projectId && markDeleted(e, threadId));
+    return found;
+  }
+
   async function settled(event: Settled) {
     if (event.thread.originPluginId !== pluginId) return;
-    const found = records.executionForWorker(event.thread.id);
+    const found = observeWorker(event.thread.id, event.thread.projectId, event.outcome === "deleted" || event.thread.deletedAt != null);
     if (found) await inspect(found.attempt.id, event);
   }
 
   return { active, details, launch, live, inspect, settled, waitForAttachment, lookupWorker, verifyWorker,
-    delivery,
+    delivery, observeWorker,
     cancelExternal,
     retryEvidence,
     async stop(r: Handoff, e: PhaseExecution) {

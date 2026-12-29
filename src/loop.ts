@@ -928,8 +928,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     });
   }
   async function observeWorkerPurge({ threadId, projectId }: { threadId: string; projectId: string }) {
-    const found = records.executionForWorker(threadId);
-    if (found && found.handoff.projectId === projectId && !found.handoff.closed) {
+    const found = execution.observeWorker(threadId, projectId, true);
+    if (found && !found.handoff.closed) {
       try {
         await checkDeletedWorker(found.handoff, found.attempt, threadId);
         records.updateExecution(found.attempt.id, (r, e) => {

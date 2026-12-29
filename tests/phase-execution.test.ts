@@ -309,7 +309,7 @@ test("saved active and exact historical views follow verified attachment and acc
 });
 
 test("historical Review retains its outcome and timestamps when its verified worker is deleted", async t => {
-  for (const evidence of ["thread_not_found", "deletedAt", "unavailable"]) await t.test(evidence, async t => {
+  for (const evidence of ["thread_not_found", "deletedAt", "deleted event", "event timestamp", "unavailable"]) await t.test(evidence, async t => {
     const f = fixture(t);
     const { handoff, runId } = (await f.api.start(parentId, request))!;
     await f.begin();
@@ -331,7 +331,10 @@ test("historical Review retains its outcome and timestamps when its verified wor
         status: 404, code: evidence, message: "Thread not found", body: null,
       });
     };
-    await f.api.execution.settled({ outcome: "deleted", thread });
+    await f.api.execution.settled({
+      outcome: evidence === "deleted event" ? "deleted" : "archived",
+      thread: evidence === "event timestamp" ? { ...thread, deletedAt: Date.now() } : thread,
+    });
     const after = (await uiClient(f.reload()).delivery(handoff, runId))!;
     const deleted = evidence !== "unavailable";
     assert.deepEqual(after.selected, { ...review, workerDeleted: deleted });
@@ -479,6 +482,78 @@ test("panel Stop and owner stop make one cancellation request regardless of the 
     assert.doesNotMatch(JSON.stringify(saved), /fixture@example.invalid/);
     assert.equal(f.saved().executions?.[0].cancellation?.source, winner);
     assert.equal(f.saved().closed, undefined);
+    assert.deepEqual(f.stopped, [workerId]);
+  });
+});
+
+test("a worker deletion event fences an overlapping panel Stop before any follow-up read", async t => {
+  for (const source of ["deleted", "purge", "foreign project", "foreign plugin"]) await t.test(source, async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    const thread = await f.bb.sdk.threads.get({ threadId: workerId });
+    const deleted = source === "deleted" || source === "purge";
+    let immediate: boolean | undefined;
+    afterDispatchRead(f, workerId, 1, async () => {
+      const api = f.reload();
+      f.hooks.version = () => undefined; // No qualified teardown proof.
+      f.hooks.thread = id => { if (id === workerId) throw new Error("Lookup unavailable"); };
+      const observed = source === "purge" || source === "foreign project"
+        ? api.observeWorkerPurge({ threadId: workerId, projectId: source === "purge" ? target.projectId : "other" })
+        : api.execution.settled({ outcome: "deleted", thread: { ...thread, deletedAt: Date.now(),
+          originPluginId: source === "deleted" ? f.bb.pluginId : "other" } });
+      immediate = !!currentExecution(f.saved())!.workerDeleted;
+      await observed;
+    });
+    const result = await uiClient(f.api).stop(runId);
+    const saved = currentExecution(f.saved())!;
+    assert.equal(immediate, deleted);
+    assert.equal(!!saved.workerDeleted, deleted);
+    assert.equal(saved.deletionProof, undefined);
+    assert.equal(saved.completion, undefined);
+    assert.equal(saved.cancellation?.state, deleted ? undefined : "acknowledged");
+    assert.deepEqual(result, { cancellationRecorded: !deleted });
+    assert.deepEqual(f.stopped, deleted ? [] : [workerId]);
+  });
+});
+
+test("status records deletion before it waits for the worker's dispatch history", async t => {
+  const f = fixture(t);
+  const { runId } = (await f.api.start(parentId, request))!;
+  const entered = deferred(), release = deferred();
+  let inspection: ReturnType<typeof f.api.status> | undefined;
+  afterDispatchRead(f, workerId, 1, async () => {
+    f.children.get(workerId)!.deletedAt = Date.now();
+    afterDispatchRead(f, workerId, 1, async () => { entered.done(); await release.promise; });
+    inspection = f.reload().status(parentId, runId);
+    await entered.promise;
+  });
+  try {
+    const result = await uiClient(f.api).stop(runId);
+    const saved = currentExecution(f.saved())!;
+    assert.equal(saved.workerDeleted, true);
+    assert.equal(saved.completion, undefined);
+    assert.equal(saved.cancellation, undefined);
+    assert.deepEqual(result, { cancellationRecorded: false });
+    assert.deepEqual(f.stopped, []);
+  } finally {
+    release.done();
+    await inspection;
+  }
+});
+
+test("an exact missing worker reply to Stop records deletion and keeps the acknowledgement uncertain", async t => {
+  for (const code of ["thread_not_found", "not_found"]) await t.test(code, async t => {
+    const f = fixture(t);
+    const { runId } = (await f.api.start(parentId, request))!;
+    f.controls.stop = async () => {
+      throw new experimental_BbHttpError({ status: 404, code, message: "Thread not found", body: null });
+    };
+    assert.deepEqual(await uiClient(f.api).stop(runId), { cancellationRecorded: true });
+    const view = (await uiClient(f.reload()).details(runId))!;
+    assert.equal(view.workerDeleted, code === "thread_not_found");
+    assert.equal(view.state, view.workerDeleted ? "deleted" : "cancelling");
+    assert.equal(view.cancellation, "uncertain");
+    assert.equal(view.finishedAt, null);
     assert.deepEqual(f.stopped, [workerId]);
   });
 });
