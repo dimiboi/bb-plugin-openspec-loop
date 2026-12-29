@@ -645,7 +645,6 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
         instance.bb("thread", "queue", "send", parent, queued[0]["id"])
         while time.monotonic() < deadline:
             operation = "passive-observation"
-            evidence["runs"], evidence["calls"] = native_phase_rows(instance, parent)
             threads = instance.bb("thread", "list", "--project", instance.project_id,
                                   "--include-hidden", "--include-archived", "--limit", "100")
             known_threads.update(t["id"] for t in threads)
@@ -654,6 +653,8 @@ def run_live_revision(instance, report, timeout=300, *, delivery=None):
             evidence["events"] = {thread: instance.thread_events(thread)
                                   for thread in [parent, *sorted(known_threads - {parent})]}
             evidence["eventsComplete"] = True
+            # Read receipts after the parent history that may already show their acceptance.
+            evidence["runs"], evidence["calls"] = native_phase_rows(instance, parent)
             if evidence["runs"] and len(evidence["runs"]) == len(evidence["calls"]) and all(
                     c.get("attemptEvidence") is not None and c["status"] in ("completed", "failed") for c in evidence["calls"]):
                 from bb_trial_evidence import phase_observation

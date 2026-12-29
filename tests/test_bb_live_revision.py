@@ -438,22 +438,29 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn(internal, text)
 
     def test_revision_driver_stops_at_gate_without_answer_resume_or_status(self):
-        self.check_revision_driver(delayed_receipt=False)
+        self.check_revision_driver()
 
     def test_revision_driver_waits_for_inflight_receipt_at_owner_gate(self):
-        self.check_revision_driver(delayed_receipt=True)
+        self.check_revision_driver(receipt="sending")
 
-    def check_revision_driver(self, *, delayed_receipt):
+    def test_revision_driver_reads_receipt_saved_during_parent_history_read(self):
+        self.check_revision_driver(receipt="before-claim")
+
+    def check_revision_driver(self, *, receipt=None):
         observed = valid_evidence(revision=True)
-        for call in observed["calls"]:
-            call["attemptEvidence"] = {"workerId": call["childThreadId"]}
-        snapshots = [(observed["runs"], observed["calls"])] * 2
-        if delayed_receipt:
+        if receipt:
             add_notice_receipts(observed)
             pending = copy.deepcopy(observed)
-            pending["runs"][-1]["notificationOutcome"] = "sending"
-            pending["calls"][-1]["attemptEvidence"]["notice"] = {"state": "sending", "at": 135}
-            snapshots = [(pending["runs"], pending["calls"])] * 2 + snapshots[:1]
+            attempt = pending["calls"][-1]["attemptEvidence"]
+            if receipt == "sending":
+                pending["runs"][-1]["notificationOutcome"] = "sending"
+                attempt["notice"] = {"state": "sending", "at": 135}
+            else:
+                pending["runs"][-1]["notificationOutcome"] = None
+                del attempt["notice"]
+        else:
+            for call in observed["calls"]:
+                call["attemptEvidence"] = {"workerId": call["childThreadId"]}
         with tempfile.TemporaryDirectory() as root:
             calls = []
             sent = False
@@ -482,6 +489,13 @@ class BoundaryTests(unittest.TestCase):
                     self.fail(f"Unexpected driver command {args[:2]}")
 
             parent_reads = 0
+            def journal(instance, parent):
+                # A pre-claim snapshot becomes current with the gate history.
+                # An in-flight reply lands one observation later.
+                available_after = 3 if receipt == "sending" else 2
+                snapshot = pending if receipt and parent_reads < available_after else observed
+                return snapshot["runs"], snapshot["calls"]
+
             def thread_events(thread):
                 nonlocal parent_reads
                 rows = observed["events"][thread]
@@ -493,14 +507,14 @@ class BoundaryTests(unittest.TestCase):
 
             instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project",
                 machine={"id": "fixture-machine"}, bb=bb, thread_events=thread_events)
-            with patch("bb_live_revision.native_phase_rows", side_effect=snapshots), patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
+            with patch("bb_live_revision.native_phase_rows", side_effect=journal), patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
                 "bb_live_revision.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                 "bb_trial.fixture_events", return_value=observed["fault"]), patch(
                 "bb_live_revision.capture_acceptances", return_value=observed["acceptances"]), patch(
                 "bb_trial_evidence.phase_observation"), patch("bb_live_revision.time.sleep") as waits:
                 report = {}
                 run_live_revision(instance, report, timeout=3)
-            if delayed_receipt:
+            if receipt:
                 self.assertEqual(report["status"], "blocked", report)
                 self.assertTrue(report["live"]["assertions"]["completionNoticeAttribution"])
                 self.assertEqual(report["live"]["interventionCount"], 0)
