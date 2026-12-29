@@ -387,7 +387,12 @@ def assess(evidence):
         check("advanceAfterReviewOnAwakenedTurn", advances_awakened_turn, review_woke and window is not None)
         apply_ended = bool(apply and apply["end"])
         check("applyNoticeTurnEnded", apply_ended, bool(apply))
-        if review_woke and not apply:
+        # An accepted steer accounts for the input, but cannot explain a new turn.
+        apply_turn = bool(apply and (
+            (len(started) == 2 and apply["start"] is started[1]) or
+            (len(started) == 3 and apply["start"] is started[2] and starting_notice(events, apply))))
+        check("applyOnReviewTurnOrStartedThird", apply_turn, apply_turn)
+        if review_woke and not apply_turn:
             interventions["count"] = "unknown"
         check("completionSendRecorded", first.get("notice", {}).get("state") == "sent",
               first.get("notice") is not None)

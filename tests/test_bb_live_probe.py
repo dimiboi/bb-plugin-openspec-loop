@@ -94,6 +94,20 @@ class EvidenceTests(unittest.TestCase):
                         row["data"]["input"] = [{"type": "text", "text": "Different prose"}]
                 self.assertEqual(assess(evidence), result)
 
+    def test_apply_steering_an_unexplained_third_turn_cannot_pass(self):
+        evidence = attributed_evidence()
+        rows = evidence["events"][evidence["parent"]]
+        request = next(row for row in rows if row["seq"] == 110)
+        request.update(seq=121, createdAt=121)
+        request["data"]["target"] = {"kind": "steer", "expectedTurnId": "turn-fixture-3"}
+        evidence["attempts"][1]["notice"]["messageSequence"] = 121
+        rows.sort(key=lambda row: row["seq"])
+        result = assess(evidence)
+        self.assertTrue(result["assertions"]["completionNoticeAttribution"])
+        self.assertTrue(result["assertions"]["applyNoticeTurnEnded"])
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["interventionCount"], "unknown")
+
     def test_unproven_receipts_do_not_exempt_a_parent_request(self):
         for defect in ("missing", "wrong-sequence", "wrong-owner", "retry", "retry-attempt",
                        "reused", "duplicate-sequence", "duplicate-request", "wrong-acceptance"):
@@ -701,8 +715,7 @@ class BoundaryTests(unittest.TestCase):
                     "bb_live_probe.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                     "bb_live_probe._fixture_result", return_value=True), patch("bb_live_probe.time.time_ns", return_value=35_000_000), patch(
                     "bb_trial_evidence.phase_observation") as phase_observation, patch(
-                    "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}), patch(
-                    "bb_live_probe.time.sleep") as wait:
+                    "bb_scripted_revision.saved_acceptance", return_value={"result": {"destination": "next"}}):
                 report = {}
                 run_live(instance, report)
             self.assertEqual(fingerprint(plan), instance.plan_snapshot)
@@ -724,13 +737,13 @@ class BoundaryTests(unittest.TestCase):
             self.assertTrue(live["assertions"]["applyNoticeTurnEnded"])
             self.assertEqual(live["parentTurns"], 2 if steer_apply else 3)
             self.assertEqual(live["childDispatches"], 2)
+            inventory_reads = sum(c[:2] == ("thread", "list") for c in calls)
+            self.assertEqual(inventory_reads, 3 if stale_inventory and not intervention else 2)
             if intervention:
                 self.assertEqual(live["stopReason"], "intervention-observed-or-needed")
                 self.assertEqual(live["interventions"]["knownHumanCount"], 1)
-                self.assertEqual(sum(c[:2] == ("thread", "list") for c in calls), 2)
             else:
                 self.assertEqual(report["status"], "passed", report)
-                self.assertEqual(wait.call_count, 2 if stale_inventory else 1)
                 self.assertTrue(live["assertions"]["noUnexpectedThreads"])
                 self.assertTrue(live["assertions"]["fixtureResult"])
                 self.assertIn(apply_worker, [call.args[1]["workerId"] for call in phase_observation.call_args_list])

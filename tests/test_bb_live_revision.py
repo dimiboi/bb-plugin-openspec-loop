@@ -438,9 +438,22 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn(internal, text)
 
     def test_revision_driver_stops_at_gate_without_answer_resume_or_status(self):
+        self.check_revision_driver(delayed_receipt=False)
+
+    def test_revision_driver_waits_for_inflight_receipt_at_owner_gate(self):
+        self.check_revision_driver(delayed_receipt=True)
+
+    def check_revision_driver(self, *, delayed_receipt):
         observed = valid_evidence(revision=True)
         for call in observed["calls"]:
             call["attemptEvidence"] = {"workerId": call["childThreadId"]}
+        snapshots = [(observed["runs"], observed["calls"])] * 2
+        if delayed_receipt:
+            add_notice_receipts(observed)
+            pending = copy.deepcopy(observed)
+            pending["runs"][-1]["notificationOutcome"] = "sending"
+            pending["calls"][-1]["attemptEvidence"]["notice"] = {"state": "sending", "at": 135}
+            snapshots = [(pending["runs"], pending["calls"])] * 2 + snapshots[:1]
         with tempfile.TemporaryDirectory() as root:
             calls = []
             sent = False
@@ -480,15 +493,20 @@ class BoundaryTests(unittest.TestCase):
 
             instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project",
                 machine={"id": "fixture-machine"}, bb=bb, thread_events=thread_events)
-            with patch("bb_live_revision.native_phase_rows", return_value=(observed["runs"], observed["calls"])), patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
+            with patch("bb_live_revision.native_phase_rows", side_effect=snapshots), patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
                 "bb_live_revision.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                 "bb_trial.fixture_events", return_value=observed["fault"]), patch(
                 "bb_live_revision.capture_acceptances", return_value=observed["acceptances"]), patch(
                 "bb_trial_evidence.phase_observation"), patch("bb_live_revision.time.sleep") as waits:
                 report = {}
                 run_live_revision(instance, report, timeout=3)
-            waits.assert_called_once_with(.25)
-            self.assertEqual(report["status"], "inconclusive", report)
+            if delayed_receipt:
+                self.assertEqual(report["status"], "blocked", report)
+                self.assertTrue(report["live"]["assertions"]["completionNoticeAttribution"])
+                self.assertEqual(report["live"]["interventionCount"], 0)
+            else:
+                waits.assert_called_once_with(.25)
+                self.assertEqual(report["status"], "inconclusive", report)
             self.assertEqual(report["live"]["stopReason"], "owner-decision-required")
             self.assertTrue(report["live"]["assertions"]["unansweredOwnerDecisionHeld"])
             self.assertEqual(sum(c[:3] == ("thread", "queue", "send") for c in calls), 1)

@@ -174,8 +174,10 @@ sequence must identify one original Loop request with a unique acceptance on
 the owning parent. The request must be recorded at or after both the attempt's
 completion and its send claim. The revision and brief-delivery trials use these matches to
 classify delivery and exempt only the matched inputs from intervention counts.
-An accepted steer establishes delivery during an active turn. Owner decisions
-and Archive release still require their own command and receipt evidence.
+An accepted steer establishes delivery during an active turn. If Loop is
+still saving a send receipt, these trials keep observing within the original
+deadline. Owner decisions and Archive release still require their own
+command and receipt evidence.
 
 The stock probe requires Review to be the unique starting input of the next turn
 after the parent yields. The exact Review advance must start on that turn after
@@ -183,8 +185,10 @@ acceptance, succeed with exit code zero and no error, and dispatch Apply within
 the paired command start and completion. The probe ends observation when the
 turn that accepted the matched Apply notice ends and both workers have been
 observed. If the thread inventory lags behind the notice, the probe checks it
-again within the original deadline. Apply can steer the Review
-turn or start a third turn. A competing or ambiguous starting input leaves
+again within the original deadline. Apply can steer the Review turn or
+supply the unique starting input of a third turn. A steer into an unexplained
+third turn leaves the total intervention count unknown and the verdict
+inconclusive. A competing or ambiguous starting input for Review leaves
 Review wake-up unknown while command and dispatch observations remain visible.
 When Review wake-up is proven but Apply has no unique match, the verdict is
 inconclusive and the total intervention count is unknown. Independently
