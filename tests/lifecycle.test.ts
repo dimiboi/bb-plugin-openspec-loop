@@ -1346,6 +1346,7 @@ test("clearance and Archive observation retain independent execution receipts", 
       updated = true;
       f.store.updateExecution(review.h.run.id, (_row, execution) => {
         execution.cleanup = { state: "archived", at: 456 };
+        execution.workerDeleted = true;
         return true;
       });
     }
@@ -1354,6 +1355,7 @@ test("clearance and Archive observation retain independent execution receipts", 
   await runPhase(f, id, accepted);
   assert.equal(current(f, id).clearance?.call, currentExecution(apply)?.call);
   assert.deepEqual(f.store.execution(review.h.run.id)?.attempt.cleanup, { state: "archived", at: 456 });
+  assert.equal(f.store.execution(review.h.run.id)?.attempt.workerDeleted, true);
   delete f.hooks.snapshot;
   await advanceTo(f, id, "verify");
   await runPhase(f, id, accepted);

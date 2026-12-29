@@ -34,6 +34,7 @@ function runView(run: ExecutionView): LoopRunView {
     handoffId: run.handoffId, callId: run.callId, attempt: run.attempt, clearanceRefused: run.clearanceRefused,
     runId, change, phase, title, state, active, canStop, reservedAt,
     workerId: run.workerId ?? null,
+    workerDeleted: !!run.workerDeleted,
     startedAt: run.startedAt ?? null,
     finishedAt: run.completion?.at ?? null,
     selection: { provider, model, reasoningLevel },

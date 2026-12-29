@@ -3,12 +3,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { extname } from "node:path";
 import { test } from "node:test";
-import { createElement, Fragment, isValidElement, type ComponentType, type ReactNode } from "react";
+import { createWindow } from "domino";
+import { act, createElement, Fragment, isValidElement, type ComponentType, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import { QueryClient } from "@tanstack/react-query";
 import { createRpcQueryHooks } from "@get-bb/plugin-sdk/internal/rpc-query-host";
-import type { ComposerDraftSnapshot, PluginAppBuilder } from "@get-bb/plugin-sdk/app";
+import type { ComposerDraftSnapshot, ExperimentalThreadActionTabProps, PluginAppBuilder } from "@get-bb/plugin-sdk/app";
 import { closeoutRows, type CloseoutRow } from "../src/closeout.ts";
 import type { Record as Handoff } from "../src/handoffs.ts";
 import { loopRunTabId, loopUiRpcContract, type LoopDeliveryView, type LoopRunView } from "../src/ui-contract.ts";
@@ -23,7 +25,7 @@ const completed: LoopRunView = {
   runId: earlyId, change: "feature", phase: "Review", title: "Review: feature", state: "completed", active: false, canStop: false,
   workerId: worker, reservedAt: 1, startedAt: 2, finishedAt: 1002, outcome: "next", blocker: null, closeout: null,
   selection: { provider: "codex", model: "fixture-model", reasoningLevel: "medium" },
-  diagnostic: null, cancellation: null,
+  diagnostic: null, cancellation: null, workerDeleted: false,
 };
 const running: LoopRunView = {
   ...completed, runId: laterId, callId: "apply-call", attempt: "apply-attempt", phase: "Apply", title: "Apply: feature", active: true, canStop: true, state: "running",
@@ -41,7 +43,7 @@ function delivery(current: LoopRunView, history = [current]): LoopDeliveryView {
 test("Loop delivery preview, composer and action tab", async t => {
   // Capture the actual handlers from JSX before React's static renderer removes them.
   // For a local disclosure, trigger one update in the rendering component.
-  // This exercises its second render without adding a DOM library.
+  // The Stop race below uses a mounted panel to keep state across refreshes.
   let activate: string | undefined;
   const buttons: { label: string; click: () => void }[] = [];
   function click(label: string, index = 0) {
@@ -138,20 +140,21 @@ test("Loop delivery preview, composer and action tab", async t => {
   };
   Object.defineProperty(globalThis, "window", {
     configurable: true,
-    value: { get sessionStorage() {
+    value: { setInterval, clearInterval, get sessionStorage() {
       if (!storageAvailable) throw new Error("storage unavailable");
       return sessionStorage;
     } },
   });
   t.after(() => Reflect.deleteProperty(globalThis, "window"));
   const mutations: unknown[] = [];
+  let stopReply = async () => ({ cancellationRecorded: true });
   const copies: string[] = [];
   const emptyDraft = { text: "", mentions: [], attachments: [] };
   let draft: ComposerDraftSnapshot = emptyDraft;
   let threadId = owner;
   const runtime = {
     experimental_useRpcMutation: ({ method }: { method: string }) => ({
-      mutate: async (input: unknown) => { mutations.push({ method, input }); return { cancellationRecorded: true }; },
+      mutate: async (input: unknown) => { mutations.push({ method, input }); return stopReply(); },
     }),
     experimental_copyToClipboard: async ({ text }: { text: string }) => { copies.push(text); return true; },
     useBbNavigate: () => ({ toThread: (id: string) => navigated.push(id) }),
@@ -339,7 +342,8 @@ test("Loop delivery preview, composer and action tab", async t => {
       ["deleted", "Worker deleted"], ["rejected", "Rejected before launch"],
     ] as const) {
       value = delivery({
-        ...completed, state, workerId: state === "deleted" ? worker : null, startedAt: null, outcome: null,
+        ...completed, state, workerId: state === "deleted" ? worker : null, workerDeleted: state === "deleted",
+        startedAt: null, outcome: null,
         diagnostic: state === "held" ? "Attachment is unverified." : null,
       });
       assert.match(preview(), new RegExp(label));
@@ -360,6 +364,19 @@ test("Loop delivery preview, composer and action tab", async t => {
     assert.doesNotMatch(panel(), /bg-success/);
     value = delivery({ ...completed, state: "failed", diagnostic: "BB recorded a failure." });
     assert.match(panel(), /Failed.*BB recorded a failure/s);
+  });
+
+  await t.test("a deleted worker keeps its completed Review and timing without a dead link", () => {
+    const deleted = { ...completed, workerDeleted: true };
+    const apply = { ...running, workerId: "thr_fixture_apply" };
+    value = delivery(apply, [deleted, apply]);
+    preview();
+    click("Select attempt");
+    const details = panel();
+    assert.match(details, /Selected attempt.*Review: feature.*1s.*Complete.*Next phase requested.*Worker deleted/s);
+    assert.doesNotMatch(details, new RegExp(`Open worker thread ${worker}`));
+    assert.match(details, /Open worker thread thr_fixture_apply/);
+    click("Follow current work");
   });
 
   await t.test("confirmation, owner decisions and release are separate saved facts", () => {
@@ -421,6 +438,23 @@ test("Loop delivery preview, composer and action tab", async t => {
     click("Follow current work");
   });
 
+  await t.test("drafting and copying disclose Archive reconciliation before asking for exact status only", () => {
+    const archive = { ...completed, phase: "Archive" as const, title: "Archive: feature", outcome: null };
+    value = delivery(archive);
+    const disclosure = /status may reconcile an existing Archive intent and release the checkout/i;
+    const before = mutations.length;
+    assert.match(preview(), disclosure);
+    assert.match(panel(), disclosure);
+    click("Draft inspection request");
+    click("Copy inspection request");
+    assert.equal(copies.at(-1), draft.text);
+    assert.match(draft.text, disclosure);
+    assert.ok(draft.text.includes(`bb openspec-loop status ${archive.runId} --json`));
+    assert.match(draft.text, /only.*status.*do not advance or resume/i);
+    assert.equal(mutations.length, before);
+    draft = emptyDraft;
+  });
+
   await t.test("only eligible current panel actions capture a Stop target, even across a successor", () => {
     value = delivery(running, [completed, running]);
     assert.doesNotMatch(preview(), /Stop worker/);
@@ -442,6 +476,57 @@ test("Loop delivery preview, composer and action tab", async t => {
     assert.doesNotMatch(panel(), /Stop worker/);
     assert.match(banner(), /Could not refresh/);
     error = false;
+  });
+
+  await t.test("mounted Stop needs a fresh click after refusal and protects pending or uncertain requests", async t => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    t.after(() => Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT"));
+    const Panel = tabs[0].component as ComponentType<ExperimentalThreadActionTabProps>;
+    for (const reply of ["refused", "uncertain", "recorded"]) await t.test(reply, async t => {
+      const container = createWindow().document.body;
+      const root = createRoot(container);
+      const normal = stopReply;
+      t.after(async () => {
+        stopReply = normal;
+        await act(() => root.unmount());
+      });
+      const show = (run: LoopRunView) => act(() => {
+        value = delivery(run);
+        root.render(createElement(Panel, { threadId: owner, environment: null, params: { handoffId } }));
+      });
+      const button = () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Stop worker");
+      const before = mutations.length;
+      let finish!: () => void;
+      stopReply = async () => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        if (reply === "uncertain") throw new Error("Lost response");
+        return { cancellationRecorded: reply === "recorded" };
+      };
+      await show({ ...running, state: "queued", startedAt: null });
+      await act(() => button()!.click());
+      if (reply !== "refused") await show(running);
+      assert.equal(button(), undefined);
+      await act(async () => finish());
+      assert.equal(button(), undefined);
+      if (reply === "refused") {
+        await show({ ...running, canStop: false });
+        assert.equal(button(), undefined);
+      }
+      await show(running);
+      const request = (target: string) => ({
+        method: "loopStopRun", input: { ownerThreadId: owner, handoffId, runId: laterId, workerId: worker, target },
+      });
+      assert.deepEqual(mutations.slice(before), [request("queued")]);
+      if (reply !== "refused") {
+        assert.equal(button(), undefined);
+        return;
+      }
+      assert.ok(button(), "eligible running turn should offer Stop");
+      stopReply = normal;
+      await act(async () => button()!.click());
+      assert.deepEqual(mutations.slice(before), [request("queued"), request("running")]);
+      assert.equal(button(), undefined);
+    });
   });
 
   await t.test("session storage and panel failure preserve explicit selection in the preview", () => {

@@ -446,9 +446,11 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       const newDispatch = recordDispatch(v, dispatch?.observation, dispatch?.original);
       const newCompletion = !v.completion && exactCompletion && completion;
       const newArchive = !v.completion && archivedAt != null && v.workerArchivedAt !== archivedAt;
+      const newDeletion = !v.workerDeleted && (thread?.deletedAt != null || completion?.kind === "deleted");
       if (newCompletion) v.completion = newCompletion;
       if (newArchive) v.workerArchivedAt = archivedAt;
-      return !!(newCompletion || newDispatch || newArchive);
+      if (newDeletion) v.workerDeleted = true;
+      return !!(newCompletion || newDispatch || newArchive || newDeletion);
     });
     const fresh = records.execution(runId);
     if (!fresh?.attempt.completion) return;

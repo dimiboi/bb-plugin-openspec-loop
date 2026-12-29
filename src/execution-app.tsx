@@ -259,10 +259,12 @@ function Attempt({ run, expanded = false }: { run: LoopRunView; expanded?: boole
       {startedAt !== null && <><dt>Started</dt><dd>{new Date(startedAt).toLocaleString()}</dd></>}
       {finishedAt !== null && <><dt>Finished</dt><dd>{new Date(finishedAt).toLocaleString()}</dd></>}
     </dl>}
-    {workerId && run.state !== "deleted" ? <button type="button" className={buttonClass}
+    {run.workerDeleted && run.state !== "deleted" && <p className="text-muted-foreground">Worker deleted</p>}
+    {workerId && !run.workerDeleted && run.state !== "deleted" && <button type="button" className={buttonClass}
       aria-label={`Open worker thread ${workerId}`} onClick={() => navigate.toThread(workerId)}>
       Open worker <Icon name="ArrowRight" className="size-3" aria-hidden />
-    </button> : expanded && run.state !== "deleted" && <p className="text-muted-foreground">No verified worker</p>}
+    </button>}
+    {expanded && !workerId && <p className="text-muted-foreground">No verified worker</p>}
   </div>;
 }
 
@@ -307,7 +309,9 @@ function empty(draft: ComposerDraftSnapshot) {
 function Inspection({ threadId, run }: { threadId: string; run: LoopRunView }) {
   const composer = useComposer();
   const [notice, setNotice] = useState("");
-  const request = `Please inspect the saved evidence for OpenSpec Loop delivery ${run.handoffId}, run ${run.runId}, in this parent thread. Report the exact status without advancing or changing the delivery.`;
+  const disclosure = "For the current Archive run, status may reconcile an existing Archive intent and release the checkout.";
+  const request = `For OpenSpec Loop delivery ${run.handoffId}, run only bb openspec-loop status ${run.runId} --json ` +
+    `in this parent thread and report the evidence. ${disclosure} Do not advance or resume the delivery or run any other command.`;
   const ownsDraft = composer.scope.kind === "thread" && composer.scope.threadId === threadId;
   function draft() {
     if (!ownsDraft || composer.isSubmitting) return;
@@ -323,6 +327,7 @@ function Inspection({ threadId, run }: { threadId: string; run: LoopRunView }) {
     setNotice(await experimental_copyToClipboard({ text: request }) ? "Request copied." : request);
   }
   return <div className="space-y-1">
+    <p className="text-muted-foreground">Review and send the request yourself. {disclosure}</p>
     <div className="flex flex-wrap gap-1">
       {ownsDraft && !composer.isSubmitting && empty(composer.draft) &&
         <button type="button" className={buttonClass} onClick={draft}>Draft inspection request</button>}
@@ -334,27 +339,33 @@ function Inspection({ threadId, run }: { threadId: string; run: LoopRunView }) {
 
 function StopWorker({ threadId, run, refresh }: { threadId: string; run: LoopRunView; refresh(): Promise<void> }) {
   const stop = experimental_useRpcMutation({ contract: loopUiRpcContract, method: "loopStopRun" });
-  const [notice, setNotice] = useState("");
-  const sent = useRef(false);
+  type Target = "queued" | "running";
+  const [notice, setNotice] = useState<{ text: string; refused?: Target }>();
+  const sent = useRef<Target | "all" | null>(null);
   const { handoffId, workerId, runId, state } = run;
+  const input = run.canStop && run.active && workerId && (state === "queued" || state === "running")
+    ? { ownerThreadId: threadId, handoffId, workerId, runId, target: state } as const : null;
   async function submit() {
-    if (sent.current || !run.canStop || !run.active || !workerId || (state !== "queued" && state !== "running")) return;
-    sent.current = true;
-    setNotice("Requesting Stop…");
+    if (!input || sent.current === "all" || sent.current === input.target) return;
+    sent.current = "all";
+    setNotice({ text: "Requesting Stop…" });
     try {
-      const result = await stop.mutate({ ownerThreadId: threadId, handoffId, workerId, runId, target: state });
-      setNotice(result.cancellationRecorded ? "Cancellation recorded." : "This worker is no longer eligible for panel Stop.");
+      const result = await stop.mutate(input);
+      if (result.cancellationRecorded === false) {
+        sent.current = input.target;
+        setNotice({ text: "This target is no longer eligible for panel Stop.", refused: input.target });
+      } else setNotice({ text: "Cancellation recorded." });
     } catch {
-      setNotice("Could not confirm the Stop request.");
+      setNotice({ text: "Could not confirm the Stop request." });
     } finally {
       await refresh();
     }
   }
-  if (notice) return <p role="status" className="text-muted-foreground">
-    {notice} This panel shows saved state. For current evidence ask the parent to inspect{" "}
+  if (notice && (!input || !notice.refused || notice.refused === input.target)) return <p role="status" className="text-muted-foreground">
+    {notice.text} This panel shows saved state. For current evidence ask the parent to inspect{" "}
     <code className="break-all">bb openspec-loop status {runId} --json</code>.
   </p>;
-  return run.canStop && run.active && workerId && (state === "queued" || state === "running") ?
+  return input ?
     <button type="button" onClick={submit} className={buttonClass + " border border-border text-destructive-text"}>
       Stop worker
     </button> : null;

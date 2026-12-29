@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
+import { experimental_BbHttpError, type BbPluginApi, type PluginCliContext } from "@get-bb/plugin-sdk";
 import registerPlugin, { agentConfiguration } from "../server.ts";
 import { loopCommand } from "../src/cli.ts";
 import { closeoutContract } from "../src/closeout.ts";
@@ -306,6 +306,42 @@ test("saved active and exact historical views follow verified attachment and acc
   assert.deepEqual(await reloadedUi.details(runId!), historical);
   assert.equal((await reloadedUi.active())[0].state, "reserved");
   assert.deepEqual(await reloadedUi.stop(runId!), { cancellationRecorded: false });
+});
+
+test("historical Review retains its outcome and timestamps when its verified worker is deleted", async t => {
+  for (const evidence of ["thread_not_found", "deletedAt", "unavailable"]) await t.test(evidence, async t => {
+    const f = fixture(t);
+    const { handoff, runId } = (await f.api.start(parentId, request))!;
+    await f.begin();
+    await f.result();
+    f.finish(workerId);
+    await f.settle(workerId);
+    await f.api.advance(parentId, runId);
+    const before = f.store.execution(runId)!.attempt;
+    const review = (await uiClient(f.api).delivery(handoff, runId))!.selected;
+    assert.equal(review.state, "completed");
+    assert.equal(review.outcome, "next");
+    assert.equal(review.workerId, workerId);
+    assert.equal(review.startedAt, before.dispatch!.startedAt);
+    assert.equal(review.finishedAt, before.completion!.at);
+    const thread = await f.bb.sdk.threads.get({ threadId: workerId });
+    if (evidence === "deletedAt") f.children.get(workerId)!.deletedAt = Date.now();
+    else f.hooks.thread = id => {
+      if (id === workerId) throw new experimental_BbHttpError({
+        status: 404, code: evidence, message: "Thread not found", body: null,
+      });
+    };
+    await f.api.execution.settled({ outcome: "deleted", thread });
+    const after = (await uiClient(f.reload()).delivery(handoff, runId))!;
+    const deleted = evidence !== "unavailable";
+    assert.deepEqual(after.selected, { ...review, workerDeleted: deleted });
+    assert.deepEqual(after.history[0], after.selected);
+    assert.deepEqual(f.store.execution(runId)!.attempt, deleted ? { ...before, workerDeleted: true } : before);
+    assert.equal(after.current.phase, "Apply");
+    assert.equal(after.current.canStop, true);
+    assert.equal(f.notices.length, 1);
+    assert.deepEqual(f.archived, [workerId]);
+  });
 });
 
 test("workerless rejection and hold both keep their receipt and expose only scoped diagnostics", async t => {

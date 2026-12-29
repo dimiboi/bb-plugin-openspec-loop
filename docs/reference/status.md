@@ -6,7 +6,7 @@ Use `bb openspec-loop status <handoff-or-run> --json` in the owning parent for a
 
 With no ID, Loop returns `{ records }` when the parent has several open records. A preparation summary has `handoff` set to the preparation ID, `change`, `preparation: true` and `state: "preparing"`. Each handoff summary has `handoff`, `change`, `preparation: false`, and the current attempt’s `runId`, `phase` and `state`. A quarantine sets the summary state to `quarantined` and includes `quarantine`. Look up one ID to recheck live evidence.
 
-Without an ID, a lone active preparation returns its receipt. In the remaining cases, the command reads the latest handoff or returns JSON `null` if there is none. An exact lookup can refresh worker evidence. A lookup of the current attempt with an archive intent can also reconcile disk evidence after settlement. An older run lookup reports that execution alongside the current handoff disposition.
+Without an ID, a lone active preparation returns its receipt. In the remaining cases, the command reads the latest handoff or returns JSON `null` if there is none. An exact lookup can refresh worker evidence. A lookup of the current attempt with an archive intent can also reconcile disk evidence and release the checkout after settlement. An older run lookup reports that execution alongside the current handoff disposition.
 
 A preparation receipt includes `preparation: true`, `id`, `change`, `request`, `brief`, `workspace`, `owner`, `projectId`, `environmentId`, `hostId`, `reservedAt` and `planIdentity` (which can be null before scaffolding). `workspace` includes the pinned `checkout`, `planningRoot`, `changeDir` and any `store`. The booleans `released` and `checkoutReleased` reflect release. When present, `releasedAt` records its time, `staleRelease` records why another intake released this preparation and `automatic` lists stale releases that cleared the way for this preparation. Look up a released preparation by ID. After promotion that same ID looks up the handoff.
 
@@ -82,6 +82,8 @@ The report’s `execution` describes the exact run. Its `predecessor` is the pre
 | `completed`, `failed`, `interrupted`, `cancelled` | Recorded execution outcome. Read `completion` for the time, exact error, attributed provider cause and any request, turn or queue ID. |
 | `deleted` | The worker was deleted before Loop saved an exact outcome. Checkout release requires the separate deleted-worker teardown proof. |
 | `rejected` | Loop proved rejection before worker creation. `failedDispatch` is true in the delivery report. |
+
+`execution.workerDeleted` is true when Loop observes worker deletion. The panel removes the worker link. Status preserves the verified worker ID, any saved completion, result and timing. Settlement still requires separate teardown proof.
 
 `execution.acceptance` is the saved result for this exact run and call, when accepted. Use `execution.superseded` for later non-authoritative submissions. `execution.clearanceRefused` flags a saved refusal and `execution.beginRefusal` preserves its detail even after later clearance. Historical evidence does not grant permission to continue. `execution.notice` records Loop's notice delivery state and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
 

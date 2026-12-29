@@ -466,7 +466,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return { record: r, submit: true };
     },
   );
-  // Quarantine has operation-specific guards. Notice and cleanup are independent receipts.
+  // Quarantine has operation-specific guards. Notice, cleanup and worker navigation are independent of authority.
   function sameRow(row: Record, expected: Record, options?: {
     allowTeardownWitness?: boolean; allowStop?: boolean;
   }) {
@@ -478,6 +478,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
         if (options?.allowTeardownWitness) delete attempt.deletionProof;
         delete attempt.notice;
         delete attempt.cleanup;
+        delete attempt.workerDeleted;
       }
       return c;
     };

@@ -114,6 +114,8 @@ export interface PhaseExecution {
   dispatch?: OriginalDispatch;
   dispatchObservation?: DispatchObservation;
   workerArchivedAt?: number;
+  // Navigation only. Settlement requires independent teardown proof.
+  workerDeleted?: true;
   diagnostic?: string;
   launchHeld?: true;
   completion?: {
@@ -199,6 +201,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     canStop: active && r.boundRunId === e.id && (state === "queued" ||
       (state === "running" && e.dispatch?.turnId !== undefined && liveObservation(e.dispatchObservation))),
     workerId, attachedAt: attachment?.at, startedAt, workerArchivedAt: e.workerArchivedAt,
+    workerDeleted: e.workerDeleted,
     evidenceGap,
     diagnostic: evidenceGap ? "Awaiting exact BB cancellation or dispatch evidence for the original queued message."
       : e.diagnostic ?? (held && expiredDispatch ? "Exact BB spawn evidence is unavailable. The attempt stays held." : undefined),

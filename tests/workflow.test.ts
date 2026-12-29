@@ -737,6 +737,28 @@ test("the exact Archive worker CLI authorizes the helper, then Loop closes after
   assert.equal(observations, 1);
 });
 
+test("exact Archive status alone can reconcile intent and release the checkout, unlike earlier Review status", async t => {
+  const f = harness(t);
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  for (const next of ["apply", "verify", "archive"]) {
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, next);
+  }
+  const { r, h, thread } = await runPhase(f, handoff);
+  await phaseCall(f, thread, { phase: "Archive", handoff, attempt: r.args.attempt, action: "authorize", pid: 4321 });
+  h.calls[0].status = "succeeded";
+  const review = (await f.api.status("parent", runId))!;
+  assert.equal(review.phase, "Review");
+  assert.equal(review.disposition, "pending");
+  assert.equal(review.checkoutReleased, false);
+  assert.equal(f.reads.includes("observe"), false);
+  const archive = (await f.api.status("parent", h.run.id))!;
+  assert.equal(archive.disposition, "confirmed-archive");
+  assert.equal(archive.checkoutReleased, true);
+  assert.equal(f.reads.filter(read => read === "observe").length, 1);
+  assert.equal(f.dispatches.length, 4);
+});
+
 test("Archive keeps the exact helper failure before or after intent", async t => {
   for (const control of ["before intent", "matching disk", "conflicting disk"] as const) await t.test(control, async t => {
     const f = harness(t);
