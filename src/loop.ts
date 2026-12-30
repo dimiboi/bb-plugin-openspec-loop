@@ -1415,9 +1415,15 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   async function resume(owner: string, id: string, verifyOnly = false, scoped?: DecisionResume,
     advancing?: { runId: string; entry: Submission["entry"]; acceptance: Acceptance; early?: (id: string) => void }) {
     const nextPhase = advancing?.entry;
+    const by = advancing?.early ? "delegated" : "parent";
     let r = records.owner(owner, id);
     let e = currentExecution(r);
-    if (advancing && (e?.id !== advancing.runId || r.ownerStopped || savedDenial(r, e))) return report(r);
+    if (advancing) {
+      const refusal = mayAdvance(r, advancing.runId, by, "resume");
+      if (refusal?.form === "status") return (await status(owner, id))!;
+      if (refusal?.form === "quarantined") throw new Error("The Loop attempt is quarantined." + heldClaims(r));
+      if (refusal) return report(r);
+    }
     if (scoped && (scoped.attempt !== e?.attempt || id !== e.id || verifyOnly || r.closed || r.intent))
       throw new Error("Decision resume requires the exact current run and attempt before Archive intent.");
     if (id.startsWith("loop_") && id !== e?.id) return report(r);
@@ -1438,9 +1444,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         return report(r);
       }
     }
-    if (r.quarantine && (!r.quarantine.restored || advancing || scoped))
+    if (r.quarantine && (!r.quarantine.restored || scoped))
       throw new Error("The Loop attempt is quarantined." + heldClaims(r));
-    if (advancing && decisionBlockingAttempt(r)) return report(r);
     await host.call("openspec", {}, options(r));
     await qualifySubmission(r);
     const chain = await releaseProof(r, e.id, advancing?.early ? "delegated" : undefined).catch(error => {
@@ -1566,9 +1571,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     let next: Handoff;
     if (advancing) {
       // The update below also compares this row transactionally, including changes during qualification.
-      const accepted = currentAcceptance(r, advancing.runId);
-      if (!accepted || !isDeepStrictEqual(accepted, advancing.acceptance))
-        throw new Error("Saved phase acceptance is not current for " + advancing.runId + ".");
+      const accepted = advancing.acceptance;
+      const refusal = mayAdvance(r, advancing.runId, by, "reserve-ready", accepted);
+      if (refusal?.form === "acceptance") throw new Error("Saved phase acceptance is not current for " + advancing.runId + ".");
+      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + e.id);
+      if (refusal) throw new Error("Missing current delegation for " + e.id);
       if (advancing.early) await checkDelegation(r, e, phaseByEntry[entry]);
       const call = chain[0].permissionWindow;
       if (call?.id !== accepted.call) throw new Error("Saved phase acceptance conflicts with the completed Loop attempt.");

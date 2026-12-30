@@ -6,6 +6,7 @@
 // Where a caller interleaves row checks with external reads, its boundary is split into named stages at the same
 // points, so that no refusal moves across an external read. Facts marked P or D in the design apply only to parent or
 // delegated transitions (`only`). Asymmetries between boundaries are kept exactly as the code had them.
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Acceptance, Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
@@ -80,6 +81,8 @@ interface Facts {
   attempt?: PhaseExecution;
   prior?: PhaseExecution;
   run?: string | null;
+  // The acceptance that `progress` read for this advance.
+  acceptance?: Acceptance;
   input?: { attempt: string; phase: string };
   worker?: string;
   archivedAt?: number | null;
@@ -161,6 +164,11 @@ const facts = {
   // The executor and the unbound recovery test the timestamp. The dispatch commit tests that one was recorded.
   dispatched: ({ attempt }: Facts) => !!attempt?.dispatchedAt,
   "dispatch-recorded": ({ attempt }: Facts) => attempt?.dispatchedAt !== undefined,
+  // The acceptance of the completed run no longer equals the one `progress` read.
+  "acceptance-changed": ({ row, run, acceptance }: Facts) => {
+    const accepted = currentAcceptance(row, run!);
+    return !accepted || !isDeepStrictEqual(accepted, acceptance);
+  },
   "not-delegated": ({ row }: Facts) => !row.submission || row.submission.reason !== "advance" || !row.submission.delegated,
 
   // The delegated predecessor
@@ -221,7 +229,10 @@ const boundaries = {
     ...entries("report", ["decision"]),
   ],
   // The advance form of `resume` after settlement, where the delegated launch checks run.
-  "reserve-ready": delegatedOnly(delegated),
+  "reserve-ready": [
+    ...entries("acceptance", ["acceptance-changed"]),
+    ...delegatedOnly(delegated),
+  ],
   // The reservation commit, on the fresh row.
   reserve: [
     ...entries("moved", ["stopped", "closed", "moved"]),
@@ -273,8 +284,8 @@ export function delegation(row: Handoff, predecessor: string | null) {
 
 // The current run of an advance is the completed attempt it names.
 export function mayAdvance<B extends "lookup" | "progress" | "settled" | "resume" | "reserve-ready" | "reserve">(
-  row: Handoff, run: string, by: Path, boundary: B) {
-  return check(boundary, { row, by, run, attempt: currentExecution(row), prior: find(row, run) });
+  row: Handoff, run: string, by: Path, boundary: B, acceptance?: Acceptance) {
+  return check(boundary, { row, by, run, acceptance, attempt: currentExecution(row), prior: find(row, run) });
 }
 
 export function mayDispatch<B extends "launch" | "submit" | "unbound" | "delegated-launch" | "dispatch">(
