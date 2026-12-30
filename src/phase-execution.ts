@@ -8,7 +8,7 @@ import { confirmsOriginal, currentExecution, executionPrompt, executionView, mat
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
-import { mayClear, mayDispatch } from "./transition-policy.ts";
+import { mayClear, mayDispatch, mayTrigger } from "./transition-policy.ts";
 
 type Event = Parameters<Parameters<BbPluginApi["events"]["on"]>[1]>[0];
 type Settled = Extract<Event, { outcome: "completed" | "failed" | "cancelled" | "archived" | "deleted"; thread: unknown }>;
@@ -539,9 +539,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     });
     const fresh = records.execution(runId);
     if (!fresh?.attempt.completion) return;
-    if (first && freshTrigger && fresh.attempt.continuePhases && !fresh.attempt.launchHeld &&
-        fresh.attempt.completion.kind === "completed" && fresh.attempt.phase !== "Archive" &&
-        fresh.attempt.dispatchObservation?.kind === "observed" && !fresh.attempt.workerDeleted && archivedAt == null) {
+    if (first && freshTrigger && mayTrigger(fresh.handoff, fresh.attempt, archivedAt)) {
       await freshTrigger(runId);
     } else if (first || !fresh.attempt.continuePhases) await notify(runId);
     if (thread) await cleanup(fresh.handoff, fresh.attempt, thread);
