@@ -1808,17 +1808,23 @@ for (const changed of [false, true]) {
   });
 }
 
-async function answeredApply(t: TestContext) {
+async function routineApply(t: TestContext) {
   const { f, id } = await reviewed(t);
   const apply = await advanceTo(f, id, "apply");
   const { h, thread } = await runPhase(f, id, { destination: "escalate", reason: "Omitted reconnect case" },
     { kind: "routine", question: "Revise?", evidence: "Missing test", consequence: "Add case", planRevision: true });
   const decision = current(f, id).decision!;
-  f.api.answer("parent", id, apply.args.attempt, decision.id, "Add the case.", "parent");
+  const answer = () => f.api.answer("parent", id, apply.args.attempt, decision.id, "Add the case.", "parent");
   const scope = { attempt: apply.args.attempt, decisions: [decision.id], operation: "revise" as const };
   const run = h.run.id;
   const resume = (api = f.reload()) => api.resume("parent", run, false, scope);
-  return { f, id, scope, run, thread, resume };
+  return { f, id, scope, run, thread, resume, answer };
+}
+
+async function answeredApply(t: TestContext) {
+  const fixture = await routineApply(t);
+  fixture.answer();
+  return fixture;
 }
 
 test("a lost answer and two concurrent decision resumes reserve one successor", async t => {
@@ -1930,6 +1936,67 @@ test("settlement retains a denial even when another interaction is pending", asy
   await assert.rejects(resume(), /BB permission denied/);
   assert.equal(f.dispatches.length, 2);
 });
+
+for (const timing of ["before", "during"] as const) {
+  test("Stop " + timing + " the resume snapshot preserves observed drift after restoration", async t => {
+    const { f, id, scope, run } = await answeredApply(t);
+    const peer = f.reload();
+    const before = current(f, id);
+    const resume = (afterStop: boolean) => f.reload().resume("parent", run, false,
+      { ...scope, operation: "continue", afterStop });
+    if (timing === "before") await peer.stop("parent", run);
+    f.hooks.snapshot = async () => {
+      delete f.hooks.snapshot;
+      if (timing === "during") await peer.stop("parent", run);
+      return { ...f.snapshots.value, full: "unapproved", meaning: "changed plan" };
+    };
+    await assert.rejects(resume(timing === "before"), /decision|changed concurrently/);
+    await assert.rejects(resume(true), /observed drift/);
+    const saved = current(f, id);
+    assert.equal(saved.ownerStopped, true);
+    assert.deepEqual(saved.decisions?.map(d => d.origin), ["worker", "drift"]);
+    assert.deepEqual(saved.decisions![0], before.decisions![0]);
+    const drift = saved.decisions![1];
+    assert.equal(drift.fingerprint, "unapproved");
+    assert.equal(drift.required, "human");
+    assert.equal(drift.call, currentExecution(before)!.call);
+    assert.equal(saved.boundRunId, run);
+    assert.deepEqual(saved.writerEvidence.grants, before.writerEvidence.grants);
+    assert.equal(f.dispatches.length, 2);
+  });
+}
+
+for (const race of ["answer", "another observation", "successor"] as const) {
+  test("resume snapshot sees drift while racing with " + race, async t => {
+    const { f, id, run, resume, answer } = await routineApply(t);
+    if (race !== "answer") answer();
+    const changed = { ...f.snapshots.value, full: "unapproved", meaning: "changed plan" };
+    f.hooks.snapshot = async () => {
+      delete f.hooks.snapshot;
+      if (race === "answer") answer();
+      if (race === "successor") await resume();
+      if (race === "another observation") {
+        f.hooks.snapshot = () => ({ ...changed, full: "first" });
+        await assert.rejects(resume(), /decision/);
+        delete f.hooks.snapshot;
+      }
+      return changed;
+    };
+    await assert.rejects(resume(), /decision|changed concurrently/);
+    const saved = current(f, id);
+    assert.equal(saved.decisions![0].answer, "Add the case.");
+    assert.equal(saved.writerEvidence.grants.length, 2);
+    if (race === "successor") {
+      assert.equal(saved.predecessor, run);
+      assert.equal(saved.decisions!.length, 1);
+      assert.equal(f.dispatches.length, 3);
+    } else {
+      assert.deepEqual(saved.decisions!.map(d => d.origin), ["worker", "drift"]);
+      assert.equal(saved.decisions![1].fingerprint, race === "answer" ? "unapproved" : "first");
+      assert.equal(f.dispatches.length, 2);
+    }
+  });
+}
 
 for (const race of ["stop", "inspection", "conflict", "denied", "peer denial", "unsettled"] as const) {
   test("scoped resume competes with " + race, async t => {
@@ -2231,6 +2298,26 @@ for (const mode of ["advance", "verify-only"] as const) {
     assert.equal(f.dispatches.length, count);
   });
 }
+
+test("Stop during an Apply result preserves drift without accepting the result", async t => {
+  const { f, id } = await reviewed(t);
+  const { args: { attempt } } = await advanceTo(f, id, "apply");
+  const { thread, h } = await runPhase(f, id);
+  f.hooks.snapshot = async () => {
+    delete f.hooks.snapshot;
+    await f.reload().stop("parent", h.run.id);
+    return { ...f.snapshots.value, full: "unapproved", mainSpecs: "changed" };
+  };
+  await assert.rejects(phaseCall(f, thread, {
+    action: "result", handoff: id, attempt, phase: "Apply", result: accepted,
+  }), /changed concurrently|decision/);
+  const saved = current(f, id);
+  assert.equal(saved.ownerStopped, true);
+  assert.equal(saved.decisions?.[0].fingerprint, "unapproved");
+  assert.equal(saved.acceptances?.length, 1);
+  assert.equal(saved.applied, undefined);
+  assert.equal(f.dispatches.length, 2);
+});
 
 for (const changedRead of [1, 2]) {
   test("Apply result retains a transient canonical change on read " + changedRead, async t => {

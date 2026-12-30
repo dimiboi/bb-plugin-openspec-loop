@@ -528,13 +528,17 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     return r;
   }
 
-  function currentPhase(expected: Record, proof: LiveDispatch) {
-    const r = get(expected.id);
-    if (!matchesPhaseDispatch(expected, proof) || !matchesPhaseDispatch(r, proof)) throw evidenceChanged(expected);
+  function samePhase(r: Record, expected: Record, proof: LiveDispatch) {
+    if (!matchesPhaseDispatch(expected, proof) || !matchesPhaseDispatch(r, proof)) return false;
     const { dispatch, dispatchObservation } = currentExecution(r)!;
     // Both observations agree with the fresh proof. Compare the remaining handoff inputs normally.
     const executions = expected.executions?.map(e => e.id === proof.runId ? { ...e, dispatch, dispatchObservation } : e);
-    return current({ ...expected, executions }, r);
+    return sameRow(r, { ...expected, executions });
+  }
+  function currentPhase(expected: Record, proof: LiveDispatch) {
+    const r = get(expected.id);
+    if (!samePhase(r, expected, proof)) throw evidenceChanged(expected);
+    return r;
   }
 
   function writeChecked<T>(read: () => Record, fn: (r: Record) => T) {
@@ -733,6 +737,20 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     current,
     currentPhase,
     updatePhase,
+    retainDrift(expected: Record, applyResult: LiveDispatch | undefined, append: (row: Record) => boolean) {
+      return writeChecked(() => get(expected.id), row => {
+        const source = currentExecution(expected), latest = currentExecution(row);
+        if (row.closed || row.intent || !source || latest?.id !== source.id ||
+            latest.attempt !== source.attempt || latest.call !== source.call ||
+            !isDeepStrictEqual(row.revisionBaseline ?? row.reviewed, expected.revisionBaseline ?? expected.reviewed))
+          throw evidenceChanged(expected);
+        // A Stop or answer can invalidate the action without invalidating the observation.
+        // Only the exact live Apply call may keep reporting a result after the write.
+        const live = applyResult && samePhase(row, expected, applyResult);
+        if (!append(row)) throw evidenceChanged(expected);
+        return live ? row : undefined;
+      });
+    },
     close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
       const row = get(expected.id);
       if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");

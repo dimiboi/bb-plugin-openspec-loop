@@ -1471,6 +1471,48 @@ for (const stage of ["Verify", "Archive"] as const) {
   });
 }
 
+for (const typed of [false, true]) {
+  test("retried " + (typed ? "typed" : "bare") + " Archive escalation retains drift through Revise", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    for (const next of ["apply", "verify", "archive"]) {
+      await runPhase(f, handoff, nextOutcome);
+      await advanceTo(f, handoff, next);
+    }
+    const { r, h, thread } = await runPhase(f, handoff);
+    const { attempt } = r.args;
+    const submit = () => phaseCall(f, thread, { action: "result", phase: "Archive", handoff, attempt,
+      result: escalateOutcome, ...(typed && { decision: reconnect }) });
+    f.snapshots.value = { ...f.snapshots.value, full: "unapproved", meaning: "changed plan" };
+    await assert.rejects(submit(), /Owner decision required/);
+    const [drift] = current(f, handoff).decisions!;
+    assert.equal(drift.fingerprint, "unapproved");
+    assert.deepEqual(await submit(), { accepted: true });
+    h.calls[0].status = "succeeded";
+    const peer = f.reload();
+    const status = (await peer.status("parent", h.run.id))!;
+    assert.deepEqual(status.execution.acceptance?.requested, typed ? reconnect : undefined);
+    if (!typed) peer.question("parent", h.run.id, attempt, reconnect);
+    const saved = current(f, handoff);
+    assert.deepEqual(saved.decisions?.map(d => d.origin), ["drift", typed ? "worker" : "parent"]);
+    assert.deepEqual(saved.decisions![0], drift);
+    const routine = saved.decisions![1];
+    peer.answer("parent", handoff, attempt, drift.id, "Reconcile", "human");
+    const revise = () => peer.resume("parent", h.run.id, false, {
+      attempt, decisions: [routine.id, drift.id], operation: "revise" });
+    await assert.rejects(revise(), /Answer the pending decision/);
+    assert.equal(f.dispatches.length, 4);
+    peer.answer("parent", handoff, attempt, routine.id, "Add test", "parent");
+    const next = await revise();
+    assert.equal(next.phase, "Revise");
+    await runPhase(f, handoff, nextOutcome);
+    const revised = current(f, handoff);
+    assert.equal(revised.intent, undefined);
+    assert.ok(revised.decisions!.every(d => d.delivered?.run === next.runId));
+    assert.equal(f.dispatches.length, 5);
+  });
+}
+
 test("only an exact owner checker restart can carry its reset through a drift decision", async t => {
   const f = harness(t);
   const { handoff } = (await f.api.start("parent", request))!;

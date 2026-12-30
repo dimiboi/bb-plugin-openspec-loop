@@ -1284,11 +1284,14 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         ([...completed].join(" | ") || "all affected work in tasks.md"),
     };
   }
+  function pendingDrift(r: Handoff) {
+    return governing(r).find(d => d.origin === "drift" && !d.reserved);
+  }
   function observeScope(r: Handoff, current: Evidence, { checkerRestart, applyResult }: {
     checkerRestart?: DecisionSource["checkerRestart"]; applyResult?: LiveDispatch;
   }) {
     // A reserved revision has its own trusted baseline. A new observation cannot replace its original authorization.
-    const drift = governing(r).find(d => d.origin === "drift" && !d.reserved);
+    const drift = pendingDrift(r);
     if (drift) {
       if (!applyResult && current.full !== drift.fingerprint)
         throw new ScopeDrift("Inputs changed since the observed drift decision " + drift.id);
@@ -1296,14 +1299,12 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
     const changed = scopeChange(r, current);
     if (!changed) return r;
-    const retain = (v: Handoff) => {
+    const live = records.retainDrift(r, applyResult, v => {
+      if (pendingDrift(v)) return false;
       openDecision(v, changed, "drift", { finding: changed, checkerRestart }, current.full);
-      return v;
-    };
-    // Apply may still report its exact result under the existing clearance. Pin the observation
-    // before another read can invalidate that result or a worker can restore the files.
-    if (applyResult) return records.updatePhase(r, applyResult, retain);
-    records.update(r, retain);
+      return true;
+    });
+    if (live) return live;
     throw new ScopeDrift("Owner decision required: " + changed.question + " " + changed.evidence);
   }
 
@@ -2125,7 +2126,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
     const permission = await nativePermission(call, thread);
     if (permission) observation = permission;
-    const drift = stage === "Apply" ? governing(r).find(d => d.origin === "drift") : undefined;
+    const drift = pendingDrift(r);
     let requestedDecision: Pick<OwnerDecision, "kind" | "question" | "evidence" | "consequence" | "planRevision"> | undefined;
     if (blockedDecision && blockedDecision.id !== drift?.id && !permission) {
       observation = { kind: blockedDecision.planRevision ? "revision" : "decision", evidence: blockedDecision.evidence };
