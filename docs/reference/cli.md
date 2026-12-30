@@ -7,7 +7,7 @@ Run `bb openspec-loop` in a BB project thread. Use the owning parent for handoff
 ```text
 bb openspec-loop prepare <change> --brief <agreed-brief-text> [--existing-plan] [--store <id>] [--checkout <path>] [--json]
 bb openspec-loop release <preparation-id> [--json]
-bb openspec-loop start [<change>] [--store <id>] [--checkout <path>] [--json]
+bb openspec-loop start [<change>] [--store <id>] [--checkout <path>] [--continue-phases] [--json]
 bb openspec-loop status [<handoff-or-run>] [--json]
 bb openspec-loop advance <completed-run-id> [--json]
 bb openspec-loop close <handoff-or-run> [--abandon-unbound <attempt>] [--json]
@@ -22,6 +22,8 @@ bb openspec-loop phase <operation-json> [--json]
 With no command or with `--help`, Loop prints usage. Successful commands return JSON, indented by default and compact with `--json`. A CLI error exits with code 1 and writes a diagnostic to stderr. With `--json`, it also writes `{ "error": "diagnostic" }` to stdout. Check the returned report for delivery blockers even when the command succeeds.
 
 ## Prepare and start
+
+Only `start` accepts `--continue-phases`. Supply it in the owning parent for a commissioned full delivery. It grants one handoff permission to launch each eligible successor on fresh completion, including bounded repairs and fresh checks, through Archive dispatch. Omit it to keep explicit parent advance. A replay returns the admitted choice. Status, preparation, notices and workers cannot grant or extend this permission.
 
 Only the winning `start` returns `previewDirective` for the handoff, even on a workerless reservation. It appears in both output formats. Use `runId` to inspect the exact attempt. Replays, `status`, `advance` and `resume` omit the instruction. [Follow the delivery](../guides/follow-progress.md#read-the-launch-receipt) in the original preview or above the composer.
 

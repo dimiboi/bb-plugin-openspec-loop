@@ -65,7 +65,9 @@ export function admission(submissions, log) {
     ? (execution.active ? "Expect a BB completion notice." : "Check the BB completion notice.")
       + ` The owning parent uses bb openspec-loop advance ${runId} --json after completion.`
     : `Checkout held. ${execution.diagnostic ?? execution.completion?.error ?? "Inspect exact owner status."}`;
-  const report = `${runId} is ${execution.state} (${phase}). ${progress}`;
+  const report = execution.continuePhases && execution.workerId
+    ? `${runId} is ${execution.state} (${phase}). Loop continues eligible phases. Expect a completion notice for exceptions or closeout.`
+    : `${runId} is ${execution.state} (${phase}). ${progress}`;
   return { launch, reply: report + "\n\n" + previewDirective };
 }
 
@@ -179,11 +181,12 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
         : budget(readDeadline(root));
       let batch = 0;
       const advance = async () => {
+        const startedAt = wall();
         try {
           const output = await command(limit, ["openspec-loop", "advance", notification,
             ...(cliMode === "text" ? [] : ["--json"])]);
           const receipt = receiptFor(parse(output), handoff);
-          log("advance-receipt", { ...context, batch, cliMode, receipt });
+          log("advance-receipt", { ...context, batch, cliMode, receipt, startedAt, endedAt: wall() });
           return { receipt };
         } catch (error) {
           if (!(error instanceof Failure)) throw error;
@@ -323,11 +326,12 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
           (fromForm && (saved.receipt !== target.receipt || saved.interpretation !== interpretation)))
         throw new Failure("owner-stale");
       stage = "resume";
+      const startedAt = wall();
       const result = receiptFor(await json(limit, "openspec-loop", "resume", status.runId,
         "--attempt", status.attempt, "--decision", decision.id, "--operation", "revise"), handoff);
       if (!result.runId || result.runId === status.runId || result.attempt === status.attempt)
         throw new Failure("resume-refused");
-      log("resume-receipt", { handoff, source, predecessor: target.runId, receipt: result });
+      log("resume-receipt", { handoff, source, predecessor: target.runId, receipt: result, startedAt, endedAt: wall() });
     } catch (error) {
       if (!(error instanceof Failure)) throw error;
       const runId = typeof target?.runId === "string" ? target.runId : null;

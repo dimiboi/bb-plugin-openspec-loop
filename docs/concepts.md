@@ -39,7 +39,9 @@ A pending or uncertain resume keeps the claim and predecessor evidence. A confir
 
 ## Owner-driven continuation
 
-BB sends the completion notice to the parent. Loop has no background dispatcher. The parent runs `bb openspec-loop advance <completed-run-id> --json` for that notice, even if a newer phase is already visible. Repeating the same ID cannot start a second successor.
+A complete delivery commissioned with `start --continue-phases` can progress from Review to Apply to Verify to the Archive worker with no routine parent calls between phases. A fresh successful completion, observed at worker settlement or just after the original launch, can trigger one fixed successor. Loop checks the saved acceptance, independent evidence, worker settlement, permissions and workspace before continuing. Bounded checker findings can lead to repair and a fresh independent check.
+
+BB sends the parent a completion notice for exceptions and final closeout, or for each phase without the grant. The parent runs `bb openspec-loop advance <completed-run-id> --json` for that notice, even if a newer phase is already visible. Repeating the same ID cannot start a second successor. A missed event can require explicit recovery. Reload, inspection and cleanup cannot start work.
 
 One preview follows the handoff. Its history keeps each attempt in predecessor order, including revisions, repairs and failed launches. Selecting a run keeps its evidence in view while the current phase moves on. Two deliveries of the same change have separate histories.
 

@@ -57,7 +57,7 @@ After a human merges the PR, fast-forward the clean local `main` checkout from `
 
 ## Preserve current execution safeguards
 
-- Each run performs one phase. The parent calls `advance` on the exact completion and Loop follows the fixed table from the saved outcome. When a choice is required, end the run. The parent records each answer and source, then resumes with the exact run, attempt, governing decisions and one allowed operation. Loop derives the eligible phase.
+- Each run performs one phase. Use `start --continue-phases` only for an explicitly commissioned full delivery. A fresh exact completion under that grant can request one settled, unblocked successor through Archive dispatch. Otherwise the parent calls `advance` on the exact completion. Both paths use the same fixed table and safeguards. Inspection, reload and cleanup cannot launch work. The parent handles exceptions and final Archive reconciliation. When a choice is required, end the run. The parent records each answer and source, then resumes with the exact run, attempt, governing decisions and one allowed operation. Loop derives the eligible phase.
 - Return validation errors to the same worker in the same call. If the call ends without a valid result, the parent decides. Limit any repeat to one identical attempt after a failure that carries no information. Never add automatic retries, normalise results or supply fallback verdicts.
 - In claim, handoff and archive code, catch only the conflict you expect and let anything else surface.
 

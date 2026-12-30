@@ -364,6 +364,7 @@ def assess(evidence):
         first, second = attempts
         children = [a.get("workerId") for a in attempts]
         check("exactAttemptChain", [a.get("phase") for a in attempts] == list(PHASES)
+              and not any(a.get("continuePhases") or a.get("trigger") == "delegated" for a in attempts)
               and first.get("handoffId") and first["handoffId"] == second.get("handoffId")
               and first.get("predecessor") is None and second.get("predecessor") == first.get("runId")
               and all(len({a.get(key) for a in attempts} - {None}) == 2

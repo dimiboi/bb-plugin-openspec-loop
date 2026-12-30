@@ -28,6 +28,7 @@ function markDeleted(e: PhaseExecution, workerId: string) {
 }
 
 export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
+  delegate(runId: string, early: (id: string) => void): Promise<void>;
   launchGate(r: Handoff): Promise<string | undefined>;
   inventory(r: Handoff, e: PhaseExecution, workerId?: string): Promise<void>;
   cleanup(r: Handoff, e: PhaseExecution, thread: Thread): Promise<void>;
@@ -56,25 +57,30 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     });
   }
 
-  async function notify(runId: string) {
+  async function notify(runId: string, key: "notice" | "holdNotice" = "notice") {
     // Claim once before sending. Losing the send reply leaves the terminal fact readable and never resends it.
     const claimed = records.updateExecution(runId, (r, e) => {
-      if (!e.completion || e.notice || r.closed || currentExecution(r)?.id !== e.id) return false;
-      e.notice = { at: Date.now(), state: "sending" };
+      if (e[key] || r.closed || currentExecution(r)?.id !== e.id) return false;
+      if (key === "notice" ? !e.completion : e.attachment || e.completion || r.ownerStopped) return false;
+      e[key] = { at: Date.now(), state: "sending" };
       return true;
     });
     if (!claimed) return;
     const { handoff: r, attempt: e } = claimed;
-    let notice: NonNullable<PhaseExecution["notice"]> = { at: e.notice!.at, state: "sent" };
+    let notice: NonNullable<PhaseExecution["holdNotice"]> = { at: e[key]!.at, state: "sent" };
     try {
       const owner = await threads.get({ threadId: r.owner, signal: signal() });
       const fresh = records.get(r.id);
-      if (owner.deletedAt != null || owner.archivedAt != null || owner.projectId !== r.projectId ||
-          owner.environmentId !== r.environmentId || fresh.closed || currentExecution(fresh)?.id !== runId) {
+      if (owner.id !== r.owner || owner.deletedAt != null || owner.archivedAt != null || owner.projectId !== r.projectId ||
+          owner.environmentId !== r.environmentId || fresh.closed || currentExecution(fresh)?.id !== runId ||
+          (key === "holdNotice" && (fresh.ownerStopped || currentExecution(fresh)?.attachment || currentExecution(fresh)?.completion))) {
         notice.state = "unavailable";
       } else {
         const reply = await threads.send({ threadId: r.owner, mode: "steer-if-active", input: [{ type: "text", mentions: [],
-          visibility: "agent-only", text: `OpenSpec Loop ${e.phase} run ${e.id} ended (${e.completion!.kind}). ` +
+          visibility: "agent-only", text: key === "holdNotice"
+            ? `OpenSpec Loop ${e.phase} run ${e.id} has no verified worker. Checkout held. ` +
+              `Inspect bb openspec-loop status ${e.id} --json before any recovery. Do not retry dispatch.`
+            : `OpenSpec Loop ${e.phase} run ${e.id} ended (${e.completion!.kind}). ` +
             `Inspect the saved attempt with bb openspec-loop status ${e.id} --json. ` +
             `Use bb openspec-loop advance ${e.id} --json for the saved outcome in this parent.` }] });
         if (reply?.delivery === "sent" && reply.messageSequence !== null) notice.messageSequence = reply.messageSequence;
@@ -83,8 +89,8 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       notice = { ...notice, state: missingThread(error) ? "unavailable" : "uncertain", error: diagnostic(error) };
     }
     records.updateExecution(runId, (_r, attempt) => {
-      if (attempt.notice?.state !== "sending") return false;
-      attempt.notice = notice;
+      if (attempt[key]?.state !== "sending") return false;
+      attempt[key] = notice;
       return true;
     });
   }
@@ -156,7 +162,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     return true;
   }
 
-  async function attach(r: Handoff, e: PhaseExecution) {
+  async function attach(r: Handoff, e: PhaseExecution, originalAcknowledgement = false) {
     const workerId = e.acknowledgedWorker;
     if (!workerId || e.attachment) return;
     // The durable owner stop fences phase authority before individual attachment.
@@ -189,11 +195,17 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       if (!attributed || v.attachment ||
           (cancellationOnly && (!row.ownerStopped || row.closed || currentExecution(row)?.id !== v.id))) return observed;
       v.attachment = { workerId, at: Date.now(), ...(queueId && { queueId }) };
-      delete v.launchHeld;
+      // Recovery can bind the original worker, but cannot renew permission
+      // for that worker's completion to launch a successor.
+      if (v.continuePhases && !originalAcknowledgement) v.launchHeld = true;
       delete v.diagnostic;
       if (!row.closed && currentExecution(row)?.id === v.id) {
         if (row.quarantine) row.quarantine.restored = { at: Date.now(), evidence: "Verified exact BB worker " + workerId };
         if (!row.ownerStopped) bind(row, v.id);
+        if (v.trigger === "delegated") {
+          const previous = row.executions?.find(p => p.id === v.predecessor);
+          if (previous) previous.notice ??= { state: "delegated", at: v.attachment.at };
+        }
       }
       bound = true;
       return true;
@@ -204,7 +216,8 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     }
   }
 
-  async function launch(r: Handoff, e: PhaseExecution, expired: boolean, beforeDispatch?: () => Promise<void>) {
+  async function launch(r: Handoff, e: PhaseExecution, expired: boolean, beforeDispatch?: () => Promise<void>,
+    early?: (id: string) => void) {
     if (e.dispatchedAt || e.completion || r.submission?.state !== "reserved") return;
     const prompt = executionPrompt(r, e);
     if (promptDigest(prompt) !== e.promptDigest) throw new Error("The reserved Loop phase assignment changed.");
@@ -217,6 +230,8 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     try {
       const origin = await threads.defaultExecutionOptions({ threadId: r.owner, signal: signal() });
       if (!origin) throw new Error("BB did not supply the parent's inherited permission mode.");
+      if (e.trigger === "delegated" && origin.permissionMode !== r.executions?.find(p => p.id === e.predecessor)?.permissionMode)
+        throw new Error("The requested spawn permission mode differs from the delegated predecessor.");
       const resolve = await selectionCatalog(sdk, r.environmentId);
       const selected = await resolve(e.selection, false, origin.permissionMode, true);
       if (!isDeepStrictEqual(selected, e.selection)) throw new Error("The frozen phase selection changed.");
@@ -263,7 +278,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       if (!row.closed && currentExecution(row)?.id === v.id) row.submission!.state = "acknowledged";
       return true;
     });
-    if (acknowledged) await inspect(e.id);
+    if (acknowledged) await inspect(e.id, undefined, early ?? continueFrom);
   }
 
   async function waitForAttachment(r: Handoff, e: PhaseExecution, threadId: string, cancellation?: AbortSignal) {
@@ -381,6 +396,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
         : source === "abandoned" ? r.closed : current && r.ownerStopped && !r.closed;
       if (!allowed) return false;
       const at = Date.now();
+      if (r.request.continuePhases) r.delegationRevoked = true;
       e.cancellation = { workerId, source: retry?.source ?? source, at, state: "requested",
         claim: { token, until: at + stopClaimMs } };
       return true;
@@ -428,11 +444,29 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     });
   }
 
-  async function inspect(runId: string, lifecycle?: Settled) {
+  // Only the writer of a new completion gets a trigger. Drain a successor that
+  // finished during spawn after returning from launch, never on a nested callback.
+  async function continueFrom(first: string) {
+    let pending: string | undefined = first;
+    while (pending) {
+      const id: string = pending;
+      pending = undefined;
+      try {
+        await checks.delegate(id, next => { pending = next; });
+      } catch (error) {
+        bb.log.warn(`Loop transition from ${id} requires parent inspection: ${diagnostic(error)}`);
+      }
+      // A committed successor owns any launch hold. A refusal before reservation
+      // still belongs to the completed predecessor.
+      await notify(id);
+    }
+  }
+
+  async function inspect(runId: string, lifecycle?: Settled, freshTrigger?: (id: string) => void | Promise<void>) {
     let row = records.execution(runId);
     if (!row) return;
     if (!row.attempt.attachment && row.attempt.acknowledgedWorker) {
-      await attach(row.handoff, row.attempt);
+      await attach(row.handoff, row.attempt, !!freshTrigger && !lifecycle);
       row = records.execution(runId);
       if (!row) return;
     }
@@ -469,6 +503,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       }
     }
     const archivedAt = thread?.archivedAt;
+    let first = false;
     records.updateExecution(runId, (_r, v) => {
       if (v.attachment?.workerId !== workerId) return false;
       // Prior activity fences live Stop. An exact queue lifecycle witness still has its own settlement check.
@@ -478,14 +513,23 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       const newCompletion = !v.completion && exactCompletion && completion;
       const newArchive = !v.completion && archivedAt != null && v.workerArchivedAt !== archivedAt;
       const newDeletion = (thread?.deletedAt != null || completion?.kind === "deleted") && markDeleted(v, workerId);
-      if (newCompletion) v.completion = newCompletion;
+      if (newCompletion) {
+        first = true;
+        v.completion = newCompletion;
+        if (_r.request.continuePhases && (newCompletion.kind === "interrupted" || newCompletion.kind === "cancelled"))
+          _r.delegationRevoked = true;
+      }
       if (newArchive) v.workerArchivedAt = archivedAt;
       const denied = recordDenial(v, dispatch);
       return !!(newCompletion || newDispatch || newArchive || newDeletion || denied);
     });
     const fresh = records.execution(runId);
     if (!fresh?.attempt.completion) return;
-    await notify(runId);
+    if (first && freshTrigger && fresh.attempt.continuePhases && !fresh.attempt.launchHeld &&
+        fresh.attempt.completion.kind === "completed" && fresh.attempt.phase !== "Archive" &&
+        fresh.attempt.dispatchObservation?.kind === "observed" && !fresh.attempt.workerDeleted && archivedAt == null) {
+      await freshTrigger(runId);
+    } else if (first || !fresh.attempt.continuePhases) await notify(runId);
     if (thread) await cleanup(fresh.handoff, fresh.attempt, thread);
   }
 
@@ -501,10 +545,11 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   async function settled(event: Settled) {
     if (event.thread.originPluginId !== pluginId) return;
     const found = observeWorker(event.thread.id, event.thread.projectId, event.outcome === "deleted" || event.thread.deletedAt != null);
-    if (found) await inspect(found.attempt.id, event);
+    if (found) await inspect(found.attempt.id, event, event.outcome === "completed" ? continueFrom : undefined);
   }
 
-  return { active, details, launch, live, inspect, settled, waitForAttachment, lookupWorker, verifyWorker,
+  return { active, details, launch, live, inspect, settled,
+    notifyHold: (id: string) => notify(id, "holdNotice"), waitForAttachment, lookupWorker, verifyWorker,
     delivery, observeWorker,
     cancelExternal,
     retryEvidence,

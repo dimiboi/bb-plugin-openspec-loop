@@ -1,4 +1,5 @@
-"""Bounded observation of the deterministic parent. Only the parent advances Loop."""
+"""Bounded observation of the deterministic parent. Observe command and delegated dispatch separately."""
+import contextlib
 import hashlib
 import json
 import re
@@ -8,7 +9,7 @@ import time
 from urllib.error import URLError
 
 from bb_live_probe import accepted_notice, completion_notices, original_notice_request, starting_notice
-from bb_test_instance import WaitTimeout, fixture_event_prefix
+from bb_test_instance import WaitTimeout, fixture_event_prefix, packaged_boundaries
 
 
 class DeliveryFailure(RuntimeError):
@@ -54,7 +55,10 @@ COUNT_FIELDS = ("receivedDirectives", "assistantMessages", "assistantDirectives"
                 "finalDispositions", "fixtureReports", "advanceReceipts", "advanceFailures",
                 "settlementRechecks", "injectedReports", "injectedAdvances", "ownerResumes",
                 "acceptedNotices", "parentWakeUps", "workerTurns", "interventionCount", "parentResolutions",
-                "scriptedOwnerInputs", "injectedNoticeInputs", "humanInputs", "nativeInteractions")
+                "scriptedOwnerInputs", "injectedNoticeInputs", "humanInputs", "nativeInteractions",
+                "continuationGrants", "grantRenewals", "savedOutcomes", "delegatedTransitions",
+                "parentTransitions", "workerLaunches", "omittedNotices", "noticeAttempts",
+                "nativeInvocations", "archiveReleases", "parentCloseouts", "decisions", "approvals")
 
 
 def safe_counts(values):
@@ -94,7 +98,57 @@ def delivery_counts(trace, parent, handoff, history=None):
     return counts
 
 
-def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0, resolutions=0, stopped=False, updates=False, concurrent=(), composer=False):
+def scripted_transitions(instance, record, attempts, saved, trace, *, granted):
+    """Call after phase_observation verifies each attempt against its actual worker history."""
+    from bb_trial_evidence import delegated_edge
+    assert record["request"].get("continuePhases", False) is granted and not record.get("delegationRevoked")
+    assert attempts[0]["trigger"] == "start" and all(a["continuePhases"] is granted for a in attempts)
+    events = packaged_boundaries(instance.root)
+    requests = [e for e in events if e["action"] == "spawn-request"]
+    created = [e for e in events if e["action"] == "spawn-created"]
+    assert len(attempts) == len(requests) == len(created)
+    delegated = set()
+    for i, (attempt, request, worker) in enumerate(zip(attempts, requests, created)):
+        assert request["metadata"] == worker["metadata"] == dict(loopWorker=1, handoffId=record["id"],
+            attemptId=attempt["attempt"], callId=attempt["callId"], runId=attempt["runId"],
+            ownerThreadId=record["owner"])
+        assert request["phase"] == worker["phase"] == attempt["phase"]
+        assert request["at"] >= attempt["dispatchedAt"] and worker["worker"] == attempt["workerId"]
+        if not i:
+            continue
+        prior, entry = attempts[i - 1], saved[i - 1]
+        run = prior["runId"]
+        if entry["result"]["destination"] == "escalate":
+            assert attempt["trigger"] == "resume"
+            resume, = [e for e in trace if e["action"] == "resume-receipt" and e["predecessor"] == run]
+            assert resume["startedAt"] <= attempt["reservedAt"] <= request["at"] <= resume["endedAt"]
+            assert resume["receipt"]["execution"]["continuePhases"] is granted
+        elif granted:
+            assert delegated_edge(prior, attempt, entry, admitted=granted, workers_verified=True)
+            delegated.add(run)
+        else:
+            assert attempt["trigger"] == "advance"
+            # One successful command must enclose actual dispatch, even with concurrent siblings.
+            assert any(row["action"] == "advance-receipt" and not row["injected"]
+                and row["thread"] == record["owner"] and row["handoff"] == record["id"]
+                and row["notification"] == run and row["receipt"]["runId"] == attempt["runId"]
+                and row["startedAt"] <= attempt["reservedAt"] <= request["at"] <= row["endedAt"]
+                for row in trace)
+    released = bool(record.get("closed"))
+    if released:
+        path = instance.root / "instance/plugins/openspec-loop/data.db"
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            assert not db.execute("SELECT handoff FROM workflow_archive_holds WHERE handoff=?", (record["id"],)).fetchone()
+    return delegated, dict(continuationGrants=int(granted),
+        grantRenewals=sum(a["trigger"] == "resume" and a["continuePhases"] for a in attempts),
+        savedOutcomes=sum(e is not None for e in saved), workerLaunches=len(requests),
+        delegatedTransitions=len(delegated), parentTransitions=len(attempts) - 1 - len(delegated),
+        omittedNotices=len(delegated), noticeAttempts=sum(a["notice"]["state"] == "sent" for a in attempts),
+        nativeInvocations=sum(e["action"] == "native-invocation" for e in trace), archiveReleases=int(released))
+
+
+def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0, resolutions=0,
+                    stopped=False, updates=False, concurrent=(), composer=False, delegated=()):
     """Join exact commands and messages to independently witnessed BB notices and saved runs."""
     handoff = submission["handoff"]
     counts = delivery_counts(trace, parent, handoff, history)
@@ -106,12 +160,17 @@ def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0
     assert messages[0]["scope"]["turnId"] == launch["scope"]["turnId"]
     initial = messages[0]["data"]["item"]["text"]
     assert initial.splitlines()[-1] == directive(handoff)
-    assert "completion notice" in initial and f"bb openspec-loop advance {submission['runId']} --json" in initial
+    expected = len(attempts) - len(delegated)
+    assert "completion notice" in initial
+    if delegated:
+        assert "Loop continues eligible phases." in initial
+    else:
+        assert f"bb openspec-loop advance {submission['runId']} --json" in initial
     if updates:
         assert all(e["data"]["item"]["text"].startswith("Loop ") for e in messages[1:-1])
     else:
         assert len(messages) == 2 + decisions - int(composer)
-    assert counts["fixtureReports"] == len(attempts) and counts["ownerResumes"] == decisions
+    assert counts["fixtureReports"] == expected and counts["ownerResumes"] == decisions
     rows = [e for e in trace if e.get("thread") == parent and e.get("handoff") == handoff and not e.get("injected")]
     winners = [e for e in rows if e["action"] == "start-receipt" and "previewDirective" in e]
     assert len(winners) == 1 and winners[0]["previewDirective"] == directive(handoff)
@@ -119,13 +178,16 @@ def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0
     resumes = [e for e in rows if e["action"] == "resume-receipt"]
     assert len(resumes) == decisions + resolutions
     matches = completion_notices(history, parent, attempts)
-    assert sum(fixture_notice(e) for e in history) == len(attempts)
-    assert counts["advanceReceipts"] + counts["advanceFailures"] == len(attempts) + len(concurrent) + counts["settlementRechecks"]
+    assert sum(fixture_notice(e) for e in history) == expected
+    assert counts["advanceReceipts"] + counts["advanceFailures"] == expected + len(set(concurrent) - set(delegated)) + counts["settlementRechecks"]
     for index, (attempt, match) in enumerate(zip(attempts, matches)):
         run = attempt["runId"]
-        assert match and fixture_notice(match["notice"], run) and match["end"]
         assert attempt["handoffId"] == handoff
         related = [e for e in rows if e.get("notification") == run]
+        if run in delegated:
+            assert not match and not related and not any(fixture_notice(e, run) for e in history)
+            continue
+        assert match and fixture_notice(match["notice"], run) and match["end"]
         report, = [e for e in related if e["action"] == "parent-report"]
         commands = [e for e in related if e["action"] in ("advance-receipt", "advance-failure")]
         assert commands and "failure" not in report and related[-1] == report
@@ -166,7 +228,8 @@ def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0
             assert reply["data"]["item"]["text"] == (disposition if final else f"Decision needed for {run}. {decision['question']}")
         else:
             assert "replyDigest" not in report
-    counts.update(acceptedNotices=len(matches), parentWakeUps=sum(starting_notice(history, m) for m in matches),
+    counts.update(acceptedNotices=expected, parentCloseouts=int(not stopped), decisions=len(resumes),
+                  parentWakeUps=sum(starting_notice(history, m) for m in matches if m),
                   parentResolutions=sum(e["source"] == "parent" for e in resumes))
     assert counts["parentResolutions"] == resolutions
     return counts
@@ -265,6 +328,17 @@ class ScriptedDelivery:
             raise DeliveryFailure("lineage")
         return current[0], child
 
+    def delegated_child(self, candidate, deadline):
+        """A delegated worker can report failure before its first clearance."""
+        if not (self.instance.root / "grant-continuation").exists():
+            return False
+        for predecessor in self.runs:
+            prior, child = self.binding(predecessor, deadline, candidate=candidate)
+            if (child and child.get("trigger") == "delegated" and child.get("continuePhases") is True
+                    and prior.get("continuePhases") is True):
+                return True
+        return False
+
     def check_progress(self, deadline):
         owner_runs = []
         for index, event in enumerate(self.events):
@@ -275,9 +349,10 @@ class ScriptedDelivery:
             if event["action"] == "cleared":
                 # Resume has no advance receipt. Bind its clearance to the answered run
                 # before accepting either the clearance or a later report from that worker.
-                if event["stage"] == "Revise":
-                    if not owner_runs:
+                if event["stage"] == "Revise" and not owner_runs:
+                    if not self.delegated_child(event["runId"], deadline):
                         continue
+                elif event["stage"] == "Revise":
                     predecessor = owner_runs[-1]
                     _, successor = self.binding(predecessor, deadline, candidate=event["runId"])
                     if not successor:
@@ -304,6 +379,8 @@ class ScriptedDelivery:
                 failure = "settlement"
             if event.get("disposition") == "confirmed-archive" and not event.get("checkoutReleased"):
                 failure = failure or "archive-held"
+            if failure and run not in self.runs and self.delegated_child(run, deadline):
+                self.runs.add(run)
             if run not in self.runs:
                 if failure and owner_runs:
                     # Resume may finish before the worker can write any gate events.

@@ -33,6 +33,8 @@ function runView(run: ExecutionView): LoopRunView {
   return {
     handoffId: run.handoffId, callId: run.callId, attempt: run.attempt, clearanceRefused: run.clearanceRefused,
     runId, change, phase, title, state, active, canStop, reservedAt,
+    trigger: run.trigger, continuePhases: run.continuePhases, continuation: run.continuation,
+    notice: run.notice?.state ?? null, holdNotice: run.holdNotice?.state ?? null,
     ...(run.decisionStates?.length && { decisionStates: run.decisionStates }),
     workerId: run.workerId ?? null,
     workerDeleted: !!run.workerDeleted,

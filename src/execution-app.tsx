@@ -250,11 +250,36 @@ export function LoopRunPanel({ threadId, params }: ExperimentalThreadActionTabPr
     : <p role="alert">Open a Loop delivery from its preview or progress card.</p>;
 }
 
+const triggerLabels = {
+  start: "Parent start",
+  advance: "Parent advance",
+  resume: "Parent resume",
+  delegated: "Delegated transition",
+};
+
+const continuationLabels = {
+  explicit: "Parent advances each phase",
+  granted: "Loop can continue eligible phases",
+  suspended: "Parent inspection required",
+  revoked: "Delegation revoked",
+  ended: "Delegation ended",
+};
+
+const noticeLabels = {
+  sending: "Sending",
+  sent: "Sent",
+  uncertain: "Delivery uncertain",
+  unavailable: "Unavailable",
+  delegated: "Routine notice skipped",
+};
+
 function Attempt({ run, expanded = false }: { run: LoopRunView; expanded?: boolean }) {
   const navigate = useBbNavigate();
   const { workerId, selection, startedAt, finishedAt } = run;
   return <div className="space-y-1.5">
     <div className="flex items-center gap-2"><RunSummary run={run} /></div>
+    <p className="text-muted-foreground">{triggerLabels[run.trigger]}</p>
+    {run.holdNotice && <p role="status">Launch hold notice · {noticeLabels[run.holdNotice]}</p>}
     {run.diagnostic && <p role="status">{run.diagnostic}</p>}
     {run.cancellation && <p>{cancellationLabels[run.cancellation]}</p>}
     {run.outcome && <p>Loop result · {outcomeLabels[run.outcome]}</p>}
@@ -263,6 +288,8 @@ function Attempt({ run, expanded = false }: { run: LoopRunView; expanded?: boole
     {run.clearanceRefused && <p>Clearance refusal recorded</p>}
     <code className="block break-all text-2xs text-muted-foreground">{run.runId}</code>
     {expanded && <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-muted-foreground">
+      <dt>At launch</dt><dd>{run.continuePhases ? "Continuation granted" : "Explicit parent control"}</dd>
+      <dt>Completion notice</dt><dd>{run.notice ? noticeLabels[run.notice] : "None recorded"}</dd>
       <dt>Attempt</dt><dd className="break-all font-mono">{run.attempt}</dd>
       <dt>Call</dt><dd className="break-all font-mono">{run.callId}</dd>
       <dt>Model</dt><dd className="break-words">{[selection.provider, selection.model, selection.reasoningLevel].filter(Boolean).join(" · ")}</dd>
@@ -322,6 +349,7 @@ function Progress({ delivery, canGuide }: { delivery: LoopDeliveryView; canGuide
         </span>)}
     </div>}
     <div className="space-y-1 border-l-2 border-border pl-2.5">
+      {pending && <p>{continuationLabels[current.continuation]}</p>}
       {!pending && <p className="font-medium">{dispositions[disposition]}</p>}
       {decision && <p className={blocked ? "font-medium text-warning-text" : undefined}>{progressLabels[decision]}</p>}
       {pending && blocked && decision === "presented" && delivery.decisionId && canGuide &&

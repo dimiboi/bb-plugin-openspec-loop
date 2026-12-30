@@ -386,6 +386,38 @@ class TrialTests(unittest.TestCase):
             scenario(instance, trial, 300)
             revision.assert_called_with(instance, trial, 300, variant="verify", decision="idle")
 
+    def test_failed_release_retains_only_safe_decision_counts_and_timing(self):
+        report = dict(status="failed", cleanup={}, verifyTiming=dict(cleanAcceptanceMs=83, raw="private"),
+            decision=dict(receipts=1, humanResponses=0, scriptedResponses=1, approvals=True,
+                          delivery="idle", interpretation="private", renderedPreviews="private"))
+        summary = failure_summary(report)
+        self.assertEqual(summary["decision"]["receipts"], 1)
+        self.assertEqual(summary["decision"]["approvals"], "unavailable")
+        self.assertEqual(summary["decision"]["delivery"], "idle")
+        self.assertEqual(summary["verifyTiming"]["cleanAcceptanceMs"], 83)
+        self.assertNotIn("private", json.dumps(summary))
+
+    def test_rendered_continuation_checks_require_release_and_repair_observation(self):
+        from bb_rendered_decision import RenderedDecision
+        for mode in ([], ["--repair"], ["--revision", "combined"]):
+            trial = dict(status="passed", scenario="scripted-greeting", cleanup={},
+                         deliveryCounts=dict(renderedPreviews="unavailable"), revision=dict(repairPreviews="unavailable"))
+            with (self.subTest(mode=mode), patch("bb_trial.run_scripted"),
+                  patch("bb_scripted_revision.run_scripted_revision"), patch("sys.stdout", new_callable=io.StringIO),
+                  patch("bb_trial.execute", return_value=trial) as run,
+                  patch("sys.argv", ["bb_rendered_decision.py", "--report", "fixture.json", *mode])):
+                self.assertEqual(main(rendered_idle=RenderedDecision), 0)
+                scenario = run.call_args.kwargs["scenario"]
+                instance = Mock(spec=RenderedDecision)
+                with self.assertRaisesRegex(AssertionError, "observedRelease"):
+                    scenario(instance, trial, 300)
+                trial["deliveryCounts"]["renderedPreviews"] = 1
+                if "--revision" in mode:
+                    with self.assertRaisesRegex(AssertionError, "observedRepair"):
+                        scenario(instance, trial, 300)
+                    trial["revision"]["repairPreviews"] = 1
+                scenario(instance, trial, 300)
+
     def test_secondary_failure_after_success_has_a_summary(self):
         def finish(instance, report, timeout):
             report["status"] = "passed"

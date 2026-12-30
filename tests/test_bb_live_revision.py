@@ -388,7 +388,13 @@ class BoundaryTests(unittest.TestCase):
             from bb_test_instance import DisposableBB
             instance = SimpleNamespace(root=root)
             instance.loop_records = lambda owner: DisposableBB.loop_records(instance, owner)
-            self.assertEqual(capture_acceptances(instance, evidence), {call["id"]: witness})
+            self.assertEqual(capture_acceptances(instance, evidence),
+                             {call["id"]: {**witness, "continuationGranted": False}})
+            record["request"] = {"continuePhases": True}
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE workflow_handoffs SET body=?", (json.dumps(record),))
+            self.assertEqual(capture_acceptances(instance, evidence),
+                             {call["id"]: {**witness, "continuationGranted": True}})
             entry.update(child="thr_fixture_foreign")
             with sqlite3.connect(path) as db:
                 db.execute("UPDATE workflow_handoffs SET body=?", (json.dumps(record),))

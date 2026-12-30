@@ -104,7 +104,7 @@ globalThis.fetch = async (input, init) => {
   const prepared = file("prepared-review.json");
   const brief = existsSync(prepared) ? JSON.parse(readFileSync(prepared, "utf8")).brief : undefined;
   const briefExcluded = brief?.trimEnd().split("\n").every(line => !init.body.includes(JSON.stringify(line).slice(1, -1)));
-  record("spawn-request", { phase, metadata, briefExcluded });
+  record("spawn-request", { phase, metadata, briefExcluded, at: Date.now() });
   if (existsSync(file("drop-before-spawn"))) {
     unlinkSync(file("drop-before-spawn"));
     record("spawn-request-dropped", { metadata });

@@ -22,6 +22,7 @@ const earlyId = "loop_12345678-4321-4321-8321-123456789abc";
 const laterId = "loop_12345678-4321-4321-8321-123456789abd";
 const handoffId = earlyId.slice(5);
 const completed: LoopRunView = {
+  trigger: "start", continuePhases: false, continuation: "explicit", notice: null, holdNotice: null,
   handoffId, callId: "review-call", attempt: "review-attempt", clearanceRefused: false,
   runId: earlyId, change: "feature", phase: "Review", title: "Review: feature", state: "completed", active: false, canStop: false,
   workerId: worker, reservedAt: 1, startedAt: 2, finishedAt: 1002, outcome: "next", blocker: null, closeout: null,
@@ -29,7 +30,7 @@ const completed: LoopRunView = {
   diagnostic: null, cancellation: null, workerDeleted: false,
 };
 const running: LoopRunView = {
-  ...completed, runId: laterId, callId: "apply-call", attempt: "apply-attempt", phase: "Apply", title: "Apply: feature", active: true, canStop: true, state: "running",
+  ...completed, trigger: "advance", runId: laterId, callId: "apply-call", attempt: "apply-attempt", phase: "Apply", title: "Apply: feature", active: true, canStop: true, state: "running",
   startedAt: Date.now(), finishedAt: null, outcome: null,
 };
 
@@ -382,6 +383,22 @@ test("Loop delivery preview, composer and action tab", async t => {
     }
   });
 
+  await t.test("history distinguishes skipped sends, current authority and an uncertain successor hold", () => {
+    const first = { ...completed, continuePhases: true, continuation: "suspended", notice: "delegated" } as const;
+    const second = { ...running, trigger: "delegated", continuePhases: true, continuation: "suspended",
+      state: "held", workerId: null, holdNotice: "uncertain", active: false, canStop: false } as const;
+    value = { ...delivery(second, [first, second]), hold: "submission-unproven" };
+    for (const markup of [preview(), panel()]) {
+      assert.match(markup, /Delegated transition/);
+      assert.match(markup, /Parent inspection required/);
+      assert.match(markup, /Launch hold notice.*Delivery uncertain/);
+      assert.match(markup, /Routine notice skipped/);
+      assert.doesNotMatch(markup, /Stop worker/);
+    }
+    value = delivery({ ...running, trigger: "resume", continuation: "revoked" });
+    assert.match(preview(), /Parent resume.*Delegation revoked/s);
+  });
+
   await t.test("history preserves revisions, repairs, exact calls and late blockers in order", () => {
     const history = (["Review", "Revise", "Review", "Apply", "Verify", "Repair", "Verify"] as const)
       .map((label, index): LoopRunView => ({
@@ -477,7 +494,8 @@ test("Loop delivery preview, composer and action tab", async t => {
     const opening: DecisionOpening = { opening: "private-opening", openedAt: 1 };
     const saved = {
       id: handoff, owner, boundRunId: run, args: { attempt }, predecessor: null, request: { change: payload.change },
-      executions: [{ id: run, attempt, call, phase, title: running.title, predecessor: null,
+      executions: [{ id: run, attempt, call, phase, trigger: "start", continuePhases: false,
+        holdNotice: { state: "sent", at: 1, error: "private diagnostic" }, title: running.title, predecessor: null,
         selection: running.selection, reservedAt: 1 }],
       decisions: [{ ...payload, id: decision, required: "human", presentations: [{ options, recommended, rationale, openings: [opening] }] }],
     } as unknown as Handoff;
@@ -489,6 +507,7 @@ test("Loop delivery preview, composer and action tab", async t => {
       assert.doesNotMatch(JSON.stringify(result), /private|temperature|stations|exports|Celsius|rounding|opening|options|receipt/);
       return result;
     };
+    assert.equal(read().current.holdNotice, "sent");
     assert.deepEqual(read().current.decisionStates, ["presented"]);
     assert.equal(read().decisionId, decision);
     saved.ownerStopped = true;

@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from bb_test_instance import NODE, REPO, packaged_boundaries
-from bb_scripted_delivery import ScriptedDelivery, remaining, verify_delivery
+from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, scripted_transitions, verify_delivery
 from bb_trial_evidence import (failed_turn_proof, interaction_counts, observed_widget, phase_observation,
                                verification_timing)
 from bb_trial import REVISIT_VARIANTS, fixture_events, greeting_outputs, require
@@ -178,6 +178,7 @@ def check_revisit(variant, runs, saved, events, final, check, composer=False):
 
 def run_scripted_revision(instance, report, timeout=180, scope="within", delivery="lost", cli_mode="json", variant=None, decision=None):
     if variant:
+        (instance.root / "grant-continuation").touch()
         delivery = "lost" if variant == "combined" else "delivered"
     stopped = variant in ("eighth", "unchanged")
     if decision:
@@ -276,8 +277,9 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             lost = runs[3]["runId"]
             completion = driver.completion("apply-completion", lost)
             replay_notice("old Apply notice during repair", completion["notice"], "repair-replay", lost)
-            driver.wait_name = "repair-inspection"
+            driver.wait_name = "rendered-repair"
             summary["repairPreviews"] = observed_widget(instance, "repair", runs)
+            driver.wait_name = "repair-inspection"
             old = bb("openspec-loop", "status", lost, context=ctx, timeout=remaining(driver.deadline))
             check("originalReplyLossRetained", old["runId"] == lost and old["execution"]["state"] == "failed"
                   and old["execution"]["acceptance"]["result"]["destination"] == "escalate"
@@ -474,11 +476,16 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         evidence.update({f"child-{i}": worker_events[child] for i, child in enumerate(sorted(children))})
         from bb_scripted_delivery import fixture_notice, fixture_notice_ids
         genuine = evidence["parent"]
+        delegated, transitions = scripted_transitions(instance, record, runs, saved, events, granted=bool(variant))
+        report["deliveryCounts"] = safe_counts(transitions)
+        check("claimsReleasedOnlyOnArchive", transitions["archiveReleases"] == int(not stopped))
         counts = report["deliveryCounts"] = verify_delivery(events, genuine, parent_id, submission, runs,
                                                              decisions=expected_decisions, resolutions=resolutions, stopped=stopped,
-                                                             concurrent={run["runId"] for run in runs}, composer=bool(trial))
+                                                             concurrent={run["runId"] for run in runs}, composer=bool(trial),
+                                                             delegated=delegated)
+        counts.update(transitions)
         genuine_notices = counts["acceptedNotices"]
-        check("genuineCompletionNotices", genuine_notices == len(runs))
+        check("genuineCompletionNotices", genuine_notices == len(runs) - len(delegated))
         if trial:
             evidence["parent"] = trial.verify(genuine, events, final, runs)
         excluded, owner_inputs = 0, 0
@@ -504,7 +511,8 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
                 excluded += control == "replay"
                 owner_inputs += control == "answer"
             evidence[role] = kept
-        attribution = classify_interventions(evidence, notice_ids=fixture_notice_ids(genuine, [run["runId"] for run in runs]))
+        attribution = classify_interventions(evidence, notice_ids=fixture_notice_ids(genuine,
+            [run["runId"] for run in runs if run["runId"] not in delegated]))
         complete = bool(children) and all(any(e.get("type") == "client/turn/requested" for e in rows)
             and any(e.get("type") == "turn/completed" for e in rows) for rows in evidence.values())
         count = attribution["count"] + owner_inputs if complete and isinstance(attribution["count"], int) else "unknown"
@@ -513,15 +521,19 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             scriptedOwnerAnswerInputs=owner_inputs, genuineCompletionNotices=genuine_notices,
             parentTurns=sum(e.get("type") == "turn/started" for e in evidence["parent"]))
         check("injectedBatchesOnly", counts["injectedReports"] == excluded and counts["injectedAdvances"] == 2 * excluded)
-        if variant == "combined":
-            counts["renderedPreviews"] = observed_widget(instance, "released", runs)
+        if complete:
+            counts["approvals"] = attribution["observedApprovals"]
         counts.update(**interaction_counts(attribution, complete, owner_inputs, excluded),
                       interventionCount=count, workerTurns=sum(e["type"] == "turn/completed"
                       for rows in worker_events.values() for e in rows))
         summary["parentWakeUps"] = counts["parentWakeUps"]
+        if variant == "combined":
+            driver.wait_name = "rendered-release"
+            counts["renderedPreviews"] = observed_widget(instance, "released", runs)
+            driver.wait_name = "assertions"
         if trial:
             trial.verify_release(runs, attribution, complete)
-        check("noUnplannedInterventions", complete and attribution["count"] == 0
+        check("noUnplannedInterventions", complete and attribution["count"] == counts["approvals"] == 0
             and owner_inputs == expected_decisions - int(bool(trial)) and excluded == len(summary["controls"]) - owner_inputs)
         if trial:
             trial.later(runs, record)

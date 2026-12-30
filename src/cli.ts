@@ -7,7 +7,7 @@ import { phaseInput, type loop } from "./loop.ts";
 const usages = {
   prepare: "<change> --brief <agreed-brief-text> [--existing-plan] [--store <id>] [--checkout <path>]",
   release: "<preparation-id>",
-  start: "[<change>] [--store <id>] [--checkout <path>]",
+  start: "[<change>] [--store <id>] [--checkout <path>] [--continue-phases]",
   status: "[<handoff-or-run>]",
   close: "<handoff-or-run> [--abandon-unbound <attempt>]",
   stop: "<handoff-or-run>",
@@ -40,6 +40,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         allowPositionals: true,
         tokens: true,
         options: {
+          "continue-phases": { type: "boolean" },
           json: { type: "boolean" },
           brief: { type: "string" },
           "existing-plan": { type: "boolean" },
@@ -70,7 +71,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
       const [id, attempt, decision] = positionals;
       const allowed: Record<string, string[]> = {
         prepare: ["brief", "existing-plan", "store", "checkout"],
-        start: ["store", "checkout"], close: ["abandon-unbound"], resolve: ["observation"],
+        start: ["store", "checkout", "continue-phases"], close: ["abandon-unbound"], resolve: ["observation"],
         question: v.elevate !== undefined ? ["elevate"] : ["kind", "question", "evidence", "consequence", "plan-revision"],
         answer: v.adopt !== undefined ? ["adopt", "answer"] : v.receipt !== undefined
           ? ["receipt", "interpretation"] : ["source", "answer", "interpretation", "opening", "clarification"],
@@ -97,6 +98,7 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         case "start":
           if (positionals.length > 1) throw new Error(help);
           result = await api.start(owner, {
+            ...(v["continue-phases"] && { continuePhases: true }),
             ...(id !== undefined && { change: changeName.parse(id) }),
             store: v.store,
             checkout: v.checkout,

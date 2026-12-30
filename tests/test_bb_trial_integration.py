@@ -39,9 +39,10 @@ class TrialIntegrationTests(unittest.TestCase):
                 counts = report["deliveryCounts"]
                 self.assertEqual((counts["receivedDirectives"], counts["assistantDirectives"]), (1, 1))
                 self.assertEqual((counts["assistantMessages"], counts["finalDispositions"]), (2, 1))
-                self.assertEqual((counts["workerTurns"], counts["fixtureReports"], counts["acceptedNotices"]), (4, 4, 4))
+                self.assertEqual((counts["workerTurns"], counts["fixtureReports"], counts["acceptedNotices"]), (4, 1, 1))
                 self.assertEqual((counts["renderedPreviews"], counts["interventionCount"]), ("unavailable", 0))
-                self.assertEqual(counts["advanceReceipts"], 4 + counts["settlementRechecks"])
+                self.assertEqual(counts["advanceReceipts"], 1 + counts["settlementRechecks"])
+                self.assertEqual(counts["delegatedTransitions"], 3)
                 self.assertTrue(report["cleanup"]["portsClosed"])
                 self.assertTrue(report["cleanup"]["servicesStopped"])
             def broken(instance, report, timeout):

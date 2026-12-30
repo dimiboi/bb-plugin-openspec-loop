@@ -230,6 +230,21 @@ class DeliveryTests(unittest.TestCase):
                 wait_for_revise_clearance(self.driver, self.run_id)
         self.assertNotIn(child["runId"], self.driver.runs)
 
+    def test_delegated_failure_before_clearance_needs_exact_parent_lineage(self):
+        (self.instance.root / "grant-continuation").touch()
+        self.attempts[0]["continuePhases"] = True
+        child = self.bind()
+        child.update(phase="Apply", state="failed", trigger="delegated", continuePhases=True)
+        for run in ("loop_fixture_unrelated", child["runId"]):
+            self.events.append(dict(self.receipt, notification=run, runId=run, failure="blocked"))
+        with self.assertRaisesRegex(DeliveryFailure, "blocked") as raised:
+            self.driver.wait("archive-release", lambda _: True)
+        self.driver.freeze(raised.exception)
+        self.assertNotIn("loop_fixture_unrelated", self.driver.runs)
+        self.assertEqual(self.report["delivery"]["phase"], "Apply")
+        self.assertEqual(self.report["deliveryCounts"]["delegatedTransitions"], "unavailable")
+        self.instance.bb.assert_not_called()
+
     def test_owner_resumed_run_failure_stops_before_clearance(self):
         from bb_trial import delivery_details
         self.attempts[0].update(phase="Apply", state="failed")

@@ -15,6 +15,7 @@ import {
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export interface Request {
+  continuePhases?: boolean;
   change: string;
   checkout?: string;
   store?: string;
@@ -178,7 +179,7 @@ export interface Submission {
   evidence?: EvidenceRecord;
 }
 // The durable journal of one launch. Only the transaction that moves `reserved` to `dispatching` may send.
-type Reservation = { reason: "start" | "advance" } |
+type Reservation = { reason: "start" } | { reason: "advance"; delegated?: true } |
   { reason: "resume"; resumeForm: "ordinary" | "verify-only" | "decision"; resumeFingerprint?: string };
 type SubmissionJournal = Reservation & {
   version: 1;
@@ -187,8 +188,19 @@ type SubmissionJournal = Reservation & {
 };
 // How long the reserving invocation alone may dispatch.
 const reservationLease = 60_000;
+
+// Historical deletion can merge with bookkeeping. A delegated transition
+// depends on its direct predecessor, so inspect it on the committing row.
+export function requireDelegation(r: Record, predecessor: string | null) {
+  const prior = r.executions?.find(e => e.id === predecessor);
+  if (!r.request.continuePhases || r.delegationRevoked || !prior?.continuePhases ||
+      prior.launchHeld || prior.workerDeleted || prior.cancellation || prior.completion?.kind !== "completed")
+    throw new EvidenceConflict("No current delegation from " + predecessor);
+}
+
 export function reserveAttempt(r: Record, phase: Phase, reservation: Reservation) {
-  const attempt = reserveExecution(r, phase);
+  if (reservation.reason === "advance" && reservation.delegated) requireDelegation(r, r.predecessor);
+  const attempt = reserveExecution(r, phase, reservation.reason === "advance" && reservation.delegated ? "delegated" : reservation.reason);
   (r.executions ??= []).push(attempt);
   r.submission = { ...reservation, version: 1, state: "reserved", leaseUntil: Date.now() + reservationLease };
 }
@@ -294,6 +306,7 @@ export interface Record {
   evidence?: EvidenceRecord;
   automatic?: AutomaticStep[];
   ownerStopped?: boolean;
+  delegationRevoked?: true;
   // A delivery whose outcome Loop cannot resolve. Written alone and never compared. It blocks every
   // automatic path and stale release until `restored` exact evidence lets an explicit owner resume reactivate delivery.
   quarantine?: { at: number; reason: "ambiguous-dispatch" | "conflicting-identity"; missing: string[];
@@ -530,6 +543,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       for (const attempt of c.executions ?? []) {
         if (options?.allowTeardownWitness) delete attempt.deletionProof;
         delete attempt.notice;
+        delete attempt.holdNotice;
         delete attempt.cleanup;
         delete attempt.workerDeleted;
       }
@@ -693,6 +707,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           (expired && row.submission.leaseUntil > Date.now())) return undefined;
       const attempt = currentExecution(row);
       if (!attempt || !permissionMode || attempt.dispatchedAt !== undefined || attempt.completion) return undefined;
+      if (attempt.trigger === "delegated") requireDelegation(row, attempt.predecessor);
       attempt.permissionMode = permissionMode;
       attempt.dispatchedAt = Date.now();
       row.submission.state = "dispatching";
@@ -706,6 +721,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       if (id !== row.id && id !== currentExecution(row)?.id) throw new Error("Stop requires the current Loop run.");
       if (!row.closed && !row.ownerStopped) {
         row.ownerStopped = true;
+        if (row.request.continuePhases) row.delegationRevoked = true;
         const attempt = currentExecution(row);
         if (row.submission?.state === "reserved" && attempt && !attempt.completion && neverDispatched(attempt)) {
           attempt.completion = { kind: "cancelled", at: Date.now() };
