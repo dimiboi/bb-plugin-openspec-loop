@@ -40,17 +40,12 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
-import { awaitingOwner, decisionBlockingAttempt } from "./transition-policy.ts";
+import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, transition, verdict }
+  from "./transition-policy.ts";
 
-const prose = z.string().regex(/\S/);
-const finding = z.strictObject({ location: prose, evidence: prose, expected: prose });
-export const destination = z.enum(["next", "iterate", "escalate"]);
-export const verdict = z.strictObject({
-  destination,
-  reason: prose,
-  findings: z.array(finding).default([]),
-  checks: z.array(z.string()).default([]),
-});
+export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
+
+const prose = verdict.shape.reason;
 const decision = z.strictObject({
   kind: z.enum(["routine", "scope", "permission"]),
   question: prose,
@@ -76,8 +71,6 @@ export const phaseInput = z.strictObject({
   .refine(value => !(value.decision || value.processes) || value.result?.destination === "escalate",
     "Submit decisions and pending processes only with an escalate result.");
 type Input = z.infer<typeof phaseInput>;
-type Verdict = z.infer<typeof verdict>;
-type Destination = z.infer<typeof destination>;
 type ProcessEntry = z.infer<typeof processEntry>;
 type BackgroundActivity = { label: string; count: number; matches: (taskType: string) => boolean };
 const isBackgroundAgentTaskType = (type: string) => type === "local_agent" || type === "local_subagent";
@@ -97,26 +90,6 @@ type VerdictLike = {
 function asVerdict(value: unknown): VerdictLike | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as VerdictLike : undefined;
 }
-const allowedDestinations: Record<Input["phase"], readonly Destination[]> = {
-  Review: ["next", "iterate", "escalate"],
-  Revise: ["next", "escalate"],
-  Apply: ["next", "escalate"],
-  Verify: ["next", "iterate", "escalate"],
-  Archive: ["escalate"],
-};
-export function transition(phase: Input["phase"], to: Destination): Input["phase"] | "escalate" {
-  if (to === "escalate") return "escalate";
-  const table: Record<Input["phase"], Partial<Record<Destination, Input["phase"]>>> = {
-    Review: { next: "Apply", iterate: "Revise" },
-    Revise: { next: "Review" },
-    Apply: { next: "Verify" },
-    Verify: { next: "Archive", iterate: "Apply" },
-    Archive: {},
-  };
-  const target = table[phase][to];
-  if (!target) throw new Error("The " + phase + " phase does not allow destination " + to + ".");
-  return target;
-}
 // The entry checkpoint binds until Loop grants the first clearance of this bound attempt, however many failed calls came before.
 function initialVerifyGrant(r: Handoff, call: string) {
   const first = r.writerEvidence.grants.find(w => w.run === r.boundRunId && w.attempt === r.args.attempt);
@@ -131,19 +104,6 @@ function archiveNextAction(r: Handoff) {
     handoff: r.id,
     attempt: r.args.attempt,
   };
-}
-export function checkVerdict(phase: Input["phase"], result: Verdict) {
-  if (!allowedDestinations[phase].includes(result.destination))
-    throw new Error("Invalid " + phase + " outcome: destination " + result.destination + " is not allowed for this phase.");
-  if (result.destination === "iterate") {
-    if (phase !== "Review" && phase !== "Verify")
-      throw new Error("Invalid " + phase + " outcome: only a checker may iterate.");
-    if (!result.findings.length)
-      throw new Error("Invalid " + phase + " outcome: iterate requires one or more findings.");
-    return;
-  }
-  if (result.destination === "next" && result.findings.length)
-    throw new Error("Invalid " + phase + " outcome: next requires zero findings.");
 }
 function outstandingRechecks(r: Handoff): Rechecks {
   const open = structuredClone(r.args.rechecks ?? {});
@@ -168,10 +128,6 @@ function outstandingRechecks(r: Handoff): Rechecks {
 
 function permitsCheckerFinding(blocker: Acceptance["blocker"]) {
   return !blocker || blocker.kind === "native-review" || blocker.kind === "checker-progress";
-}
-
-function acceptanceKey(entry: Pick<Acceptance, "call" | "acceptanceId">) {
-  return entry.acceptanceId ?? entry.call;
 }
 
 function clearBeginRefusal(r: Handoff) {
@@ -206,16 +162,6 @@ function settledWorker(status: string, display: string | undefined, archivedAt: 
 
 const activeWorker = (status: string, display: string | undefined) =>
   status === "running" || status === "active" || display === "running" || display === "active";
-
-function currentAcceptance(r: Handoff, runId: string) {
-  const latest = r.latest;
-  const e = r.executions?.find(attempt => attempt.id === runId);
-  if (!latest || !e?.attachment || latest.attempt !== e.attempt || latest.call !== e.call ||
-      latest.phase !== e.phase || latest.child !== e.attachment.workerId) return;
-  const candidates = r.acceptances?.filter(entry => !entry.superseded && entry.run === runId &&
-    entry.attempt === e.attempt && entry.call === e.call && entry.phase === e.phase && entry.child === e.attachment!.workerId);
-  if (candidates?.length === 1 && acceptanceKey(candidates[0]) === acceptanceKey(latest)) return candidates[0];
-}
 
 type SettledAttempt = { attempt: PhaseExecution; permissionWindow?: PermissionWindow };
 

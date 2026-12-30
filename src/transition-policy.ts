@@ -6,11 +6,72 @@
 // Where a caller interleaves row checks with external reads, its boundary is split into named stages at the same
 // points, so that no refusal moves across an external read. Facts marked P or D in the design apply only to parent or
 // delegated transitions (`only`). Asymmetries between boundaries are kept exactly as the code had them.
-import type { Record as Handoff } from "./handoffs.ts";
+import { z } from "zod";
+import type { Acceptance, Record as Handoff } from "./handoffs.ts";
+import type { Phase } from "./phases.ts";
 import { currentExecution, governing, savedDenial } from "./execution-projection.ts";
 import { matchesDispatchTarget, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 
 export type Path = "parent" | "delegated";
+
+const prose = z.string().regex(/\S/);
+const finding = z.strictObject({ location: prose, evidence: prose, expected: prose });
+export const destination = z.enum(["next", "iterate", "escalate"]);
+export const verdict = z.strictObject({
+  destination,
+  reason: prose,
+  findings: z.array(finding).default([]),
+  checks: z.array(z.string()).default([]),
+});
+type Verdict = z.infer<typeof verdict>;
+type Destination = z.infer<typeof destination>;
+const allowedDestinations: Record<Phase, readonly Destination[]> = {
+  Review: ["next", "iterate", "escalate"],
+  Revise: ["next", "escalate"],
+  Apply: ["next", "escalate"],
+  Verify: ["next", "iterate", "escalate"],
+  Archive: ["escalate"],
+};
+export function transition(phase: Phase, to: Destination): Phase | "escalate" {
+  if (to === "escalate") return "escalate";
+  const table: Record<Phase, Partial<Record<Destination, Phase>>> = {
+    Review: { next: "Apply", iterate: "Revise" },
+    Revise: { next: "Review" },
+    Apply: { next: "Verify" },
+    Verify: { next: "Archive", iterate: "Apply" },
+    Archive: {},
+  };
+  const target = table[phase][to];
+  if (!target) throw new Error("The " + phase + " phase does not allow destination " + to + ".");
+  return target;
+}
+export function checkVerdict(phase: Phase, result: Verdict) {
+  if (!allowedDestinations[phase].includes(result.destination))
+    throw new Error("Invalid " + phase + " outcome: destination " + result.destination + " is not allowed for this phase.");
+  if (result.destination === "iterate") {
+    if (phase !== "Review" && phase !== "Verify")
+      throw new Error("Invalid " + phase + " outcome: only a checker may iterate.");
+    if (!result.findings.length)
+      throw new Error("Invalid " + phase + " outcome: iterate requires one or more findings.");
+    return;
+  }
+  if (result.destination === "next" && result.findings.length)
+    throw new Error("Invalid " + phase + " outcome: next requires zero findings.");
+}
+
+export function acceptanceKey(entry: Pick<Acceptance, "call" | "acceptanceId">) {
+  return entry.acceptanceId ?? entry.call;
+}
+
+export function currentAcceptance(r: Handoff, runId: string) {
+  const latest = r.latest;
+  const e = r.executions?.find(attempt => attempt.id === runId);
+  if (!latest || !e?.attachment || latest.attempt !== e.attempt || latest.call !== e.call ||
+      latest.phase !== e.phase || latest.child !== e.attachment.workerId) return;
+  const candidates = r.acceptances?.filter(entry => !entry.superseded && entry.run === runId &&
+    entry.attempt === e.attempt && entry.call === e.call && entry.phase === e.phase && entry.child === e.attachment!.workerId);
+  if (candidates?.length === 1 && acceptanceKey(candidates[0]) === acceptanceKey(latest)) return candidates[0];
+}
 
 // What a fact can read. `attempt` is the boundary's subject attempt and `prior` the delegated predecessor.
 interface Facts {
