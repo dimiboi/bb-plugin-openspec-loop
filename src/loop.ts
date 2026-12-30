@@ -40,7 +40,7 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
-import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, successor, verdict }
+import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, successor, verdict }
   from "./transition-policy.ts";
 
 export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
@@ -1674,16 +1674,14 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (!exact) throw new Error("Unknown Loop completion " + runId);
     const owner = exact.handoff.owner;
     if ("owner" in source && source.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
-    if (exact.handoff.closed || currentExecution(exact.handoff)?.id !== runId) return report(exact.handoff);
+    const by = "owner" in source ? "parent" : "delegated";
+    if (mayAdvance(exact.handoff, runId, by, "lookup")) return report(exact.handoff);
     if ("owner" in source) await execution.inspect(runId);
     const r = records.owner(owner, runId);
-    const e = currentExecution(r);
-    if (e?.id !== runId || r.closed || !e.completion || r.quarantine) return report(r);
-    if ("early" in source && (r.intent || e.phase === "Archive" || e.completion.kind !== "completed" ||
-        !e.continuePhases || r.delegationRevoked || r.boundRunId !== e.id)) return report(r);
-    if (r.intent) return reconcileIntent(r);
-    if (r.ownerStopped || e.cancellation || !["completed", "failed"].includes(e.completion.kind) || decisionBlockingAttempt(r))
-      return report(r, undefined, true);
+    const refusal = mayAdvance(r, runId, by, "progress");
+    if (refusal?.form === "reconcile") return reconcileIntent(r);
+    if (refusal?.form === "settle") return report(r, undefined, true);
+    if (refusal) return report(r);
     const next = successor(r, runId);
     if (next.refusal === "unaccepted")
       return { ...await report(r, undefined, true), submissionDiagnostic: "No saved phase outcome for Loop run " + runId + "." };
@@ -1694,8 +1692,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const denied = reportSettledDenial(r, settled);
     if (denied) return denied;
     const current = records.get(r.id);
-    if (current.ownerStopped || current.closed || currentExecution(current)?.id !== runId || decisionBlockingAttempt(current))
-      return report(current);
+    if (mayAdvance(current, runId, by, "settled")) return report(current);
     return resume(owner, r.id, false, undefined, { runId, entry: target.toLowerCase() as Submission["entry"], acceptance,
       ...("early" in source && { early: source.early }) });
   }
