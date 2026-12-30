@@ -23,7 +23,7 @@ Each task is one commit and one call-site move. If an existing test must change,
 ## 2. Policy module
 
 - [x] 2.1 Create `src/transition-policy.ts` with the fact predicates and the boundary table from the inventory. Move `matchesPhaseDispatch` into it unchanged and re-export it from `src/handoffs.ts`. No call site changes yet. (AC2; type check, F)
-- [ ] 2.2 Move `requireDelegation` into the policy as the delegated fact group, and re-export it from `src/handoffs.ts`. No call site changes yet. (AC2; F)
+- [x] 2.2 Move `requireDelegation` into the policy as the delegated fact group, and re-export it from `src/handoffs.ts`. No call site changes yet. (AC2; F)
 - [ ] 2.3 Move `destination`, `verdict`, `transition`, `checkVerdict` and `currentAcceptance` into the policy, and re-export the first four from `src/loop.ts` so `tests/workflow.test.ts` keeps its imports. (AC1, AC2; type check, F)
 
 ## 3. One call-site move per task

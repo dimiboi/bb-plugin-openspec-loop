@@ -104,11 +104,11 @@ const entries = <F extends string>(form: F, list: Fact[], only?: Path): Entry<F>
 
 // The delegated fact group. Historical deletion can merge with bookkeeping, so a delegated transition inspects its
 // direct predecessor on the committing row.
-const delegation = entries("delegation", ["not-requested", "revoked", "predecessor-no-grant", "predecessor-held",
+const delegationFacts = entries("delegation", ["not-requested", "revoked", "predecessor-no-grant", "predecessor-held",
   "predecessor-deleted", "predecessor-cancelled", "predecessor-not-completed"]);
 // The row half of the delegated launch checks, which run with the parent's launch gate and workspace reads.
 const delegated = [
-  ...delegation,
+  ...delegationFacts,
   ...entries("delegated", ["predecessor-unobserved", "predecessor-no-turn", "closed", "stopped", "intent", "quarantined",
     "predecessor-denied"]),
 ];
@@ -142,7 +142,7 @@ const boundaries = {
   reserve: [
     ...entries("moved", ["stopped", "closed", "moved"]),
     ...entries("quarantined", ["quarantined"]),
-    ...delegatedOnly(delegation),
+    ...delegatedOnly(delegationFacts),
   ],
   // `launch` in the coordinator, on a fresh read.
   launch: entries("report", ["closed", "stopped"]),
@@ -159,7 +159,7 @@ const boundaries = {
   dispatch: [
     ...entries("quarantined", ["quarantined"]),
     ...entries("skip", ["closed", "stopped", "bound", "not-reserved", "lease", "missing", "dispatch-recorded", "finished"]),
-    ...delegatedOnly(delegation),
+    ...delegatedOnly(delegationFacts),
   ],
   // `live` in the coordinator, for every phase call.
   live: [
@@ -172,7 +172,7 @@ const boundaries = {
   // A new clearance, where the delegated launch checks run.
   "clear-ready": delegatedOnly(delegated),
   // The clearance commit, on the fresh row, after `matchesPhaseDispatch` held for the read and fresh rows.
-  clear: delegatedOnly(delegation),
+  clear: delegatedOnly(delegationFacts),
 } satisfies { [stage: string]: Entry<string>[] };
 export type Boundary = keyof typeof boundaries;
 type Form<B extends Boundary> = (typeof boundaries)[B][number]["form"];
@@ -181,6 +181,11 @@ function check<B extends Boundary>(boundary: B, s: Facts) {
   return evaluate(boundaries[boundary] as Entry<Form<B>>[], s);
 }
 const find = (r: Handoff, id: string | null | undefined) => r.executions?.find(e => e.id === id);
+
+// The delegated fact group alone, for the delegated successor that names `predecessor`.
+export function delegation(row: Handoff, predecessor: string | null) {
+  return evaluate(delegationFacts, { row, by: "delegated", prior: find(row, predecessor) });
+}
 
 // The current run of an advance is the completed attempt it names.
 export function mayAdvance<B extends "lookup" | "progress" | "settled" | "resume" | "reserve-ready" | "reserve">(

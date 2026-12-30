@@ -12,7 +12,7 @@ import {
   completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
   type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
-import { matchesPhaseDispatch } from "./transition-policy.ts";
+import { delegation, matchesPhaseDispatch } from "./transition-policy.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export { matchesPhaseDispatch };
@@ -192,13 +192,9 @@ type SubmissionJournal = Reservation & {
 // How long the reserving invocation alone may dispatch.
 const reservationLease = 60_000;
 
-// Historical deletion can merge with bookkeeping. A delegated transition
-// depends on its direct predecessor, so inspect it on the committing row.
+// The policy's delegated fact group, in the refusal form its callers catch.
 export function requireDelegation(r: Record, predecessor: string | null) {
-  const prior = r.executions?.find(e => e.id === predecessor);
-  if (!r.request.continuePhases || r.delegationRevoked || !prior?.continuePhases ||
-      prior.launchHeld || prior.workerDeleted || prior.cancellation || prior.completion?.kind !== "completed")
-    throw new EvidenceConflict("No current delegation from " + predecessor);
+  if (delegation(r, predecessor)) throw new EvidenceConflict("No current delegation from " + predecessor);
 }
 
 export function reserveAttempt(r: Record, phase: Phase, reservation: Reservation) {
