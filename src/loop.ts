@@ -280,11 +280,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new Error("Loop submission refused. " + versionMismatch(detected) +
         (r ? heldClaims(r) : " This request acquired no reservation."));
   }
+  // The external half of a delegated launch. Each caller first evaluates the policy's delegated row checks.
   async function checkDelegation(r: Handoff, previous: PhaseExecution, phase: Phase) {
-    requireDelegation(r, previous.id);
-    if (previous.dispatchObservation?.kind !== "observed" || !previous.dispatch?.turnId ||
-        r.closed || r.ownerStopped || r.intent || r.quarantine || savedDenial(r, previous))
-      throw new Error("Missing current delegation for " + previous.id);
     const gate = await launchGate(r);
     if (gate) throw new Error(gate);
     if (await resumeIdentity(r) !== r.admitted.identity)
