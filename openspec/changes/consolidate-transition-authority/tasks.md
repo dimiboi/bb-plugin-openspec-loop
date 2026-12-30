@@ -17,8 +17,8 @@ Each task is one commit and one call-site move. If an existing test must change,
 
 ## 1. Guard rails first
 
-- [ ] 1.1 Record the base: run the full suite and F on the starting revision and keep the pass counts for the pull request. (AC1; `npm test`, F)
-- [ ] 1.2 Add `tests/transition-policy.test.ts` with the ignore-list contract from the design, driven through the store against the current code: each field against the reservation, dispatch and clearance commits, for parent and delegated transitions. Assert the saved row and the dispatch or grant count. The test must pass before any code moves. (AC5; F)
+- [x] 1.1 Record the base: run the full suite and F on the starting revision and keep the pass counts for the pull request. (AC1; `npm test`, F)
+- [x] 1.2 Add `tests/transition-policy.test.ts` with the ignore-list contract from the design, driven through the store against the current code: each field against the reservation, dispatch and clearance commits, for parent and delegated transitions. Assert the saved row and the dispatch or grant count. The test must pass before any code moves. (AC5; F)
 
 ## 2. Policy module
 
