@@ -121,7 +121,8 @@ export interface PhaseExecution {
   // Deletion rules out a live target. Settlement requires independent teardown proof.
   workerDeleted?: true;
   diagnostic?: string;
-  launchHeld?: true;
+  // Only the original acknowledgement can confirm a concurrent inspection's binding.
+  launchHeld?: true | "inspection";
   completion?: {
     kind: "completed" | "failed" | "interrupted" | "cancelled" | "deleted" | "rejected";
     at: number;

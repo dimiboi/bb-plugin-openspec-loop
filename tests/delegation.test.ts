@@ -150,6 +150,58 @@ for (const stop of [false, true]) test("a scoped answer " + (stop ? "cannot undo
   assert.equal(current(f, handoff).args.entry, stop ? "revise" : "review");
 });
 
+for (const timing of ["during", "after", "earlier request", "conflicting request", "failed inspection", "failed launch check"]) {
+  test("status racing original attachment: " + timing, async t => {
+    const f = fixture(t);
+    const peer = f.reload();
+    let observed: string | undefined;
+    if (timing !== "after") f.hooks.lifecycle = async worker => {
+      delete f.hooks.lifecycle;
+      const id = f.workers.get(worker)!.runId;
+      const attempt = f.store.execution(id)!.attempt;
+      assert.equal(attempt.acknowledgedWorker, worker);
+      assert.equal(attempt.attachment, undefined);
+      if (timing === "failed inspection") {
+        f.hooks.lifecycle = () => [];
+        await peer.status("parent", id);
+        delete f.hooks.lifecycle;
+      }
+      await peer.status("parent", id);
+      observed = f.store.execution(id)!.attempt.attachment?.workerId;
+      if (timing.endsWith("request")) f.hooks.rewriteEvents = ({ rows }) => {
+        delete f.hooks.rewriteEvents;
+        if (timing === "conflicting request") Object.assign(rows[0].data, { requestId: "other" });
+        return rows.slice(0, 1);
+      };
+      if (timing === "failed launch check") throw Error("Original worker history unavailable");
+    };
+    const { handoff, runId } = (await f.api.start("parent", grant))!;
+    if (timing === "after") await peer.status("parent", runId);
+    else assert.equal(observed, "child-" + current(f, handoff).args.attempt);
+    assert.equal(f.dispatches.length, 1);
+    const saved = current(f, handoff).executions![0];
+    assert.equal(saved.dispatch?.turnId, "spawn-turn");
+    if (timing === "conflicting request") {
+      assert.equal(saved.dispatchObservation?.kind, "conflict");
+      assert.ok(saved.launchHeld);
+      await assert.rejects(runPhase(f, handoff), /conflict|dispatch|evidence/i);
+      assert.equal(f.dispatches.length, 1);
+      return;
+    }
+    const held = timing.startsWith("failed");
+    assert.equal((await peer.status("parent", runId))!.execution.continuation, held ? "suspended" : "granted");
+    const event = await accepted(f, handoff);
+    await peer.execution.settled(event);
+    await f.api.execution.settled(event);
+    const attempts = current(f, handoff).executions!;
+    assert.equal(!!attempts[0].launchHeld, held);
+    assert.equal(attempts[0].notice?.state, held ? "sent" : "delegated");
+    assert.deepEqual(attempts.map(e => e.trigger), held ? ["start"] : ["start", "delegated"]);
+    assert.equal(f.dispatches.length, held ? 1 : 2);
+    assert.equal(f.notices.length, held ? 1 : 0);
+  });
+}
+
 test("passive recovery and late events leave the transition to the parent after a missed callback", async t => {
   const f = fixture(t);
   const { handoff, runId } = (await f.api.start("parent", grant))!;
