@@ -85,6 +85,15 @@ An explicit delivery instruction for an agreed brief SHALL authorize the parent 
 - **THEN** the parent stays within that instruction and creates no delivery reservation or workflow
 - **AND** discussion alone writes no planning files
 
+#### Scenario: The parent chooses the scope at admission
+- **WHEN** the owner commissions a complete delivery of the agreed plan or brief
+- **THEN** the parent skill requests `start --continue-phases` for that delivery, including on promotion of its preparation
+- **AND** only the winning admission can bind that grant to the handoff, originating parent, pinned project, environment, host, checkout, planning location and change
+- **WHEN** start omits the option, including for a limited request
+- **THEN** each eligible successor requires explicit parent action
+- **AND** discovery, preparation, worker instructions, replay with different options, concurrent starts, aliases, views and notices cannot add or change a grant
+- **AND** another delivery, even of the same change, needs its own admission and authority
+
 ### Requirement: Worker permissions
 The loop SHALL use BB's inherited effective permission policy and give each assignment only the work authorized for that phase. It SHALL reject a checker verdict when the check changes its recorded inputs.
 
@@ -995,6 +1004,12 @@ After a Loop run ends, Loop SHALL report a worker whose reporting turn or thread
 - **WHEN** the worker's lifecycle evidence conflicts, such as two terminal outcomes for one turn
 - **THEN** status reports the settlement blocker immediately
 
+#### Scenario: Delegated progress needs more settlement evidence
+- **WHEN** a delegated attempt finishes with only matching settling progress
+- **THEN** Loop dispatches nothing and hands that exact completion to the parent
+- **AND** the parent can recheck advance serially only on matching progress for that attempt within the remaining ten-minute window
+- **AND** a hard blocker, conflicting evidence or expired window ends these checks and preserves the claims
+
 ### Requirement: Supported OpenSpec CLI
 
 Loop SHALL support only the standalone OpenSpec binary from the official installer on macOS and Linux, at version 2.3.0 or newer. Before any reservation, submission or resume mutation, Loop SHALL check that the `openspec` on the BB host's PATH is a binary, not a script, with a supported version. A refused start or resume SHALL create zero reservations, submissions, scope decisions or changes to the saved handoff and its claims.
@@ -1434,6 +1449,13 @@ Loop SHALL accept a model phase result only as an object with `destination` equa
 - **WHEN** the combination is invalid, an unknown field is present or the request accompanies another destination
 - **THEN** the same live worker can correct it in the same call before any result is saved
 
+#### Scenario: Delegation respects the checker limit
+- **WHEN** an authorized settled checker returns a valid iterate with no stop and every other gate passes
+- **THEN** Loop can dispatch only the fixed correction, followed on a qualified next by a fresh independent checker
+- **AND** only the existing assessed native Review defect exception can permit Revise despite that specific assessment blocker
+- **WHEN** progress stops, a result is invalid or absent, the phase escalates or a blocker prevents that transition
+- **THEN** delegated execution starts no successor and the parent retains the exact outcome and evidence
+
 ### Requirement: Typed process and permission evidence
 Loop SHALL accept worker process evidence as typed process identifiers and SHALL derive permission scope from BB or host observations, never from worker-declared roots or an unrestricted flag.
 
@@ -1608,6 +1630,14 @@ The owning parent SHALL resolve routine issues within approved scope and obtain 
 - **AND** neither a timeline row, lost acknowledgement, nearby message nor automatic tool failure is an answer
 - **AND** where the renderer is unavailable the owning parent can obtain and record explicit free text in that conversation under the same decision and authority checks without a competing live request
 
+#### Scenario: A decision suspends delegated progress
+- **WHEN** a decision is required in a delegated delivery
+- **THEN** Loop suspends delegated transitions and preserves the exact attempt and required independent checks
+- **AND** an answer, receipt, interpretation, delayed completion or grant alone starts no work
+- **WHEN** the owning parent explicitly resumes within the admitted scope and all decision and launch checks pass
+- **THEN** the sole successor records that continuation against the exact predecessor, complete governing decisions and selected operation
+- **AND** only a still-authorized grant can carry forward to that attempt, with fresh independent checks after a revision
+
 ### Requirement: Verify-only owner action after a failed Verify
 
 For an open, bound handoff before archive with a failed live Verify and no accepted Verify verdict, owner status SHALL report the explicit Verify-only resume action supported by current evidence or the blocker that prevents it. Assessing the action SHALL preserve the handoff, claim, failure history and audit, and SHALL never submit work or accept risk.
@@ -1639,12 +1669,12 @@ For an open, bound handoff before archive with a failed live Verify and no accep
 
 ### Requirement: Parent completion and advance
 
-The originating parent SHALL emit the first admission's delivery directive once on receipt, including for a workerless attempt. It SHALL advance by exact completed ID under existing authority and yield quietly on ordinary active work. It SHALL inspect held launches passively and report actionable holds, decisions, requested updates and the final disposition.
+The originating parent SHALL emit the first admission's delivery directive once on receipt, including for a workerless attempt. It SHALL use exact completed IDs for parent advances and yield quietly on ordinary active work. It SHALL inspect held launches passively and report actionable holds, decisions, requested updates and the final disposition.
 
 #### Scenario: An active run is bound
 - **WHEN** start, advance or owner-authorized resume returns a Loop run that is queued or running with a verified attached worker
 - **THEN** the delivery view identifies the current run, execution state and observed phase or pending phase
-- **AND** at first active launch the parent makes the expected BB wake-up and exact terminal recovery discoverable in the view or initial acknowledgement
+- **AND** at first active launch the parent makes the applicable parent wake-up conditions and exact terminal recovery discoverable in the view or initial acknowledgement
 - **AND** the parent emits a supplied initial directive as a standalone line and sends no routine phase narration or successor directive
 - **AND** by default the parent ends its turn without waiting for a phase or routinely polling while the phase continues independently
 
@@ -1659,7 +1689,7 @@ The originating parent SHALL emit the first admission's delivery directive once 
 - **WHEN** the owner asks to follow the bound active run through archive confirmation and checkout release or asks to hear the final outcome, and makes no explicit request for live chat updates
 - **THEN** the parent gives the initial delivery receipt once and goes idle while active work continues
 - **AND** the parent starts no polling loop or blocking wait for that run
-- **AND** on the matching BB notice the parent runs `bb openspec-loop advance <completed-run-id> --json`, yields on ordinary active successors and reports any required intervention or final disposition once
+- **AND** on a matching completion notice requiring advance the parent runs `bb openspec-loop advance <completed-run-id> --json`, yields on ordinary active successors and reports any required intervention or final disposition once
 
 #### Scenario: The bound run is already terminal
 - **WHEN** start or owner-authorized resume returns a bound run that has already succeeded, failed or been cancelled
@@ -1716,7 +1746,21 @@ The originating parent SHALL emit the first admission's delivery directive once 
 - **WHEN** BB delivers a result into an active turn or starts a new parent turn
 - **THEN** the parent inspects that exact decision, checks the saved receipt and interprets the response before requesting any continuation
 - **AND** a missing, repeated or late message cannot substitute for a saved response, a phase completion or authorization to resume
-- **AND** the parent explicitly resumes eligible work and calls advance on subsequent exact completions without requiring the person to run a command or restart delivery
+- **AND** the parent explicitly resumes eligible work and handles subsequent exact completions under the applicable continuation authority without requiring the person to run a command or restart delivery
+
+#### Scenario: An ordinary delegated successor starts
+- **WHEN** a fresh qualified completion results in a single verified delegated launch
+- **THEN** Loop records the reason for omitting the routine parent notice against that predecessor, and the parent need not call advance or relay progress
+- **AND** duplicate events and later inspection cannot turn that omission into another launch or routine notification
+- **AND** an already claimed send and its actual receipt remain attributable to their original attempt
+
+#### Scenario: A delegated transition needs the parent
+- **WHEN** a verified completion requires parent action, including failed execution, a decision, blocked progress or final Archive reconciliation
+- **THEN** Loop uses the existing bounded notice for that exact run to the originating parent
+- **WHEN** a reserved successor is rejected, held or has uncertain dispatch without a verified worker to report completion
+- **THEN** Loop surfaces the exact successor and reason once to the owning parent and in delivery progress, even if no subsequent worker event can occur
+- **AND** a launch hold identifies the inspection target without inventing a terminal event, worker, acceptance or authority to resend
+- **AND** uncertain notification delivery remains inspectable with no repeat send for the same notice
 
 ### Requirement: Open handoff closeout card
 Loop SHALL show one compact closeout card above the parent composer listing each open handoff and active preparation by change name, distinct selector and single saved hold reason. Each open delivery SHALL provide a route back to its live view. Loop SHALL hide the card when nothing remains open.
@@ -1920,7 +1964,7 @@ Loop SHALL assign each reserved phase attempt an immutable run ID before dispatc
 
 #### Scenario: The owner or environment changes before dispatch
 
-- **WHEN** an initial launch, resume, advance or eligible recovery of a never-dispatched reservation reaches dispatch after the parent is deleted, archived, moved outside the pinned project or environment, or the environment is unavailable, belongs elsewhere or runs on another host
+- **WHEN** an initial launch, resume, parent or delegated advance or eligible recovery of a never-dispatched reservation reaches dispatch after the parent is deleted, archived, moved outside the pinned project or environment, or the environment is unavailable, belongs elsewhere or runs on another host
 - **THEN** Loop dispatches no worker, retains the claims and records the applicable diagnostic
 - **AND** a failed lookup has the same effect, and an eligible explicit resume can complete a proven never-dispatched reservation after its lease expires
 
@@ -1999,6 +2043,19 @@ Loop SHALL assign each reserved phase attempt an immutable run ID before dispatc
 - **WHEN** BB configures an eligible project conversation, including a supported non-root owning parent
 - **THEN** the parent can request a decision interaction and still needs exact ownership and a pending human decision to use it
 - **AND** Loop and Workflows workers lack the parent decision tool, and the parent gains no phase tool or worker authority
+
+#### Scenario: A delegated reservation survives interruption
+- **WHEN** execution is interrupted before launch, after entering dispatch or while binding a delegated successor
+- **THEN** reload preserves its direct predecessor, authority, launch evidence and applicable claims without starting work
+- **AND** only an eligible explicit parent resume can recover a proven never-dispatched expired reservation under its original gates
+- **AND** an exact saved acknowledgement can support verified attachment, while an unknown spawn outcome permits no second call
+
+#### Scenario: The current proof changes around delegated dispatch
+- **WHEN** a competing start, orphan acceptance, conflicting partial dispatch, mismatched provider session, lost authority or changed prerequisite invalidates qualification before reservation or dispatch commits
+- **THEN** Loop refuses the stale action, retains conflicts and claims, and starts no worker through that action
+- **WHEN** a conflict appears after entry to BB
+- **THEN** late evidence stays on that exact attempt, no second spawn is made and a stale grant cannot clear the worker
+- **AND** compatible observations, retirement with complete proof and unrelated notice or cleanup replies preserve the eligible single successor and the original receipts
 
 ### Requirement: BB dispatch coverage for settlement
 
@@ -2161,6 +2218,11 @@ Loop SHALL show one live preview per delivery in ordinary chat, with an expandab
 - **AND** the Answer action provides navigation or guidance only and cannot create, submit or resolve an interaction
 - **AND** the widget distinguishes awaiting input, response received, resolution recorded, resuming, blocked work and completed delivery across reload, preserving the decision history on the original attempt
 - **AND** a stale selection or missing interaction cannot direct the person to answer a different decision
+
+#### Scenario: Follow delegated phases and recovery in one view
+- **WHEN** a delivery progresses by delegation, pauses for a decision, resumes or encounters a launch hold
+- **THEN** the same preview and details identify the applicable continuation mode, parent action required and exact attempt outcomes, including the source of each successor
+- **AND** reload preserves ordered history, selected attempt and verified worker navigation without another directive, dispatch or disclosure of private decision evidence
 
 ### Requirement: Panel Stop cancels only the current execution
 
@@ -2329,6 +2391,12 @@ Loop SHALL lead its status and parent closeout report with the durable closeout 
 - **WHEN** the owner requests exact status during a question or after a result, interruption, successor reservation or closeout
 - **THEN** the record distinguishes presentation, cancellation or unresolved receipt, saved response, interpretation, reservation and delivery to the eligible worker where established
 - **AND** an outstanding question stays attributable to the original attempt through retention, separately from current execution and final disposition
+
+#### Scenario: Inspect how an attempt started
+- **WHEN** the parent inspects a delivery or exact earlier run after a delegated transition or hold
+- **THEN** status identifies the admitted authority, current availability of continuation, direct predecessor, trigger, launch evidence and applicable notice disposition, distinguishing an intentional omission from a missing receipt
+- **AND** an Archive worker launch or exit cannot establish native authorization, confirmation or checkout release
+- **AND** the parent reports final disposition once after the applicable settlement and disk checks, identifying any inspection and held resources separately
 
 ### Requirement: Owner closure after complete settlement
 
@@ -2539,7 +2607,7 @@ On a conflicting start or preparation, Loop SHALL classify a handoff as stale on
 
 ### Requirement: Parent-authorized phase transitions
 
-Loop SHALL run one phase per authorized attempt and choose each successor from the fixed rules for the saved outcome, qualified recovery or explicitly resolved exception. Worker prose and copied receipts SHALL confer no authority. Lifecycle handling SHALL record execution facts and can notify or clean up the exact worker, while the parent retains delivery controls.
+Loop SHALL run one phase per authorized attempt and choose each successor from the fixed rules for the saved outcome, qualified recovery or explicitly resolved exception. Worker prose and copied receipts SHALL confer no authority. Only the parent or one qualified fresh completion under its recorded grant SHALL initiate a fixed transition. The parent SHALL retain exception handling and closeout.
 
 #### Scenario: A saved acceptance survives a lost worker reply
 
@@ -2579,7 +2647,8 @@ Loop SHALL run one phase per authorized attempt and choose each successor from t
 
 - **WHEN** a lifecycle event arrives, the plugin reloads, or an active attempt remains open
 - **THEN** Loop can record or reconcile execution facts, invalidate its UI, notify the parent and clean up its exact retired worker
-- **AND** no such path can grant clearance, accept a phase verdict, record an owner or scope decision, submit work, progress the phase, resume, authorize or observe a native archive for closeout, or release a claim
+- **AND** these observations confer no grant, clearance, verdict, owner decision, resume, native authorization, archive reconciliation or release
+- **AND** without both a previously granted continuation and a fresh eligible completion, lifecycle handling cannot submit work or progress the phase
 - **AND** the owning parent can explicitly inspect and advance the exact completed attempt under the usual gates
 
 #### Scenario: Checker progress survives successor attempts
@@ -2632,6 +2701,28 @@ Loop SHALL run one phase per authorized attempt and choose each successor from t
 - **WHEN** the owner explicitly directs a new round for the exact run stopped on unchanged repair or the eighth finding
 - **THEN** only that stopped checker's budget can restart, with previous findings and evidence preserved and all applicable checks still required
 - **AND** a routine resume cannot start new rounds or bypass the stop, and an eligible clean judgment can still progress on unchanged inputs
+
+#### Scenario: A fresh completion qualifies for one transition
+- **GIVEN** the current attempt carries its owning parent's active grant for this delivery
+- **WHEN** the exact worker settlement callback or immediate original post-attachment check establishes a fresh successful completion, including completion during spawn
+- **THEN** Loop can request one fixed successor using the same acceptance, transition, input and settlement rules as parent advance
+- **AND** it revalidates the run, attempt, call, phase, attachment, worker, original dispatch, acceptance, identity, claims, permissions, frozen selections, skills, snapshots, decisions, progress, outstanding work and full predecessor settlement
+- **AND** qualification uses current governing evidence at reservation, before external dispatch and at live clearance as applicable
+- **AND** concurrent event and explicit parent advance share one reservation and one possible dispatch, with every loser inspecting the recorded outcome
+- **AND** each later phase needs its own independent proof and trigger
+
+#### Scenario: No fresh eligible completion is available
+- **WHEN** a signal is missed, stale, duplicated, ambiguous or encountered only through inspection, startup, reload, history, cleanup or a user interface
+- **THEN** those paths cannot dispatch work, renew a grant or start polling
+- **AND** a missed transition is recoverable through exact parent inspection and qualified explicit action
+- **WHEN** execution fails even with a saved acceptance, or settlement, identity or inputs remain unproved
+- **THEN** delegated dispatch is withheld and the parent retains existing qualified recovery, including use of a valid acceptance after a lost reply
+
+#### Scenario: Delegation ends at Archive dispatch
+- **WHEN** an eligible clean Verify leads to Archive under the grant
+- **THEN** the grant permits one Archive worker launch and gives no authority for a native invocation or checkout release
+- **AND** the exact cleared worker still needs foreground authorization with verified tasks, assessment, current inputs, binary, destination, durable intent and shared root hold
+- **AND** an existing intent ends normal routing and only the owning parent's settled reconciliation or explicit inspected resolution can close it
 
 ### Requirement: Structured BB failure evidence
 
@@ -2857,6 +2948,21 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 - **THEN** Loop revalidates the target and source and saves the interpretation separately without accepting a replacement for the submitted value
 - **AND** an unresolved receipt or clarification blocks consumption, and the exact decision resume checks the complete set of resolutions against their sources again
 - **AND** after reload or loss of the result or reservation acknowledgement, exact inspection recovers the recorded state and only qualified recovery can complete delivery of the answer
+
+#### Scenario: The owner retains control of delegated work
+- **WHEN** an exception suspends a grant
+- **THEN** only an eligible explicit owning-parent continuation for that exact predecessor and any governing decisions can restore it within the original scope
+- **AND** a replay or inspection cannot confer authority and a delivery admitted without the grant stays parent-driven
+- **WHEN** an owner Stop, execution cancellation or closure takes effect
+- **THEN** Loop revokes delegated authority and delayed completions cannot restore it
+- **AND** any later eligible explicit recovery retains the existing controls without silently restoring delegation
+
+#### Scenario: Stop overlaps a delegated successor
+- **WHEN** Stop wins before dispatch commitment
+- **THEN** Loop preserves the Stop and starts no worker through the stale transition
+- **WHEN** a spawn was already committed
+- **THEN** Loop accounts for at most one call and any late acknowledgement on its exact attempt, refuses stale clearance and preserves the claims until full settlement
+- **AND** cancellation still needs the exact verified live turn or queued first message, including fresh dispatch evidence after queue inspection, and uncertainty leaves work held
 
 ### Requirement: Current evidence governs live phase actions and Stop
 

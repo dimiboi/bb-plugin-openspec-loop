@@ -37,7 +37,7 @@ The default trials SHALL exercise the packaged Loop through BB with deterministi
 #### Scenario: An ordinary delivery stays quiet
 - **WHEN** the scripted parent receives the winning admission reply and follows a clean change through release with no request for updates
 - **THEN** the trial observes one admission directive, one matching standalone preview in assistant messages, no routine successor announcements and one final disposition
-- **AND** independent evidence accounts for each exact execution, genuine completion notice and parent advance separately from repeated or injected controls
+- **AND** independent evidence accounts for each exact execution, delegated transition, genuine completion notice and parent advance separately from repeated or injected controls
 
 #### Scenario: The initial response is lost
 - **WHEN** a control drops the initial reply after reservation
@@ -152,6 +152,22 @@ The default trials SHALL exercise the packaged Loop through BB with deterministi
 - **AND** the driver checks saved decisions and actual worker activity and labels every simulated answer as a control
 - **AND** the clean delivery and combined in-scope repair remain free of human forms
 
+#### Scenario: An unblocked complete delivery uses its grant
+- **WHEN** the packaged greeting and a promoted brief each run with a single complete delivery commission and continuation granted at start
+- **THEN** each shows four distinct verified workers in Review, Apply, Verify and Archive order, three proven delegated transitions, zero intermediate parent advances, one exact parent closeout and zero unrequested inputs or approvals
+- **AND** independent observation verifies the resulting behavior, canonical content, archived files, one native invocation and release of the checkout and archive claims
+
+#### Scenario: Explicit advance remains available
+- **WHEN** an equivalent clean delivery starts without the grant
+- **THEN** the driver observes zero event-driven launches and one successor per eligible exact parent advance, including all three ordinary transitions
+- **AND** the same closeout and visible outcome checks apply
+
+#### Scenario: A full delivery revisits a phase under delegation
+- **WHEN** packaged revision controls exercise a Review correction, an accepted in-scope plan exception with a lost reply and repeated Verify repairs
+- **THEN** the driver verifies the source of each launch, the explicit parent resolution and qualified continuation for the exception, and a fresh independent checker after every correction
+- **AND** replay, inspection and reload cannot supply a missing authority or add an answer, successor or archive invocation
+- **AND** a delegated decision control separately demonstrates no progress until scoped parent resumption and fresh checks on the amended plan
+
 ### Requirement: Opt-in live completion probe
 
 A contributor SHALL be able to request a bounded trial with an explicitly selected economical parent and two real Loop phase workers. A positive result SHALL require that BB woke the original parent after its first turn ended, and that the parent used the exact completion to dispatch the next authorized phase without a nudge.
@@ -260,13 +276,30 @@ Launch SHALL require verified project-local phase skills, successful separate pr
 - **THEN** it distinguishes those events from a matched notice and preserves the exact completion and successful advance requirements
 - **AND** an answer remains an intervention, an active steer proves no idle wake-up and missing links cannot establish unattended progress or exempt unmatched inputs
 
+#### Scenario: A complete delivery intentionally omits an intermediate notice
+- **WHEN** revision or brief-delivery evidence identifies an intentionally omitted notice
+- **THEN** only an exact active grant, qualified settled predecessor, saved delegated transition and actual directly linked dispatch can establish that the ordinary notice and parent advance were inapplicable
+- **AND** this proves no wake-up, excuses no unmatched input and cannot replace evidence of parent commands, exception notices or final confirmation
+
+#### Scenario: A stock probe still requires explicit parent action
+- **WHEN** a contributor separately requests the two-worker stock probe
+- **THEN** it starts without delegation and retains its skill setup, selected models, observation budget, intervention checks and verdict
+- **AND** Review wake-up requires the ended launch turn, sole eligible original notice starting the next turn and first matching acceptance before the successful paired exact advance on that turn enclosing the one Apply dispatch
+- **AND** Apply receipt is accounted for separately, and a delegated successor cannot satisfy this probe
+
+#### Scenario: A claimed notice cannot be linked uniquely
+- **WHEN** a trial assesses an attempted completion send
+- **THEN** delivery requires a sent non-null message sequence matching one original Loop request by sequence and one matching accepted client request ID and turn
+- **AND** retry traffic, ambiguous linkage, missing sequence, queued delivery or lost reply cannot establish attribution or trigger a resend
+- **AND** active steering or competing starters cannot establish idle wake-up, and missing evidence never erases earlier failures, approvals or unknown counts
+
 ### Requirement: Packaged Review and UI evidence
 
 The contributor trial SHALL demonstrate an actual Review through the standalone packaged Loop on disposable BB 0.52.0. It SHALL exercise the rendered delivery UI with Workflows unavailable and coexistence with Workflows running. Observations SHALL use exact attempts and workers.
 
 #### Scenario: Inspect a real Review with Workflows unavailable
 
-- **WHEN** a configured Review worker runs on the pinned packaged BB release
+- **WHEN** a configured Review worker runs in explicit mode on the pinned packaged BB release
 - **THEN** the evidence shows a completed Review and accepted typed result, with the exact attempt, actual worker, model and inherited permission selection
 - **AND** the delivery preview and composer entry open the same details panel, refresh with the worker and navigate to that verified worker after reload
 - **AND** BB wakes the original parent with the Loop completion ID after its launch turn, and the standalone build contains the full upstream license notice
@@ -322,6 +355,18 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 - **AND** a missing or competing starter leaves wake-up unproved, independently of saved receipt, visible rendering and successful continuation
 - **AND** the API controls establish neither rendering nor human input
 
+#### Scenario: Observe the delegated delivery on packaged BB
+- **WHEN** a real disposable BB server and host exercise a granted delivery with Workflows disabled
+- **THEN** the evidence distinguishes actual BB completion, single successor dispatch, restart recovery, failure handoff, parent response delivery and full settlement from simulated events
+- **AND** no Workflows route is used or left available to Loop and teardown leaves no owned services
+- **AND** a separate coexistence control keeps the two plugins' rendered work and controls distinct
+
+#### Scenario: Follow delegated attempts through reload
+- **WHEN** a clean delivery, a repair and a decision detour are observed in rendered packaged BB
+- **THEN** a single live delivery widget survives reload in each journey and presents ordered attempts with their trigger, current holds and final release
+- **AND** selection of earlier attempts and navigation to actual verified worker threads agree with independent execution evidence across successor dispatch
+- **AND** reload and navigation produce no extra launch, answer or directive
+
 ### Requirement: Settlement blockers in focused delivery cases
 The packaged delivery runner SHALL end the Archive waits in `archive-dispatch` and `apply-drift` when a genuine report shows an unresolved hard settlement blocker on the current run in the case's verified lineage. The runner SHALL preserve each case's expected outcome and SHALL issue no corrective command in response to a blocker.
 
@@ -365,6 +410,11 @@ The packaged delivery runner SHALL end the Archive waits in `archive-dispatch` a
 - **THEN** the driver inspects that exact lineage after restart without repeating the action
 - **AND** only a matching eligible explicit recovery can dispatch a proven never-sent expired reservation, and an uncertain dispatch never causes another spawn
 
+#### Scenario: A delegated transition stops without a successor worker
+- **WHEN** a focused delegated case encounters a hard settlement blocker before reservation, rejection of the successor or uncertainty after reservation
+- **THEN** the runner distinguishes the blocked predecessor from a reserved successor by exact lineage and verifies the parent handoff and held checkout without waiting for an impossible worker completion
+- **AND** no fallback dispatch, native invocation or automatic release follows, and a confirmed single successor on matching settled evidence remains a separate success control
+
 ### Requirement: Focused delivery failure evidence
 For a failed focused delivery case, the runner SHALL preserve the first failure and emit a compact, allowlisted summary with the cleanup result. Evidence collection SHALL use bounded, passive observations and keep evidence at failure distinct from later observations.
 
@@ -386,6 +436,11 @@ For a failed focused delivery case, the runner SHALL preserve the first failure 
 - **WHEN** a focused decision case cannot prove the binding, applicable input, settlement or independent check
 - **THEN** the runner preserves the first failed action, expected transition, held state and known side-effect counts separately from later observations
 - **AND** it attempts no fallback resume or cleanup of partial work to obtain a pass, and the sanitized failure report omits questions, answers and private evidence
+
+#### Scenario: A delegated wait fails
+- **WHEN** a required transition, notice, parent action or rendered view cannot be established within its deadline
+- **THEN** the sanitized report names the failed stage, applicable mode and category and preserves prior verified progress, known counts and teardown outcome
+- **AND** no missing notice is classified as intentionally omitted from absence alone and further observation cannot silently turn the failure into a pass
 
 ### Requirement: Local trial reports
 The runner SHALL retain a compact local report outside the disposable instance on success, failure and blocked execution. The report SHALL distinguish BB notifications, parent actions, visible messages, rendered views and driver or human interventions, and identify unavailable evidence explicitly. For failed scripted deliveries reaching reporting, the runner SHALL identify the last observed progress and expose a sanitized summary in the CI log.
@@ -458,3 +513,8 @@ The runner SHALL retain a compact local report outside the disposable instance o
 - **THEN** the report distinguishes rendered forms, observed human responses, scripted submissions, native approvals, cancellations, saved receipts, parent resolutions, tool result delivery, notices, resumptions and dispatches
 - **AND** structured links or direct observation establish only the corresponding facts, with ambiguous counts unknown and unavailable person, rendering, model judgment or wake-up evidence reported independently
 - **AND** sanitized evidence omits interaction payloads, private identifiers, questions, response text, interpretations and raw messages on every outcome
+
+#### Scenario: Inspect the source of continuation
+- **WHEN** a report summarizes a full delivery
+- **THEN** it distinguishes the initial grant, explicit renewals, saved outcomes, delegated and parent transitions, actual worker launches, omitted notices, attempted sends, linked receipts, decisions, scripted responses, human answers, approvals, native invocations and release
+- **AND** it preserves unknown counts, unavailable evidence, earlier failures and verification timing independently of the final result
