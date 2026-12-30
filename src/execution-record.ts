@@ -6,6 +6,8 @@ import { assignmentTitle, phaseAssignment } from "./assignment.ts";
 import { currentExecution, decisionState, savedDenial } from "./execution-projection.ts";
 import type { WorkerPreference } from "./phase-preferences.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
+// A function-only cycle: the policy reads matchesDispatchTarget, and neither module calls the other while loading.
+import { continuation } from "./transition-policy.ts";
 
 export interface DispatchIdentity {
   requestId: string;
@@ -176,16 +178,6 @@ export function workerMetadata(r: Handoff, e: PhaseExecution) {
 
 type ExecutionState = NonNullable<PhaseExecution["completion"]>["kind"] |
   "archived" | "cancelling" | "held" | "running" | "attached" | "queued" | "dispatching" | "reserved";
-
-function continuation(r: Handoff): "explicit" | "ended" | "revoked" | "suspended" | "granted" {
-  const active = currentExecution(r);
-  if (!r.request.continuePhases) return "explicit";
-  if (r.closed || r.intent || active?.phase === "Archive") return "ended";
-  if (r.delegationRevoked || r.ownerStopped || active?.cancellation) return "revoked";
-  if (!active?.continuePhases || r.quarantine || active.completion || active.launchHeld || active.diagnostic ||
-      savedDenial(r, active) || r.decisions?.some(d => !d.reserved)) return "suspended";
-  return "granted";
-}
 
 export function executionView(r: Handoff, e: PhaseExecution) {
   const current = currentExecution(r)?.id === e.id;

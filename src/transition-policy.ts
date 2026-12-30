@@ -307,6 +307,20 @@ export function mayTrigger(row: Handoff, attempt: PhaseExecution, archivedAt: nu
   return !check("trigger", { row, by: "delegated", attempt, archivedAt });
 }
 
+// The status projection of a full delivery's grant. Its terms share the launching fact predicates where they are
+// identical. Any completion, launch hold or diagnostic on the current attempt and any unreserved decision are
+// projection-only terms, so the reported value can differ from what a launching boundary would decide.
+export function continuation(r: Handoff): "explicit" | "ended" | "revoked" | "suspended" | "granted" {
+  const s: Facts = { row: r, by: "delegated", attempt: currentExecution(r) };
+  const active = s.attempt;
+  if (facts["not-requested"](s)) return "explicit";
+  if (facts.closed(s) || facts.intent(s) || facts.archive(s)) return "ended";
+  if (facts.revoked(s) || facts.stopped(s) || facts.cancelled(s)) return "revoked";
+  if (facts["no-grant"](s) || facts.quarantined(s) || active?.completion || active?.launchHeld || active?.diagnostic ||
+      facts.denied(s) || r.decisions?.some(d => !d.reserved)) return "suspended";
+  return "granted";
+}
+
 // The live dispatch of the current attempt. `samePhase` holds it on the read and fresh rows of each phase commit.
 export function matchesPhaseDispatch(r: Handoff, proof: LiveDispatch) {
   const attempt = currentExecution(r);
