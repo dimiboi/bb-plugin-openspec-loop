@@ -40,6 +40,7 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
+import { awaitingOwner, decisionBlockingAttempt } from "./transition-policy.ts";
 
 const prose = z.string().regex(/\S/);
 const finding = z.strictObject({ location: prose, evidence: prose, expected: prose });
@@ -163,16 +164,6 @@ function outstandingRechecks(r: Handoff): Rechecks {
     open[stage === "Apply" ? "Verify" : "Review"]?.repairs.push(accepted);
   }
   return open;
-}
-
-const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision.answer;
-
-function decisionBlockingAttempt(r: Handoff, clearingBaseline?: string) {
-  const hold = r.interrupted?.hold;
-  if (hold && hold.id !== clearingBaseline) return hold;
-  const pending = governing(r).find(d => !d.reserved);
-  if (pending) return pending;
-  if (awaitingOwner(r.decision)) return r.decision;
 }
 
 function permitsCheckerFinding(blocker: Acceptance["blocker"]) {

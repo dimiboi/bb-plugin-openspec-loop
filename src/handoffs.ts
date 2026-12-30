@@ -9,10 +9,13 @@ import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimK
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
 import {
-  completedWithoutDispatch, currentExecution, matchesDispatchTarget, neverDispatched, reserveExecution,
+  completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
   type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
+import { matchesPhaseDispatch } from "./transition-policy.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
+
+export { matchesPhaseDispatch };
 
 export interface Request {
   continuePhases?: boolean;
@@ -329,12 +332,6 @@ export interface Record {
 // Closed handoffs are deleted this long after they close.
 const retention = 30 * 24 * 60 * 60 * 1000;
 const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
-export function matchesPhaseDispatch(r: Record, proof: LiveDispatch) {
-  const attempt = currentExecution(r);
-  return !!attempt && !r.closed && !r.ownerStopped && !r.quarantine && !r.outcome &&
-    r.boundRunId === proof.runId && !attempt.cancellation && matchesDispatchTarget(attempt, proof);
-}
-
 export function isAbandoned(r: Record) {
   return r.closed === true && r.ownerClosure?.kind === "abandoned-unbound" &&
     r.ownerClosure.phase === null && r.ownerClosure.child === null;
