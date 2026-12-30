@@ -31,7 +31,8 @@ test("ordinary parents receive actionable delivery instructions as well as the s
 test("parent activation preserves the agreed delivery boundary and worker implementation", () => {
   assert.match(parentDeliveryInstructions, /without a repeated human prompt/);
   assert.match(parentDeliveryInstructions, /prepare the exact named change before planning writes.*missing or incomplete/);
-  assert.match(parentDeliveryInstructions, /native planning instructions.*bb openspec-loop start <change> --json.*exact change.*pinned options/);
+  assert.match(parentDeliveryInstructions, /native planning instructions.*bb openspec-loop start <change> --continue-phases --json.*exact change.*pinned options/);
+  assert.match(parentDeliveryInstructions, /Omit --continue-phases for a limited request/);
   assert.match(parentDeliveryInstructions, /Leave implementation to the Loop phase workers and preserve unrelated active plans/);
   assert.match(parentDeliveryInstructions, /only to explicit OpenSpec delivery/);
   assert.match(parentDeliveryInstructions, /ordinary non-OpenSpec work on its normal route/);

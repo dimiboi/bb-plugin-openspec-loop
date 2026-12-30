@@ -94,7 +94,11 @@ export function matchesDispatchTarget(e: PhaseExecution, { runId, workerId, targ
     : liveObservation(mergeDispatch(e.dispatchObservation, target.observation));
 }
 
+type SendReceipt = { state: "sending" | "sent" | "uncertain" | "unavailable"; at: number; error?: string; messageSequence?: number };
+
 export interface PhaseExecution {
+  trigger: "start" | "resume" | "advance" | "delegated";
+  continuePhases: boolean;
   id: string;
   attempt: string;
   call: string;
@@ -117,7 +121,8 @@ export interface PhaseExecution {
   // Deletion rules out a live target. Settlement requires independent teardown proof.
   workerDeleted?: true;
   diagnostic?: string;
-  launchHeld?: true;
+  // Only the original acknowledgement can confirm a concurrent inspection's binding.
+  launchHeld?: true | "inspection";
   completion?: {
     kind: "completed" | "failed" | "interrupted" | "cancelled" | "deleted" | "rejected";
     at: number;
@@ -133,14 +138,16 @@ export interface PhaseExecution {
   cancellation?: { workerId: string; at: number; source: "external" | "owner" | "abandoned";
     state: "requested" | "acknowledged" | "uncertain"; error?: string; claim?: { token: string; until: number } };
   deletionProof?: { workerId: string; checkedAt: number };
-  notice?: { state: "sending" | "sent" | "uncertain" | "unavailable"; at: number; error?: string; messageSequence?: number };
+  notice?: SendReceipt | { state: "delegated"; at: number; messageSequence?: never };
+  holdNotice?: SendReceipt;
   cleanup?: { state: "archiving" | "archived" | "uncertain"; at: number; error?: string };
 }
 
-export function reserveExecution(r: Handoff, phase: Phase): PhaseExecution {
+export function reserveExecution(r: Handoff, phase: Phase, trigger: PhaseExecution["trigger"] = "start"): PhaseExecution {
   const identity = { id: "loop_" + randomUUID(), attempt: r.args.attempt, call: randomUUID(), phase,
     predecessor: r.predecessor, reservedAt: r.reservedAt, selection: r.args.phaseModels[phase], answers: r.args.answers ?? [] };
-  return { ...identity, title: assignmentTitle(r.args, phase), promptDigest: promptDigest(executionPrompt(r, identity)) };
+  return { ...identity, trigger, continuePhases: !!r.request.continuePhases && !r.delegationRevoked,
+    title: assignmentTitle(r.args, phase), promptDigest: promptDigest(executionPrompt(r, identity)) };
 }
 
 export function promptDigest(prompt: string) {
@@ -169,6 +176,16 @@ export function workerMetadata(r: Handoff, e: PhaseExecution) {
 
 type ExecutionState = NonNullable<PhaseExecution["completion"]>["kind"] |
   "archived" | "cancelling" | "held" | "running" | "attached" | "queued" | "dispatching" | "reserved";
+
+function continuation(r: Handoff): "explicit" | "ended" | "revoked" | "suspended" | "granted" {
+  const active = currentExecution(r);
+  if (!r.request.continuePhases) return "explicit";
+  if (r.closed || r.intent || active?.phase === "Archive") return "ended";
+  if (r.delegationRevoked || r.ownerStopped || active?.cancellation) return "revoked";
+  if (!active?.continuePhases || r.quarantine || active.completion || active.launchHeld || active.diagnostic ||
+      savedDenial(r, active) || r.decisions?.some(d => !d.reserved)) return "suspended";
+  return "granted";
+}
 
 export function executionView(r: Handoff, e: PhaseExecution) {
   const current = currentExecution(r)?.id === e.id;
@@ -209,6 +226,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     closeout: current && e.phase === "Archive" ?
       { archiveConfirmed: !!r.outcome, checkoutReleased: r.closed === true } : undefined,
     cancellation: e.cancellation && { ...cancellation, ...(claim && { leaseUntil: claim.until }) },
+    continuation: continuation(r), trigger: e.trigger, continuePhases: e.continuePhases, holdNotice: e.holdNotice,
     notice: e.notice, cleanup: e.cleanup, acceptance,
     ...(superseded?.length && { superseded }),
     clearanceRefused: !!beginRefusal, beginRefusal,

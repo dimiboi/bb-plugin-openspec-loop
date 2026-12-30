@@ -26,8 +26,10 @@ Enable `openspec-loop` in the project. Open a BB project thread at the checkout 
 
 ```sh
 openspec list --json
-bb openspec-loop start add-search --json
+bb openspec-loop start add-search --continue-phases --json
 ```
+
+Use `--continue-phases` for a full delivery. Loop can start each eligible successor through the Archive worker once the preceding worker settles. The parent handles exceptions and confirms the final result. Omit the flag for explicit parent control of each transition.
 
 Omit the name only when there is exactly one active change. For a registered store or partially written plan, follow [Start a handoff](docs/guides/start.md).
 

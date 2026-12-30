@@ -498,3 +498,22 @@ test("scripted revisits exercise real greeting assertions and preserve checked t
     if (variant === "unchanged") assert.deepEqual(failures[0].findings, failures[1].findings);
   }
 });
+
+test("a workerless delegated notice reads only exact owner status and reports a hold", async t => {
+  const message = `OpenSpec Loop Apply run ${next} has no verified worker. Checkout held. Inspect the attempt.`;
+  const status = { ...successor, phase: "Apply", checkoutReleased: false, execution: { ...successor.execution,
+    current: true, phase: "Apply", trigger: "delegated", state: "held", active: false, continuePhases: true } };
+  const f = fixture(t, [status]);
+  const reply = await f.parent.hold(message);
+  assert.deepEqual(f.calls, [["openspec-loop", "status", next, "--json"]]);
+  assert.match(reply, /Checkout held/);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].action, "parent-report");
+  assert.equal(f.events[0].failure, "launch-held");
+  assert.equal(f.events[0].notification, next);
+  assert.equal(f.events[0].attempt, status.attempt);
+  const stale = fixture(t, [{ ...status, execution: { ...status.execution, current: false } }]);
+  assert.equal(await stale.parent.hold(message), undefined);
+  assert.equal(stale.events.length, 0);
+  assert.equal(stale.calls.length, 1);
+});

@@ -1,6 +1,6 @@
 # Start a handoff
 
-The owner agrees the outcome, constraints and acceptance criteria and asks for delivery. The originating BB project thread becomes the [owning parent](../concepts.md#terms). It prepares or selects the plan, starts delivery and handles each phase completion. Loop starts the phase workers for independent review, implementation, verification and native archive.
+The owner agrees the outcome, constraints and acceptance criteria and asks for delivery. The originating BB project thread becomes the [owning parent](../concepts.md#terms). It prepares or selects the plan, starts delivery and handles exceptions and final closeout. Loop starts the phase workers for independent review, implementation, verification and native archive.
 
 ## Choose a starting point
 
@@ -8,9 +8,11 @@ The owner agrees the outcome, constraints and acceptance criteria and asks for d
 - **A complete OpenSpec plan.** Find active changes with `openspec list --json`, read the intended plan and start it by name in the parent. For a registered store, pass `--store <id>` to native OpenSpec commands and the Loop intake commands. If the intended plan or a material criterion is ambiguous, ask the owner before writing or submitting.
 
 ```sh
-bb openspec-loop start add-search --json
+bb openspec-loop start add-search --continue-phases --json
 bb openspec-loop start --json
 ```
+
+The first example grants Loop authority to continue this delivery through dispatch of the Archive worker. The second keeps each transition under explicit parent control. Give the grant only for an agreed full delivery. The choice belongs to the first successful admission, including promotion from a preparation. Repeating start with a changed flag cannot change it.
 
 Use the named command for an agreed brief, even if another plan is the only active one. A bare direct start requires exactly one active change in the selected planning root. If there are several, read the reported names and choose the intended one. If there are none, prepare the plan first.
 
@@ -35,7 +37,7 @@ Workers inherit the parent's effective BB permissions within their phase assignm
 2. **Check the receipt.** Save the returned preparation `id`, pinned workspace and exact brief. The receipt grants planning authority and holds the checkout. Stop planning on a refusal.
 3. **Create the native change if needed.** Read `openspec instructions create --json`. Stop on `lifecycleError`. Follow its lifecycle instructions around `openspec new change <change> --json`. Immediately repeat the same `prepare` after creation to pin the new directory before writing artifacts. For an existing partial plan, keep its directory and skip creation hooks.
 4. **Complete the native artifacts.** Read `openspec status --change <change> --json` and use `openspec instructions <artifact> --change <change> --json` for each ready artifact. Follow the returned paths, templates and dependency order. Pass the selected store to every native command.
-5. **Start Review.** Run `bb openspec-loop start <change> --json` with the pinned options. Successful admission promotes the preparation ID to the handoff ID and reserves the first Loop run. Failed admission keeps the preparation held for correction.
+5. **Start Review.** For full delivery run `bb openspec-loop start <change> --continue-phases --json` with the pinned options. For a limited commission omit the grant and stop at its agreed boundary. Successful admission promotes the preparation ID to the handoff ID and reserves the first Loop run. Failed admission keeps the preparation held for correction.
 
 After an interruption, repeat `prepare` with the same name, workspace and exact brief and finish the missing planning work. If it returns an already promoted handoff, follow that handoff. To check a preparation, run `bb openspec-loop status <preparation-id> --json`. On the owner's instruction to abandon planning, run `bb openspec-loop release <preparation-id> --json` from its parent. Release preserves the files. To adopt those files again, explicitly select the same brief with `--existing-plan`.
 

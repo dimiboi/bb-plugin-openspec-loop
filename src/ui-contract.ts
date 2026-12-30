@@ -23,7 +23,13 @@ const runState = z.enum([
 export const runOutcome = z.object({ destination: z.enum(["next", "iterate", "escalate"]) });
 
 const handoffId = z.string().uuid();
+const sendState = z.enum(["sending", "sent", "uncertain", "unavailable"]);
 const runView = z.object({
+  trigger: z.enum(["start", "advance", "resume", "delegated"]),
+  continuePhases: z.boolean(),
+  continuation: z.enum(["explicit", "granted", "suspended", "revoked", "ended"]),
+  notice: z.union([sendState, z.literal("delegated")]).nullable(),
+  holdNotice: sendState.nullable(),
   handoffId,
   callId: z.string(),
   attempt: z.string(),

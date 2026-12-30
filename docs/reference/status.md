@@ -91,6 +91,10 @@ The report’s `execution` describes the exact run. Its `predecessor` is the pre
 
 `execution.acceptance` is the saved result for this exact run and call, when accepted. Use `execution.superseded` for later non-authoritative submissions. `execution.clearanceRefused` flags a saved refusal and `execution.beginRefusal` preserves its detail even after later clearance. Historical evidence does not grant permission to continue. `execution.notice` records Loop's notice delivery state and `execution.cleanup` records any worker archive request. Each is separate from BB execution completion and checkout release. `state` becomes `stale-released`, `owner-closed`, `archived` or `resolved` after closure. `execution.state` still identifies the requested attempt.
 
+`execution.trigger` records how the attempt started (`start`, `advance`, `resume` or `delegated`). Match `execution.predecessor` to the prior run. `execution.continuePhases` records whether this attempt carried a continuation grant at launch. `execution.continuation` describes the current delivery, including on an earlier run. A delivery admitted without the flag uses `explicit`. A granted delivery can show `granted`, `suspended` for parent action, `revoked` after Stop or cancellation, or `ended` at closeout. If status verifies the worker first during launch, continuation can show `suspended` until the original launch verifies the same worker. Recovering a late attachment after a failed launch check restores the worker link. Continuation then stays suspended until an eligible explicit parent advance or resume. Neither the grant nor a completed worker proves settlement.
+
+`execution.notice.state` of `delegated` records intentional omission of the routine parent send for a linked successor. A missing receipt alone proves no transition. A workerless hold can have a separate `execution.holdNotice`. Inspect the exact successor without treating the hold as completion. For either send, `sending` means Loop claimed it, `sent` records a reply, and `unavailable` or `uncertain` requires inspection. Never resend an uncertain notice.
+
 `execution.notice.messageSequence` is the optional parent thread event sequence returned by BB for a sent notice. Use it to match the parent request and look up its acceptance separately. Queued sends, null sequences and lost replies leave the field absent.
 
 ## Settling
@@ -176,7 +180,7 @@ A preparation shows as held for plan preparation. The card refreshes on saved ch
 
 ## Launch gate
 
-Before dispatch from `start`, `resume`, `advance` or completion of an expired reservation, Loop rereads the parent thread and environment. The parent must still be live in the pinned project and environment. The environment must be ready in that project and on the pinned active host. A refusal returns the cause in `submissionDiagnostic` and keeps the reservation and claims held.
+Before dispatch from a delegated transition, `start`, `resume`, `advance` or completion of an expired reservation, Loop rereads the parent thread and environment. The parent must still be live in the pinned project and environment. The environment must be ready in that project and on the pinned active host. A refusal returns the cause in `submissionDiagnostic` and keeps the reservation and claims held.
 
 ## Spec links
 

@@ -49,6 +49,12 @@ const delivery = existsSync(join(root, "scripted-delivery")) && scriptedParent({
 });
 async function turn(prompt, update, sessionId) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
+  if (message.includes("COEXIST_WORKER")) {
+    log("coexist-worker");
+    while (existsSync(join(root, "pause-ordinary"))) await delay(250);
+    return "Complete";
+  }
+  if (message.includes("COEXIST_RECEIPT")) return readFileSync(join(root, "ordinary"), "utf8");
   const guidance = guidanceControl();
   if (guidance && message.includes(guidance.brief)) {
     log("guidance-observed", { role: "parent", instructionsPresent: guidanceInSession || message.includes(guidance.marker),
@@ -100,7 +106,9 @@ async function turn(prompt, update, sessionId) {
         return;
       }
       // One named and one bare start: the bare form resolves the only active change and must replay the named one.
-      const prepare = delivery ? (...name) => invoke("openspec-loop", "start", ...name) : (...name) =>
+      const grant = existsSync(join(root, "grant-continuation")) ? ["--continue-phases"] : [];
+      if (grant.length && !skill.includes(grant[0])) throw Error("Missing delegated start guidance");
+      const prepare = delivery ? (...name) => invoke("openspec-loop", "start", ...name, ...grant) : (...name) =>
         new Promise((resolve, reject) =>
           execFile(
             process.env.BB_CLI || "bb",
@@ -171,6 +179,7 @@ async function turn(prompt, update, sessionId) {
       }
       return report(status);
     }
+    if (delivery && message.includes("has no verified worker.")) return delivery.hold(message);
     const loopNotice = /OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run (loop_[\w-]+) ended \(\w+\)\./.exec(message);
     if (loopNotice) {
       if (delivery) return delivery.notice(message, loopNotice);

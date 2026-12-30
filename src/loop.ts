@@ -5,7 +5,7 @@ import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, maxProcessProbe, sameAssessment, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
-  openHandoffs,
+  openHandoffs, requireDelegation,
   type Record as Handoff,
   type DecisionSource,
   type DecisionResume,
@@ -30,10 +30,10 @@ import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts
 import { checkDeletedWorkerTerminals, checkDispatches, deniedBeforeExecution, recheckDeclines, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
 import { decisionWorkerEvidence, dispatchEvidence, permissionFromEvents, recordDenial, type NativePermission, type PermissionWindow } from "./execution-evidence.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
-import { phaseByEntry, phases } from "./phases.ts";
+import { phaseByEntry, phases, type Phase } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
-import { completedWithoutDispatch, confirmsOriginal, currentExecution, executionView, sameLiveDispatch,
+import { completedWithoutDispatch, confirmsOriginal, currentExecution, executionView, mergeDispatch, sameLiveDispatch,
   workerMetadata, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { savedDenial } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
@@ -267,6 +267,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   });
   const execution = phaseExecution(bb, records, {
     launchGate,
+    async delegate(runId, early) { await progress(runId, { early }); },
     inventory: async (r, e, worker) => { await directInventory(r, e, worker); },
     cleanup: checkCleanup,
   });
@@ -342,13 +343,46 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new Error("Loop submission refused. " + versionMismatch(detected) +
         (r ? heldClaims(r) : " This request acquired no reservation."));
   }
-  async function launch(r: Handoff, expired = false, beforeDispatch?: () => Promise<void>) {
+  async function checkDelegation(r: Handoff, previous: PhaseExecution, phase: Phase) {
+    requireDelegation(r, previous.id);
+    if (previous.dispatchObservation?.kind !== "observed" || !previous.dispatch?.turnId ||
+        r.closed || r.ownerStopped || r.intent || r.quarantine || savedDenial(r, previous))
+      throw new Error("Missing current delegation for " + previous.id);
+    const gate = await launchGate(r);
+    if (gate) throw new Error(gate);
+    if (await resumeIdentity(r) !== r.admitted.identity)
+      throw new Error("The delegated workspace is missing or changed.");
+    await checkPlanningRoot(r);
+    const skill = r.skills[phase as SkillPhase];
+    if (skill) await checkedSkill(r, phase as SkillPhase, skill, options(r));
+    const inherited = await bb.sdk.threads.defaultExecutionOptions({ threadId: r.owner });
+    if (!inherited || !previous.permissionMode || previous.permissionMode !== inherited.permissionMode)
+      throw new Error("Parent permission mode changed after the previous launch.");
+  }
+
+  async function checkDelegatedLaunch(r: Handoff, e: PhaseExecution) {
+    const previous = r.executions?.find(p => p.id === e.predecessor);
+    const accepted = previous && currentAcceptance(r, previous.id);
+    if (!previous || !accepted || !e.continuePhases || !r.submission ||
+        r.submission.reason !== "advance" || !r.submission.delegated)
+      throw new Error("Missing delegated predecessor for " + e.id);
+    await checkDelegation(r, previous, e.phase);
+    const [prior] = await releaseProof(r, previous.id, "delegated");
+    if (!prior.permissionWindow || prior.permissionWindow.id !== accepted.call ||
+        await nativePermission(prior.permissionWindow, accepted.child))
+      throw new Error("Delegated predecessor permission is not clear.");
+    if ((await continuationInputs(r)).full !== accepted.fingerprint)
+      throw new Error("Delegated inputs changed before dispatch.");
+  }
+
+  async function launch(r: Handoff, expired = false, beforeDispatch?: () => Promise<void>,
+    early?: (id: string) => void) {
     const saved = records.get(r.id);
     if (saved.closed || saved.ownerStopped) return report(saved);
     const attempt = currentExecution(r);
     if (!attempt) throw new Error("Missing reserved Loop attempt for " + r.id);
     const decisionLaunch = r.submission?.reason === "resume" && r.submission.resumeForm === "decision";
-    await execution.launch(r, attempt, expired, decisionLaunch ? async () => {
+    const qualify = decisionLaunch ? async () => {
       await qualifySubmission(r);
       await host.call("openspec", {}, options(r));
       await checkPlanningRoot(r);
@@ -358,7 +392,22 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       const current = await continuationInputs(r);
       checkBoundDecisions(r, current);
       await checkDecisionPermissions(r, chain);
-    } : beforeDispatch);
+    } : beforeDispatch;
+    if (attempt.trigger === "delegated") {
+      try {
+        await execution.launch(r, attempt, expired, async () => {
+          await qualify?.();
+          await checkDelegatedLaunch(r, attempt);
+        }, early);
+      } catch (error) {
+        records.submission(r, v => {
+          if (v.submission?.state === "reserved") currentExecution(v)!.diagnostic = String(error);
+        });
+        throw error;
+      } finally {
+        await execution.notifyHold(attempt.id);
+      }
+    } else await execution.launch(r, attempt, expired, qualify);
     return report(records.get(r.id), undefined, false, attempt.id);
   }
   // Fresh check that the delivery still belongs where it was admitted. Returns the refusal cause, or undefined to proceed.
@@ -588,7 +637,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (b.quarantine || await ownerState(b.owner) !== "deleted") return;
     const reason = "owning parent thread " + b.owner + " was deleted";
     try {
-      await releaseProof(b, undefined, true);
+      await releaseProof(b, undefined, "deleted-owner");
     } catch (error) {
       throw new Error(c.message + " The handoff cannot be proven settled: " + error, { cause: error });
     }
@@ -1069,7 +1118,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (hasPendingInteraction !== false) throw new Error("Worker inventory has pending or unproven interaction status");
     if (queuedWork !== "none") throw new Error("Worker inventory has queued or unproven work");
   }
-  async function checkWorker(r: Handoff, e: PhaseExecution): Promise<PermissionWindow | undefined> {
+  async function checkWorker(r: Handoff, e: PhaseExecution, delegated: boolean): Promise<PermissionWindow | undefined> {
     const workerId = e.attachment?.workerId;
     if (!workerId || workerId !== e.acknowledgedWorker || e.dispatchedAt === undefined || !e.completion)
       throw new Error("Missing exact terminal dispatch or verified attachment");
@@ -1089,6 +1138,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     await checkBackgroundTasks(workerId);
     const { events, dispatch } = await checkCommands(r, e, workerId);
     if (dispatch.problem) throw new Error(dispatch.problem);
+    // Retirement can settle later activity, but it cannot attribute that activity
+    // to the single dispatch that authorized a delegated transition.
+    if (delegated && mergeDispatch(e.dispatchObservation, dispatch.observation)?.kind === "conflict")
+      throw new Error("Competing activity on delegated predecessor " + e.id);
     if (!confirmsOriginal(e.dispatch, dispatch.original))
       throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
     const queuedCancellation = e.completion.kind === "cancelled" && e.completion.queueId && !e.dispatch &&
@@ -1117,7 +1170,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
   }
 
-  async function releaseProof(r: Handoff, runId = currentExecution(r)?.id, deletedOwner = false): Promise<SettledAttempt[]> {
+  async function releaseProof(r: Handoff, runId = currentExecution(r)?.id, purpose?: "deleted-owner" | "delegated"): Promise<SettledAttempt[]> {
     const head = currentExecution(r);
     if (!head || !runId || (r.quarantine && !r.quarantine.restored))
       throw new Error("Missing exact Loop attempt or unproven quarantine for handoff " + r.id);
@@ -1137,14 +1190,14 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       let permissionWindow: PermissionWindow | undefined;
       if (completedWithoutDispatch(attempt)) {
         // The reservation transaction recorded a terminal outcome before entering BB spawn.
-      } else if (deletedOwner && attempt === chain[0] && attempt.dispatchedAt === undefined && !attempt.completion &&
+      } else if (purpose === "deleted-owner" && attempt === chain[0] && attempt.dispatchedAt === undefined && !attempt.completion &&
           !attempt.acknowledgedWorker && !attempt.attachment && r.submission?.state === "reserved") {
         // Parent deletion and a never-dispatched journal close the remaining authority to spawn.
       } else {
         try {
           const worker = listed.get(attempt.attachment?.workerId ?? "");
           if (worker) await checkListedWorker(r, attempt, worker);
-          permissionWindow = await checkWorker(r, attempt);
+          permissionWindow = await checkWorker(r, attempt, purpose === "delegated" && attempt === chain[0]);
         }
         catch (error) {
           const detail = { call: attempt.call, worker: attempt.attachment?.workerId };
@@ -1423,7 +1476,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
   }
   async function resume(owner: string, id: string, verifyOnly = false, scoped?: DecisionResume,
-    advancing?: { runId: string; entry: Submission["entry"]; acceptance: Acceptance }) {
+    advancing?: { runId: string; entry: Submission["entry"]; acceptance: Acceptance; early?: (id: string) => void }) {
     const nextPhase = advancing?.entry;
     let r = records.owner(owner, id);
     let e = currentExecution(r);
@@ -1453,7 +1506,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (advancing && decisionBlockingAttempt(r)) return report(r);
     await host.call("openspec", {}, options(r));
     await qualifySubmission(r);
-    const chain = await releaseProof(r).catch(error => {
+    const chain = await releaseProof(r, e.id, advancing?.early ? "delegated" : undefined).catch(error => {
       throw new Error("Cannot resume handoff " + r.id + ": " + error +
         (e.completion?.providerCause ? "\nProvider cause: " + e.completion.providerCause : "") + heldClaims(r), { cause: error });
     });
@@ -1579,6 +1632,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       const accepted = currentAcceptance(r, advancing.runId);
       if (!accepted || !isDeepStrictEqual(accepted, advancing.acceptance))
         throw new Error("Saved phase acceptance is not current for " + advancing.runId + ".");
+      if (advancing.early) await checkDelegation(r, e, phaseByEntry[entry]);
       const call = chain[0].permissionWindow;
       if (call?.id !== accepted.call) throw new Error("Saved phase acceptance conflicts with the completed Loop attempt.");
       if ((await continuationInputs(r)).full !== accepted.fingerprint)
@@ -1653,7 +1707,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           delete v.assessed;
           delete v.checks;
         }
-        reserveAttempt(v, phaseByEntry[entry], advancing ? { reason: "advance" } : {
+        reserveAttempt(v, phaseByEntry[entry], advancing ? { reason: "advance", ...(advancing.early && { delegated: true }) } : {
           reason: "resume", resumeForm: scoped ? "decision" : verifyOnly ? "verify-only" : "ordinary",
           ...(resumeInputs && { resumeFingerprint: resumeInputs.full }),
         });
@@ -1673,17 +1727,23 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (error instanceof EvidenceConflict && (currentExecution(latest)?.id !== completedRun || latest.closed || latest.ownerStopped)) return report(latest);
       throw error;
     }
-    return launch(next);
+    return launch(next, false, undefined, advancing?.early);
   }
-  async function advance(owner: string, runId: string) {
+  function advance(owner: string, runId: string) {
+    return progress(runId, { owner });
+  }
+  async function progress(runId: string, source: { owner: string } | { early: (id: string) => void }) {
     const exact = records.execution(runId);
     if (!exact) throw new Error("Unknown Loop completion " + runId);
-    if (exact.handoff.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
+    const owner = exact.handoff.owner;
+    if ("owner" in source && source.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
     if (exact.handoff.closed || currentExecution(exact.handoff)?.id !== runId) return report(exact.handoff);
-    await execution.inspect(runId);
+    if ("owner" in source) await execution.inspect(runId);
     const r = records.owner(owner, runId);
     const e = currentExecution(r);
     if (e?.id !== runId || r.closed || !e.completion || r.quarantine) return report(r);
+    if ("early" in source && (r.intent || e.phase === "Archive" || e.completion.kind !== "completed" ||
+        !e.continuePhases || r.delegationRevoked || r.boundRunId !== e.id)) return report(r);
     if (r.intent) return reconcileIntent(r);
     if (r.ownerStopped || e.cancellation || !["completed", "failed"].includes(e.completion.kind) || decisionBlockingAttempt(r))
       return report(r, undefined, true);
@@ -1705,7 +1765,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const current = records.get(r.id);
     if (current.ownerStopped || current.closed || currentExecution(current)?.id !== runId || decisionBlockingAttempt(current))
       return report(current);
-    return resume(owner, r.id, false, undefined, { runId, entry: target.toLowerCase() as Submission["entry"], acceptance });
+    return resume(owner, r.id, false, undefined, { runId, entry: target.toLowerCase() as Submission["entry"], acceptance,
+      ...("early" in source && { early: source.early }) });
   }
 
   async function live(r: Handoff, thread: string, input: Input, bound: { call?: string } = {}) {
@@ -1882,9 +1943,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         if (pendingRevision(r) || r.args.rechecks?.Review || !r.admitted.identity)
           throw new Error("Verify-only clearance requires the pinned change directory and an independently cleared Review.");
       } else if (!r.clearance && direct.predecessor) {
-        const chain = await releaseProof(r, direct.predecessor);
+        const chain = await releaseProof(r, direct.predecessor, direct.trigger === "delegated" ? "delegated" : undefined);
         const [prior] = chain;
         if (firstDecision) decisionChain = chain;
+        if (direct.trigger === "delegated") await checkDelegation(r, prior.attempt, stage);
         if (r.submission?.reason === "advance") {
           predecessor = currentAcceptance(r, direct.predecessor);
           predecessorCall = prior.permissionWindow;
@@ -1998,6 +2060,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
         records.updatePhase(r, final.proof, (v) => {
+          if (direct.trigger === "delegated") requireDelegation(v, direct.predecessor);
           if (firstDecision) {
             checkBoundDecisions(v, before);
             for (const d of governing(v)) d.delivered = { run: direct.id, attempt: direct.attempt, call: call.id, at: Date.now() };

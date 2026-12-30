@@ -12,7 +12,7 @@ import time
 from bb_test_instance import APP, NODE, REPO, DisposableBB, fixture_events, inventory, stop_on_signals
 from bb_test_instance import (TrialBB, disposable_workers_stopped, packaged_boundaries, qualify_stock_guard)
 from bb_trial_evidence import interaction_counts, observed_widget, safe_verify_timing, verification_timing
-from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, verify_delivery
+from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, verify_delivery, DeliveryFailure
 
 FIXTURE = REPO / "tests/fixtures/greeting"
 
@@ -98,6 +98,11 @@ def run_scripted(instance, report, timeout=180):
         paidModelCalls=0, interventionCount="unknown", assertions={}, controls=["initial assignment"])
     report["milestone"] = "configuring-scripted-provider"
     configure_greeting_fixture(instance)
+    if report.get("variant") != "explicit":
+        (root / "grant-continuation").touch()
+    if report.get("variant") == "uncertain-apply":
+        (root / "drop-spawn-reply").write_text("Apply")
+        report["scripted"]["controls"].append("drop delegated Apply acknowledgement")
     if report.get("variant") == "repair":
         (root / "repair-greeting").touch()
         report["scripted"]["controls"].append("incorrect JSON key in first Apply")
@@ -120,7 +125,14 @@ def _deliver_greeting(instance, report, delivery):
     instance.trial_parent = parent_id
     delivery.parent = parent_id
     delivery.wait("submission", lambda _: delivery.handoff)
-    result = delivery.completion("archive-release")
+    try:
+        result = delivery.completion("archive-release")
+    except DeliveryFailure as error:
+        if report.get("variant") != "uncertain-apply" or error.category != "launch-held":
+            raise
+        from bb_scripted_delivery import verify_uncertain_apply
+        return verify_uncertain_apply(delivery)
+    require(report, "expectedArchive", report.get("variant") != "uncertain-apply")
     delivery.wait_name = "parent-idle"
     report["milestone"] = "confirmed-archive-observed"
     bb("thread", "wait", parent_id, "--status", "idle", "--timeout", "30s", context=ctx)
@@ -156,18 +168,26 @@ def _deliver_greeting(instance, report, delivery):
         require(report, "freshVerifyAfterRepair", outcomes[2]["result"]["findings"][0]["location"] == "greet.mjs"
                 and outcomes[2]["fingerprint"] != outcomes[4]["fingerprint"])
     assertions["ordinaryChecksPreserved"] = result["outcome"]["checks"] == outcomes[-1]["result"]["checks"]
-    from bb_scripted_delivery import notice_evidence
+    from bb_scripted_delivery import notice_evidence, scripted_transitions
+    trace = fixture_events(root)
+    report["verifyTiming"] = verification_timing(attempts, outcomes, trace)
+    delegated, transitions = scripted_transitions(instance, record, attempts, outcomes, trace,
+        granted=report.get("variant") != "explicit")
+    report["deliveryCounts"] = safe_counts(transitions)
+    require(report, "claimsReleased", transitions["archiveReleases"] == 1)
     reports = delivery.reports()
     history = instance.thread_events(parent_id)
     notices = [notice_evidence(history, a["runId"], next((e.get("replyDigest") for e in reports
-               if e["notification"] == a["runId"] and not e["injected"]), None)) for a in attempts]
+               if e["notification"] == a["runId"] and not e["injected"]), None)) for a in attempts if a["runId"] not in delegated]
     assertions["genuineAcceptedNotices"] = all(e.get("accepted") == "observed" for e in notices)
-    counts = report["deliveryCounts"] = verify_delivery(fixture_events(root), history, parent_id, submission, attempts)
-    assertions["savedNoticeSequencesMatchAcceptedRequests"] = counts["acceptedNotices"] == len(attempts)
-    report["verifyTiming"] = verification_timing(attempts, outcomes, fixture_events(root))
-    counts["renderedPreviews"] = observed_widget(instance, "released", attempts)
+    counts = report["deliveryCounts"] = {**verify_delivery(trace, history, parent_id, submission, attempts,
+                                                            delegated=delegated), **transitions}
+    assertions["savedNoticeSequencesMatchAcceptedRequests"] = counts["acceptedNotices"] == len(attempts) - len(delegated)
     collect_scripted(instance, report)
-    require(report, "noInterventions", counts["interventionCount"] == 0)
+    delivery.wait_name = "rendered-release"
+    counts["renderedPreviews"] = observed_widget(instance, "released", attempts)
+    delivery.wait_name = "assertions"
+    require(report, "noInterventions", counts["interventionCount"] == counts["approvals"] == 0)
     report["scripted"]["completionNotices"] = notices
     report["scripted"]["outputs"] = verify_greeting(instance.checkout, report)
     report["milestone"] = "greeting-outputs-verified"
@@ -222,7 +242,9 @@ def collect_scripted(instance, report):
         summary["interventions"] = attribution
         summary["interventionCount"] = attribution["count"]
         expected = 6 if report.get("variant") == "repair" else 4
-        complete = (len(threads) == len(calls) + 1 and len(run_ids) == len(calls) == len(notices) == expected
+        delegated = report.get("deliveryCounts", {}).get("delegatedTransitions", 0)
+        complete = (len(threads) == len(calls) + 1 and len(run_ids) == len(calls) == expected
+                    and type(delegated) is int and len(notices) == expected - delegated
                     and all(any(e.get("type") == "client/turn/requested" for e in rows)
                             and any(e.get("type") == "turn/completed" for e in rows)
                             for rows in events.values()))
@@ -231,6 +253,7 @@ def collect_scripted(instance, report):
             summary["interventionCount"] = "unknown"
         elif "deliveryCounts" in report:
             report["deliveryCounts"].update(interventionCount=summary["interventionCount"],
+                approvals=attribution["observedApprovals"],
                 **interaction_counts(attribution, complete),
                 workerTurns=sum(e["type"] == "turn/completed" for role, rows in events.items() if role != "parent"
                                 for e in rows))
@@ -243,7 +266,7 @@ SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-
                       "scripted-same-call-validation", "unpaid-parent-guidance-transport")
 REVISIT_VARIANTS = ("combined", "verify", "twice", "unchanged", "clean", "eighth")
 DECISION_VARIANTS = ("idle", "active", "cancel", "lost")
-TRIAL_VARIANTS = (*DECISION_VARIANTS, "default", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
+TRIAL_VARIANTS = (*DECISION_VARIANTS, "default", "explicit", "uncertain-apply", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
 TRIAL_PHASES = ("Review", "Revise", "Apply", "Verify", "Archive")
 
 
@@ -256,9 +279,9 @@ def delivery_details(evidence):
         "wait": ("submission", "apply-acceptance", "early-replay", "apply-completion",
                  "decision-replay", "owner-resume", "revise-clearance", "active-replay",
                  "scope-review", "review-completion", "archive-release", "closed-replay",
-                 "parent-idle", "assertions", "repair-clearance", "repair-replay", "repair-inspection",
+                 "parent-idle", "assertions", "apply-clearance", "repair-clearance", "repair-replay", "repair-inspection",
                  "progress-stop", "restart", "stale-answer", "decision-form", "decision-idle", "rendered-decision",
-                 "rendered-release", "later-review", "later-replay"),
+                 "rendered-release", "rendered-repair", "later-review", "later-replay"),
         "phase": TRIAL_PHASES,
         "successorPhase": TRIAL_PHASES,
         "successorClearance": ("pending", "gate-error", "cleared"),
@@ -268,13 +291,15 @@ def delivery_details(evidence):
                      "settlement-window", "control-deadline", "pending", "ambiguous",
                      "owner-stale", "owner-answer", "owner-resume", "fixture", "timeout",
                      "archive-held", "lineage", "assertion", "blocked", "resume-refused",
-                     "answer-refused"),
+                     "answer-refused", "launch-held"),
     }
     choices["successorStatus"] = choices["executionState"]
     evidence_keys = ("notice", "accepted", "fixtureReport", "reply", "successor", "injected")
     choices.update(dict.fromkeys(evidence_keys, ("observed", "absent")))
     result = {key: allowed(evidence.get(key), values) for key, values in choices.items()}
-    for key, allowed_values in (("cancellationSource", ("owner", "external", "abandoned")),
+    for key, allowed_values in (("priorPhase", TRIAL_PHASES), ("priorState", choices["executionState"]),
+                                ("holdNotice", ("observed", "absent")), ("holdAccepted", ("observed", "absent")),
+                                ("cancellationSource", ("owner", "external", "abandoned")),
                                 ("cancellationState", ("requested", "acknowledged", "uncertain"))):
         if key in evidence:
             result[key] = allowed(evidence[key], allowed_values)
@@ -290,6 +315,16 @@ def cleanup_details(evidence):
             (("workersStopped",) if "workersStopped" in evidence else ())}
 
 
+def decision_summary(report):
+    decision = report.get("decision")
+    if not isinstance(decision, dict):
+        return {}
+    fields = ("receipts", "resolutions", "resumptions", "approvals", "cancellations", "scriptedResponses",
+              "humanResponses", "pendingPreviews", "renderedPreviews", "renderedForms")
+    return {"decision": dict(delivery=allowed(decision.get("delivery"), ("active", "idle", "unknown")),
+        **{key: n if type(n := decision.get(key)) is int and n >= 0 else "unavailable" for key in fields})}
+
+
 def failure_summary(report):
     return {
         "status": allowed(report.get("status"), ("failed", "blocked", "inconclusive")),
@@ -298,6 +333,8 @@ def failure_summary(report):
         "failureStage": allowed(report.get("failure", {}).get("stage"),
                                 ("setup", "execution", "collection", "teardown")),
         "delivery": delivery_details(report.get("delivery", {})),
+        **decision_summary(report),
+        **({"verifyTiming": safe_verify_timing(report["verifyTiming"])} if "verifyTiming" in report else {}),
         **({"deliveryCounts": safe_counts(report["deliveryCounts"])} if "deliveryCounts" in report else {}),
         "cleanup": cleanup_details(report["cleanup"]),
         "secondaryFailures": [value for value in report.get("secondaryFailures", [])
@@ -462,6 +499,8 @@ def main(*, rendered_idle=None):
     parser.add_argument("--report", type=Path, required=True, help="JSON destination outside disposable root")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
+    mode.add_argument("--uncertain-apply", action="store_true", help="Drop the delegated Apply acknowledgement")
+    mode.add_argument("--explicit", action="store_true", help="Scripted greeting with explicit parent advances")
     mode.add_argument("--repair", action="store_true", help="Scripted greeting with a Verify finding and repair")
     mode.add_argument("--decision", choices=DECISION_VARIANTS,
         help="Scripted native Verify question via the packaged ACP tool bridge")
@@ -482,13 +521,19 @@ def main(*, rendered_idle=None):
         help="Parent advance output mode for scripted revision trials")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
-    if rendered_idle and args.decision != "idle":
-        parser.error("The rendered trial requires --decision idle")
+    if rendered_idle and any((args.live, args.live_revision, args.brief_delivery, args.live_brief_delivery,
+            args.brief_guidance_control, args.same_call_validation, args.revision_retry_control, args.explicit, args.uncertain_apply,
+            args.decision not in (None, "idle"), args.revision not in (None, "combined"))):
+        parser.error("The rendered trial supports the greeting, --repair, --decision idle or --revision combined")
     limit = 480 if args.live_brief_delivery else 300
     args.timeout = args.timeout if args.timeout is not None else (480 if args.live_brief_delivery else 180)
     parser.error(f"--timeout must be between 10 and {limit} seconds") if not 10 <= args.timeout <= limit else None
     scenario, scenario_name, variant = None, None, "default"
-    if args.repair:
+    if args.uncertain_apply:
+        scenario_name, variant = "scripted-greeting", "uncertain-apply"
+    elif args.explicit:
+        scenario_name, variant = "scripted-greeting", "explicit"
+    elif args.repair:
         scenario_name, variant = "scripted-greeting", "repair"
     elif args.decision:
         from bb_scripted_revision import run_scripted_revision
@@ -527,6 +572,14 @@ def main(*, rendered_idle=None):
     elif args.brief_guidance_control:
         from bb_brief_delivery import run_guidance_control
         scenario, scenario_name = run_guidance_control, "unpaid-parent-guidance-transport"
+    if rendered_idle and not args.decision:
+        run_case = scenario or run_scripted
+        def scenario(instance, report, timeout):
+            require(report, "browserObserver", isinstance(instance, rendered_idle))
+            run_case(instance, report, timeout)
+            require(report, "observedRelease", report["deliveryCounts"]["renderedPreviews"] == 1)
+            if variant == "combined":
+                require(report, "observedRepair", report["revision"]["repairPreviews"] == 1)
     native_setup = args.live or args.live_revision or args.live_brief_delivery or args.revision_retry_control is not None
     seed_fixture = seed
     if args.brief_delivery or args.live_brief_delivery or args.brief_guidance_control:
@@ -540,7 +593,7 @@ def main(*, rendered_idle=None):
     elif not native_setup:
         print(json.dumps(dict(status="passed", scenario=allowed(report.get("scenario"), SCRIPTED_SCENARIOS),
                               variant=allowed(report.get("variant"), TRIAL_VARIANTS),
-                              cleanup=cleanup_details(report["cleanup"]),
+                              cleanup=cleanup_details(report["cleanup"]), **decision_summary(report),
                               verifyTiming=safe_verify_timing(report.get("verifyTiming")),
                               deliveryCounts=safe_counts(report.get("deliveryCounts", {})))))
     else:

@@ -468,7 +468,8 @@ fb00:fflig fb01:filig fb02:fllig fb03:ffilig fb04:ffllig 1d49c:Ascr 1d49e:Cscr 1
 
 test("parent guidance keeps delivery previews distinct from exact advance", () => {
   const skill = readDoc("skills/openspec-loop/SKILL.md");
-  for (const phrase of ["winning start returns `previewDirective`", "once as a standalone line",
+  for (const phrase of ["start <change> --continue-phases --json", "workerless hold", "execution.trigger",
+    "winning start returns `previewDirective`", "once as a standalone line",
     "Never invent or repeat a directive", "advance <completed-run-id>", "Yield quietly", "Do not resubmit",
     "Report actionable holds, decisions requiring human direction and final disposition once", "explicitly asks for ongoing updates"])
     assert.ok(skill.includes(phrase), phrase);

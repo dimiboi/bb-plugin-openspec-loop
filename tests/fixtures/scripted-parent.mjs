@@ -65,7 +65,9 @@ export function admission(submissions, log) {
     ? (execution.active ? "Expect a BB completion notice." : "Check the BB completion notice.")
       + ` The owning parent uses bb openspec-loop advance ${runId} --json after completion.`
     : `Checkout held. ${execution.diagnostic ?? execution.completion?.error ?? "Inspect exact owner status."}`;
-  const report = `${runId} is ${execution.state} (${phase}). ${progress}`;
+  const report = execution.continuePhases && execution.workerId
+    ? `${runId} is ${execution.state} (${phase}). Loop continues eligible phases. Expect a completion notice for exceptions or closeout.`
+    : `${runId} is ${execution.state} (${phase}). ${progress}`;
   return { launch, reply: report + "\n\n" + previewDirective };
 }
 
@@ -165,6 +167,32 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
     return { receipt: receipts[0], failure: finishing.length ? "ambiguous" : "blocked" };
   }
 
+  async function hold(message) {
+    const match = /OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run (loop_[\w-]+) has no verified worker\. Checkout held\./.exec(message);
+    if (!match || message.includes("LOOP_FIXTURE_INJECTED_NOTICE")) return;
+    const [notice, phase, notification] = match;
+    const handoff = submitted();
+    let receipt, failure;
+    try {
+      receipt = receiptFor(await startup()("openspec-loop", "status", notification), handoff);
+      const e = receipt.execution;
+      if (receipt.runId !== notification || !e.current || e.workerId || e.completion || receipt.checkoutReleased) return;
+      if (e.phase !== phase || e.ownerThreadId !== thread || e.handoffId !== handoff ||
+          e.trigger !== "delegated" || !e.continuePhases || !e.predecessor || e.attempt !== receipt.attempt)
+        throw new Failure("lineage");
+      failure = "launch-held";
+    } catch (error) {
+      if (!(error instanceof Failure)) throw error;
+      failure = error.message;
+    }
+    const reply = failure === "launch-held"
+      ? `${phase} has no verified worker. Checkout held.`
+      : `Loop needs inspection for ${notification} (${failure}).`;
+    log("parent-report", { ...receipt, handoff, notification, injected: false, notice, failure,
+      replyDigest: createHash("sha256").update(reply).digest("hex") });
+    return reply;
+  }
+
   async function notice(message, match) {
     const [text, phase, notification] = match;
     const handoff = submitted();
@@ -179,11 +207,12 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
         : budget(readDeadline(root));
       let batch = 0;
       const advance = async () => {
+        const startedAt = wall();
         try {
           const output = await command(limit, ["openspec-loop", "advance", notification,
             ...(cliMode === "text" ? [] : ["--json"])]);
           const receipt = receiptFor(parse(output), handoff);
-          log("advance-receipt", { ...context, batch, cliMode, receipt });
+          log("advance-receipt", { ...context, batch, cliMode, receipt, startedAt, endedAt: wall() });
           return { receipt };
         } catch (error) {
           if (!(error instanceof Failure)) throw error;
@@ -323,11 +352,12 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
           (fromForm && (saved.receipt !== target.receipt || saved.interpretation !== interpretation)))
         throw new Failure("owner-stale");
       stage = "resume";
+      const startedAt = wall();
       const result = receiptFor(await json(limit, "openspec-loop", "resume", status.runId,
         "--attempt", status.attempt, "--decision", decision.id, "--operation", "revise"), handoff);
       if (!result.runId || result.runId === status.runId || result.attempt === status.attempt)
         throw new Failure("resume-refused");
-      log("resume-receipt", { handoff, source, predecessor: target.runId, receipt: result });
+      log("resume-receipt", { handoff, source, predecessor: target.runId, receipt: result, startedAt, endedAt: wall() });
     } catch (error) {
       if (!(error instanceof Failure)) throw error;
       const runId = typeof target?.runId === "string" ? target.runId : null;
@@ -337,5 +367,5 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
     }
   }
 
-  return { notice, owner, startup, submittedAnswer };
+  return { hold, notice, owner, startup, submittedAnswer };
 }

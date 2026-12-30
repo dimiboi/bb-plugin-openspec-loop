@@ -170,3 +170,34 @@ def decision_delivery(events, reference):
     if match["steered"] and (request["data"].get("target") or {}).get("kind") == "auto":
         return "active"
     return "idle" if starting_notice(events, match) else "unknown"
+
+
+def delegated_edge(prior, child, saved, *, admitted, workers_verified):
+    """Match one intentional omission after verifying both workers against actual BB turns."""
+    allowed = {("Review", "next"): "Apply", ("Review", "iterate"): "Revise",
+               ("Revise", "next"): "Review", ("Apply", "next"): "Verify",
+               ("Verify", "iterate"): "Apply", ("Verify", "next"): "Archive"}
+    if not (admitted is True and workers_verified is True and prior and child and saved):
+        return False
+    completion, notice = prior.get("completion", {}), prior.get("notice", {})
+    times = (completion.get("at"), child.get("reservedAt"), child.get("dispatchedAt"), notice.get("at"))
+    return (notice.get("state") == "delegated" and "messageSequence" not in notice
+            and completion.get("kind") == "completed" and not prior.get("cancellation")
+            and not prior.get("latePermission") and not prior.get("workerDeleted")
+            and prior.get("dispatchObservation", {}).get("kind") == "observed"
+            and all(completion.get(key) and prior.get("dispatch", {}).get(key) == completion[key]
+                    for key in ("turnId", "requestId"))
+            and all(type(value) is int for value in times) and list(times) == sorted(times)
+            and child.get("trigger") == "delegated" and child.get("predecessor") == prior.get("runId")
+            and all(prior.get(k) and prior[k] == child.get(k) for k in ("ownerThreadId", "handoffId"))
+            and all(prior.get(k) and child.get(k) and prior[k] != child[k]
+                    for k in ("attempt", "runId", "callId", "workerId"))
+            and prior.get("continuePhases") is True and child.get("continuePhases") is True
+            and not saved.get("superseded") and not saved.get("stop")
+            and (not saved.get("blocker") or saved["blocker"]["kind"] == "native-review"
+                 and child.get("phase") == "Revise")
+            and all(prior.get(field) == saved.get(key) for field, key in (
+                ("runId", "run"), ("callId", "call"), ("workerId", "child"),
+                ("attempt", "attempt"), ("phase", "phase")))
+            and child.get("phase") and allowed.get((prior.get("phase"),
+                saved.get("result", {}).get("destination"))) == child["phase"])

@@ -48,12 +48,14 @@ These focused controls stop at the specified evidence boundary. They make no nat
 
 ## Deterministic trials
 
-The trials install the selected Loop package with Workflows disabled and fail if it attempts to use a Workflows route. Use the pinned Node version and a full BB app package as described in the [test environment](../CONTRIBUTING.md#test-environment).
+The delivery trials install the selected Loop package with Workflows disabled and fail if it attempts to use a Workflows route. A separate [browser control](#rendered-deliveries) enables Workflows to check coexistence. Use the pinned Node version and a full BB app package as described in the [test environment](../CONTRIBUTING.md#test-environment).
 
 ```sh
 sh tests/pinned-node.sh npm run test:harness
 sh tests/pinned-node.sh npm run test:trial -- --source . --report /var/tmp/loop-greeting.json
+sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-explicit.json --explicit
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-repair.json --repair
+sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-uncertain.json --uncertain-apply
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-brief.json --brief-delivery
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-guidance.json --brief-guidance-control
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-revision.json --revision within
@@ -71,8 +73,9 @@ Reports fingerprint the fixture, source and installed copy, record external CLI
 assertions, native archive count, canonical specification update, checkout release,
 BB version and service teardown. The greeting trial compares the installed Review
 assignment with the actual BB spawn input and records a digest of its Review
-directions. For all four phases it checks each saved send sequence against the
-matching parent request and acceptance, alongside the fixture payload checks.
+directions. It checks each delegated edge against the predecessor and verified
+worker launch. For each actual send, it matches the saved sequence to the
+parent request and acceptance alongside the fixture payload checks.
 Scratch repositories and logs are removed even on
 failure. The report retains compact partial evidence without provider transcripts,
 credentials or local filesystem paths. A failure returns exit code 1. Blocked or
@@ -80,9 +83,11 @@ inconclusive execution returns 2. Usage that BB cannot establish is `unavailable
 
 ### Compare a transcript with the delivery
 
-The ordinary greeting and brief controls expect two visible assistant messages. The first includes the one winning start directive on a line of its own. The last reports confirmed archive and checkout release. Review, Apply, Verify and Archive each have their own notice and exact parent advance. The parent records each handling decision in a private fixture trace and ends routine turns quietly. The `fresh` stock case separately requests one status report and ongoing chat updates.
+The ordinary greeting and brief controls expect two visible assistant messages. The first includes the one winning start directive on a line of its own. The last reports confirmed archive and checkout release. The default greeting grants continuation at start. Review, Apply and Verify each lead to one delegated successor without a routine notice. The parent handles the final Archive notice and confirms release. Compare with `--explicit`, where each phase has its own notice and exact parent advance. The parent records each handling decision in a private fixture trace and ends routine turns quietly. The `fresh` stock case separately requests one status report and ongoing chat updates.
 
-Use `--repair` to exercise a longer delivery without intervention. The first Apply writes the wrong JSON key. Verify runs the CLI, reports that finding and requests repair. A new Apply fixes the key and an independent Verify checks both output modes before Archive. The hosted `trial-greeting` check runs both variants with separate reports.
+Use `--repair` to exercise a longer delivery without intervention. The first Apply writes the wrong JSON key. Verify runs the CLI, reports that finding and requests repair. A new Apply fixes the key and an independent Verify checks both output modes before Archive. The hosted `trial-greeting` check runs the granted, explicit and granted repair variants with separate reports.
+
+The same hosted check runs `--uncertain-apply`. The fixture drops the successful BB spawn reply for the delegated Apply worker. The parent must receive the launch hold and inspect the exact successor with `status`. After restarting BB, the driver checks that the original claim remains held and that no second dispatch or native archive occurred. It never waits for a completion on an unverified worker.
 
 Read `deliveryCounts` in the local report or the sanitized command summary. The counts come from independent observations.
 
@@ -91,8 +96,14 @@ Read `deliveryCounts` in the local report or the sanitized command summary. The 
 | `receivedDirectives` | Preview instructions in parent command receipts, including any unexpected extra instructions. |
 | `assistantMessages`, `assistantDirectives`, `finalDispositions` | Completed BB assistant messages, directive occurrences and final messages. The driver checks the exact handoff, matching notice turn and expected message text. |
 | `renderedPreviews` | Requires an independent browser observation. CLI-only runs leave this `unavailable`. |
+| `continuationGrants`, `grantRenewals` | Saved admission and grants carried by explicit resumes. |
+| `savedOutcomes`, `workerLaunches` | Accepted results and independently verified worker requests. |
+| `delegatedTransitions`, `parentTransitions` | Direct successors by trigger. Count settling inspections separately. |
+| `omittedNotices`, `noticeAttempts` | Proven delegated links and recorded sends on the scripted success paths. Missing evidence alone cannot establish delegation. |
+| `nativeInvocations`, `archiveReleases`, `parentCloseouts` | Native boundary observations, checkout release and final parent closeout. |
 | `fixtureReports`, `advanceReceipts`, `advanceFailures`, `settlementRechecks` | Genuine notice handling records and actual CLI outcomes. A concurrent batch can have two outcomes for one notice. Further calls must be serial checks of the same settling run. |
-| `acceptedNotices`, `parentWakeUps`, `workerTurns` | Saved Loop sends linked to BB requests and acceptances, notices proven to start a parent turn, and completed worker turns. A notice accepted during an active turn counts only as delivery. |
+| `workerlessHolds`, `holdReceipts` | Attempts without a verified attachment and the separate hold notices matched to a BB request and parent acceptance in the lost-reply control. |
+| `acceptedNotices`, `parentWakeUps`, `workerTurns` | Saved Loop completion sends linked to BB requests and acceptances, notices proven to start a parent turn, and completed worker turns. A notice accepted during an active turn counts only as delivery. |
 | `parentResolutions` | Routine answers followed by a parent-sourced resume receipt. |
 | `scriptedOwnerInputs`, `ownerResumes` | Accepted scripted owner instructions and matching human-sourced resume receipts. A scripted instruction can exercise the human gate. It establishes no actual human response. |
 | `injectedNoticeInputs`, `injectedReports`, `injectedAdvances` | Accepted replay inputs and their tagged reports and advance calls. Count these separately from genuine completion. |
@@ -101,7 +112,15 @@ Read `deliveryCounts` in the local report or the sanitized command summary. The 
 
 Missing transcript or rendering evidence stays `unavailable`. Deterministic ACP verifies the scripted protocol. It cannot establish how a native model would behave.
 
-For rendered evidence, use a private BB instance with the packaged plugin and [follow the delivery](guides/follow-progress.md). Count distinct previews in the original conversation, once per handoff across remounts. Open the same delivery from chat and above the composer. Select a past attempt, let a successor run, reload, and compare the selected run and verified worker link with exact owner status. Check that the open list still finds the delivery in a long conversation and after a lost reply. Repeat alongside ordinary Workflows, checking separate tabs, workers and Stop targets. Record observed and unavailable checks and teardown separately. Never infer a rendered view from an RPC response.
+### Rendered deliveries
+
+The hosted [renderer](../tests/bb_rendered_decision.py) compares the saved runs, calls, attempt IDs, triggers, launch authority and worker links with the history before and after reload. It checks one preview in the owning conversation and follows an earlier worker link from the selected attempt, then returns to that selection. CLI observations alone leave the rendered count unavailable.
+
+- `trial-greeting` checks the granted clean and repair paths through archive and release. A separate disposable instance runs `--coexist` with Workflows enabled. It opens both panels, follows each to its own worker, stops the Loop worker and verifies that the independent workflow can still finish.
+- `trial-revision-within` checks the combined path at a running repair and after release. The same session keeps the failed Apply selected as the repair completes, then checks the selection across reload.
+- `trial-decisions` also exercises the [idle composer](#composer-decisions) and scoped continuation.
+
+For optional post-merge observation, use a private BB instance with the packaged plugin and [follow the delivery](guides/follow-progress.md). Count distinct previews in the original conversation, once per handoff across remounts. Open the same delivery from chat and above the composer. Select a past attempt, let a successor run, reload, and compare the selected run and verified worker link with exact owner status. Check that the open list still finds the delivery in a long conversation and after a lost reply. Repeat alongside ordinary Workflows, checking separate tabs, workers and Stop targets. Record observed and unavailable checks and teardown separately. Never infer a rendered view from an RPC response.
 
 ### Verification timing
 
@@ -154,13 +173,13 @@ The scripted parent calls the actual decision tool on a material Verify choice. 
 
 The hosted `trial-decisions` job follows those four controls with a [rendered idle trial](../tests/bb_rendered_decision.py). It reloads the owning conversation, checks one preview and the matching Answer guidance, then enters the exact custom answer in the composer. It closes the browser after submission and uses a fresh session to check archive confirmation and checkout release. Both views must show the saved attempts in order with matching worker links. The same driver checks the resulting files and rejects stale replays after release and during a later delivery of the same change.
 
-The rendered trial requires the [isolated verification wrapper](../.github/verify-isolated.sh) with its private Linux PID namespace, matching `/proc` mount and `docker-init` as PID 1. It runs with the normal Chrome sandbox and requires compatible `google-chrome` and `chromedriver` on PATH. The ordinary local command runs only the four API controls.
+All rendered trials require the [isolated verification wrapper](../.github/verify-isolated.sh) with its private Linux PID namespace, matching `/proc` mount and `docker-init` as PID 1. They run with the normal Chrome sandbox and require compatible `google-chrome` and `chromedriver` on PATH. The ordinary local command runs only the four API controls.
 
-ChromeDriver uses loopback and disposable browser profiles. Teardown checks the private browser session even if the driver has exited. Namespace shutdown also removes detached processes. Missing tools, failed startup or missing UI evidence fail the check. A timeout in the held or released view appears under `rendered-decision` or `rendered-release` respectively. This scripted observation covers the idle composer only. Human input and active-turn rendering require separate observations.
+ChromeDriver uses loopback and disposable browser profiles. Teardown checks the private browser session even if the driver has exited. Namespace shutdown also removes detached processes. Missing tools, failed startup or missing UI evidence fail the check. A timeout in a held decision, running repair or released view appears under `rendered-decision`, `rendered-repair` or `rendered-release` respectively. This scripted observation covers the idle composer only. Human input and active-turn rendering require separate observations.
 
 A detached result has its own system request. Match the exact JSON reference, acceptance and turn. An active steer establishes delivery into a running turn. An idle wake also needs an unambiguous starter. A missing link leaves attribution unknown. Neither event qualifies as a phase completion. A response remains an intervention. The decision report gives separate response, cancellation and permission approval counts. Its `approvals` field counts observed grants independently of who approved them. Missing evidence can leave counts unknown. The nested revision intervention breakdown covers additional events after accounting for the scripted controls and the verified decision.
 
-For a human observation, arrange consent and a private disposable session first. Run the idle and active paths separately. Use the `run_scripted_revision` driver with `variant="verify"` and `decision="manual-idle"` or `decision="manual-active"`. Supply the trial instance with an `observe_widget(stage, attempts)` hook returning the observed preview count at the decision and at release. Use `observe_decision_form(interaction)` to check the exact rendered opening separately from preview counts. Return true only after matching the question and delivery to the displayed form. Its `submit_decision(mode, interaction, value)` hook must wait for the person, observe the submission independently and return their exact custom phrase in memory. Do not send an API answer from that hook. Observe the person locating the form from the same widget after reload and submitting a custom greeting. Confirm that the saved words match, the revised criterion and earlier criteria hold, and one delivery history reaches release without a manual command or nudge. Retain only sanitized observations and counts. Keep human, rendering and model behavior evidence open wherever unobserved.
+For optional human testing after merge, arrange consent and a private disposable session first. Run the idle and active paths separately. Use the `run_scripted_revision` driver with `variant="verify"` and `decision="manual-idle"` or `decision="manual-active"`. Supply the trial instance with an `observe_widget(stage, attempts)` hook returning the observed preview count at the decision and at release. Use `observe_decision_form(interaction)` to check the exact rendered opening separately from preview counts. Return true only after matching the question and delivery to the displayed form. Its `submit_decision(mode, interaction, value)` hook must wait for the person, observe the submission independently and return their exact custom phrase in memory. Do not send an API answer from that hook. Observe the person locating the form from the same widget after reload and submitting a custom greeting. Confirm that the saved words match, the revised criterion and earlier criteria hold, and one delivery history reaches release without a manual command or nudge. Retain only sanitized observations and counts. Keep human, rendering and model behavior evidence open wherever unobserved.
 
 ### Plan revision
 

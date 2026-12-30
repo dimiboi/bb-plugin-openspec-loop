@@ -230,6 +230,59 @@ class DeliveryTests(unittest.TestCase):
                 wait_for_revise_clearance(self.driver, self.run_id)
         self.assertNotIn(child["runId"], self.driver.runs)
 
+    def test_delegated_failure_before_clearance_needs_exact_parent_lineage(self):
+        (self.instance.root / "grant-continuation").touch()
+        self.attempts[0]["continuePhases"] = True
+        child = self.bind()
+        child.update(phase="Apply", state="failed", trigger="delegated", continuePhases=True)
+        for run in ("loop_fixture_unrelated", child["runId"]):
+            self.events.append(dict(self.receipt, notification=run, runId=run, failure="blocked"))
+        with self.assertRaisesRegex(DeliveryFailure, "blocked") as raised:
+            self.driver.wait("archive-release", lambda _: True)
+        self.driver.freeze(raised.exception)
+        self.assertNotIn("loop_fixture_unrelated", self.driver.runs)
+        self.assertEqual(self.report["delivery"]["phase"], "Apply")
+        self.assertEqual(self.report["deliveryCounts"]["delegatedTransitions"], "unavailable")
+        self.instance.bb.assert_not_called()
+
+    def test_workerless_hold_interrupts_archive_wait_and_retains_exact_predecessor(self):
+        from bb_trial import delivery_details
+        (self.instance.root / "grant-continuation").touch()
+        self.attempts[0]["continuePhases"] = True
+        child = self.bind()
+        child.update(phase="Apply", state="held", trigger="delegated", continuePhases=True,
+                     holdNotice=dict(state="sent", at=12, messageSequence=15))
+        run = child["runId"]
+        execution = dict(child, current=True)
+        self.events.append(dict(self.receipt, notification=run, runId=run, attempt=child["attempt"],
+            execution=execution, failure="launch-held", settlement="no worker"))
+        self.rows.extend([event("client/turn/requested", 15, requestId="hold", originPluginId="openspec-loop",
+            source="tell", input=[dict(type="text", visibility="agent-only",
+            text=f"OpenSpec Loop Apply run {run} has no verified worker. Checkout held.")]),
+            event("turn/started", 16), event("turn/input/accepted", 17, clientRequestId="hold")])
+        with patch("bb_scripted_delivery.time.sleep", side_effect=AssertionError("waited for completion")):
+            with self.assertRaisesRegex(DeliveryFailure, "^launch-held$") as caught:
+                self.driver.completion("archive-release")
+        self.driver.freeze(caught.exception)
+        data = delivery_details(self.report["delivery"])
+        self.assertEqual((data["priorPhase"], data["priorState"]), ("Review", "completed"))
+        self.assertEqual((data["phase"], data["executionState"], data["checkoutReleased"]), ("Apply", "held", False))
+        self.assertEqual((data["holdNotice"], data["holdAccepted"], data["notice"]), ("observed", "observed", "absent"))
+        self.assertEqual(self.report["deliveryCounts"]["advanceReceipts"], 0)
+        self.instance.bb.assert_not_called()
+
+    def test_unrelated_or_superseded_hold_cannot_interrupt_a_wait(self):
+        self.attempts[0]["continuePhases"] = True
+        child = self.bind()
+        child.update(phase="Apply", state="held", trigger="delegated", continuePhases=True)
+        for override in (dict(attempt="stale"), dict(notification="loop_fixture_other"),
+                         dict(execution=dict(child, callId="other-call")), dict(checkoutReleased=True)):
+            self.events.append(dict(self.receipt, notification=child["runId"], runId=child["runId"],
+                attempt=child["attempt"], execution=child, failure="launch-held") | override)
+        self.assertTrue(self.driver.wait("archive-release", lambda _: True))
+        self.assertNotIn(child["runId"], self.driver.runs)
+        self.assertIsNone(self.driver.launch_binding)
+
     def test_owner_resumed_run_failure_stops_before_clearance(self):
         from bb_trial import delivery_details
         self.attempts[0].update(phase="Apply", state="failed")

@@ -41,7 +41,14 @@ case "$1" in
     ;;
   trial-greeting)
     trial
+    pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/explicit.json" --explicit
+    pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/uncertain-apply.json" --uncertain-apply
     pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/repair.json" --repair
+    if [[ ${LOOP_RENDERED_DECISION:-0} == 1 ]]; then
+      pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-greeting.json" --timeout 300
+      pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-repair.json" --timeout 300 --repair
+      pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/coexist.json" --timeout 300 --coexist
+    fi
     ;;
   trial-brief-delivery) trial --brief-delivery ;;
   trial-brief-guidance) trial --brief-guidance-control ;;
@@ -55,6 +62,9 @@ case "$1" in
     for variant in "${variants[@]}"; do
       pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/$variant.json" --revision "$variant" --timeout 300
     done
+    if [[ $1 == trial-revision-within && ${LOOP_RENDERED_DECISION:-0} == 1 ]]; then
+      pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-combined.json" --timeout 300 --revision combined
+    fi
     ;;
   trial-decisions)
     for mode in idle active cancel lost; do

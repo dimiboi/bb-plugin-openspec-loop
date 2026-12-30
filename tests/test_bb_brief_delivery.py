@@ -1,5 +1,6 @@
 """Unpaid controls for brief fixtures, provenance and native failure evidence."""
 from contextlib import closing
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -121,10 +122,26 @@ class BriefDeliveryTests(unittest.TestCase):
             attempts = [dict(runId=run["id"], handoffId=handoff, ownerThreadId=parent,
                              attempt=run["args"]["attempt"], callId=call["id"], workerId=call["childThreadId"],
                              predecessor=run["resumedFromRunId"], state=run["status"], phase=call["phase"],
+                             trigger="advance" if run["resumedFromRunId"] else "start", continuePhases=False,
+                             reservedAt=run["createdAt"], dispatchedAt=call["startedAt"],
                              completion=call["attemptEvidence"]["completion"], notice=call["attemptEvidence"]["notice"],
                              selection={"provider": "acp-loop-fixture", "model": "fixture",
                                         "reasoningLevel": "medium"}) for run, call in zip(runs, calls)]
-            record = {"id": handoff, "owner": parent, "acceptances": list(observed["acceptances"].values())}
+            record = {"id": handoff, "owner": parent, "request": {}, "closed": True,
+                      "acceptances": list(observed["acceptances"].values())}
+            db_path = root / "instance/plugins/openspec-loop/data.db"
+            db_path.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("CREATE TABLE workflow_archive_holds(handoff TEXT)")
+            boundaries = []
+            for attempt in attempts:
+                meta = dict(loopWorker=1, handoffId=handoff, attemptId=attempt["attempt"],
+                            callId=attempt["callId"], runId=attempt["runId"], ownerThreadId=parent)
+                boundaries.extend([dict(action="spawn-request", at=attempt["dispatchedAt"],
+                                        phase=attempt["phase"], metadata=meta),
+                                   dict(action="spawn-created", worker=attempt["workerId"],
+                                        phase=attempt["phase"], metadata=meta)])
+            (root / "boundary.jsonl").write_text("".join(json.dumps(e) + "\n" for e in boundaries))
             history = observed["events"][parent]
             acknowledgement = f"Expect a completion notice. bb openspec-loop advance {runs[0]['id']} --json\n\n{directive(handoff)}"
             final = "Archive confirmed. Checkout released."
@@ -142,14 +159,15 @@ class BriefDeliveryTests(unittest.TestCase):
                     receipt["outcome"]["archive"] = str(archive)
                     receipt["replyDigest"] = hashlib.sha256(final.encode()).hexdigest()
                 events.extend([dict(action="cleared", stage=current["phase"], runId=run),
-                    dict(context, action="advance-receipt", receipt=receipt, batch=0),
+                    dict(context, action="advance-receipt", receipt=receipt, batch=0,
+                         startedAt=current["completion"]["at"] + 20, endedAt=target["dispatchedAt"] + 80),
                     dict(context, **receipt, action="parent-report", notice=f"run {run} ended (completed).")])
 
             instance = SimpleNamespace(root=root, checkout=checkout, package=checkout, project_id="fixture-project",
                 machine={"id": "fixture-machine"}, bb=lambda *args, **kwargs: {"id": parent},
                 loop_records=lambda owner: [record], loop_attempts=lambda owner, handoff: attempts,
                 thread_events=lambda thread, **kwargs: observed["events"][thread])
-            report = {}
+            report = {"variant": "explicit"}
             with patch("bb_trial.fixture_events", return_value=events), patch("bb_trial.subprocess.check_output",
                     return_value=source), patch("bb_trial.greeting_outputs", return_value={"text": "Hello, Ada!\n"}), patch(
                     "bb_trial_evidence.phase_observation", return_value=("header\n\nReview show-greeting\n" + source, {})):
@@ -160,6 +178,13 @@ class BriefDeliveryTests(unittest.TestCase):
             counts = report["deliveryCounts"]
             self.assertEqual((counts["receivedDirectives"], counts["assistantDirectives"], counts["finalDispositions"]), (1, 1, 1))
             self.assertEqual((counts["workerTurns"], counts["advanceReceipts"], counts["fixtureReports"]), (4, 4, 4))
+            self.assertEqual((counts["workerLaunches"], counts["parentTransitions"], counts["delegatedTransitions"],
+                              counts["parentCloseouts"], counts["archiveReleases"]), (4, 3, 0, 1, 1))
+            from bb_scripted_delivery import scripted_transitions
+            late = copy.deepcopy(events)
+            late[3]["endedAt"] = attempts[1]["dispatchedAt"] - 1
+            with self.assertRaises(AssertionError):
+                scripted_transitions(instance, record, attempts, record["acceptances"], late, granted=False)
             self.assertEqual((counts["assistantMessages"], counts["renderedPreviews"]), (2, "unavailable"))
             self.assertEqual((counts["acceptedNotices"], counts["parentWakeUps"], counts["interventionCount"]), (4, 0, 0))
             extra = event("item/completed", 65, "turn-fixture-2", item=dict(type="agentMessage", text="Apply started"))

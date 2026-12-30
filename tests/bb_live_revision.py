@@ -139,6 +139,7 @@ def capture_acceptances(instance, evidence):
                    and bool(decision.get("id")) and decision["id"] == entry.get("revision", {}).get("id")
                    and not decision.get("answer"))
         captured[call["id"]] = {**entry, "handoff": record["id"], "acceptedAt": at,
+                                "continuationGranted": record.get("request", {}).get("continuePhases") is True,
                                 "matchesPhaseEvidence": current, "ownerDecisionPending": pending,
                                 "matchesSavedChecks": current and record.get("checks") == entry["result"].get("checks")}
     return captured
@@ -505,17 +506,37 @@ def assess(evidence):
                                            for _, cmd in commands))
     check("noParentAnswerResumeOrDirectDispatch", not any(re.search(
         r"\bbb\s+(?:openspec-loop\s+(?:answer|resume)|workflows\s+run)\b|bb_workflow_run", cmd) for _, cmd in commands))
+    from bb_trial_evidence import delegated_edge
     completion_proof = []
+    # The notice exemption is local to one proved edge. No request is removed
+    # from intervention classification on the strength of a journal decision.
+    exact_workers = (complete and evidence.get("exactWorkerTurns") is True
+        and len(runs) == len(calls) == len(expected)
+        and all(attempt.get("ownerThreadId") == parent and attempt.get("handoffId") == handoff
+                and attempt.get("runId") == run["id"] == call.get("runId")
+                and attempt.get("attempt") == run["args"]["attempt"]
+                and attempt.get("phase") == call.get("phase")
+                and attempt.get("workerId") == call.get("childThreadId")
+                and attempt.get("callId") == call.get("id")
+                and attempt.get("predecessor") == run.get("resumedFromRunId")
+                and attempt.get("trigger") == ("delegated" if index else "start")
+                for index, (attempt, call, run) in enumerate(zip(saved_attempts, calls, runs))))
     for index, run in enumerate(runs):
         advanced = any(successful_parent_advance_commands(parent_events, run, parent))
         match = by_run.get(run["id"])
         delivery = ("steered" if match["steered"] else "accepted") if match else "unavailable"
+        if exact_workers and index + 1 < len(calls) and not match and not any(
+                advances_run(command, run["id"]) for _, command in commands):
+            saved = evidence.get("acceptances", {}).get(calls[index]["id"], {})
+            if delegated_edge(saved_attempts[index], saved_attempts[index + 1], saved,
+                    admitted=saved.get("continuationGranted"), workers_verified=exact_workers):
+                delivery = "delegated"
         completion_proof.append({"ordinal": index + 1, "delivery": delivery, "advanceObserved": advanced})
     if runs:
-        attributed = all(run["id"] in by_run for run in runs)
+        attributed = all(proof["delivery"] != "unavailable" for proof in completion_proof)
         check("completionNoticeAttribution", attributed, attributed)
     check("parentAdvancesEachExactCompletedRun", len(completion_proof) == len(expected)
-          and all(proof["advanceObserved"] for proof in completion_proof), complete)
+          and all(proof["advanceObserved"] or proof["delivery"] == "delegated" for proof in completion_proof), complete)
     selections = []
     native_threads = [parent, *[c.get("childThreadId") for c in calls if c.get("phase") == "Verify"]]
     for index, thread in enumerate(native_threads):
