@@ -8,6 +8,7 @@ import { confirmsOriginal, currentExecution, executionPrompt, executionView, mat
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
+import { mayDispatch } from "./transition-policy.ts";
 
 type Event = Parameters<Parameters<BbPluginApi["events"]["on"]>[1]>[0];
 type Settled = Extract<Event, { outcome: "completed" | "failed" | "cancelled" | "archived" | "deleted"; thread: unknown }>;
@@ -232,7 +233,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
 
   async function launch(r: Handoff, e: PhaseExecution, expired: boolean, beforeDispatch?: () => Promise<void>,
     early?: (id: string) => void) {
-    if (e.dispatchedAt || e.completion || r.submission?.state !== "reserved") return;
+    if (mayDispatch(r, "submit", { attempt: e })) return;
     const prompt = executionPrompt(r, e);
     if (promptDigest(prompt) !== e.promptDigest) throw new Error("The reserved Loop phase assignment changed.");
     const blocked = await checks.launchGate(r);

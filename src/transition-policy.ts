@@ -173,6 +173,7 @@ const facts = {
 
   // The delegated predecessor
   "predecessor-missing": ({ prior }: Facts) => !prior,
+  "predecessor-unaccepted": ({ row, prior }: Facts) => !prior || !currentAcceptance(row, prior.id),
   "predecessor-no-grant": ({ prior }: Facts) => !prior?.continuePhases,
   "predecessor-held": ({ prior }: Facts) => !!prior?.launchHeld,
   "predecessor-deleted": ({ prior }: Facts) => !!prior?.workerDeleted,
@@ -247,7 +248,7 @@ const boundaries = {
   unbound: entries("skip", ["missing", "not-reserved", "unexpired", "dispatched", "finished", "stopped", "closed", "intent"]),
   // The delegated successor before dispatch, on the reservation it was given.
   "delegated-launch": [
-    ...entries("predecessor", ["predecessor-missing", "no-grant", "not-delegated"]),
+    ...entries("predecessor", ["predecessor-missing", "predecessor-unaccepted", "no-grant", "not-delegated"]),
     ...delegated,
   ],
   // The dispatch commit, on the fresh row. The compare runs between `skip` and `delegation`.

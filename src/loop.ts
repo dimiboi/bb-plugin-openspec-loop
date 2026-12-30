@@ -40,7 +40,7 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
-import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, successor, verdict }
+import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayDispatch, successor, verdict }
   from "./transition-policy.ts";
 
 export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
@@ -298,11 +298,12 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   }
 
   async function checkDelegatedLaunch(r: Handoff, e: PhaseExecution) {
-    const previous = r.executions?.find(p => p.id === e.predecessor);
-    const accepted = previous && currentAcceptance(r, previous.id);
-    if (!previous || !accepted || !e.continuePhases || !r.submission ||
-        r.submission.reason !== "advance" || !r.submission.delegated)
-      throw new Error("Missing delegated predecessor for " + e.id);
+    const refusal = mayDispatch(r, "delegated-launch", { attempt: e });
+    if (refusal?.form === "predecessor") throw new Error("Missing delegated predecessor for " + e.id);
+    const previous = r.executions!.find(p => p.id === e.predecessor)!;
+    if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + previous.id);
+    if (refusal) throw new Error("Missing current delegation for " + previous.id);
+    const accepted = currentAcceptance(r, previous.id)!;
     await checkDelegation(r, previous, e.phase);
     const [prior] = await releaseProof(r, previous.id, "delegated");
     if (!prior.permissionWindow || prior.permissionWindow.id !== accepted.call ||
@@ -315,7 +316,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   async function launch(r: Handoff, expired = false, beforeDispatch?: () => Promise<void>,
     early?: (id: string) => void) {
     const saved = records.get(r.id);
-    if (saved.closed || saved.ownerStopped) return report(saved);
+    if (mayDispatch(saved, "launch")) return report(saved);
     const attempt = currentExecution(r);
     if (!attempt) throw new Error("Missing reserved Loop attempt for " + r.id);
     const decisionLaunch = r.submission?.reason === "resume" && r.submission.resumeForm === "decision";
@@ -365,10 +366,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
   }
   async function completeUnbound(r: Handoff, verifyOnly: boolean, id: string, scoped?: DecisionResume) {
-    const e = currentExecution(r);
-    const j = r.submission;
-    if (!e || !j || j.state !== "reserved" || j.leaseUntil > Date.now() || e.dispatchedAt || e.completion ||
-        r.ownerStopped || r.closed || r.intent) return;
+    if (mayDispatch(r, "unbound", { now: Date.now() })) return;
+    const e = currentExecution(r)!;
+    const j = r.submission!;
     const form = j.reason === "resume" ? j.resumeForm : "ordinary";
     matchDecisionResume(r, id, scoped);
     if (form !== (scoped ? "decision" : verifyOnly ? "verify-only" : "ordinary"))
