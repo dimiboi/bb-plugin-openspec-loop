@@ -12,7 +12,7 @@ import {
   completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
   type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
-import { delegation, matchesPhaseDispatch } from "./transition-policy.ts";
+import { delegation, matchesPhaseDispatch, mayAdvance, type Path } from "./transition-policy.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export { matchesPhaseDispatch };
@@ -198,7 +198,6 @@ export function requireDelegation(r: Record, predecessor: string | null) {
 }
 
 export function reserveAttempt(r: Record, phase: Phase, reservation: Reservation) {
-  if (reservation.reason === "advance" && reservation.delegated) requireDelegation(r, r.predecessor);
   const attempt = reserveExecution(r, phase, reservation.reason === "advance" && reservation.delegated ? "delegated" : reservation.reason);
   (r.executions ??= []).push(attempt);
   r.submission = { ...reservation, version: 1, state: "reserved", leaseUntil: Date.now() + reservationLease };
@@ -583,6 +582,18 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   function updatePhase<T>(expected: Record, proof: LiveDispatch, fn: (r: Record) => T) {
     return writeChecked(() => currentPhase(expected, proof), fn);
   }
+  // The advance reservation. An advance acts only on the completed run it was authorized for: a stop or successor
+  // that landed meanwhile wins. The policy decides on the fresh row before `change` reserves the successor.
+  function reserveAdvance<T>(expected: Record, run: string, by: Path, change: (r: Record) => T) {
+    return update(expected, r => {
+      const refusal = mayAdvance(r, run, by, "reserve");
+      if (refusal?.form === "moved")
+        throw new Error("Cannot advance handoff " + r.id + ": it was stopped or already moved past run " + run + ".");
+      if (refusal?.form === "quarantined") throw new Error("The Loop attempt is quarantined.");
+      if (refusal) throw new EvidenceConflict("No current delegation from " + run);
+      return change(r);
+    });
+  }
 
   // Release and resolve advance a counter that deleting handoffs never lowers.
   // A completed peer therefore invalidates a concurrent gate even after its
@@ -770,6 +781,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     archiveHold,
     create: create.immediate,
     update,
+    reserveAdvance,
     current,
     currentPhase,
     updatePhase,

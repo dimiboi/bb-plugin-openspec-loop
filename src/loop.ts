@@ -1600,13 +1600,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new EvidenceConflict("Interrupted inputs changed before resume. Inspect the current fingerprint first.");
     const attempt = randomUUID(), completedRun = e.id;
     try {
-      next = records.update(r, (v) => {
-        // An advance acts only on the completed run it was authorized for: a stop or successor that landed meanwhile wins.
-        if (advancing && (v.ownerStopped || v.closed || currentExecution(v)?.id !== completedRun))
-          throw new Error("Cannot advance handoff " + v.id + ": it was stopped or already moved past run " + completedRun + ".");
+      const reserve = (v: Handoff) => {
         // The quarantine leaves only in the transaction that reserves the new attempt.
         if (v.quarantine) {
-          if (!v.quarantine.restored || advancing || scoped) throw new Error("The Loop attempt is quarantined.");
+          if (!v.quarantine.restored || scoped) throw new Error("The Loop attempt is quarantined.");
           const held = records.held(owner);
           if (held.preparations.length || held.handoffs.some(other => other.id !== v.id))
             throw new Error("Close the owner's other handoff or preparation before resuming the quarantine.");
@@ -1664,7 +1661,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           v.args.binding = decisionBinding(v, resumeInputs!.full);
         }
         return v;
-      });
+      };
+      next = advancing ? records.reserveAdvance(r, completedRun, by, reserve) : records.update(r, reserve);
     } catch (error) {
       // Another trigger already reserved this transition's successor: report it, never reserve a second.
       const latest = records.get(r.id);
