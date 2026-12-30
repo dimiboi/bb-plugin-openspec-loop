@@ -12,7 +12,7 @@ import time
 from bb_test_instance import APP, NODE, REPO, DisposableBB, fixture_events, inventory, stop_on_signals
 from bb_test_instance import (TrialBB, disposable_workers_stopped, packaged_boundaries, qualify_stock_guard)
 from bb_trial_evidence import interaction_counts, observed_widget, safe_verify_timing, verification_timing
-from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, verify_delivery
+from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, verify_delivery, DeliveryFailure
 
 FIXTURE = REPO / "tests/fixtures/greeting"
 
@@ -100,6 +100,9 @@ def run_scripted(instance, report, timeout=180):
     configure_greeting_fixture(instance)
     if report.get("variant") != "explicit":
         (root / "grant-continuation").touch()
+    if report.get("variant") == "uncertain-apply":
+        (root / "drop-spawn-reply").write_text("Apply")
+        report["scripted"]["controls"].append("drop delegated Apply acknowledgement")
     if report.get("variant") == "repair":
         (root / "repair-greeting").touch()
         report["scripted"]["controls"].append("incorrect JSON key in first Apply")
@@ -122,7 +125,14 @@ def _deliver_greeting(instance, report, delivery):
     instance.trial_parent = parent_id
     delivery.parent = parent_id
     delivery.wait("submission", lambda _: delivery.handoff)
-    result = delivery.completion("archive-release")
+    try:
+        result = delivery.completion("archive-release")
+    except DeliveryFailure as error:
+        if report.get("variant") != "uncertain-apply" or error.category != "launch-held":
+            raise
+        from bb_scripted_delivery import verify_uncertain_apply
+        return verify_uncertain_apply(delivery)
+    require(report, "expectedArchive", report.get("variant") != "uncertain-apply")
     delivery.wait_name = "parent-idle"
     report["milestone"] = "confirmed-archive-observed"
     bb("thread", "wait", parent_id, "--status", "idle", "--timeout", "30s", context=ctx)
@@ -256,7 +266,7 @@ SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-
                       "scripted-same-call-validation", "unpaid-parent-guidance-transport")
 REVISIT_VARIANTS = ("combined", "verify", "twice", "unchanged", "clean", "eighth")
 DECISION_VARIANTS = ("idle", "active", "cancel", "lost")
-TRIAL_VARIANTS = (*DECISION_VARIANTS, "default", "explicit", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
+TRIAL_VARIANTS = (*DECISION_VARIANTS, "default", "explicit", "uncertain-apply", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
 TRIAL_PHASES = ("Review", "Revise", "Apply", "Verify", "Archive")
 
 
@@ -269,7 +279,7 @@ def delivery_details(evidence):
         "wait": ("submission", "apply-acceptance", "early-replay", "apply-completion",
                  "decision-replay", "owner-resume", "revise-clearance", "active-replay",
                  "scope-review", "review-completion", "archive-release", "closed-replay",
-                 "parent-idle", "assertions", "repair-clearance", "repair-replay", "repair-inspection",
+                 "parent-idle", "assertions", "apply-clearance", "repair-clearance", "repair-replay", "repair-inspection",
                  "progress-stop", "restart", "stale-answer", "decision-form", "decision-idle", "rendered-decision",
                  "rendered-release", "rendered-repair", "later-review", "later-replay"),
         "phase": TRIAL_PHASES,
@@ -281,13 +291,15 @@ def delivery_details(evidence):
                      "settlement-window", "control-deadline", "pending", "ambiguous",
                      "owner-stale", "owner-answer", "owner-resume", "fixture", "timeout",
                      "archive-held", "lineage", "assertion", "blocked", "resume-refused",
-                     "answer-refused"),
+                     "answer-refused", "launch-held"),
     }
     choices["successorStatus"] = choices["executionState"]
     evidence_keys = ("notice", "accepted", "fixtureReport", "reply", "successor", "injected")
     choices.update(dict.fromkeys(evidence_keys, ("observed", "absent")))
     result = {key: allowed(evidence.get(key), values) for key, values in choices.items()}
-    for key, allowed_values in (("cancellationSource", ("owner", "external", "abandoned")),
+    for key, allowed_values in (("priorPhase", TRIAL_PHASES), ("priorState", choices["executionState"]),
+                                ("holdNotice", ("observed", "absent")), ("holdAccepted", ("observed", "absent")),
+                                ("cancellationSource", ("owner", "external", "abandoned")),
                                 ("cancellationState", ("requested", "acknowledged", "uncertain"))):
         if key in evidence:
             result[key] = allowed(evidence[key], allowed_values)
@@ -487,6 +499,7 @@ def main(*, rendered_idle=None):
     parser.add_argument("--report", type=Path, required=True, help="JSON destination outside disposable root")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
+    mode.add_argument("--uncertain-apply", action="store_true", help="Drop the delegated Apply acknowledgement")
     mode.add_argument("--explicit", action="store_true", help="Scripted greeting with explicit parent advances")
     mode.add_argument("--repair", action="store_true", help="Scripted greeting with a Verify finding and repair")
     mode.add_argument("--decision", choices=DECISION_VARIANTS,
@@ -509,14 +522,16 @@ def main(*, rendered_idle=None):
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
     if rendered_idle and any((args.live, args.live_revision, args.brief_delivery, args.live_brief_delivery,
-            args.brief_guidance_control, args.same_call_validation, args.revision_retry_control, args.explicit,
+            args.brief_guidance_control, args.same_call_validation, args.revision_retry_control, args.explicit, args.uncertain_apply,
             args.decision not in (None, "idle"), args.revision not in (None, "combined"))):
         parser.error("The rendered trial supports the greeting, --repair, --decision idle or --revision combined")
     limit = 480 if args.live_brief_delivery else 300
     args.timeout = args.timeout if args.timeout is not None else (480 if args.live_brief_delivery else 180)
     parser.error(f"--timeout must be between 10 and {limit} seconds") if not 10 <= args.timeout <= limit else None
     scenario, scenario_name, variant = None, None, "default"
-    if args.explicit:
+    if args.uncertain_apply:
+        scenario_name, variant = "scripted-greeting", "uncertain-apply"
+    elif args.explicit:
         scenario_name, variant = "scripted-greeting", "explicit"
     elif args.repair:
         scenario_name, variant = "scripted-greeting", "repair"

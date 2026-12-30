@@ -42,6 +42,7 @@ case "$1" in
   trial-greeting)
     trial
     pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/explicit.json" --explicit
+    pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/uncertain-apply.json" --uncertain-apply
     pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/repair.json" --repair
     if [[ ${LOOP_RENDERED_DECISION:-0} == 1 ]]; then
       pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-greeting.json" --timeout 300

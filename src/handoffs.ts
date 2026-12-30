@@ -708,6 +708,15 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       const attempt = currentExecution(row);
       if (!attempt || !permissionMode || attempt.dispatchedAt !== undefined || attempt.completion) return undefined;
       if (attempt.trigger === "delegated") requireDelegation(row, attempt.predecessor);
+      // A peer can acquire the root between reservation and dispatch without
+      // changing this handoff. Preserve the unsent reservation for the owner.
+      try { peer(row.hostId, row.workspace.planningRoot, row.id); }
+      catch (error) {
+        if (!(error instanceof ClaimConflict)) throw error;
+        attempt.diagnostic = error.message;
+        save(row);
+        return undefined;
+      }
       attempt.permissionMode = permissionMode;
       attempt.dispatchedAt = Date.now();
       row.submission.state = "dispatching";

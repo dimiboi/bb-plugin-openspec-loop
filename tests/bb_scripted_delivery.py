@@ -41,6 +41,24 @@ def fixture_notice(event, run_id=None):
             and bool(re.match(pattern, inputs[0].get("text", ""))))
 
 
+def hold_request(events, attempt):
+    """Match only the separate saved hold receipt to the exact BB tell."""
+    saved = attempt.get("holdNotice", {})
+    if saved.get("state") != "sent" or type(saved.get("messageSequence")) is not int:
+        return None
+    requests = [e for e in events if e.get("seq") == saved["messageSequence"]]
+    if len(requests) != 1 or not original_notice_request(requests[0]):
+        return None
+    request, = requests
+    parts = request["data"].get("input", [])
+    prefix = f"OpenSpec Loop {attempt['phase']} run {attempt['runId']} has no verified worker. Checkout held."
+    if (len(parts) == 1 and parts[0].get("type") == "text" and parts[0].get("visibility") == "agent-only"
+            and parts[0].get("text", "").startswith(prefix) and request["createdAt"] >= saved["at"]
+            and not any(e["type"] == "client/turn/rejected" and e["data"].get("requestId") ==
+                        request["data"].get("requestId") for e in events)):
+        return request
+
+
 def assistant_messages(events):
     # BB persists one completed item per assistant message, independently of streaming chunks.
     return [event for event in events if event["type"] == "item/completed"
@@ -58,7 +76,8 @@ COUNT_FIELDS = ("receivedDirectives", "assistantMessages", "assistantDirectives"
                 "scriptedOwnerInputs", "injectedNoticeInputs", "humanInputs", "nativeInteractions",
                 "continuationGrants", "grantRenewals", "savedOutcomes", "delegatedTransitions",
                 "parentTransitions", "workerLaunches", "omittedNotices", "noticeAttempts",
-                "nativeInvocations", "archiveReleases", "parentCloseouts", "decisions", "approvals")
+                "nativeInvocations", "archiveReleases", "parentCloseouts", "decisions", "approvals",
+                "holdReceipts", "workerlessHolds")
 
 
 def safe_counts(values):
@@ -96,6 +115,82 @@ def delivery_counts(trace, parent, handoff, history=None):
                           assistantDirectives=sum(t.count("::openspec-loop-preview") for t in texts),
                           finalDispositions=texts.count("Archive confirmed. Checkout released."))
     return counts
+
+
+def verify_uncertain_apply(driver):
+    """Prove the failed attachment, parent handoff and durable claim without retrying dispatch."""
+    from bb_test_instance import fixture_events, until
+    from bb_trial_evidence import phase_observation
+    from bb_scripted_revision import saved_acceptance
+    instance, parent = driver.instance, driver.parent
+    review, held = driver.launch_binding
+    run = held["runId"]
+    assert review["phase"] == "Review" and review["runId"] == driver.submitted_run
+    assert review["trigger"] == "start" and review["continuePhases"] and review["completion"]["kind"] == "completed"
+    assert held["phase"] == "Apply" and held["predecessor"] == review["runId"]
+    assert held["state"] == "held" and held["launchHeld"] and held["dispatchedAt"] >= review["completion"]["at"]
+    assert not held.get("acknowledgedWorker") and not held.get("attachment") and not held.get("completion")
+    assert "Fixture lost the successful BB spawn reply" in held["diagnostic"]
+    phase_observation(instance, review)
+    driver.wait_name = "parent-idle"
+    ctx = {"BB_THREAD_ID": parent}
+    instance.bb("thread", "wait", parent, "--status", "idle", "--timeout", "30s", context=ctx,
+                timeout=remaining(driver.deadline))
+    driver.wait_name = "apply-clearance"
+    until(lambda: any(e["action"] == "waiting" and e.get("runId") == run for e in fixture_events(instance.root)),
+          timeout=remaining(driver.deadline))
+    driver.wait_name = "restart"
+    instance.restart()
+    status = instance.bb("openspec-loop", "status", run, context=ctx, timeout=remaining(driver.deadline))
+    driver.wait_name = "assertions"
+    record, = instance.loop_records(parent)
+    first, current = instance.loop_attempts(parent, driver.handoff)
+    assert record["id"] == driver.handoff and record["request"]["continuePhases"] is True
+    assert first["runId"] == review["runId"] and saved_acceptance(record, first)["result"]["destination"] == "next"
+    assert not any(record.get(k) for k in ("closed", "intent", "outcome", "boundRunId"))
+    assert current["runId"] == run and not current["workerId"] and not current.get("completion")
+    trace = fixture_events(instance.root)
+    report, = [e for e in trace if e["action"] == "parent-report"]
+    assert report["failure"] == "launch-held" and report["thread"] == parent and report["notification"] == run
+    for receipt in (report, status):
+        assert receipt["runId"] == run and receipt["handoff"] == driver.handoff and receipt["checkoutReleased"] is False
+        execution = receipt["execution"]
+        assert execution["current"] and not execution.get("workerId") and not execution["canStop"]
+        assert all(execution[k] == held[k] == current[k] for k in
+                   ("runId", "attempt", "callId", "predecessor", "ownerThreadId", "handoffId", "phase", "trigger", "state"))
+    history = instance.thread_events(parent, deadline=driver.deadline)
+    request = hold_request(history, current)
+    assert request and [e for e in history if original_notice_request(e)] == [request]
+    match = accepted_notice(history, request)
+    assert match and match["end"] and not current.get("notice")
+    reply, = [e for e in assistant_messages(history) if match["accepted"]["seq"] < e["seq"] < match["end"]["seq"]
+              and e["scope"]["turnId"] == match["start"]["scope"]["turnId"]
+              and hashlib.sha256(e["data"]["item"]["text"].encode()).hexdigest() == report["replyDigest"]]
+    assert reply["data"]["item"]["text"] == "Apply has no verified worker. Checkout held."
+    events = packaged_boundaries(instance.root)
+    assert [e["phase"] for e in events if e["action"] == "spawn-request"] == ["Review", "Apply"]
+    original, created = [e for e in events if e["action"] == "spawn-created"]
+    dropped, = [e for e in events if e["action"] == "spawn-reply-dropped"]
+    assert original["worker"] == first["workerId"] != created["worker"]
+    assert any(e["action"] == "waiting" and e["thread"] == created["worker"] and e.get("runId") == run
+               for e in trace)
+    assert created["metadata"] == dropped["metadata"] == dict(loopWorker=1, handoffId=driver.handoff,
+        attemptId=held["attempt"], callId=held["callId"], runId=run, ownerThreadId=parent)
+    spawn, = [e["data"] for e in instance.thread_events(created["worker"], deadline=driver.deadline)
+              if e["type"] == "client/turn/requested"]
+    assert spawn["source"] == "spawn" and spawn["originPluginId"] == "openspec-loop"
+    assert hashlib.sha256(spawn["input"][0]["text"].encode()).hexdigest() == held["promptDigest"]
+    assert [e["runId"] for e in trace if e["action"] == "cleared"] == [first["runId"]]
+    assert not any(e["action"] in ("advance-receipt", "advance-failure", "resume-receipt", "native-invocation",
+                                   "helper-launch") for e in trace)
+    counts = delivery_counts(trace, parent, driver.handoff, history)
+    assert counts["receivedDirectives"] == counts["assistantDirectives"] == counts["fixtureReports"] == 1
+    counts.update(continuationGrants=1, workerLaunches=2, savedOutcomes=1, holdReceipts=1, workerlessHolds=1,
+                  acceptedNotices=0, nativeInvocations=0, archiveReleases=0, parentCloseouts=0, parentTransitions=0)
+    driver.report["deliveryCounts"] = counts
+    driver.report["scripted"].update(childDispatches=2, parentTurns=sum(e["type"] == "turn/started" for e in history),
+        assertions=dict(exactWorkerlessHold=True, checkoutHeldAfterRestart=True, noRedispatch=True))
+    driver.report.update(status="passed", milestone="uncertain-apply-held")
 
 
 def scripted_transitions(instance, record, attempts, saved, trace, *, granted):
@@ -275,6 +370,7 @@ class ScriptedDelivery:
         self.timeout, self.read_events = timeout, read_events
         self.parent = self.run = self.handoff = None
         self.submitted_run = None
+        self.launch_binding = None
         self.events = []
         self.replay_start = 0
         self.checked = set()
@@ -375,6 +471,21 @@ class ScriptedDelivery:
                 continue
             run, bound = event["notification"], event.get("runId")
             failure = event.get("failure")
+            if failure == "launch-held":
+                execution = event["execution"]
+                prior = execution["predecessor"]
+                if prior not in self.runs or run != bound:
+                    continue
+                parent, held = self.binding(prior, deadline, candidate=run)
+                if (not held or not parent.get("continuePhases") or held.get("workerId") or held.get("completion")
+                        or held.get("trigger") != "delegated" or not held.get("continuePhases")
+                        or held["attempt"] != event["attempt"] or held["callId"] != execution.get("callId")
+                        or held["phase"] != execution.get("phase") or event.get("checkoutReleased") is not False):
+                    continue
+                self.runs.add(run)
+                self.run = run
+                self.launch_binding = (parent, held)
+                raise DeliveryFailure(failure)
             if event.get("settlement"):
                 failure = "settlement"
             if event.get("disposition") == "confirmed-archive" and not event.get("checkoutReleased"):
@@ -510,6 +621,11 @@ class ScriptedDelivery:
         last = next((e for e in reversed(self.events) if e.get("action") == "cleared"
                      and e.get("runId") in self.runs), {})
         run = self.run or last.get("runId") or self.submitted_run
+        launch = self.launch_binding
+        if launch:
+            prior, held = launch
+            data.update(priorPhase=prior.get("phase"), priorState=prior.get("state"),
+                        phase=held.get("phase"), executionState=held.get("state"))
         counts = self.report.setdefault("deliveryCounts", safe_counts({}))
         if complete:
             try:
@@ -524,7 +640,7 @@ class ScriptedDelivery:
         receipt = genuine[-1] if genuine else {}
         gate = next((e for e in reversed(self.events) if e.get("action") in ("waiting", "cleared")
                      and e.get("runId") == run), {})
-        data["phase"] = gate.get("stage", "unavailable")
+        data["phase"] = gate.get("stage", data["phase"])
         decision = receipt.get("decision")
         for event in self.events:
             if event.get("thread") != self.parent:
@@ -556,6 +672,11 @@ class ScriptedDelivery:
             history = self.instance.thread_events(self.parent, deadline=deadline)
             history = [e for e in history if e["createdAt"] <= before]
             data.update(notice_evidence(history, run, receipt.get("replyDigest")))
+            if launch:
+                request = hold_request(history, held)
+                data["holdNotice"] = "observed" if request else "unavailable"
+                if request:
+                    data["holdAccepted"] = presence(accepted_notice(history, request))
             observed = delivery_counts(None, self.parent, self.handoff, history)
             counts.update({k: n for k, n in observed.items() if isinstance(n, int)})
         except Exception:

@@ -55,6 +55,7 @@ sh tests/pinned-node.sh npm run test:harness
 sh tests/pinned-node.sh npm run test:trial -- --source . --report /var/tmp/loop-greeting.json
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-explicit.json --explicit
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-repair.json --repair
+sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-uncertain.json --uncertain-apply
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-brief.json --brief-delivery
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-guidance.json --brief-guidance-control
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-revision.json --revision within
@@ -86,6 +87,8 @@ The ordinary greeting and brief controls expect two visible assistant messages. 
 
 Use `--repair` to exercise a longer delivery without intervention. The first Apply writes the wrong JSON key. Verify runs the CLI, reports that finding and requests repair. A new Apply fixes the key and an independent Verify checks both output modes before Archive. The hosted `trial-greeting` check runs the granted, explicit and granted repair variants with separate reports.
 
+The same hosted check runs `--uncertain-apply`. The fixture drops the successful BB spawn reply for the delegated Apply worker. The parent must receive the launch hold and inspect the exact successor with `status`. After restarting BB, the driver checks that the original claim remains held and that no second dispatch or native archive occurred. It never waits for a completion on an unverified worker.
+
 Read `deliveryCounts` in the local report or the sanitized command summary. The counts come from independent observations.
 
 | Count | Evidence |
@@ -99,7 +102,8 @@ Read `deliveryCounts` in the local report or the sanitized command summary. The 
 | `omittedNotices`, `noticeAttempts` | Proven delegated links and recorded sends on the scripted success paths. Missing evidence alone cannot establish delegation. |
 | `nativeInvocations`, `archiveReleases`, `parentCloseouts` | Native boundary observations, checkout release and final parent closeout. |
 | `fixtureReports`, `advanceReceipts`, `advanceFailures`, `settlementRechecks` | Genuine notice handling records and actual CLI outcomes. A concurrent batch can have two outcomes for one notice. Further calls must be serial checks of the same settling run. |
-| `acceptedNotices`, `parentWakeUps`, `workerTurns` | Saved Loop sends linked to BB requests and acceptances, notices proven to start a parent turn, and completed worker turns. A notice accepted during an active turn counts only as delivery. |
+| `workerlessHolds`, `holdReceipts` | Attempts without a verified attachment and the separate hold notices matched to a BB request and parent acceptance in the lost-reply control. |
+| `acceptedNotices`, `parentWakeUps`, `workerTurns` | Saved Loop completion sends linked to BB requests and acceptances, notices proven to start a parent turn, and completed worker turns. A notice accepted during an active turn counts only as delivery. |
 | `parentResolutions` | Routine answers followed by a parent-sourced resume receipt. |
 | `scriptedOwnerInputs`, `ownerResumes` | Accepted scripted owner instructions and matching human-sourced resume receipts. A scripted instruction can exercise the human gate. It establishes no actual human response. |
 | `injectedNoticeInputs`, `injectedReports`, `injectedAdvances` | Accepted replay inputs and their tagged reports and advance calls. Count these separately from genuine completion. |

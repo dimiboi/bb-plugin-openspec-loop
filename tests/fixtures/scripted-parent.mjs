@@ -167,6 +167,32 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
     return { receipt: receipts[0], failure: finishing.length ? "ambiguous" : "blocked" };
   }
 
+  async function hold(message) {
+    const match = /OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run (loop_[\w-]+) has no verified worker\. Checkout held\./.exec(message);
+    if (!match || message.includes("LOOP_FIXTURE_INJECTED_NOTICE")) return;
+    const [notice, phase, notification] = match;
+    const handoff = submitted();
+    let receipt, failure;
+    try {
+      receipt = receiptFor(await startup()("openspec-loop", "status", notification), handoff);
+      const e = receipt.execution;
+      if (receipt.runId !== notification || !e.current || e.workerId || e.completion || receipt.checkoutReleased) return;
+      if (e.phase !== phase || e.ownerThreadId !== thread || e.handoffId !== handoff ||
+          e.trigger !== "delegated" || !e.continuePhases || !e.predecessor || e.attempt !== receipt.attempt)
+        throw new Failure("lineage");
+      failure = "launch-held";
+    } catch (error) {
+      if (!(error instanceof Failure)) throw error;
+      failure = error.message;
+    }
+    const reply = failure === "launch-held"
+      ? `${phase} has no verified worker. Checkout held.`
+      : `Loop needs inspection for ${notification} (${failure}).`;
+    log("parent-report", { ...receipt, handoff, notification, injected: false, notice, failure,
+      replyDigest: createHash("sha256").update(reply).digest("hex") });
+    return reply;
+  }
+
   async function notice(message, match) {
     const [text, phase, notification] = match;
     const handoff = submitted();
@@ -341,5 +367,5 @@ export function scriptedParent({ root, cli, thread, revision, log, composer,
     }
   }
 
-  return { notice, owner, startup, submittedAnswer };
+  return { hold, notice, owner, startup, submittedAnswer };
 }

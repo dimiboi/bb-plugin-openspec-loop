@@ -179,6 +179,7 @@ async function turn(prompt, update, sessionId) {
       }
       return report(status);
     }
+    if (delivery && message.includes("has no verified worker.")) return delivery.hold(message);
     const loopNotice = /OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run (loop_[\w-]+) ended \(\w+\)\./.exec(message);
     if (loopNotice) {
       if (delivery) return delivery.notice(message, loopNotice);

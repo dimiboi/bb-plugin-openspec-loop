@@ -1946,6 +1946,44 @@ function holdPeerArchive(f: ReturnType<typeof harness>) {
   return record.id;
 }
 
+for (const delegated of [true, false]) for (const held of [true, false]) {
+  test((delegated ? "Delegated" : "Explicit") + " dispatch checks the shared archive root at commit (hold: " + held + ")", async t => {
+    const f = harness(t);
+    const { handoff, runId } = (await f.api.start("parent", { ...request, continuePhases: delegated }))!;
+    let peer: string | undefined;
+    f.hooks.providers = () => {
+      if (held && !peer && current(f, handoff).predecessor === runId) peer = holdPeerArchive(f);
+    };
+    await runPhase(f, handoff, accepted);
+    if (!delegated) await f.api.advance("parent", runId);
+    const saved = current(f, handoff);
+    const successor = currentExecution(saved)!;
+    assert.equal(successor.predecessor, runId);
+    assert.equal(successor.trigger, delegated ? "delegated" : "advance");
+    assert.equal(f.dispatches.length, held ? 1 : 2);
+    assert.equal(f.store.held("parent").handoffs[0].id, handoff);
+    if (held) {
+      assert.ok(peer);
+      assert.equal(f.store.archiveHold(saved.hostId, saved.workspace.planningRoot)?.handoff, peer);
+      assert.equal(saved.submission?.state, "reserved");
+      assert.equal(successor.dispatchedAt, undefined);
+      assert.match(successor.diagnostic!, /Archive intent/);
+      assert.equal(successor.holdNotice?.state, delegated ? "sent" : undefined);
+      f.expireLease(handoff);
+      assert.equal(f.db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=?").run(peer).changes, 1);
+      const reloaded = f.reload();
+      await reloaded.advance("parent", runId);
+      assert.equal(f.dispatches.length, 1);
+      await reloaded.resume("parent", successor.id);
+      assert.equal(current(f, handoff).boundRunId, successor.id);
+      assert.equal(f.dispatches.length, 2);
+    } else {
+      assert.equal(saved.submission?.state, "bound");
+      assert.equal(saved.executions![0].notice?.state, delegated ? "delegated" : "sent");
+    }
+  });
+}
+
 for (const [timing, held] of [["before", false], ["during", false], ["during", true]] as const) {
   const when = timing + " the resume snapshot" + (held ? " with a peer Archive hold" : "");
   test("Stop " + when + " preserves observed drift after restoration", async t => {
