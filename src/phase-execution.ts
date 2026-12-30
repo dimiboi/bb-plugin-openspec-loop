@@ -8,7 +8,7 @@ import { confirmsOriginal, currentExecution, executionPrompt, executionView, mat
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
-import { mayDispatch } from "./transition-policy.ts";
+import { mayClear, mayDispatch } from "./transition-policy.ts";
 
 type Event = Parameters<Parameters<BbPluginApi["events"]["on"]>[1]>[0];
 type Settled = Extract<Event, { outcome: "completed" | "failed" | "cancelled" | "archived" | "deleted"; thread: unknown }>;
@@ -311,8 +311,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   }
 
   async function live(r: Handoff, e: PhaseExecution, threadId: string): Promise<LiveDispatch> {
-    if (r.closed || r.ownerStopped || r.quarantine || e.attachment?.workerId !== threadId ||
-        r.boundRunId !== e.id || e.completion || e.cancellation)
+    if (mayClear(r, "attached", { attempt: e, worker: threadId }))
       throw new Error("Wait read-only for a current, verified Loop attachment.");
     const [thread, actual] = await Promise.all([
       verifyWorker(r, e, threadId), threads.defaultExecutionOptions({ threadId, signal: signal() }),

@@ -40,7 +40,7 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
-import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayDispatch, successor, verdict }
+import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayClear, mayDispatch, successor, verdict }
   from "./transition-policy.ts";
 
 export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
@@ -1703,11 +1703,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   }
 
   async function live(r: Handoff, thread: string, input: Input, bound: { call?: string } = {}) {
-    if (r.quarantine) throw new Error("Clearance refused. The Loop attempt is quarantined.");
-    const attempt = currentExecution(r);
-    if (!attempt || attempt.attempt !== input.attempt || r.closed || r.ownerStopped || r.outcome || !r.boundRunId)
-      throw new Error("Wait read-only for a current, bound Loop submission.");
-    if (attempt.phase !== input.phase) throw new Error("Phase differs from the current Loop assignment.");
+    const refusal = mayClear(r, "live", { input });
+    if (refusal?.form === "quarantined") throw new Error("Clearance refused. The Loop attempt is quarantined.");
+    if (refusal?.form === "unbound") throw new Error("Wait read-only for a current, bound Loop submission.");
+    if (refusal) throw new Error("Phase differs from the current Loop assignment.");
+    const attempt = currentExecution(r)!;
     if (attempt.attachment?.workerId === thread) bound.call = attempt.call;
     const proof = await execution.live(r, attempt, thread);
     const { startedAt, turnId } = proof.target.identity;
@@ -1879,6 +1879,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         const chain = await releaseProof(r, direct.predecessor, direct.trigger === "delegated" ? "delegated" : undefined);
         const [prior] = chain;
         if (firstDecision) decisionChain = chain;
+        const refusal = mayClear(r, "clear-ready", { attempt: direct });
+        if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + prior.attempt.id);
+        if (refusal) throw new Error("Missing current delegation for " + prior.attempt.id);
         if (direct.trigger === "delegated") await checkDelegation(r, prior.attempt, stage);
         if (r.submission?.reason === "advance") {
           predecessor = currentAcceptance(r, direct.predecessor);
