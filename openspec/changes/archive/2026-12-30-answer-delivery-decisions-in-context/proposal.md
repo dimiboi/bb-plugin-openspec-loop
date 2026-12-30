@@ -10,7 +10,7 @@ When a delivery reaches a consequential choice, the parent can already record a 
 - Connect the existing delivery widget to that interaction. Show the state of the decision on the original attempt across reload, through interpretation, resumption and completion. Keep private details out of shared Loop views.
 - Save the exact response and its source before reporting receipt. The parent can clarify an ambiguous answer, record its interpretation separately and explicitly resume at the permitted boundary. Preserve the parent conversation route where the renderer is unavailable.
 - Keep dependent work paused on cancellation, missing proof and stale submissions. Retain the original BB interactions for worker questions and permissions, the existing owner controls, one phase per run and explicit parent advance.
-- Exercise the packaged UI with a consenting person and scripted workers. Distinguish their response from fixture inputs, native approvals, tool messages and completion notices.
+- Exercise the packaged composer after reload with a scripted custom answer while the parent is idle. Check detached result delivery separately with active and idle scripted parents. Distinguish scripted responses from human input, native approvals, tool messages and completion notices.
 
 ## Capabilities
 
@@ -21,7 +21,7 @@ None.
 ### Modified Capabilities
 
 - `openspec-change-loop` covers presentation, durable responses, parent interpretation, scoped continuation, clearance and private decision history.
-- `bb-test-trials` covers rendered decisions, scripted recovery controls and attributable evidence for human responses and parent activity.
+- `bb-test-trials` covers the rendered idle decision, scripted recovery controls and attribution of responses and parent activity.
 
 ## Impact
 

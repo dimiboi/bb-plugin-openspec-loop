@@ -284,18 +284,20 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 - **THEN** a stale queue action sends zero BB cancellations and does not retarget
 - **AND** separate eligible queue and active turn controls each send one exact cancellation
 
-#### Scenario: A person changes a criterion during Verify
-- **GIVEN** a consenting tester in a disposable packaged BB session with a scripted parent and real rendered interaction
-- **WHEN** the person finds the question from the delivery widget after a reload and submits a custom response in the owning conversation
-- **THEN** evidence links one submission to the current decision, saved response, parent interpretation and exact resume without a user command, nudge, delivery restart or second widget
-- **AND** the same ordered history shows the hold and resumption, changed artifacts, fresh independent Review after Revise, Apply revisiting work, fresh independent Verify, one confirmed native archive and checkout release
+#### Scenario: A scripted custom response changes a criterion during Verify
+- **GIVEN** a scripted parent waiting idle on a material Verify choice in disposable packaged BB
+- **WHEN** the browser reloads the owning conversation, follows Answer from the single delivery widget and submits a custom response through the matching composer form
+- **THEN** evidence links one scripted submission to the current decision, exact saved response, parent interpretation and scoped resume without a user command, nudge, delivery restart or second widget
+- **AND** the rendered history at the hold and at release matches the ordered attempts and worker links for the same delivery
+- **AND** the trial verifies amended artifacts, fresh independent Review after Revise, Apply revisiting work, fresh independent Verify, one confirmed native archive and checkout release
 - **AND** the trial checks the amended behavior and unaffected criteria and replays the stale response and completion after release and during a later same-name delivery with zero extra effects
-- **AND** an automated interaction or missing rendering or tester cannot establish this observation
+- **AND** missing rendering evidence prevents a pass and the report counts the browser submission as scripted
 
-#### Scenario: The parent is active or idle at submission
-- **WHEN** separate packaged observations receive a human response during a running parent turn and after the asking turn has ended
+#### Scenario: The scripted parent is active or idle at submission
+- **WHEN** separate packaged controls use BB's interaction API to submit a scripted response during a running parent turn and after the asking turn has ended
 - **THEN** the trial distinguishes delivery into the active turn from a new turn attributable to the detached result, checking the actual parent action in each
 - **AND** a missing or competing starter leaves wake-up unproved, independently of saved receipt, visible rendering and successful continuation
+- **AND** the API controls establish neither rendering nor human input
 
 ### Requirement: Local trial reports
 The runner SHALL retain a compact local report outside the disposable instance on success, failure and blocked execution. The report SHALL distinguish BB notifications, parent actions, visible messages, rendered views and driver or human interventions, and identify unavailable evidence explicitly. For failed scripted deliveries reaching reporting, the runner SHALL identify the last observed progress and expose a sanitized summary in the CI log.

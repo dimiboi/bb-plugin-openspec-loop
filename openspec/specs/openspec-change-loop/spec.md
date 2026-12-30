@@ -1279,6 +1279,11 @@ Loop SHALL scope saved views to records owned by the named thread and use the th
 - **AND** a run from a sibling handoff cannot satisfy a selection even for the same owner
 - **AND** quarantine of one record grants no access to another
 
+#### Scenario: A local viewer knows the exact decision identifiers
+- **WHEN** a client reads any Loop view, including history, for the named parent
+- **THEN** the supported view contains only safe selectors and typed progress for the decision, without form payload, options, reasoning, answers, interpretation or private evidence
+- **AND** the actual interaction stays under BB's conversation access rules and Loop view access creates no submission authority
+
 ### Requirement: Closeout card refresh
 
 Loop SHALL invalidate the affected composer, delivery and attempt views on saved changes without depending on a timer or status call. It SHALL refresh on remount and keep a late response from replacing a newer view or selection.
@@ -1314,6 +1319,11 @@ Loop SHALL invalidate the affected composer, delivery and attempt views on saved
 
 - **WHEN** Loop closes the owner's last open handoff or releases the owner's last active preparation
 - **THEN** the card refreshes and is hidden
+
+#### Scenario: A composer response changes the delivery
+- **WHEN** Loop records a presentation, receipt, cancellation, clarification, resolution or resumption
+- **THEN** affected views refresh from the saved facts without waiting for another parent command
+- **AND** a delayed response cannot restore an obsolete prompt or replace a newer decision state
 
 ### Requirement: Phase model settings catalog machine
 
@@ -1573,6 +1583,31 @@ The owning parent SHALL resolve routine issues within approved scope and obtain 
 - **THEN** Loop identifies the prior attempt and refuses repeated unchanged continuation even if wording or decision identifiers differ
 - **AND** the parent must change approach within authority or stop, and cycling through answers or revisions cannot create an unbounded repair path
 
+#### Scenario: An unfamiliar choice needs a human response
+- **WHEN** investigation of an existing decision establishes a material choice or missing human authority
+- **THEN** the owning parent presents that human decision once in its conversation, using the saved question and relevant context, useful alternatives with consequences, a recommended option with reasons and room for a custom answer
+- **AND** the form identifies the exact delivery, attempt and decision and an unfamiliar topic requires no new decision category
+- **AND** the parent resolves a novel issue within agreed terms or an ordinary revision without a human interaction
+- **AND** neither a recommendation nor silence supplies a response, and waiting starts no successor, archive or release
+
+#### Scenario: The person selects an option or writes an answer
+- **WHEN** BB returns one valid selection from the saved options or a nonblank custom response for the current presentation
+- **THEN** Loop saves that selection with its original meaning or the exact submitted text, presentation reference, source and time against the decision before acknowledging receipt to the parent
+- **AND** the parent receives a reference and can inspect the original through exact owner status
+- **AND** receipt alone leaves the decision unresolved and grants no operation, permission or phase
+
+#### Scenario: The response needs clarification
+- **WHEN** the parent cannot establish the intended outcome from the response
+- **THEN** it keeps the original response and asks a focused clarification linked to it before resolving that decision
+- **AND** only the current response can complete the resolution, which retains the relevant human words separately from the parent's interpretation
+- **AND** the conversation and all responses remain attributable in order, with only one governing resolution for that decision
+
+#### Scenario: The composer interaction ends without a proven response
+- **WHEN** the person cancels, the interaction times out, is aborted, fails or is interrupted by disposal or restart before a valid receipt is saved
+- **THEN** Loop keeps the decision pending, shows what is known and requires owner inspection before another presentation
+- **AND** neither a timeline row, lost acknowledgement, nearby message nor automatic tool failure is an answer
+- **AND** where the renderer is unavailable the owning parent can obtain and record explicit free text in that conversation under the same decision and authority checks without a competing live request
+
 ### Requirement: Verify-only owner action after a failed Verify
 
 For an open, bound handoff before archive with a failed live Verify and no accepted Verify verdict, owner status SHALL report the explicit Verify-only resume action supported by current evidence or the blocker that prevents it. Assessing the action SHALL preserve the handoff, claim, failure history and audit, and SHALL never submit work or accept risk.
@@ -1675,6 +1710,14 @@ The originating parent SHALL emit the first admission's delivery directive once 
 - **THEN** the notice has no recorded event sequence and the saved completion remains available for inspection and authorized advance
 - **AND** Loop does not resend the notice or infer a sequence from nearby events
 
+#### Scenario: A decision tool detaches and later reports a response
+- **WHEN** BB reports that the question is waiting
+- **THEN** the parent can yield without holding a command open, polling or asking again
+- **WHEN** BB delivers a result into an active turn or starts a new parent turn
+- **THEN** the parent inspects that exact decision, checks the saved receipt and interprets the response before requesting any continuation
+- **AND** a missing, repeated or late message cannot substitute for a saved response, a phase completion or authorization to resume
+- **AND** the parent explicitly resumes eligible work and calls advance on subsequent exact completions without requiring the person to run a command or restart delivery
+
 ### Requirement: Open handoff closeout card
 Loop SHALL show one compact closeout card above the parent composer listing each open handoff and active preparation by change name, distinct selector and single saved hold reason. Each open delivery SHALL provide a route back to its live view. Loop SHALL hide the card when nothing remains open.
 
@@ -1722,6 +1765,11 @@ Loop SHALL show one compact closeout card above the parent composer listing each
 - **THEN** the card RPC includes the supported selectors, change name and typed reason only
 - **AND** it omits questions, answers, prepared brief, result or blocker prose, permission details, inspection differences and raw diagnostics
 - **AND** the card directs the parent to exact status using the saved selector, and details remain available through the existing CLI context boundary
+
+#### Scenario: A response still needs interpretation
+- **WHEN** the owner has submitted a response but a resolution or clarification remains outstanding
+- **THEN** the card keeps the decision hold and opens the same delivery view with the current response state
+- **AND** it offers no second form and exposes no decision text
 
 ### Requirement: Pinned planning and implementation locations
 The loop SHALL operate on a pinned implementation checkout and a writable OpenSpec planning root using the built-in `spec-driven` schema contract, without asking a worker to declare or waive filesystem permissions.
@@ -1826,6 +1874,13 @@ Loop SHALL retain accepted results by exact call throughout handoff retention an
 - **AND** owner inspection links each original question, evidence, consequence, request, any elevation, answer, source, times and consumption to its own delivery, run, attempt and call
 - **AND** resolutions by the parent are distinguished from human direction conveyed by the parent, and neither rewrites a worker result
 - **AND** saved history shows the phase and decision state on the original attempt and keeps sensitive details in authorized inspection and clearance
+
+#### Scenario: A human response amends one criterion
+- **WHEN** a fresh eligible worker obtains clearance after the parent resolves a human decision
+- **THEN** the worker receives the exact applicable answers, their sources and the parent's separate interpretations in order, linked to the original evidence and chosen operation
+- **AND** an amendment supersedes only the affected criteria, and a material change goes through Revise, fresh independent Review, Apply revisiting affected work and fresh independent Verify
+- **AND** a clarification with unchanged prerequisites resumes the earliest eligible work under the existing rules, with no reuse of the interrupted worker's authority
+- **AND** a missing or inconsistent receipt, resolution or prerequisite blocks the affected clearance
 
 ### Requirement: Loop phase execution
 
@@ -1939,6 +1994,11 @@ Loop SHALL assign each reserved phase attempt an immutable run ID before dispatc
 - **WHEN** a decision successor instead has proven terminal rejection before worker creation
 - **THEN** an eligible explicit recovery of that exact rejected attempt carries the same decision set and operation into one fresh reservation after settlement
 - **AND** neither route reconsumes any decision or loses an answer before first eligible clearance, and an uncertain dispatch permits neither route
+
+#### Scenario: BB configures the parent decision tool
+- **WHEN** BB configures an eligible project conversation, including a supported non-root owning parent
+- **THEN** the parent can request a decision interaction and still needs exact ownership and a pending human decision to use it
+- **AND** Loop and Workflows workers lack the parent decision tool, and the parent gains no phase tool or worker authority
 
 ### Requirement: BB dispatch coverage for settlement
 
@@ -2094,6 +2154,13 @@ Loop SHALL show one live preview per delivery in ordinary chat, with an expandab
 - **THEN** the view offers an exact inspection request through the owning parent without requiring a user command or worker navigation
 - **AND** local view RPC exposes only safe typed facts and identifiers, excluding question and answer content, prepared brief, result prose, raw diagnostics, permission details and workspace differences
 - **AND** preparing a request neither sends it nor authorizes any action
+
+#### Scenario: A decision can be answered from the delivery
+- **WHEN** the current delivery needs a human response
+- **THEN** the same widget points the person to the original interaction in the owning parent composer, making its location clear even when direct focus is unavailable
+- **AND** the Answer action provides navigation or guidance only and cannot create, submit or resolve an interaction
+- **AND** the widget distinguishes awaiting input, response received, resolution recorded, resuming, blocked work and completed delivery across reload, preserving the decision history on the original attempt
+- **AND** a stale selection or missing interaction cannot direct the person to answer a different decision
 
 ### Requirement: Panel Stop cancels only the current execution
 
@@ -2257,6 +2324,11 @@ Loop SHALL lead its status and parent closeout report with the durable closeout 
 - **THEN** the parent can replay the completed run ID and obtains the existing reservation or its recorded outcome, with no second submission or archive invocation for that completion
 - **WHEN** a completion notice cannot be matched to a recorded attempt owned by that parent
 - **THEN** the parent performs no mutating control and does not attribute another run's outcome to that notice
+
+#### Scenario: The parent inspects the delivery after an interrupted question
+- **WHEN** the owner requests exact status during a question or after a result, interruption, successor reservation or closeout
+- **THEN** the record distinguishes presentation, cancellation or unresolved receipt, saved response, interpretation, reservation and delivery to the eligible worker where established
+- **AND** an outstanding question stays attributable to the original attempt through retention, separately from current execution and final disposition
 
 ### Requirement: Owner closure after complete settlement
 
@@ -2767,6 +2839,24 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 - **THEN** Loop requires the same qualified full input fingerprint, complete decision set, answers, chosen operation, predecessor proof and all live clearance gates
 - **AND** replaced inputs, a conflicting observation, an interrupted baseline without applicable authority or an unaccounted writer leave the claim held with zero new grants
 - **AND** compatible observations of the original dispatch permit one eligible grant
+
+#### Scenario: Only the current owning parent can present a decision
+- **WHEN** a caller requests a human interaction or submits its result
+- **THEN** Loop checks BB's parent context, pinned project, environment and host, current handoff, bound run, attempt, call, pending human decision and original evidence
+- **AND** missing or changed proof, a different parent, a worker, a stale presentation, a resolved decision or a closed handoff grants no response or action
+- **AND** a supplied thread selector alone cannot authorize either step, and the saved interaction source supplies no independent proof of personal identity
+
+#### Scenario: An answer races another tab or a control
+- **WHEN** a response competes with a duplicate, a different response, cancellation, owner Stop, late denial, changed source evidence or a newer delivery of the same change
+- **THEN** only the first valid receipt for the exact current presentation can be saved and a stale result neither replaces saved facts nor resolves another question
+- **AND** a preceding Stop or conflicting evidence prevents stale action, while compatible notice progress preserves the receipt and original attempt
+- **AND** a saved response cannot clear Stop, resolve a permission, adopt a baseline, accept an inspection, abandon a submission or close a delivery
+
+#### Scenario: The parent interprets a saved response
+- **WHEN** the owning parent resolves the decision by reference to its current receipt
+- **THEN** Loop revalidates the target and source and saves the interpretation separately without accepting a replacement for the submitted value
+- **AND** an unresolved receipt or clarification blocks consumption, and the exact decision resume checks the complete set of resolutions against their sources again
+- **AND** after reload or loss of the result or reservation acknowledgement, exact inspection recovers the recorded state and only qualified recovery can complete delivery of the answer
 
 ### Requirement: Current evidence governs live phase actions and Stop
 

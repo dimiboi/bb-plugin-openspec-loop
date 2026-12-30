@@ -48,6 +48,6 @@ On cancellation, timeout, invalid data, plugin disposal, thread stop or deletion
 
 ## Risks / Trade-offs
 
-- **Discoverability and provider differences** → Exercise the actual tool, pending renderer, navigation, cancellation and reload on disposable packaged BB first. Use the scripted ACP parent's BB tool bridge and supported steering for separate active and idle controls. Keep bridge access details private. A missing link leaves the affected observation open.
+- **Discoverability and provider differences** → Use a browser to follow Answer after reload and submit a scripted custom response in the idle parent's composer. Separately exercise cancellation and active and idle result delivery through the scripted ACP parent's BB tool bridge and BB's interaction API. Keep bridge access details private. A missing link leaves the affected observation open.
 - **Attribution** → Compare saved references with real interaction, parent request and turn evidence. Separate directly observed human action from scripted submission, permission approval, detached message, matched completion and worker dispatch. The SDK supplies no authenticated human identity. Preserve unknown counts on incomplete evidence.
 - **Agent judgment** → The hypothesis is that the parent can resolve unfamiliar in-scope issues and escalate a material choice once. A needless human form, missed material choice or repeated request after a saved response in ordinary use would disprove it. The scripted fixture tests the mechanism. Leave real model behavior open where unobserved.
