@@ -12,7 +12,7 @@ import {
   completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
   type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
-import { delegation, matchesPhaseDispatch, mayAdvance, type Path } from "./transition-policy.ts";
+import { delegation, matchesPhaseDispatch, mayAdvance, mayDispatch, type Path } from "./transition-policy.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export { matchesPhaseDispatch };
@@ -705,13 +705,12 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
     dispatch: db.transaction((expected: Record, expired = false, permissionMode?: PermissionMode) => {
       const row = get(expected.id);
-      if (row.quarantine) throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine.reason + "). Nothing is dispatched.");
-      if (row.closed || row.ownerStopped || row.boundRunId || row.submission?.state !== "reserved" ||
-          !sameRow(row, expected) ||
-          (expired && row.submission.leaseUntil > Date.now())) return undefined;
-      const attempt = currentExecution(row);
-      if (!attempt || !permissionMode || attempt.dispatchedAt !== undefined || attempt.completion) return undefined;
-      if (attempt.trigger === "delegated") requireDelegation(row, attempt.predecessor);
+      const refusal = mayDispatch(row, "dispatch", { expired, now: Date.now() });
+      if (refusal?.form === "quarantined")
+        throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine!.reason + "). Nothing is dispatched.");
+      if (refusal?.form === "skip" || !sameRow(row, expected) || !permissionMode) return undefined;
+      const attempt = currentExecution(row)!;
+      if (refusal) throw new EvidenceConflict("No current delegation from " + attempt.predecessor);
       // A peer can acquire the root between reservation and dispatch without
       // changing this handoff. Preserve the unsent reservation for the owner.
       try { peer(row.hostId, row.workspace.planningRoot, row.id); }
@@ -723,7 +722,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       }
       attempt.permissionMode = permissionMode;
       attempt.dispatchedAt = Date.now();
-      row.submission.state = "dispatching";
+      row.submission!.state = "dispatching";
       save(row);
       return row;
     }).immediate,
