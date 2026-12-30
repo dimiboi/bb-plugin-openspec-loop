@@ -218,13 +218,15 @@ def prepared_review(instance, context):
     assert bb("openspec-loop", "status", handoff, context=context)["brief"] == brief
     launch = loop("start", "show-greeting")
     assert launch["handoff"] == handoff and launch["phase"] == "Review"
-    answers, prior = [], []
+    answers, prior, workers = [], [], set()
 
     def complete(receipt, phase, destination, result=None, decision=None):
         run_id = receipt["runId"]
         attempt = until(lambda: next((row for row in instance.loop_attempts(owner, handoff)
                                      if row["runId"] == run_id and row["workerId"]), None), timeout=30)
         worker = attempt["workerId"]
+        assert worker not in workers
+        workers.add(worker)
         bb("thread", "wait", worker, "--status", "idle", "--timeout", "30s", context=context)
         report = loop("status", run_id)
         execution = report["execution"]
@@ -246,7 +248,7 @@ def prepared_review(instance, context):
                      if row["action"] == "prepared-clearance" and row["runId"] == run_id]
         without_brief(observed)
         assert observed["briefExact"] == (phase != "Apply")
-        observed_answers = [{key: entry[key] for key in ("id", "answer")} for entry in observed["clearance"]["answers"]]
+        observed_answers = [{key: entry[key] for key in ("id", "answer", "source", "operation")} for entry in observed["clearance"]["answers"]]
         assert observed_answers == answers
         accepted = {entry["attempt"]: entry for entry in observed["clearance"]["accepted"]}
         for earlier_attempt, earlier_result, earlier_decision in prior:
@@ -268,8 +270,13 @@ def prepared_review(instance, context):
         assert view["selected"]["runId"] == decision["runId"]
         assert not any(text in json.dumps(view) for text in [request["question"], request["evidence"], *directions])
         decision_id = decision["decision"]["id"]
-        assert loop("answer", handoff, decision["attempt"], decision_id, "--answer", direction) == {"accepted": True}
-        answers.append({"id": decision_id, "answer": direction})
+        assert decision["governingDecisions"] == [decision_id]
+        pending = decision["decisions"][-1]
+        assert pending["state"] == "unanswered" and pending["required"] == "human"
+        assert pending["origin"] == "worker" and pending["call"] == decision["execution"]["callId"]
+        assert loop("answer", handoff, decision["attempt"], decision_id,
+                    "--source", "human", "--answer", direction) == {"accepted": True}
+        answers.append(dict(id=decision_id, answer=direction, source="human", operation="revise"))
         if index == 0:
             held = loop("advance", decision["runId"])
             assert held["runId"] == decision["runId"] and held["decision"]["answer"] == direction
@@ -277,7 +284,14 @@ def prepared_review(instance, context):
             reloaded = loop("status", decision["runId"])
             assert reloaded["decision"] == held["decision"]
             assert reloaded["execution"]["acceptance"] == held["execution"]["acceptance"]
-        revised = complete(loop("resume", handoff), "Revise", "next")
+        revision = loop("resume", decision["runId"], "--attempt", decision["attempt"],
+                        "--decision", decision_id, "--operation", "revise")
+        assert revision["execution"]["predecessor"] == decision["runId"]
+        revised = complete(revision, "Revise", "next")
+        assert not revised["governingDecisions"]
+        assert [{key: entry[key] for key in answers[0]} for entry in revised["decisions"]] == answers
+        assert all(entry["state"] == "delivered" for entry in revised["decisions"])
+        assert revised["decisions"][-1]["delivered"]["call"] == revised["execution"]["callId"]
         before = loop("advance", revised["runId"])
 
     clean = complete(before, "Review", "next")

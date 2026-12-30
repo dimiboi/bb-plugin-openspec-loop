@@ -168,12 +168,23 @@ test("tagged replay uses only its own cutoff and never polls or launches a previ
 const owner = (id = decision.id) => "LOOP_FIXTURE_SCOPE_REPLY " + JSON.stringify({
   handoff, runId: current, attempt: receipt.attempt, decision: id,
 });
+function pending(state: string, request = decision) {
+  const bound = binding(current, null, state);
+  const target = { ...request, handoff, run: current, attempt: bound.attempt, call: bound.execution.callId,
+    required: request.kind === "scope" ? "human" : "parent", origin: "worker", state: "unanswered" };
+  return { ...bound, decision: target, decisions: [target], governingDecisions: [request.id],
+    execution: { ...bound.execution, acceptance: { result: { destination: "escalate" }, revision: { id: request.id } } } };
+}
+function answered(waiting: ReturnType<typeof pending>, value: string) {
+  const saved = { ...waiting.decision, answer: value, source: waiting.decision.required, state: "answered" };
+  return { ...waiting, decision: saved, decisions: [saved] };
+}
 const answer = "Reuse the existing formatter and preserve both greeting modes.";
 
 test("owner control answers the exact decision once for either Apply execution outcome", async t => {
   for (const state of ["completed", "failed"]) {
-    const waiting = { ...binding(current, null, state), decision, stopReason: { kind: "failed-call" } };
-    const recorded = { ...waiting, decision: { ...decision, answer } };
+    const waiting = { ...pending(state), stopReason: { kind: "failed-call" } };
+    const recorded = answered(waiting, answer);
     const afterRevise = "loop_fixture_after_revise";
     const f = fixture(t, [waiting, waiting, { accepted: true }, recorded, successor,
       { ...binding(next, current, "completed"), settling: { run: next, since: epoch }, decision: recorded.decision },
@@ -181,6 +192,9 @@ test("owner control answers the exact decision once for either Apply execution o
     assert.equal((await f.result()).failure, undefined);
     assert.equal(await f.parent.owner(owner()), undefined);
     assert.equal((await f.result(`OpenSpec Loop Review run ${next} ended (completed).`)).runId, afterRevise);
+    assert.deepEqual(f.calls[2].slice(5), ["--source", "human", "--answer", answer, "--json"]);
+    assert.deepEqual(f.calls[4].slice(2), [current, "--attempt", receipt.attempt,
+      "--decision", decision.id, "--operation", "revise", "--json"]);
     assert.deepEqual(f.sleeps, [250]);
     assert.deepEqual(f.calls.map(args => args[1]),
       ["advance", "status", "answer", "status", "resume", "advance", "advance", "status"]);
@@ -189,8 +203,8 @@ test("owner control answers the exact decision once for either Apply execution o
 });
 
 test("stale owner control and a refused resume end without repeating any action", async t => {
-  const waiting = { ...receipt, decision: { ...decision, id: "fixture-second-decision" } };
-  const recorded = { ...waiting, decision: { ...waiting.decision, answer } };
+  const waiting = pending("completed", { ...decision, id: "fixture-second-decision" });
+  const recorded = answered(waiting, answer);
   const f = fixture(t, [waiting, waiting, { accepted: true }, recorded, recorded, recorded]);
   await f.parent.owner(owner());
   await f.parent.owner(owner(waiting.decision.id));
@@ -204,7 +218,7 @@ test("stale owner control and a refused resume end without repeating any action"
 });
 
 test("owner distinguishes a lost acknowledgement from expiry before dispatch", async t => {
-  const waiting = { ...receipt, decision };
+  const waiting = pending("completed");
   const lost = fixture(t, [waiting, "{", waiting]);
   await lost.parent.owner(owner());
   await lost.parent.owner(owner());
@@ -218,6 +232,39 @@ test("owner distinguishes a lost acknowledgement from expiry before dispatch", a
   assert.equal(report.failure, "deadline");
   assert.equal(report.answerRecorded, false);
   assert.deepEqual(expired.calls.map(args => args[1]), ["status"]);
+});
+
+test("only a genuine settled routine request gets one silent parent resolution", async t => {
+  const waiting = pending("failed", { ...decision, kind: "routine" });
+  const held = { ...waiting, settling: finishing.settling };
+  const expected = "Add the missing test for the approved greeting modes without changing their behavior.";
+  const f = fixture(t, [waiting, held, waiting, waiting, { accepted: true }, answered(waiting, expected), successor]);
+  await f.result(`LOOP_FIXTURE_INJECTED_NOTICE ${epoch + 2_000} ${notice}`);
+  assert.equal(f.calls.length, 1);
+  assert.equal(await f.parent.notice(notice, matchNotice(notice)), undefined);
+  assert.deepEqual(f.sleeps, [250]);
+  assert.deepEqual(f.calls.map(args => args[1]), ["advance", "advance", "advance", "status", "answer", "status", "resume"]);
+  assert.deepEqual(f.calls[4].slice(5), ["--source", "parent", "--answer", expected, "--json"]);
+  assert.deepEqual(f.calls[6].slice(2), [current, "--attempt", receipt.attempt,
+    "--decision", decision.id, "--operation", "revise", "--json"]);
+  assert.equal(f.events.filter(e => e.action === "parent-decision-answered").length, 1);
+});
+
+test("routine resolution refuses changed authority, incomplete decision sets and lost answers", async t => {
+  const waiting = pending("completed", { ...decision, kind: "routine" });
+  for (const status of [{ ...waiting, governingDecisions: [decision.id, "drift"] },
+    { ...waiting, decisions: [{ ...waiting.decision, required: "human" }] },
+    { ...waiting, decisions: [{ ...waiting.decision, call: "different" }] }]) {
+    const f = fixture(t, [waiting, status]);
+    await f.result();
+    assert.deepEqual(f.calls.map(args => args[1]), ["advance", "status"]);
+    assert.equal(f.events.at(-1)?.failure, "owner-stale");
+  }
+  const f = fixture(t, [waiting, waiting, "{", waiting, waiting]);
+  await f.result();
+  await f.result();
+  assert.equal(f.calls.filter(args => args[1] === "answer").length, 1);
+  assert.equal(f.calls.filter(args => args[1] === "resume").length, 0);
 });
 
 async function replay(t: TestContext, scenario: string, marked = true) {
@@ -238,9 +285,9 @@ const root = process.env.LOOP_FIXTURE_ROOT;
 const scenario = process.env.LOOP_TEST_SCENARIO;
 fs.appendFileSync(path.join(root, "calls.jsonl"), JSON.stringify({ args, pid: process.pid }) + "\\n");
 if (args[1] === "status") {
-  console.log(args[2] === ${JSON.stringify(next)} ? ${JSON.stringify(JSON.stringify(history))} : ${JSON.stringify(JSON.stringify({ ...receipt, decision }))});
+  console.log(args[2] === ${JSON.stringify(next)} ? ${JSON.stringify(JSON.stringify(history))} : ${JSON.stringify(JSON.stringify(pending("completed")))});
 } else if (scenario === "owner-timeout" && args[1] === "answer") {
-  fs.writeFileSync(path.join(root, "saved-answer"), args[6]);
+  fs.writeFileSync(path.join(root, "saved-answer"), args[args.indexOf("--answer") + 1]);
   setTimeout(() => {}, 5_000);
 } else if (scenario === "hung") {
   process.on("SIGTERM", () => {});
@@ -371,4 +418,55 @@ test("quiet successors and injected duplicates keep exact reports outside chat",
   ]);
   assert.deepEqual(f.calls.filter(args => args[1] === "advance").map(args => args[2]),
     [current, current, current, current]);
+});
+
+test("scripted revisits exercise real greeting assertions and preserve checked tasks", async t => {
+  // @ts-expect-error The ACP fixture is standalone Node JavaScript.
+  const { revisit } = await import("./fixtures/revisit.mjs");
+  for (const [variant, expected] of Object.entries({
+    combined: ["iterate", "next", "next", "escalate", "next", "next", "next", "iterate", "next", "clean"],
+    verify: ["next", "next", "escalate", "next", "next", "next", "clean"],
+    twice: ["next", "next", "iterate", "next", "iterate", "next", "clean"],
+    unchanged: ["next", "next", "iterate", "next", "iterate"],
+    clean: ["next", "next", "iterate", "next", "clean"],
+    eighth: ["next", "next", "iterate", "escalate", "next", "next", ...Array(7).fill(["next", "iterate"]).flat()],
+  })) {
+    const dir = mkdtempSync(join(tmpdir(), "loop-greeting-check-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, "tasks.md"),
+      readFileSync(new URL("./fixtures/greeting/openspec/changes/show-greeting/tasks.md", import.meta.url)));
+    const accepted: object[] = [];
+    const answers: object[] = [];
+    const rechecks: Record<string, { verdict: string }> = {};
+    const events: Event[] = [];
+    const log = (action: string, value: Event) => events.push({ ...value, action });
+    let stage = "Review";
+    for (const destination of expected) {
+      const call = stage + accepted.length;
+      const submitted = revisit(variant, stage, call, dir,
+        { workspace: { changeDir: dir }, evidence: {}, accepted, answers, rechecks }, log);
+      if (destination === "clean") {
+        assert.equal(submitted, undefined, variant);
+        continue;
+      }
+      const { result, decision } = submitted;
+      assert.equal(result.destination, destination, variant);
+      accepted.push({ phase: stage, call, result });
+      if (result.findings.length) rechecks[stage] = { verdict: call };
+      else if (destination === "next") delete rechecks[stage];
+      if (decision) {
+        assert.equal(decision.kind, variant === "eighth" ? "scope" : "routine");
+        answers.push(decision);
+        stage = "Revise";
+      } else if (stage === "Review") stage = destination === "iterate" ? "Revise" : "Apply";
+      else if (stage === "Revise") stage = "Review";
+      else stage = stage === "Apply" ? "Verify" : "Apply";
+    }
+    const failures = events.filter(e => e.action === "assertion-failed");
+    assert.equal(failures.length, variant === "eighth" ? 8 : ["twice", "unchanged"].includes(variant) ? 2 : 1);
+    assert.ok(failures.every(e => e.allChecked));
+    if (variant === "verify") assert.equal((failures[0].findings as unknown[]).length, 2);
+    if (variant === "twice") assert.notDeepEqual(failures[0].findings, failures[1].findings);
+    if (variant === "unchanged") assert.deepEqual(failures[0].findings, failures[1].findings);
+  }
 });

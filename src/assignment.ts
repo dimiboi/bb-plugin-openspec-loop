@@ -19,7 +19,7 @@ const preparedScopeInstructions = "When begin supplies an original brief, check 
 
 const finishInstructions = "Never end a turn before calling openspec_loop_phase with your result. Split a command that cannot finish within the foreground limit into smaller foreground commands, or wait for it inside this same call. Stop a command you cannot wait for, then return escalate naming it. If the phase result returns a correction, follow it and submit again in this same call.";
 
-const resultInstructions = "Submit your complete reason, findings and checks with openspec_loop_phase result and destination next, iterate or escalate. Use next to advance to the fixed next phase, iterate only from Review or Verify to send findings to the fixed corrective phase and be checked again, and escalate to end the run for the parent. Only with escalate, you may include a decision with kind routine, scope or permission, question, evidence, consequence and planRevision. Only kind scope may set planRevision: true. Loop records the result itself";
+const resultInstructions = "Submit your complete reason, findings and checks with openspec_loop_phase result and destination next, iterate or escalate. Use next to advance to the fixed next phase, iterate only from Review or Verify to send findings to the fixed corrective phase and be checked again, and escalate to end the run for the parent. Only with escalate, you may include a decision with kind routine, scope or permission, question, evidence, consequence and planRevision. Use routine for an omitted case under agreed reconnect behavior or another in-scope clarification. Use scope for a choice between different reconnect behaviors, changed criteria, uncertain intent, consequential choices or new authority. Either kind may propose planRevision: true for an artifact correction or false for clarification. Keep native permission in BB with planRevision: false. Escalate before any unauthorized action. Loop records the result itself";
 
 const testPreparation = "Before testing, select and verify the repository-declared runtime when pinned, including the version child processes resolve, and check that required dependencies are usable in the actual test environment. " +
   "Run a relevant focused regression, direct reproduction, or targeted packaged case before starting an expensive test matrix when the focused check can expose a candidate defect. " +
@@ -29,10 +29,10 @@ const planningRules = "Plan within Loop's phase rules: no tracked task may requi
   "and no tracked task may need the change archived first. Put work that can happen only after archive in the plan's workflow follow-up, outside the tracked tasks.";
 const directions = {
   Review: reviewDirectionParts.join(""),
-  Revise: "Resolve the located findings in the planning artifacts. Preserve every unaffected requirement and scenario. " +
+  Revise: "Revise the planning artifacts for the authorized correction and located plan findings. Preserve implementation and canonical specs. Preserve every unaffected requirement and scenario. " +
     "When the finding offers alternatives, choose one that keeps the approved plan's named acceptance criteria. " +
     "Return next when the revision is complete, or escalate if the change needs new authority or a human decision. " + planningRules,
-  Apply: "Implement the reviewed plan and repair outstanding findings even if all tasks are checked. " +
+  Apply: "Implement the reviewed plan and repair outstanding findings even if all tasks are checked. Inspect the existing patch and revisit affected completed work against the cleared criteria. " +
     "Preserve every reviewed artifact, including proposal.md, design.md, spec deltas, and all task wording. " +
     "The only permitted plan edit is marking an existing checkbox complete in tasks.md by changing [ ] to [x]. " +
     "Record implementation notes, repair details, and test evidence in the phase result. " +
@@ -41,9 +41,9 @@ const directions = {
     testPreparation,
   Verify: "Read-only independent verification. Recheck every finding, all tasks, acceptance criteria, implementation and regression checks. " +
     testPreparation + " " +
-    "Return next with zero findings only when the candidate is accepted, iterate with findings when repairs are needed, or escalate if a prerequisite prevents verification. " +
+    "Return next with zero findings only when the candidate is accepted, iterate with findings only for repairs under the reviewed plan and existing authority. Return escalate for a plan correction or more authority even alongside a reproduced defect or unmet requirement despite passing tests. Include the issue and required decision. " +
     "If a check exposes a defect that prevents acceptance, report all actionable failures already established by that check together. " +
-    "Give the location, reproduction evidence, and expected correction for each finding. Submit promptly once your commands settle. " +
+    "In either case include every established finding together. Give the location, reproduction evidence, and expected correction for each finding. Submit promptly once your commands settle. " +
     "Do not expand the investigation merely to collect more findings. Skip the remaining expensive checks on that candidate. " +
     "If an unmet test prerequisite prevents you from verifying the candidate or establishing a candidate defect, return escalate and identify the prerequisite and affected checks. " +
     "Before returning next, run all agreed final checks on the final candidate and record their results, even if an earlier worker ran them.",

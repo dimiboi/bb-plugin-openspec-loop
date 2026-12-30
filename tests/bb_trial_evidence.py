@@ -58,3 +58,62 @@ def failed_turn_proof(attempt, events, end, expected_cause):
         "providerCauseMatches": bool(raw_cause and expected_cause in raw_cause)
             and completion.get("providerCause") == observed_cause,
     }
+
+
+def verification_timing(attempts, acceptances, events):
+    """Both milestones use the first independent Verify turn, never a sum of command times."""
+    runs = [a for a in attempts if a["phase"] == "Verify"]
+    start = runs[0].get("dispatch", {}).get("startedAt") if runs else None
+    checked = [a for a in acceptances if a and a["phase"] == "Verify"]
+    finding = next((a for a in checked if a["result"].get("findings")), None)
+    clean = next((a for a in reversed(checked) if a["result"]["destination"] == "next" and not a.get("blocker")), None)
+
+    def interval(end, missing):
+        if not end:
+            return missing if len(checked) == len(runs) else "unavailable"
+        if type(start) is int and type(end.get("at")) is int and end["at"] >= start:
+            return end["at"] - start
+        return "unavailable"
+
+    durations, overlap, latest = [], 0, 0
+    commands = {"greet.mjs --json Ada": "json", "greet.mjs Ada": "plain",
+                "greet.mjs": "missing-name", "--test greet.test.mjs": "tests"}
+    indices = {run["runId"]: index for index, run in enumerate(runs, 1)}
+    records = [e for e in events if e["action"] == "verify-command" and e["runId"] in indices]
+    for event in sorted(records, key=lambda e: e["start"] if type(e.get("start")) is int else 0):
+        begin, end = event.get("start"), event.get("end")
+        row = dict(verify=indices[event["runId"]], command=commands.get(event.get("command"), "unavailable"),
+                   exitCode=event["status"] if type(event.get("status")) is int else "unavailable")
+        if type(begin) is not int or type(end) is not int or end < begin:
+            overlap = None
+            durations.append(dict(row, elapsedMs="unavailable"))
+            continue
+        if overlap is not None:
+            overlap += max(0, min(latest, end) - begin)
+        latest = max(latest, end)
+        durations.append(dict(row, elapsedMs=end - begin))
+    return dict(firstFindingMs=interval(finding, "absent"), cleanAcceptanceMs=interval(clean, "not-reached"),
+                commands=durations, commandOverlapMs=overlap if durations and overlap is not None else "unavailable")
+
+
+def observed_widget(instance, stage, attempts):
+    """A CLI-only trial cannot attest to a rendered preview."""
+    observe = getattr(instance, "observe_widget", None)
+    if observe is None:
+        return "unavailable"
+    count = observe(stage, attempts)
+    assert type(count) is int and count == 1
+    return count
+
+
+def interaction_counts(attribution, complete, owner_inputs=0, injected=0):
+    """The driver and known BB notices were removed before classifying interventions."""
+    if not complete:
+        return {}
+    totals = dict(scriptedOwnerInputs=owner_inputs, injectedNoticeInputs=injected)
+    if type(attribution.get("count")) is int:
+        totals.update(humanInputs=sum(item["kind"] == "additional-input" and item["actor"] == "human"
+                                      for item in attribution["items"]),
+            nativeInteractions=attribution["automatedCount"] + sum(
+                item["kind"] == "interaction-resolution" for item in attribution["items"]))
+    return totals

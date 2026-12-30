@@ -32,6 +32,11 @@ case "$1" in
         ;;
       stock-content) pinned python3 tests/review-integration.py --case conflict ;;
       stock-mode) pinned python3 tests/review-integration.py --case stop ;;
+      stock-ownership) pinned npm run test:stock -- --case decision-race --control expired ;;
+      stock-verify-only) pinned npm run test:stock -- --case decision-race --control conflict ;;
+      stock-verify-fallback) pinned npm run test:stock -- --case decision-race --control denied ;;
+      stock-apply-drift) pinned npm run test:stock -- --case decision-race --control rejected ;;
+      stock-archive-dispatch) pinned npm run test:stock -- --case decision-uncertain ;;
     esac
     ;;
   trial-greeting)
@@ -40,7 +45,17 @@ case "$1" in
     ;;
   trial-brief-delivery) trial --brief-delivery ;;
   trial-brief-guidance) trial --brief-guidance-control ;;
-  trial-revision-*) trial --revision "${1#trial-revision-}" ;;
+  trial-revision-*)
+    trial --revision "${1#trial-revision-}"
+    case "$1" in
+      trial-revision-within) variants=(combined verify) ;;
+      trial-revision-beyond) variants=(twice unchanged clean) ;;
+      trial-revision-delivered) variants=(eighth) ;;
+    esac
+    for variant in "${variants[@]}"; do
+      pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/$variant.json" --revision "$variant" --timeout 300
+    done
+    ;;
   trial-stock-correction)
     trial --same-call-validation
     ;;

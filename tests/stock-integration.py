@@ -33,12 +33,14 @@ UNKNOWN_PROVIDER = "acp-loop-unknown"
 CASES = (
     "fresh", "phase-models", "phase-models-no-primary", "content", "mode", "close-apply",
     "close-archive", "ownership", "retention", "stale-release", "verify-only", "verify-fallback",
-    "archive-dispatch", "apply-drift", "node-free-path",
+    "archive-dispatch", "apply-drift", "node-free-path", "decision-race", "decision-uncertain",
 )
 EXPECTED = {
     "archive-dispatch": "failed-archive-dispatch",
     "apply-drift": "confirmed-archive-release",
     "close-archive": "owner-closed",
+    "decision-race": "qualified-revision",
+    "decision-uncertain": "held-without-resend",
 }
 TRACE_LIMIT = 1024 * 1024
 PHASES = {"Review", "Revise", "Apply", "Verify", "Archive"}
@@ -48,11 +50,11 @@ OPERATIONS = {
     "setup", "start", "status", "advance", "resume", "answer", "stop", "close", "phase",
     "worker-completion", "parent-notice", "initial-apply", "archive-escalation",
     "native-archive", "archive-release", "checkout-reuse", "predecessor-hold",
-    "dispatch-expiry", "permission-request", "parent-progress", "parent-follow-up",
+    "dispatch-expiry", "competing-control", "permission-request", "parent-progress", "parent-follow-up",
 }
 TRACE_ACTIONS = {"cleared", "live-archive", "waiting", "start-receipt",
                  "parent-report", "assignment-checked", "retired-observe-rejected",
-                 "permission-response"}
+                 "permission-response", "accepted-revision", "revise-answers"}
 OPERATIONS.update("wait-" + action for action in TRACE_ACTIONS)
 
 
@@ -105,7 +107,10 @@ def failure_details(progress, error):
     else:
         category = "command"
     released = progress.get("checkoutReleased")
+    prior_counts = {key: progress[key] for key in ("grants", "workersCreated", "spawnRequests", "nativeInvocations")
+                    if type(progress.get(key)) is int and progress[key] >= 0}
     return dict(operation=operation, category=category, phase=field("phase", PHASES), state=field("state", STATES),
+                lastObservedCounts=prior_counts or "unavailable",
                 checkoutReleased=released if isinstance(released, bool) else "unavailable",
                 priorProgress=field("priorProgress", {"archive-escalation", "apply-escalation"}),
                 trace=field("trace", {"complete"}), history=field("history", {"complete"}), processCoverage=coverage)
@@ -620,6 +625,302 @@ def reuse(delivery):
     assert result["phase"] == "Review" and result["result"]["reason"] == "Reuse fixture blocked Review"
 
 
+def hold_worker(delivery, worker):
+    if delivery.bb("thread", "show", worker)["thread"]["archivedAt"]:
+        delivery.bb("thread", "unarchive", worker)
+    (delivery.root / "hold-worker").touch()
+    delivery.bb("thread", "tell", worker, "LOOP_FIXTURE_HOLD")
+    delivery.bb("thread", "wait", worker, "--status", "active", "--timeout", "25s")
+    def accepted_hold():
+        observed = delivery.history(worker, time.monotonic() + 8)
+        holds = [row["data"]["requestId"] for row in observed if row["type"] == "client/turn/requested" and
+                 any(part.get("text") == "LOOP_FIXTURE_HOLD" for part in row["data"]["input"])]
+        return any(row["type"] == "turn/input/accepted" and row["data"].get("clientRequestId") in holds
+                   for row in observed)
+    delivery.progress["operation"] = "predecessor-hold"
+    until(accepted_hold, timeout=20)
+
+
+def decision_resume(receipt, ids, operation="revise"):
+    return ["resume", receipt["runId"], "--attempt", receipt["attempt"],
+            *(arg for key in ids for arg in ("--decision", key)), "--operation", operation]
+
+
+@contextlib.contextmanager
+def paused_command(delivery, command, thread_route, ordinal=1):
+    """Stop one owner command inside a real SDK read, without changing its response."""
+    paused = delivery.root / "sdk-read-paused"
+    marker = delivery.root / "pause-sdk-read"
+    marker.write_text(json.dumps(dict(route="/api/v1/threads/" + thread_route, ordinal=ordinal)))
+    delivery.progress["operation"] = "competing-control"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(raw_bb, {**delivery.instance.env, **delivery.context}, delivery.checkout,
+                             "openspec-loop", *command)
+        try:
+            until(lambda: paused.exists() or future.done(), timeout=25)
+            assert paused.exists() and not future.done()
+            with capture_failure(delivery.progress):
+                yield future
+        finally:
+            marker.unlink(missing_ok=True)
+            paused.unlink(missing_ok=True)
+
+
+def competing_result(future):
+    result = future.result()
+    assert result.returncode == 0
+    status = json.loads(result.stdout)
+    assert "previewDirective" not in status and not status["checkoutReleased"]
+    return status
+
+
+def decision_hold(delivery, applied, *, expected_runs=2, spawns=2):
+    record, holds = delivery.saved()
+    assert not holds and not record.get("closed") and not record.get("intent") and not delivery.native()
+    assert len(record["executions"]) == expected_runs and len(delivery.spawns()) == spawns
+    assert sum(row["action"] == "spawn-created" for row in boundary(delivery.root)) == spawns
+    assert applied["execution"]["acceptance"] in record["acceptances"]
+    original = [row["id"] for row in record["executions"][:2]]
+    assert original[-1] == applied["runId"]
+    assert [g["run"] for g in record["writerEvidence"]["grants"]] == original
+    assert [row["runId"] for row in events(delivery.root) if row["action"] == "cleared"] == original
+    delivery.progress.update(grants=len(record["writerEvidence"]["grants"]), workersCreated=spawns,
+                             spawnRequests=spawns, nativeInvocations=0, checkoutReleased=False)
+    delivery.hold()
+    return record
+
+
+def decision_case(delivery, control):
+    root, instance = delivery.root, delivery.instance
+    (root / "request-routine-revision").touch()
+    (root / "record-revise-answers").touch()
+    hold = root / "hold-revision-response"
+    if control == "denied":
+        (root / "late-apply-permission").touch()
+    if control == "expired":
+        hold.touch()
+    launch = delivery.through(delivery.start(), ("Apply",))
+    run = launch["runId"]
+    worker = launch["execution"]["workerId"]
+    answer = "Add a greeting regression test." + ('"' * 35000 if control == "rejected" else "")
+    if control in ("expired", "denied"):
+        delivery.event("accepted-revision", runId=run, stage="Apply")
+        current = delivery.cli("status", run)
+        assert not current["execution"].get("completion")
+    else:
+        current = delivery.finish(launch)
+    request, = current["decisions"]
+    assert request["required"] == "parent" and request["origin"] == "worker" and request["state"] == "unanswered"
+    assert (request["handoff"], request["run"], request["attempt"], request["call"]) == (
+        delivery.handoff, run, launch["attempt"], launch["execution"]["callId"])
+    accepted = current["execution"]["acceptance"]
+    assert accepted["result"]["destination"] == "escalate"
+    assert accepted["requested"] == dict(kind="routine", planRevision=True,
+        question="Add a regression test for the greeting?", evidence="The reviewed task omits a test for the agreed greeting.",
+        consequence="Revise the test plan before implementation.")
+    assert all(request[key] == value for key, value in accepted["requested"].items())
+    ids = [request["id"]]
+    resume = decision_resume(current, ids)
+    resolve = ["answer", delivery.handoff, launch["attempt"], ids[0], "--source", "parent", "--answer", answer]
+    if control == "denied":
+        assert delivery.cli(*resolve) == {"accepted": True}
+        applied, interaction, _ = deny_permission(delivery, launch)
+        delivery.refuse(*resume, contains="BB permission denied")
+        denial = decision_hold(delivery, applied)["executions"][-1]["latePermission"]
+        assert (denial["interactionId"], denial["worker"], denial["call"]) == (
+            interaction["id"], worker, accepted["call"])
+        instance.restart()
+        restored = delivery.cli("status", run)
+        assert restored["stopReason"] == denial and restored["execution"]["acceptance"] == accepted
+        decision, = restored["decisions"]
+        assert decision["answer"] == answer and decision["state"] == "answered"
+        assert decision_hold(delivery, applied)["executions"][-1]["latePermission"] == denial
+        return
+    if control == "expired":
+        # Overlap two advances while Apply is still live. Discard the real answer acknowledgement.
+        with paused_command(delivery, ["advance", run], worker + "/events") as first:
+            delivery.progress["operation"] = "answer"
+            subprocess.run([NODE, CLI, "openspec-loop", *resolve, "--json"], cwd=delivery.checkout,
+                           env={**instance.env, **delivery.context}, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, check=True, timeout=30)
+            assert delivery.cli("advance", run)["runId"] == run
+            assert not first.done()
+        assert competing_result(first)["runId"] == run
+        delivery.refuse(*resume, contains=("running", "completed", "settlement"))
+        decision_hold(delivery, current)
+        hold.unlink()
+        current = delivery.finish(launch)
+        delivery.notice(current)
+        instance.restart()
+    else:
+        delivery.refuse(*resume, contains="Answer the pending decision")
+        decision_hold(delivery, current)
+        assert delivery.cli(*resolve) == {"accepted": True}
+    applied = delivery.cli("status", run)
+    assert applied["execution"]["acceptance"] == accepted
+    resolution, = applied["decisions"]
+    assert resolution["id"] == ids[0] and resolution["answer"] == answer and resolution["source"] == "parent"
+    assert resolution["state"] == "answered" and resolution["openedAt"] <= resolution["answeredAt"]
+    assert applied["governingDecisions"] == ids
+    decision_hold(delivery, applied)
+    route = delivery.owner + "/default-execution-options"
+    if control == "conflict":
+        # Add an actual second BB input after the original settlement read.
+        with paused_command(delivery, resume, route) as stale:
+            hold_worker(delivery, worker)
+            inspected = delivery.cli("status", run)
+            assert inspected.get("settling") or inspected.get("settlement")
+            assert not stale.done()
+        refused = stale.result()
+        # A fresh settlement check can see the active worker before the reservation transaction.
+        diagnostic = refused.stderr + refused.stdout
+        target = f"Cannot verify Loop run {run} call {accepted['call']} worker {worker}: Settling: worker is not settled ("
+        assert refused.returncode and (target in diagnostic or
+                                       f"Loop evidence changed concurrently for {delivery.handoff}" in diagnostic)
+        saved = decision_hold(delivery, applied)
+        assert saved["executions"][-1]["dispatchObservation"]["kind"] == "conflict"
+        instance.restart()
+        # Read the journal before status can observe the contested turn again.
+        assert delivery.saved()[0]["executions"][-1]["dispatchObservation"]["kind"] == "conflict"
+        restored = delivery.cli("status", run)
+        assert restored["decisions"] == applied["decisions"] and not restored["checkoutReleased"]
+        assert decision_hold(delivery, applied)["executions"][-1]["dispatchObservation"]["kind"] == "conflict"
+        return
+    if control == "expired":
+        pending, ids = expired_revision(delivery, applied, resume, route)
+    elif control == "uncertain":
+        # A competing resume has already read its prerequisites when the winner loses its reply.
+        with paused_command(delivery, resume, route) as stale:
+            (root / "drop-spawn-reply").touch()
+            pending = delivery.cli(*resume)
+            assert not stale.done()
+    else:
+        (root / "reject-launch-owner").write_text(delivery.owner)
+        pending = delivery.cli(*resume)
+    delivery.retained(pending, "Revise", run)
+    delivery.observe(pending)
+    assert pending["governingDecisions"] == ids
+    assert [d["state"] for d in pending["decisions"]] == ["reserved"] * len(ids)
+    assert all(d["operation"] == "revise" and d["reserved"]["run"] == pending["runId"] for d in pending["decisions"])
+    if control == "uncertain":
+        uncertain_decision(delivery, applied, pending, stale)
+        return
+    decision_hold(delivery, applied, expected_runs=3)
+    if control == "rejected":
+        assert pending["failedDispatch"] and pending["execution"]["state"] == "rejected"
+        assert "Fixture catalog unavailable at launch recheck" in pending["execution"]["completion"]["error"]
+    recovery = decision_resume(pending, ids)
+    if control == "rejected":
+        # The same read as the conflict control, with only compatible inspection.
+        with paused_command(delivery, recovery, route) as live:
+            assert delivery.cli("status", pending["runId"])["decisions"] == pending["decisions"]
+            assert not live.done()
+        ready = competing_result(live)
+    else:
+        ready = delivery.cli(*recovery)
+    if control == "expired":
+        assert ready["runId"] == pending["runId"] and ready["attempt"] == pending["attempt"]
+        delivery.retained(ready, "Revise", run)
+    else:
+        delivery.retained(ready, "Revise", pending["runId"])
+        assert delivery.cli("status", pending["runId"])["execution"]["completion"] == pending["execution"]["completion"]
+    revised = delivery.finish(ready)
+    assert revised["execution"]["acceptance"]["result"]["destination"] == "next"
+    assert not revised["governingDecisions"] and all(d["state"] == "delivered" for d in revised["decisions"])
+    assert [d["answeredAt"] for d in revised["decisions"]] == [d["answeredAt"] for d in pending["decisions"]]
+    assert all(d["delivered"]["call"] == revised["execution"]["callId"] for d in revised["decisions"])
+    received = delivery.event("revise-answers", runId=revised["runId"])["answers"]
+    assert [a["id"] for a in received] == ids
+    assert [a["operation"] for a in received] == ["revise"] * len(ids)
+    assert received == [{key: d[key] for key in ("id", "answer", "source", "operation")} for d in revised["decisions"]]
+    assert received[0]["answer"] == answer
+    if control == "expired":
+        assert received[1]["answer"] == "Keep the separate greeting file." and received[1]["source"] == "human"
+    record, _ = delivery.saved()
+    assert [row["id"] for row in record["answers"]] == ids
+    assert len(record["executions"]) == (3 if control == "expired" else 4)
+    assert len(record["writerEvidence"]["grants"]) == len(delivery.spawns()) == 3 and not delivery.native()
+    assert [s["phase"] for s in delivery.spawns()] == ["Review", "Apply", "Revise"]
+    delivery.progress.update(deliveredAnswers=len(received), grants=len(record["writerEvidence"]["grants"]), recovered=control)
+
+
+def expired_revision(delivery, applied, resume, route):
+    run, instance = applied["runId"], delivery.instance
+    resolution, = applied["decisions"]
+    # A separate, unapproved plan edit after the routine answer requires human direction.
+    with (delivery.change / "design.md").open("a") as design:
+        design.write("\nUse a separate greeting file.\n")
+    delivery.refuse(*resume, contains=("decision", "drift", "revision"))
+    observed = delivery.cli("status", run)
+    unchanged, drift = observed["decisions"]
+    assert unchanged == resolution and drift["state"] == "unanswered" and drift["origin"] == "drift"
+    assert drift["required"] == "human" and drift["fingerprint"] and drift["call"] == resolution["call"]
+    ids = [resolution["id"], drift["id"]]
+    assert delivery.cli("answer", delivery.handoff, applied["attempt"], ids[1], "--source", "human",
+                        "--answer", "Keep the separate greeting file.") == {"accepted": True}
+    delivery.refuse(*resume, contains=("decision", ids[1]))
+    decision_hold(delivery, applied)
+    resume = decision_resume(applied, reversed(ids))
+    with paused_command(delivery, resume, route) as stale:
+        assert delivery.cli("status", run)["governingDecisions"] == ids
+        assert delivery.cli("stop", run)["ownerStopped"]
+        assert not stale.done()
+    stopped = competing_result(stale)
+    assert stopped["runId"] == run and stopped["ownerStopped"]
+    delivery.refuse(*resume, contains="--after-stop")
+    assert decision_hold(delivery, applied)["ownerStopped"]
+    # The second options read is the launch recheck. Restart both services before BB dispatch.
+    with paused_command(delivery, [*resume, "--after-stop"], route, 2) as lost:
+        saved = delivery.saved()[0]
+        reserved = saved["executions"][-1]
+        assert reserved["predecessor"] == run and saved["submission"]["state"] == "reserved"
+        assert not reserved.get("dispatchedAt") and not saved.get("boundRunId")
+        assert not saved.get("ownerStopped")
+        instance.restart()
+    assert lost.result().returncode != 0
+    pending = delivery.cli("status", reserved["id"])
+    assert pending["execution"]["state"] == "reserved" and not pending["checkoutReleased"]
+    delivery.observe(pending)
+    assert delivery.cli("advance", run)["runId"] == reserved["id"]
+    delivery.progress["operation"] = "dispatch-expiry"
+    until(lambda: time.time() >= saved["submission"]["leaseUntil"] / 1000, timeout=65)
+    delivery.refuse(*decision_resume(pending, ids[:1]), contains=("decision", "reserved"))
+    delivery.refuse(*decision_resume(pending, ids, "continue"), contains="operation")
+    return pending, ids
+
+
+def uncertain_decision(delivery, applied, pending, stale):
+    run = pending["runId"]
+    assert pending["execution"]["state"] == "held" and not pending["execution"].get("workerId")
+    dropped, = [e for e in boundary(delivery.root) if e["action"] == "spawn-reply-dropped"]
+    created, = [e for e in boundary(delivery.root) if e["action"] == "spawn-created" and e["metadata"] == dropped["metadata"]]
+    assert created["metadata"]["runId"] == run and created["metadata"]["attemptId"] == pending["attempt"]
+    # The stale caller's second inventory can see the new worker before it sees the winning reservation.
+    peer = stale.result()
+    if peer.returncode:
+        target = (f"Missing or conflicting BB identity for worker {created['worker']} "
+                  f"in Loop run {applied['runId']} for call {applied['execution']['callId']}")
+        assert target in peer.stderr + peer.stdout
+    else:
+        assert competing_result(stale)["runId"] == run
+    delivery.event("waiting", runId=run, stage="Revise")
+    request, = [e["data"] for e in delivery.history(created["worker"]) if e["type"] == "client/turn/requested"]
+    assert request["source"] == "spawn" and request["originPluginId"] == "openspec-loop"
+    saved = decision_hold(delivery, applied, expected_runs=3, spawns=3)
+    assert hashlib.sha256(request["input"][0]["text"].encode()).hexdigest() == saved["executions"][-1]["promptDigest"]
+    delivery.instance.restart()
+    delivery.progress["operation"] = "dispatch-expiry"
+    until(lambda: time.time() >= saved["submission"]["leaseUntil"] / 1000, timeout=65)
+    for command in (["status", run], ["advance", run], ["resume", run],
+                    decision_resume(pending, pending["governingDecisions"])):
+        same = delivery.cli(*command)
+        assert same["runId"] == run and same["execution"]["state"] == "held"
+        assert same["quarantine"]["reason"] == "ambiguous-dispatch" and not same["checkoutReleased"]
+        assert same["decisions"] == pending["decisions"]
+    assert not delivery.panel(same)["canStop"]
+    decision_hold(delivery, applied, expected_runs=3, spawns=3)
+
+
 def drift_case(delivery):
     (delivery.root / "apply-drift").touch()
     (delivery.root / "revise-drift-plan").touch()
@@ -632,14 +933,18 @@ def drift_case(delivery):
     assert applied["stopReason"]["evidence"] == decision["evidence"]
     assert applied["execution"]["acceptance"]["result"]["destination"] == "next"
     assert applied["execution"]["acceptance"]["stop"] and len(delivery.spawns()) == 2
-    assert (delivery.change / "tasks.md").read_text() == "- [ ] Create greeting.txt\n"
+    assert (delivery.change / "tasks.md").read_text() == "- [ ] Implement a different greeting\n"
+    drift, = applied["decisions"]
+    assert drift["id"] == decision["id"] and drift["required"] == "human" and drift["origin"] == "drift" and drift["fingerprint"]
     assert not (delivery.checkout / "greeting.txt").exists()
-    delivery.refuse("resume", delivery.handoff, contains=decision["id"])
+    scoped = decision_resume(applied, [decision["id"]])
+    delivery.refuse(*scoped, contains="Answer the pending decision")
     assert len(delivery.spawns()) == 2
     answer = "Keep the greeting contract and revise the implementation plan."
-    delivery.cli("answer", delivery.handoff, applied["attempt"], decision["id"], "--answer", answer)
+    delivery.cli("answer", delivery.handoff, applied["attempt"], decision["id"], "--source", "human", "--answer", answer)
+    delivery.refuse("resume", delivery.handoff, contains=("decision", "Decision"))
     assert len(delivery.spawns()) == 2
-    revised = delivery.cli("resume", delivery.handoff)
+    revised = delivery.cli(*scoped)
     delivery.retained(revised, "Revise", applied["runId"])
     delivery.observe(revised)
     archive = delivery.through(revised, ("Review", "Apply", "Verify", "Archive"))
@@ -649,6 +954,7 @@ def drift_case(delivery):
     record, _ = delivery.saved()
     assert record["reviewedDecision"] == record["revisedDecision"] == decision["id"]
     assert result["decision"]["answer"] == answer and len(delivery.spawns()) == 7
+    assert (Path(result["outcome"]["archive"]) / "tasks.md").read_text() == "- [x] Create greeting.txt\n"
 
 
 def closed_case(delivery, case):
@@ -850,19 +1156,7 @@ def archive_dispatch(delivery, control):
         assert len(delivery.spawns()) == 3
         if control == "predecessor":
             worker = verify["execution"]["workerId"]
-            if delivery.bb("thread", "show", worker)["thread"]["archivedAt"]:
-                delivery.bb("thread", "unarchive", worker)
-            (root / "hold-worker").touch()
-            delivery.bb("thread", "tell", worker, "LOOP_FIXTURE_HOLD")
-            delivery.bb("thread", "wait", worker, "--status", "active", "--timeout", "25s")
-            def accepted_hold():
-                observed = delivery.history(worker, time.monotonic() + 8)
-                holds = [row["data"]["requestId"] for row in observed if row["type"] == "client/turn/requested" and
-                         any(part.get("text") == "LOOP_FIXTURE_HOLD" for part in row["data"]["input"])]
-                return any(row["type"] == "turn/input/accepted" and row["data"].get("clientRequestId") in holds
-                           for row in observed)
-            delivery.progress["operation"] = "predecessor-hold"
-            until(accepted_hold, timeout=20)
+            hold_worker(delivery, worker)
             delivery.refuse("close", run, contains=worker)
             assert not delivery.saved()[0].get("closed") and delivery.panel(delivery.cli("status", run)) == view
         else:
@@ -1059,16 +1353,6 @@ def ownership_case(delivery):
     assert restored["execution"]["completion"] == stopped["execution"]["completion"]
     assert restored["execution"]["cancellation"] == stopped["execution"]["cancellation"]
     assert not restored["checkoutReleased"] and len(delivery.spawns()) == 1
-    decision = {"id": "fixture-decision", "question": "What evidence should resume carry?",
-                "evidence": "Recorded independently", "consequence": "Carry the exact owner answer", "planRevision": False}
-    db_path = root / "instance/plugins/openspec-loop/data.db"
-    with contextlib.closing(sqlite3.connect(db_path, timeout=5)) as db:
-        updated = db.execute("UPDATE workflow_handoffs SET body=json_set(body,'$.decision',json(?)) WHERE id=?",
-                             (json.dumps(decision), delivery.handoff))
-        assert updated.rowcount == 1
-        db.commit()
-    answer = '"' * 35000
-    delivery.cli("answer", delivery.handoff, stopped["attempt"], decision["id"], "--answer", answer)
     def move(to):
         with contextlib.closing(sqlite3.connect(root / "instance/bb.db", timeout=5)) as db:
             updated = db.execute("UPDATE threads SET environment_id=? WHERE id=?", (to, delivery.owner))
@@ -1085,7 +1369,6 @@ def ownership_case(delivery):
     (root / "pause-first").touch()
     resumed = delivery.cli("resume", delivery.handoff)
     delivery.retained(resumed, "Review", stopped["runId"])
-    assert delivery.saved()[0]["executions"][-1]["answers"][-1]["answer"] == answer
     assert resumed["attempt"] != stopped["attempt"] and len(delivery.spawns()) == 2
     assert not rpc(delivery.bb, root, "loopStopRun", dict(ownerThreadId=delivery.owner, runId=launch["runId"],
                    handoffId=delivery.handoff, target="running", workerId=worker))["cancellationRecorded"]
@@ -1137,9 +1420,7 @@ def retention_case(delivery):
     assert not record.get("closed") and not record["writerEvidence"]["grants"] and not holds
 
 
-def permission_case(delivery):
-    (delivery.root / "permission-probe").touch()
-    launch = delivery.start()
+def deny_permission(delivery, launch):
     worker = launch["execution"]["workerId"]
     def pending():
         events = delivery.instance.thread_events(worker)
@@ -1165,6 +1446,13 @@ def permission_case(delivery):
     assert ended["data"]["item"]["approvalStatus"] == "denied", operation
     assert all(row["data"]["item"]["status"] == "pending" for row in operation if row["type"] == "item/started")
     delivery.progress["permissionDenialVerified"] = True
+    return result, interaction, trace
+
+
+def permission_case(delivery):
+    (delivery.root / "permission-probe").touch()
+    launch = delivery.start()
+    result, interaction, trace = deny_permission(delivery, launch)
     refused = delivery.cli("advance", launch["runId"])
     assert refused["stopReason"]["kind"] == "permission" and interaction["id"] in refused["stopReason"]["evidence"]
     assert refused["runId"] == result["runId"] and not refused["checkoutReleased"] and len(delivery.spawns()) == 1
@@ -1228,12 +1516,14 @@ def run(root, case, control, progress, cleanup=None):
                 driver.wait("submission", lambda _: driver.handoff)
                 fresh_case(delivery, launch, driver)
                 return
-            ctx = parent(instance, permission="accept-edits") if control == "permission" else None
+            ctx = parent(instance, permission="accept-edits") if control in ("permission", "denied") else None
             delivery = Delivery(instance, progress, ctx)
             if case.startswith("verify-"):
                 verify_case(delivery, case)
             elif case == "apply-drift":
                 drift_case(delivery)
+            elif case in ("decision-race", "decision-uncertain"):
+                decision_case(delivery, "uncertain" if case == "decision-uncertain" else control)
             elif case in ("close-apply", "close-archive", "stale-release"):
                 closed_case(delivery, case)
             elif case in ("content", "mode"):
@@ -1272,6 +1562,8 @@ def run(root, case, control, progress, cleanup=None):
 
 
 def controls(case):
+    if case == "decision-race":
+        return ("expired", "conflict", "denied", "rejected")
     if case == "archive-dispatch":
         return ("rejected", "uncertain", "predecessor")
     if case == "node-free-path":
@@ -1311,7 +1603,8 @@ def main(argv=None):
             if error is not None:
                 failed = True
                 primary, details = progress["_failure"] if "_failure" in progress else (error, failure_details(progress, error))
-                summary.update(details, result="failed", expected=EXPECTED.get(case),
+                expected = {"conflict": "held-after-conflict", "denied": "held-after-denial"}.get(control, EXPECTED.get(case))
+                summary.update(details, result="failed", expected=expected,
                                cleanupFailed=primary is not error or bool(cleanup.get("errors")) or
                                any(value is False for value in cleanup_result.values()))
                 if "afterFailure" in progress:

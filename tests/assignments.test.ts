@@ -54,3 +54,16 @@ test("Archive reports a helper failure through the phase tool and ends the call"
   assert.match(prompt, /end-call.*end the turn/i);
   assert.doesNotMatch(prompt, /openspec_loop_phase observe/);
 });
+
+test("workers distinguish an omitted reconnect case from changed behavior", () => {
+  for (const entry of ["review", "revise", "apply", "verify"] as const) {
+    const prompt = assignment({ entry });
+    assert.match(prompt, /routine.*omitted.*agreed reconnect behavior/);
+    assert.match(prompt, /scope.*different reconnect behaviors/);
+    assert.match(prompt, /permission.*planRevision: false/);
+  }
+  const verify = assignment({ entry: "verify" });
+  assert.match(verify, /iterate.*only.*reviewed plan.*existing authority/);
+  assert.match(verify, /escalate.*plan correction.*more authority.*reproduced defect.*unmet requirement/);
+  assert.match(verify, /every established finding.*commands settle/);
+});

@@ -720,16 +720,17 @@ for (const recover of [false, true]) {
         evidence: "Acceptance criteria changed", consequence: "Review the revised plan independently" },
     });
     call.status = "succeeded";
-    f.api.answer("parent", id, review.args.attempt, current(f, id).decision!.id, "Revise.");
+    f.api.answer("parent", id, review.args.attempt, current(f, id).decision!.id, "Revise.", "human");
     f.snapshots.value = { ...f.snapshots.value, full: "changed-plan", plan: "revised", meaning: "revised" };
-    if (recover) f.hooks.environment = () => ({ status: "provisioning" });
-    const reservation = await f.api.resume("parent", id);
+    if (recover) f.hooks.environment = () => current(f, id).predecessor ? { status: "provisioning" } : {};
+    const scope = { operation: "revise" as const, decisions: [current(f, id).decision!.id], attempt: review.args.attempt };
+    const reservation = await f.api.resume("parent", review.boundRunId!, false, scope);
     if (recover) {
       assert.equal(reservation.state, "reserved");
       assert.equal(f.dispatches.length, 1);
       f.expireLease(id);
       delete f.hooks.environment;
-      assert.equal((await f.reload().resume("parent", reservation.runId)).runId, reservation.runId);
+      assert.equal((await f.reload().resume("parent", reservation.runId, false, { ...scope, attempt: reservation.attempt })).runId, reservation.runId);
       assert.equal(f.dispatches.length, 2);
     }
 
@@ -832,9 +833,9 @@ test("exact owner status shows the interrupted Revise hold after an answered pla
       evidence: "Acceptance criteria changed", consequence: "Review the revised plan independently" },
   });
   review.h.calls[0].status = "succeeded";
-  f.api.answer("parent", handoff, attempt, current(f, handoff).decision!.id, "Revise the plan.");
+  f.api.answer("parent", handoff, attempt, current(f, handoff).decision!.id, "Revise the plan.", "human");
   const answered = current(f, handoff).decision!;
-  await f.api.resume("parent", handoff);
+  await f.api.resume("parent", runId, false, { attempt, decisions: [answered.id], operation: "revise" });
   const revise = await runPhase(f, handoff);
   assert.equal(revise.stage, "Revise");
   const candidate = { ...f.snapshots.value, implementation: "partial implementation", full: "fixture-inspected" };
@@ -967,7 +968,7 @@ test("first clearance requires the adopted baseline after resume reserves the Re
     assert.deepEqual(inspection.interruptedBaseline, {
       decisionId: decision, candidateFingerprint: changed.full, adoptedFingerprint: adopted.full,
     });
-    assert.throws(() => f.api.answer("parent", handoff, resumed.attempt, decision, "Accept the edits"), /stale/i);
+    assert.throws(() => f.api.answer("parent", handoff, resumed.attempt, decision, "Accept the edits", "human"), /stale/i);
     await assert.rejects(f.api.resume("parent", handoff), /adopt|fingerprint/i);
     assert.equal(f.dispatches.length, 3);
     await f.api.adopt("parent", handoff, resumed.attempt, decision, changed.full);
@@ -1773,3 +1774,617 @@ for (const timing of ["advance", "clearance"] as const) {
     assert.equal(report.stopReason?.kind, "permission");
   });
 }
+
+test("ordinary resume preserves an interrupted repair budget", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, { destination: "iterate", reason: "missing case",
+    findings: [{ location: "spec", evidence: "missing", expected: "cover reconnect" }] });
+  await advanceTo(f, handoff, "revise");
+  const repair = await runPhase(f, handoff);
+  repair.h.calls[0].status = "failed";
+  await f.reload().resume("parent", handoff);
+  assert.equal(current(f, handoff).progress?.Review?.rounds, 1);
+});
+
+for (const changed of [false, true]) {
+  test("repeated escalation stops despite changed " + (changed ? "inputs" : "wording"), async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    const limit = changed ? 8 : 1;
+    for (let i = 0; i <= limit; i++) {
+      const { r } = await runPhase(f, handoff, { destination: "escalate", reason: "Inspect " + i },
+        { kind: "routine", question: "Question " + i, evidence: "Issue " + i, consequence: "Wait", planRevision: false });
+      const decision = current(f, handoff).decision!;
+      const api = f.reload();
+      api.answer("parent", handoff, r.args.attempt, decision.id, "Response " + i, "parent");
+      if (changed) f.snapshots.value.full = "fixture-input-" + i;
+      const action = api.resume("parent", r.boundRunId!, false,
+        { attempt: r.args.attempt, decisions: [decision.id], operation: "continue" });
+      if (i < limit) await action;
+      else await assert.rejects(action, /escalation.*call/i);
+    }
+    assert.equal(f.dispatches.length, limit + 1);
+  });
+}
+
+async function answeredApply(t: TestContext) {
+  const { f, id } = await reviewed(t);
+  const apply = await advanceTo(f, id, "apply");
+  const { h, thread } = await runPhase(f, id, { destination: "escalate", reason: "Omitted reconnect case" },
+    { kind: "routine", question: "Revise?", evidence: "Missing test", consequence: "Add case", planRevision: true });
+  const decision = current(f, id).decision!;
+  f.api.answer("parent", id, apply.args.attempt, decision.id, "Add the case.", "parent");
+  const scope = { attempt: apply.args.attempt, decisions: [decision.id], operation: "revise" as const };
+  const run = h.run.id;
+  const resume = (api = f.reload()) => api.resume("parent", run, false, scope);
+  return { f, id, scope, run, thread, resume };
+}
+
+test("a lost answer and two concurrent decision resumes reserve one successor", async t => {
+  const { f, id, scope, run, resume } = await answeredApply(t);
+  const peer = f.reload();
+  const status = (await peer.status("parent", run))!;
+  assert.equal(status.decisions[0].state, "answered");
+  assert.throws(() => peer.answer("parent", id, scope.attempt, scope.decisions[0], "Replace", "human"), /Stale/);
+  await assert.rejects(peer.resume("parent", run), /governing decision/);
+  await assert.rejects(peer.resume("parent", run, true), /Verify-only/);
+  await assert.rejects(peer.resume("parent", run, false, { ...scope, afterStop: true }), /after-stop/);
+  await Promise.all([resume(), resume(peer), peer.advance("parent", run)]);
+  const saved = current(f, id);
+  assert.equal(saved.answers?.length, 1);
+  assert.equal(saved.executions?.length, 3);
+  assert.equal(saved.decisions![0].reserved?.run, saved.boundRunId);
+  assert.equal(saved.predecessor, run);
+  assert.equal(f.dispatches.length, 3);
+  await assert.rejects(resume(), /exact current/);
+  await runPhase(f, id, accepted);
+  assert.equal((await peer.status("parent", run))!.decisions[0].state, "delivered");
+  assert.equal(current(f, id).writerEvidence.grants.length, 3);
+});
+
+function denial(worker: string, request = "spawn") {
+  return {
+    id: "fixture-denial", seq: 1, threadId: worker, type: "system/permissionGrant/lifecycle", createdAt: 3,
+    scope: lifecycleEvents(worker, request)[1].scope,
+    data: { interactionId: "fixture-denial", status: "resolved", resolution: { decision: "deny" } },
+  };
+}
+
+for (const source of ["original", "final", "pending then denied", "pending then allowed", "worker"] as const) {
+  test("Apply drift keeps the " + source + " permission evidence separate from human authority", async t => {
+    const { f, id } = await reviewed(t);
+    const { args: { attempt } } = await advanceTo(f, id, "apply");
+    const { h, thread } = await runPhase(f, id);
+    f.snapshots.value = { ...f.snapshots.value, mainSpecs: "new criteria", full: "changed" };
+    let reads = 0;
+    f.hooks.snapshot = () => { reads++; return f.snapshots.value; };
+    f.hooks.events = worker => {
+      if (worker !== thread || source === "worker" || (source === "final" && reads < 2)) return [];
+      const event = denial(worker);
+      if (source.startsWith("pending") && reads < 2)
+        return [{ ...event, data: { interactionId: event.id, status: "pending" } }];
+      if (source === "pending then allowed") event.data.resolution.decision = "allow";
+      return [event];
+    };
+    const reported = source === "worker";
+    await phaseCall(f, thread, { action: "result", handoff: id, attempt, phase: "Apply",
+      ...(reported ? { result: { destination: "escalate", reason: "Permission required" },
+        decision: { kind: "permission", question: "Approve?", evidence: "BB permission denied",
+          consequence: "Blocked", planRevision: false } } : { result: accepted }) });
+    h.calls[0].status = "succeeded";
+    delete f.hooks.snapshot;
+    delete f.hooks.events;
+    const peer = f.reload();
+    const status = (await peer.status("parent", h.run.id))!;
+    const blocker = status.execution.acceptance?.blocker;
+    assert.ok(blocker?.kind === "permission");
+    const [drift] = status.decisions;
+    assert.equal(drift.origin, "drift");
+    const answer = () => peer.answer("parent", id, attempt, drift.id, "Reconcile", "human");
+    const revise = () => peer.resume("parent", h.run.id, false, { attempt, decisions: [drift.id], operation: "revise" });
+    if (reported || source === "pending then allowed") {
+      answer();
+      await revise();
+      await runPhase(f, id, accepted);
+      assert.equal(current(f, id).writerEvidence.grants.length, 3);
+      assert.equal(f.dispatches.length, 3);
+    } else {
+      assert.throws(answer, /Stale|denied/);
+      await assert.rejects(revise(), /Answer|denied/);
+      assert.equal(current(f, id).writerEvidence.grants.length, 2);
+      assert.equal(f.dispatches.length, 2);
+    }
+    assert.equal(blocker.denied, reported ? undefined : source !== "pending then allowed");
+  });
+}
+
+test("a denial seen on a completed escalation prevents opening a substitute question", async t => {
+  const f = harness(t);
+  const { handoff, runId, attempt } = (await f.api.start("parent", request))!;
+  const { thread } = await runPhase(f, handoff, { destination: "escalate", reason: "Missing case" });
+  f.hooks.events = worker => worker === thread ? [denial(worker)] : [];
+  assert.equal((await f.reload().status("parent", runId))?.stopReason?.kind, "permission");
+  delete f.hooks.events;
+  assert.throws(() => f.api.question("parent", runId, attempt, {
+    kind: "routine", question: "Revise?", evidence: "Missing case", consequence: "Add case", planRevision: true,
+  }));
+  assert.equal(current(f, handoff).decision, undefined);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("settlement retains a denial even when another interaction is pending", async t => {
+  const { f, id, run, thread, resume } = await answeredApply(t);
+  // Only the full settlement read sees these interactions.
+  f.hooks.queue = () => {
+    f.hooks.events = worker => worker === thread ? [
+      { ...denial(worker), id: "fixture-pending", data: { interactionId: "fixture-pending", status: "pending" } },
+      { ...denial(worker), seq: 2 },
+    ] : [];
+    return [];
+  };
+  await f.reload().status("parent", run);
+  delete f.hooks.events;
+  delete f.hooks.queue;
+  assert.equal(currentExecution(current(f, id))?.latePermission?.interactionId, "fixture-denial");
+  await assert.rejects(resume(), /BB permission denied/);
+  assert.equal(f.dispatches.length, 2);
+});
+
+for (const race of ["stop", "inspection", "conflict", "denied", "peer denial", "unsettled"] as const) {
+  test("scoped resume competes with " + race, async t => {
+    const { f, id, scope, run, thread, resume } = await answeredApply(t);
+    const peer = f.reload();
+    f.hooks.execution = async () => {
+      delete f.hooks.execution;
+      if (race === "stop") await peer.stop("parent", run);
+      if (race === "denied" || race === "peer denial")
+        f.hooks.events = worker => worker === thread ? [denial(worker)] : [];
+      if (race === "unsettled") f.hooks.queue = worker => worker === thread ? [{ id: "additional" }] : [];
+      if (race === "conflict") f.hooks.events = worker => worker === thread ? lifecycleEvents(worker, "another") : [];
+      const status = await peer.status("parent", run);
+      if (race === "peer denial") assert.equal(status?.stopReason?.kind, "permission");
+      if (race === "conflict" || race === "peer denial") delete f.hooks.events;
+      return { model: "fixture", reasoningLevel: "medium", permissionMode: "accept-edits" };
+    };
+    if (race === "peer denial") await assert.rejects(resume(), /changed concurrently|BB permission denied/);
+    else if (race === "conflict") await assert.rejects(resume(), /changed concurrently|conflict/);
+    else if (race === "denied") await assert.rejects(resume(), /BB permission denied/);
+    else if (race === "unsettled") await assert.rejects(resume(), /queued work/);
+    else await resume();
+    const saved = current(f, id);
+    assert.equal(f.dispatches.length, race === "inspection" ? 3 : 2);
+    assert.equal(saved.writerEvidence.grants.length, 2);
+    assert.equal(saved.answers?.length, 1);
+    assert.equal(!!saved.decisions![0].reserved, race === "inspection");
+    if (race === "stop") {
+      assert.equal(saved.ownerStopped, true);
+      await assert.rejects(resume(), /after-stop/);
+      await peer.resume("parent", run, false, { ...scope, afterStop: true });
+      assert.equal(f.dispatches.length, 3);
+    }
+    if (race === "conflict") assert.equal(currentExecution(saved)?.dispatchObservation?.kind, "conflict");
+    if (race === "denied" || race === "peer denial") {
+      assert.equal(currentExecution(saved)?.latePermission?.interactionId, "fixture-denial");
+      await assert.rejects(resume(), /BB permission denied/);
+      assert.equal(f.dispatches.length, 2);
+    }
+  });
+}
+
+for (const exact of [true, false]) {
+  const turn = exact ? "original" : "other";
+  test("initial inspection merges " + turn + " turn denial against racing settlement", async t => {
+    const f = harness(t);
+    const { handoff, runId, attempt } = (await f.api.start("parent", request))!;
+    const { h, thread } = await runPhase(f, handoff);
+    const decision = { kind: "routine", question: "Revise?", evidence: "Missing test", consequence: "Add case", planRevision: true };
+    await phaseCall(f, thread, { action: "result", phase: "Review", handoff, attempt,
+      result: { destination: "escalate", reason: "Missing case" }, decision });
+    h.calls[0].status = "succeeded";
+    f.hooks.events = async worker => {
+      delete f.hooks.events;
+      const clean = await f.reload().status("parent", runId);
+      assert.equal(clean?.stopReason?.kind, "revision");
+      return [denial(worker, exact ? "spawn" : "another")];
+    };
+    const seen = (await f.api.status("parent", runId))!;
+    const saved = current(f, handoff);
+    assert.equal(seen.stopReason?.kind, exact ? "permission" : "revision");
+    assert.equal(currentExecution(saved)?.latePermission?.interactionId, exact ? "fixture-denial" : undefined);
+    const answer = () => f.api.answer("parent", handoff, attempt, saved.decision!.id, "Add test", "parent");
+    if (exact) assert.throws(answer, /Stale/);
+    else answer();
+    assert.equal(f.dispatches.length, 1);
+  });
+
+  test("inspection of the " + turn + " turn during decision clearance", async t => {
+    const { f, id, run, thread, resume } = await answeredApply(t);
+    await resume();
+    f.hooks.writable = async () => {
+      delete f.hooks.writable;
+      f.hooks.events = worker => worker === thread ? [denial(worker, exact ? "spawn" : "another")] : [];
+      await f.reload().status("parent", run);
+      delete f.hooks.events;
+      return true;
+    };
+    if (exact) {
+      await assert.rejects(runPhase(f, id), /changed concurrently|BB permission denied/);
+      await assert.rejects(runPhase(f, id), /BB permission denied/);
+    } else await runPhase(f, id);
+    const saved = current(f, id);
+    assert.equal(saved.executions![1].latePermission?.worker, exact ? thread : undefined);
+    assert.equal(saved.writerEvidence.grants.length, exact ? 2 : 3);
+    assert.equal(!!saved.decisions![0].delivered, !exact);
+    assert.equal(f.dispatches.length, 3);
+  });
+}
+
+for (const failure of ["expired", "rejected", "cancelled", "lost", "interrupted"] as const) {
+  test("scoped reservation retains its answers after " + failure, async t => {
+    const { f, id, run, scope, resume } = await answeredApply(t);
+    if (failure === "rejected") f.hooks.providers = () => current(f, id).predecessor === run ? [] : undefined;
+    if (failure === "expired" || failure === "cancelled")
+      f.hooks.environment = () => current(f, id).predecessor === run ? { status: "provisioning" } : {};
+    if (failure === "lost") f.hooks.afterSpawn = () => { throw Error("Lost reply"); };
+    const queued = await resume();
+    delete f.hooks.environment;
+    delete f.hooks.providers;
+    const peer = f.reload();
+    if (failure === "cancelled") await peer.stop("parent", queued.runId);
+    if (failure === "interrupted") f.publish(id, "Revise").calls[0].status = "failed";
+    f.expireLease(id);
+    const retry = { ...scope, attempt: queued.attempt, afterStop: failure === "cancelled" };
+    const recover = () => peer.resume("parent", queued.runId, false, retry);
+    const dispatches = f.dispatches.length;
+    if (failure === "lost") {
+      assert.equal((await recover()).runId, queued.runId);
+      assert.equal(f.dispatches.length, dispatches);
+      assert.equal(current(f, id).decisions![0].delivered, undefined);
+      return;
+    }
+    await assert.rejects(peer.resume("parent", queued.runId), /governing decision/);
+    await assert.rejects(peer.resume("parent", queued.runId, false, { ...retry, operation: "continue" }), /operation/);
+    assert.equal(f.dispatches.length, dispatches);
+    const recovered = await recover();
+    assert.equal(recovered.runId === queued.runId, failure === "expired");
+    assert.equal(recovered.execution.predecessor, failure === "expired" ? run : queued.runId);
+    assert.equal(f.dispatches.length, dispatches + 1);
+    const saved = current(f, id);
+    assert.equal(saved.decisions![0].reserved?.run, queued.runId);
+    assert.equal(saved.answers?.length, 1);
+    if (failure === "rejected") assert.equal((await peer.status("parent", queued.runId))?.submissionDiagnostic, queued.submissionDiagnostic);
+    const before = f.snapshots.value;
+    f.snapshots.value = { ...before, full: "changed" };
+    await assert.rejects(runPhase(f, id), /changed since reservation/);
+    assert.equal(current(f, id).writerEvidence.grants.length, 2);
+    f.snapshots.value = before;
+    await runPhase(f, id, accepted);
+    assert.equal(current(f, id).decisions![0].delivered?.run, recovered.runId);
+    assert.equal(current(f, id).writerEvidence.grants.length, 3);
+  });
+}
+
+for (const timing of ["launch", "expired", "recovery", "begin", "final clearance", "fingerprint only"] as const) {
+  test("reserved decision preserves input evidence at " + timing, async t => {
+    const { f, id, run, scope, resume } = await answeredApply(t);
+    const before = f.snapshots.value;
+    const changed = { ...before, full: "changed", ...(timing === "fingerprint only" ? {} :
+      timing === "final clearance" ? { meaning: "new plan" } : { mainSpecs: "new criteria" }) };
+    const unsent = timing === "launch" || timing === "expired" || timing === "fingerprint only";
+    if (timing === "launch") {
+      f.hooks.snapshot = () => current(f, id).predecessor === run ? changed : before;
+      await assert.rejects(resume(), /changed|Owner decision/);
+      delete f.hooks.snapshot;
+    } else {
+      if (unsent) f.hooks.environment = () => current(f, id).predecessor === run ? { status: "provisioning" } : {};
+      await resume();
+      delete f.hooks.environment;
+    }
+    const reserved = current(f, id);
+    const e = currentExecution(reserved)!;
+    const retry = () => f.reload().resume("parent", e.id, false, { ...scope, attempt: e.attempt });
+    if (unsent) f.expireLease(id);
+    if (timing === "final clearance") f.hooks.writable = () => { f.snapshots.value = changed; return true; };
+    else f.snapshots.value = changed;
+    if (timing === "begin" || timing === "final clearance")
+      await assert.rejects(runPhase(f, id), /changed|Owner decision/);
+    if (!unsent) f.publish(id, "Revise").calls[0].status = "failed";
+    if (timing !== "launch" && timing !== "begin" && timing !== "final clearance")
+      await assert.rejects(retry(), /changed|Owner decision|baseline decision/);
+    delete f.hooks.writable;
+    f.snapshots.value = before;
+    if (timing === "fingerprint only") {
+      await retry();
+      await runPhase(f, id, accepted);
+      assert.equal(current(f, id).decisions?.length, 1);
+      assert.equal(current(f, id).writerEvidence.grants.length, 3);
+      assert.equal(f.dispatches.length, 3);
+      return;
+    }
+    await assert.rejects(retry(), /governing decision|observed drift/);
+    const saved = current(f, id);
+    const [original, drift] = saved.decisions!;
+    assert.deepEqual(original, reserved.decisions![0]);
+    assert.deepEqual(saved.answers, reserved.answers);
+    assert.deepEqual(saved.decisionSources?.[original.id], reserved.decisionSources?.[original.id]);
+    assert.equal(drift.origin, "drift");
+    assert.equal(drift.required, "human");
+    assert.equal(drift.fingerprint, changed.full);
+    assert.equal(drift.run, e.id);
+    assert.equal(drift.reserved, undefined);
+    if (timing === "final clearance") {
+      f.snapshots.value = changed;
+      f.api.answer("parent", id, e.attempt, drift.id, "Reconcile", "human");
+      await assert.rejects(f.reload().resume("parent", e.id, false, {
+        ...scope, attempt: e.attempt, decisions: [...scope.decisions, drift.id],
+      }), /changed since reservation/);
+    }
+    const held = current(f, id);
+    assert.equal(held.args.binding, reserved.args.binding);
+    assert.equal(held.clearance, undefined);
+    assert.equal(held.writerEvidence.grants.length, 2);
+    assert.equal(f.dispatches.length, unsent ? 2 : 3);
+  });
+}
+
+test("an interrupted authorized plan edit returns to Revise while further canonical drift requires direction", async t => {
+  const { f, id, resume } = await answeredApply(t);
+  const started = await resume();
+  const writer = await runPhase(f, id);
+  f.snapshots.value = { ...f.snapshots.value, meaning: "partial correction", full: "partial" };
+  writer.h.calls[0].status = "failed";
+  const revised = await f.reload().resume("parent", started.runId);
+  assert.equal(revised.phase, "Revise");
+  assert.equal(current(f, id).interrupted?.grant?.call, writer.h.calls[0].id);
+  assert.equal(current(f, id).decisions?.length, 1);
+  await runPhase(f, id, accepted);
+  await advanceTo(f, id, "review");
+  f.snapshots.value = { ...f.snapshots.value, mainSpecs: "unexpected criteria", full: "unexpected" };
+  await assert.rejects(runPhase(f, id), /Owner decision required/);
+  const held = current(f, id);
+  assert.equal(held.decisions?.at(-1)?.origin, "drift");
+  assert.equal(held.reviewed, undefined);
+  assert.equal(held.applied, undefined);
+  assert.equal(held.clearance, undefined);
+  assert.equal(held.writerEvidence.grants.length, 4);
+});
+
+for (const stage of ["advance", "verify-only", "clearance", "result", "final result"] as const) {
+  test("restoration retains observed scope drift at " + stage, async t => {
+    const { f, id } = await reviewed(t);
+    await advanceTo(f, id, "apply");
+    const apply = await runPhase(f, id, accepted);
+    const original = f.snapshots.value;
+    const changed = { ...original, full: "unapproved", meaning: "unapproved requirement" };
+    let act: () => Promise<unknown>;
+    if (stage === "advance") {
+      act = () => f.reload().advance("parent", apply.h.run.id);
+    } else {
+      await advanceTo(f, id, "verify");
+      if (stage === "clearance") act = () => runPhase(f, id);
+      else {
+        const { h, thread, r } = await runPhase(f, id);
+        if (stage === "verify-only") {
+          h.calls[0].status = "failed";
+          f.snapshots.value = changed;
+          const status = (await f.api.status("parent", h.run.id))!;
+          assert.equal(status.recovery?.kind, "blocked");
+          assert.deepEqual(status.governingDecisions, [], "inspection must not open a decision");
+          f.snapshots.value = original;
+          act = () => f.reload().resume("parent", h.run.id, true);
+        } else {
+          act = () => phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt,
+            phase: "Verify", result: accepted });
+        }
+      }
+    }
+    const before = current(f, id);
+    const count = f.dispatches.length;
+    const read = stage === "clearance" || stage === "final result" ? 2 : 1;
+    let reads = 0;
+    f.hooks.snapshot = () => ++reads === read ? changed : original;
+    await assert.rejects(act());
+    delete f.hooks.snapshot;
+    const [drift] = current(f, id).decisions ?? [];
+    assert.equal(drift?.origin, "drift");
+    assert.equal(drift.required, "human");
+    assert.equal(drift.fingerprint, changed.full);
+    assert.equal(drift.call, currentExecution(before)!.call);
+    if (stage === "advance") await act();
+    else await assert.rejects(act(), /pending|decision|drift/);
+    const saved = current(f, id);
+    assert.deepEqual(saved.decisions, [drift]);
+    assert.deepEqual(saved.writerEvidence.grants, before.writerEvidence.grants);
+    assert.deepEqual(saved.acceptances, before.acceptances);
+    assert.equal(f.dispatches.length, count);
+  });
+}
+
+for (const mode of ["advance", "verify-only"] as const) {
+  test("expired " + mode + " observes drift before checking reserved inputs", async t => {
+    const { f, id } = await reviewed(t);
+    await advanceTo(f, id, "apply");
+    const apply = await runPhase(f, id, accepted);
+    const verifyOnly = mode === "verify-only";
+    if (verifyOnly) {
+      await advanceTo(f, id, "verify");
+      const verify = await runPhase(f, id);
+      verify.h.calls[0].status = "failed";
+      await f.api.status("parent", id);
+    }
+    const count = f.dispatches.length;
+    f.hooks.environment = () => ({ status: "provisioning" });
+    const reserved = verifyOnly ? await f.api.resume("parent", id, true) : await f.api.advance("parent", apply.h.run.id);
+    assert.equal(reserved.state, "reserved");
+    delete f.hooks.environment;
+    f.expireLease(id);
+    const resume = () => f.reload().resume("parent", reserved.runId, verifyOnly);
+    const before = f.snapshots.value;
+    f.snapshots.value = { ...before, full: "changed", mainSpecs: "new criteria" };
+    await assert.rejects(resume(), /Owner decision/);
+    f.snapshots.value = before;
+    await assert.rejects(resume(), /governing decision/);
+    const saved = current(f, id);
+    assert.equal(saved.decisions?.at(-1)?.origin, "drift");
+    assert.equal(currentExecution(saved)?.dispatchedAt, undefined);
+    assert.equal(f.dispatches.length, count);
+  });
+}
+
+for (const changedRead of [1, 2]) {
+  test("Apply result retains a transient canonical change on read " + changedRead, async t => {
+    const { f, id } = await reviewed(t);
+    const { args: { attempt } } = await advanceTo(f, id, "apply");
+    const { thread, h } = await runPhase(f, id);
+    const submit = () => phaseCall(f, thread, {
+      action: "result", handoff: id, attempt, phase: "Apply",
+      result: { destination: "escalate", reason: "Missing case" },
+      decision: { kind: "routine", question: "Revise?", evidence: "Missing case", consequence: "Add case", planRevision: true },
+    });
+    let reads = 0;
+    const changed = { ...f.snapshots.value, full: "changed", mainSpecs: "new criteria" };
+    f.hooks.snapshot = () => ++reads === changedRead ? changed : f.snapshots.value;
+    await assert.rejects(submit());
+    delete f.hooks.snapshot;
+    const observed = current(f, id).decisions?.[0];
+    assert.equal(observed?.origin, "drift");
+    assert.equal(observed.fingerprint, changed.full);
+    await submit();
+    h.calls[0].status = "succeeded";
+    const peer = f.reload();
+    const status = (await peer.status("parent", h.run.id))!;
+    assert.equal(status.decisions.length, 2);
+    const routine = status.decisions.find(d => d.origin === "worker")!;
+    peer.answer("parent", id, attempt, routine.id, "Add case", "parent");
+    await assert.rejects(peer.resume("parent", h.run.id, false, {
+      attempt, decisions: [routine.id], operation: "revise",
+    }), /observed drift|governing decision/);
+    const saved = current(f, id);
+    assert.deepEqual(saved.decisions?.find(d => d.origin === "drift"), observed);
+    assert.equal(saved.applied, undefined);
+    assert.equal(f.dispatches.length, 2);
+    f.snapshots.value = changed;
+    peer.answer("parent", id, attempt, observed.id, "Reconcile", "human");
+    const revised = await peer.resume("parent", h.run.id, false, {
+      attempt, decisions: [routine.id, observed.id], operation: "revise",
+    });
+    assert.equal(revised.phase, "Revise");
+    await runPhase(f, id, accepted);
+    assert.ok(current(f, id).decisions?.every(d => d.delivered?.run === revised.runId));
+  });
+}
+
+for (const stage of ["opened", "result", "authorized edit"] as const) {
+  test("Revise scope at " + stage, async t => {
+    const { f, id, resume } = await answeredApply(t);
+    const { attempt, execution } = await resume();
+    const submit = (action: string) => phaseCall(f, execution.workerId!, {
+      handoff: id, attempt, phase: "Revise", action, ...(action === "result" && { result: accepted }),
+    });
+    await submit("begin");
+    if (stage !== "opened") await submit("opened");
+    const original = f.snapshots.value;
+    if (stage === "authorized edit") {
+      f.snapshots.value = { ...original, full: "new plan", meaning: "authorized revision" };
+      await submit("result");
+      assert.equal(current(f, id).decisions?.length, 1);
+      assert.equal(current(f, id).revisionBaseline?.full, "new plan");
+    } else {
+      f.snapshots.value = { ...original, full: "new criteria", mainSpecs: "changed" };
+      await assert.rejects(submit(stage));
+      f.snapshots.value = original;
+      f.api = f.reload();
+      assert.equal(current(f, id).decisions?.at(-1)?.origin, "drift");
+      await assert.rejects(submit(stage), /decision|drift/);
+      assert.equal(current(f, id).revisedDecision, undefined);
+    }
+    assert.equal(f.dispatches.length, 3);
+  });
+}
+
+for (const interrupted of [false, true]) for (const rollback of [false, true]) {
+  const operation = interrupted ? "interruption" : "result";
+  const change = rollback ? "rejects a rollback" : "preserves the Apply patch";
+  test("a later Revise " + operation + " " + change + " after an interrupted correction", async t => {
+    const { f, id, resume } = await answeredApply(t);
+    const started = await resume();
+    const first = await runPhase(f, id);
+    const trusted = f.snapshots.value;
+    f.snapshots.value = { ...trusted, meaning: "partial correction", full: "partial" };
+    first.h.calls[0].status = "failed";
+    await f.reload().resume("parent", started.runId);
+    await runPhase(f, id, accepted);
+    await advanceTo(f, id, "review");
+    await runPhase(f, id, accepted);
+    await advanceTo(f, id, "apply");
+    const apply = await runPhase(f, id);
+    const prior = f.snapshots.value;
+    const patch = { ...prior, implementation: "new code", full: "with patch" };
+    f.snapshots.value = patch;
+    const attempt = apply.r.args.attempt;
+    await phaseCall(f, apply.thread, { action: "result", handoff: id, attempt, phase: "Apply",
+      result: { destination: "escalate", reason: "Second missing case" },
+      decision: { kind: "routine", question: "Cover retry?", evidence: "Missing test", consequence: "Add case", planRevision: true } });
+    apply.h.calls[0].status = "succeeded";
+    const decision = current(f, id).decision!.id;
+    f.api.answer("parent", id, attempt, decision, "Add retry coverage.", "parent");
+    await f.reload().resume("parent", apply.h.run.id, false, { attempt, decisions: [decision], operation: "revise" });
+    const later = await runPhase(f, id);
+    const grants = current(f, id).writerEvidence.grants;
+    assert.equal(current(f, id).clearance?.before.full, patch.full);
+    if (rollback) f.snapshots.value = prior;
+    if (interrupted) {
+      later.h.calls[0].status = "failed";
+      const recover = () => f.reload().resume("parent", later.h.run.id);
+      if (rollback) {
+        await assert.rejects(recover(), /pending baseline/);
+        await assert.rejects(recover(), /Adopt/);
+        assert.equal(current(f, id).boundRunId, later.h.run.id);
+        assert.deepEqual(current(f, id).writerEvidence.grants, grants);
+        f.snapshots.value = patch;
+      }
+      assert.equal((await recover()).phase, "Revise");
+      assert.equal(current(f, id).interrupted?.grant?.call, later.h.calls[0].id);
+      assert.equal(current(f, id).interrupted?.before?.full, patch.full);
+      await runPhase(f, id, accepted);
+    } else {
+      const result = () => phaseCall(f, later.thread, { action: "result", handoff: id,
+        attempt: later.r.args.attempt, phase: "Revise", result: accepted });
+      if (rollback) {
+        await assert.rejects(result(), /Planning changed/);
+        assert.equal(current(f, id).latest?.call, apply.h.calls[0].id);
+        f.snapshots.value = patch;
+      }
+      await result();
+      later.h.calls[0].status = "succeeded";
+    }
+    const review = await advanceTo(f, id, "review");
+    assert.equal(review.args.interrupted?.trusted?.full, trusted.full);
+    assert.deepEqual(review.writerEvidence.grants.slice(0, grants.length), grants);
+    assert.equal(review.revisionBaseline?.full, patch.full);
+    await runPhase(f, id, accepted);
+    assert.equal(current(f, id).reviewedDecision, decision);
+    assert.equal(current(f, id).reviewed?.full, patch.full);
+  });
+}
+
+test("an interrupted correction still protects the implementation after recovery and before clearance", async t => {
+  const { f, id, resume } = await answeredApply(t);
+  const started = await resume();
+  const writer = await runPhase(f, id);
+  writer.h.calls[0].status = "failed";
+  const recovered = await f.reload().resume("parent", started.runId);
+  const before = f.snapshots.value;
+  f.snapshots.value = { ...before, implementation: "unaccounted code", full: "unaccounted" };
+  await assert.rejects(runPhase(f, id), /changed after Revise recovery/);
+  const saved = current(f, id);
+  assert.equal(saved.boundRunId, recovered.runId);
+  assert.equal(saved.interrupted?.before?.implementation, before.implementation);
+  assert.equal(saved.revisedDecision, undefined);
+  assert.equal(saved.clearance, undefined);
+  assert.equal(saved.writerEvidence.grants.length, 3);
+  f.snapshots.value = before;
+  await runPhase(f, id, accepted);
+  assert.equal(current(f, id).writerEvidence.grants.length, 4);
+});

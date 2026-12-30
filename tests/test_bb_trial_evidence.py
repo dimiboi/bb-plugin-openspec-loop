@@ -51,3 +51,47 @@ class TrialEvidenceTests(unittest.TestCase):
                 rows = copy.deepcopy(self.events)
                 rows[index]["data"][field] = value
                 phase_observation(None, self.attempt, events=rows)
+
+    def test_verify_timing_uses_first_call_and_saved_acceptance_with_separate_commands(self):
+        from bb_trial_evidence import verification_timing
+        runs = [dict(phase="Verify", runId=run, dispatch=dict(startedAt=start))
+                for run, start in (("first", 10), ("second", 60))]
+        findings = dict(phase="Verify", at=40, result=dict(destination="escalate", findings=[{}]))
+        clean = dict(phase="Verify", at=95, result=dict(destination="next", findings=[]))
+        commands = [dict(action="verify-command", runId="first", start=start, end=end, status=0,
+                         command="private-command") for start, end in [(17, 26), (12, 21)]]
+        times = verification_timing(runs, [findings, clean], commands)
+        self.assertEqual((times["firstFindingMs"], times["cleanAcceptanceMs"]), (30, 85))
+        self.assertEqual([row["elapsedMs"] for row in times["commands"]], [9, 9])
+        self.assertEqual(times["commandOverlapMs"], 4)
+        self.assertNotIn("private-command", str(times))
+        self.assertEqual(verification_timing(runs[:1], [clean], [])["firstFindingMs"], "absent")
+        self.assertEqual(verification_timing(runs[:1], [findings], [])["cleanAcceptanceMs"], "not-reached")
+        del runs[0]["dispatch"]["startedAt"]
+        del commands[0]["end"]
+        times = verification_timing(runs, [findings, clean], commands)
+        for key in ("firstFindingMs", "cleanAcceptanceMs", "commandOverlapMs"):
+            self.assertEqual(times[key], "unavailable")
+
+    def test_cli_and_failed_observations_cannot_stand_in_for_rendering(self):
+        from bb_trial_evidence import observed_widget
+        from types import SimpleNamespace
+        self.assertEqual(observed_widget(object(), "repair", []), "unavailable")
+        for value in (True, 0, 2):
+            with self.assertRaises(AssertionError):
+                observed_widget(SimpleNamespace(observe_widget=lambda *_: value), "repair", [])
+        self.assertEqual(observed_widget(SimpleNamespace(observe_widget=lambda *_: 1), "repair", []), 1)
+
+    def test_interventions_require_complete_histories_and_known_actors(self):
+        from bb_trial_evidence import interaction_counts
+        from bb_live_probe import classify_interventions
+        events = [event("client/turn/requested", 1), event("client/turn/requested", 2, actor={"kind": "user"}),
+                  event("system/permissionGrant/lifecycle", 3, interaction={
+                      "id": "test", "resolution": {"actor": {"kind": "user"}}})]
+        attribution = classify_interventions({"parent": events})
+        self.assertEqual(interaction_counts(attribution, False, 2, 3), {})
+        self.assertEqual(interaction_counts(attribution, True, 2, 3), dict(
+            scriptedOwnerInputs=2, injectedNoticeInputs=3, humanInputs=1, nativeInteractions=1))
+        events.append(event("client/turn/requested", 4))
+        self.assertEqual(interaction_counts(classify_interventions({"parent": events}), True, 2, 3),
+                         dict(scriptedOwnerInputs=2, injectedNoticeInputs=3))

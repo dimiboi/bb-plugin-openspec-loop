@@ -65,6 +65,13 @@ const outcomeLabels: Record<NonNullable<LoopRunView["outcome"]>, string> = {
   escalate: "Needs owner attention",
 };
 
+const decisionLabels = {
+  unanswered: "Awaiting an answer",
+  answered: "Answered, awaiting resume",
+  reserved: "Reserved, awaiting clearance",
+  delivered: "Answer delivered",
+};
+
 const blockerLabels: Record<NonNullable<LoopRunView["blocker"]>, string> = {
   "native-review": "OpenSpec review blocked",
   "native-archive": "OpenSpec archive blocked",
@@ -249,6 +256,7 @@ function Attempt({ run, expanded = false }: { run: LoopRunView; expanded?: boole
     {run.cancellation && <p>{cancellationLabels[run.cancellation]}</p>}
     {run.outcome && <p>Loop result · {outcomeLabels[run.outcome]}</p>}
     {run.blocker && <p className="text-warning-text">{blockerLabels[run.blocker]}</p>}
+    {run.decisionStates?.map((state, index) => <p key={index}>Decision {index + 1} · {decisionLabels[state]}</p>)}
     {run.clearanceRefused && <p>Clearance refusal recorded</p>}
     <code className="block break-all text-2xs text-muted-foreground">{run.runId}</code>
     {expanded && <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-muted-foreground">

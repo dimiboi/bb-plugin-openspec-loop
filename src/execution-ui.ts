@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { closeoutRows } from "./closeout.ts";
-import { AncestryConflict, attemptChain, currentExecution, deliveryDisposition, pendingRevision } from "./execution-projection.ts";
+import { AncestryConflict, attemptChain, currentExecution, deliveryDisposition, governing, pendingRevision } from "./execution-projection.ts";
 import type { Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
 import { executionView, type PhaseExecution } from "./execution-record.ts";
@@ -33,6 +33,7 @@ function runView(run: ExecutionView): LoopRunView {
   return {
     handoffId: run.handoffId, callId: run.callId, attempt: run.attempt, clearanceRefused: run.clearanceRefused,
     runId, change, phase, title, state, active, canStop, reservedAt,
+    ...(run.decisionStates?.length && { decisionStates: run.decisionStates }),
     workerId: run.workerId ?? null,
     workerDeleted: !!run.workerDeleted,
     startedAt: run.startedAt ?? null,
@@ -51,7 +52,7 @@ function runView(run: ExecutionView): LoopRunView {
 function remainingChecks(r: Handoff, head: ExecutionView, outcome: LoopRunView["outcome"]): Phase[] {
   if (r.closed || r.outcome || r.ownerStopped || r.quarantine || head.cancellation) return [];
   const normal: Phase[] = ["Review", "Apply", "Verify", "Archive"];
-  const revision = pendingRevision(r);
+  const revision = governing(r).find(d => d.origin === "drift") ?? pendingRevision(r);
   if (revision && revision.id !== r.revisedDecision &&
       (head.phase !== "Revise" || r.args.revisionId !== revision.id)) return ["Revise", ...normal];
   if (head.acceptance?.stop || head.blocker === "permission" || outcome === "escalate") return [];

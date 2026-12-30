@@ -1,5 +1,6 @@
 // Deterministic ACP fixture. It runs only in the disposable BB project created
 // by the integration tests and uses the same bb commands as the packaged skill.
+import { greetingCommand, revisit } from "./revisit.mjs";
 import { admission, scriptedParent } from "./scripted-parent.mjs";
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
@@ -130,13 +131,14 @@ async function turn(prompt, update, sessionId) {
         : revisionConfig.scope === "beyond"
           ? "Draft the JSON-only proposal for independent scope review. Do not authorize implementation."
           : "Reuse the existing formatter and preserve both greeting modes.";
-      bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id, "--answer", answer);
+      bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id, "--source", "human", "--answer", answer);
       const answered = bb("openspec-loop", "status", handoff);
       if (answered.runId !== status.runId || answered.decision?.id !== status.decision.id ||
           answered.decision.answer !== answer)
         throw Error("Expected an answered decision on the same Loop attempt before resume");
       log("owner-decision-answered", { decision: status.decision.id, runId: status.runId });
-      log("resume-receipt", { handoff, receipt: bb("openspec-loop", "resume", handoff) });
+      log("resume-receipt", { handoff, receipt: bb("openspec-loop", "resume", status.runId,
+        "--attempt", status.attempt, "--decision", status.decision.id, "--operation", "revise") });
       return;
     }
     if (message.includes("LOOP_FIXTURE_RESUME")) {
@@ -245,8 +247,8 @@ async function turn(prompt, update, sessionId) {
     return { phaseResult: result, stage, runId };
   }
   const { workspace } = clearance;
-  if (stage === "Review" && existsSync(join(root, "permission-probe"))) {
-    unlinkSync(join(root, "permission-probe"));
+  async function permissionProbe(marker) {
+    unlinkSync(join(root, marker));
     const id = "fixture-permission";
     const toolCall = { toolCallId: id, title: "Fixture permission check", kind: "execute" };
     update({ sessionUpdate: "tool_call", ...toolCall, status: "pending" });
@@ -262,6 +264,8 @@ async function turn(prompt, update, sessionId) {
     update({ sessionUpdate: "tool_call_update", ...toolCall, status: "failed",
       content: [{ type: "content", content: text("Denied before execution") }] });
   }
+  if (stage === "Review" && existsSync(join(root, "permission-probe")))
+    await permissionProbe("permission-probe");
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
     while (existsSync(join(root, "pause-first"))) await delay(250);
   }
@@ -327,7 +331,25 @@ async function turn(prompt, update, sessionId) {
       log("assignment-checked", { stage, runId });
     }
   }
-  if (revisionConfig && stage === "Apply" && !existsSync(join(root, "accepted-revision"))) {
+  if (stage === "Revise" && existsSync(join(root, "record-revise-answers")))
+    log("revise-answers", { stage, runId, answers: clearance.answers.map(({ id, answer, source, operation }) =>
+      ({ id, answer, source, operation })) });
+  if (revisionConfig?.variant && stage !== "Archive") {
+    if (stage === "Apply" && clearance.rechecks.Verify) {
+      log("repair-ready", { runId });
+      while (existsSync(join(root, "hold-first-repair"))) await delay(50);
+    }
+    const input = revisit(revisionConfig.variant, stage, runId, checkout, clearance, log);
+    if (input) {
+      const result = issuedResult(phase("result", input));
+      if (stage === "Apply" && input.decision) {
+        writeFileSync(join(root, "accepted-revision"), args.attempt);
+        log("accepted-revision", { runId, destination: "escalate", planRevision: true });
+        if (revisionConfig.delivery === "lost") return lostRevisionResponse;
+      }
+      return { phaseResult: result, stage, runId };
+    }
+  } else if (revisionConfig && stage === "Apply" && !existsSync(join(root, "accepted-revision"))) {
     const beyond = revisionConfig.scope === "beyond";
     issuedResult(phase("result", {
       result: { destination: "escalate", reason: beyond ? "Propose removing plain-text compatibility." :
@@ -373,14 +395,24 @@ async function turn(prompt, update, sessionId) {
     const driftFlag = join(root, "apply-drift");
     if (existsSync(driftFlag)) {
       unlinkSync(driftFlag);
-      const reviewed = readFileSync(file);
+      writeFileSync(join(root, "reviewed-tasks"), readFileSync(file));
       writeFileSync(file, "- [ ] Implement a different greeting\n");
-      try {
-        const response = phase("result", { result: { destination: "next", reason: evidence, checks: [], findings: [] } });
-        return { phaseResult: issuedResult(response), stage, runId };
-      } finally {
-        writeFileSync(file, reviewed);
-      }
+      const response = phase("result", { result: { destination: "next", reason: evidence, checks: [], findings: [] } });
+      return { phaseResult: issuedResult(response), stage, runId };
+    }
+    const routine = join(root, "request-routine-revision");
+    if (existsSync(routine)) {
+      unlinkSync(routine);
+      const response = issuedResult(phase("result", {
+        result: { destination: "escalate", reason: "Missing regression test", checks: [], findings: [] },
+        decision: { kind: "routine", planRevision: true, question: "Add a regression test for the greeting?",
+          evidence: "The reviewed task omits a test for the agreed greeting.",
+          consequence: "Revise the test plan before implementation." },
+      }));
+      log("accepted-revision", { runId, stage });
+      if (existsSync(join(root, "late-apply-permission"))) await permissionProbe("late-apply-permission");
+      while (existsSync(join(root, "hold-revision-response"))) await delay(50);
+      return { phaseResult: response, stage, runId };
     }
     writeFileSync(file, readFileSync(file, "utf8").replaceAll("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
@@ -390,8 +422,11 @@ async function turn(prompt, update, sessionId) {
         ? source.replace("{ message }", "{ greeting: message }") : source);
     }
   }
-  if (stage === "Revise" && existsSync(join(root, "revise-drift-plan")))
+  if (stage === "Revise" && existsSync(join(root, "revise-drift-plan"))) {
+    if (existsSync(join(root, "reviewed-tasks")))
+      writeFileSync(join(workspace.changeDir, "tasks.md"), readFileSync(join(root, "reviewed-tasks")));
     appendFileSync(join(workspace.changeDir, "design.md"), "\nUse the approved Hello greeting as the fixture output.\n");
+  }
   if (stage === "Archive") {
     const action = clearance.nextAction;
     if (action.kind === "end-call") return "";
@@ -438,7 +473,7 @@ async function turn(prompt, update, sessionId) {
   }
   let greetingChecks;
   if (stage === "Verify" && existsSync(join(root, "greeting-control"))) {
-    const output = (...args) => execFileSync(process.execPath, ["greet.mjs", ...args], { cwd: checkout, encoding: "utf8" });
+    const output = (...args) => greetingCommand(checkout, runId, log, "greet.mjs", ...args);
     const json = JSON.parse(output("--json", "Ada"));
     if (existsSync(join(root, "repair-greeting"))) {
       if (json.greeting !== "Hello, Ada!" || Object.hasOwn(json, "message"))
@@ -451,7 +486,7 @@ async function turn(prompt, update, sessionId) {
     }
     if (output("Ada") !== "Hello, Ada!\n" || JSON.stringify(json) !== JSON.stringify({message: "Hello, Ada!"}))
       throw Error("Greeting acceptance failed");
-    execFileSync(process.execPath, ["--test", "greet.test.mjs"], { cwd: checkout });
+    greetingCommand(checkout, runId, log, "--test", "greet.test.mjs");
     if (revisionConfig) {
       if (readFileSync(join(workspace.changeDir, "tasks.md"), "utf8").includes("- [ ]"))
         throw Error("Incomplete greeting task");

@@ -28,6 +28,7 @@ const runView = z.object({
   callId: z.string(),
   attempt: z.string(),
   clearanceRefused: z.boolean(),
+  decisionStates: z.array(z.enum(["unanswered", "answered", "reserved", "delivered"])).optional(),
   runId: runIdSchema,
   change: z.string(),
   phase: z.enum(phases),

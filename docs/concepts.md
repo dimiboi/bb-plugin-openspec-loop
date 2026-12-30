@@ -11,7 +11,7 @@ A **handoff** tracks one change from plan admission to closeout. A **run** does 
 | Attempt | One durable reservation with its own Loop run ID. Advancing to another phase or explicitly resuming settled work creates a new attempt. |
 | Run | The execution recorded for one Loop attempt. It can be inspected before worker attachment and after completion. |
 | Worker | BB thread Loop spawns for one phase. Clearance depends on the pinned assignment and verified attachment. |
-| Owner and parent | The owner is the person who directs the change. The parent is the originating BB project thread that owns the handoff and can exercise the controls on the owner's instruction. |
+| Owner and parent | The owner is the person who directs the change. The parent is the originating BB project thread that owns the handoff and acts within granted authority. |
 | Checkout claim | The preparation or open handoff's exclusive ownership of the canonical Git worktree root on its BB host and plugin database. |
 | Archive intent and hold | The recorded intent pins the expected native closeout and its destination before the archive invocation. Its hold protects the physical main-spec root, including when separate worktrees share a planning store. |
 | Settlement | Proof that the bound run, its predecessor runs and their writers are accounted for and have stopped work relevant to the handoff. |
@@ -46,12 +46,20 @@ One preview follows the handoff. Its history keeps each attempt in predecessor o
 Loop matches the saved acceptance to the exact run, attempt, phase, call and worker. It checks that the acceptance is still current, the workspace matches and the previous work has settled. A completed worker turn also needs the saved phase acceptance before a successor can start.
 
 - **`next` or `iterate`** follows the [phase table](reference/phases.md#three-destination-outcome) if the [launch gate](reference/status.md#launch-gate) allows it.
-- **`escalate`, a failed call or a blocked gate** leaves the parent to [inspect the evidence and handle decisions](guides/review-repair-resume.md). An answer is delivered on explicit resume.
+- **`escalate`, a failed call or a blocked gate** leaves the parent to [inspect the evidence and handle decisions](guides/review-repair-resume.md). A failed execution can still have an accepted result. Inspect the exact call before requesting recovery.
 - **Archive** uses [disk evidence and settlement](guides/close-out.md). Confirmation and checkout release are separate observations.
+
+## Who decides and what changes
+
+The parent compares available options with the agreed brief, accepted plan, evidence and latest authorized answers. It can correct the means within scope. For example, an omitted test for agreed reconnect behavior can lead to a routine plan revision. Choosing new reconnect behavior requires explicit human direction. Native permissions stay in BB.
+
+The worker can propose an artifact change or clarification under either authority. The parent records who answered, interprets the answer and chooses `continue` under existing terms or `revise` to correct the plan. Loop checks the [exact decision set](guides/review-repair-resume.md#resume-with-all-governing-decisions) and reserves one eligible successor. An answer alone starts nothing. A separate observation of plan or canonical drift can still require human direction.
+
+A clarification returns to the affected phase on a fresh call if its prerequisites still hold. Plan revisions go through Revise, independent Review, Apply revisiting affected completed work and fresh independent Verify. An implementation repair keeps a valid plan review. Earlier findings, attempts and grants remain available in the same history.
 
 ## Settlement
 
-Ordinary resume, owner close, confirmed archive release and inspected resolution share the settlement proof. Loop checks the current attempt and its retained predecessor chain against every recorded worker and write grant. It accounts for the original BB request and turn and any further dispatches, including provider retries and host-daemon continuations. It checks queues, interactions, background work, terminal sessions, foreground commands and processes on the pinned host.
+Decision and ordinary resume, owner close, confirmed archive release and inspected resolution share the settlement proof. Loop checks the current attempt and its retained predecessor chain against every recorded worker and write grant. It accounts for the original BB request and turn and any further dispatches, including provider retries and host-daemon continuations. It checks queues, interactions, background work, terminal sessions, foreground commands and processes on the pinned host.
 
 Loop discovers hidden, live and archived Loop workers in a project-wide inventory. It checks page boundaries and membership again before granting authority or releasing a claim. A worker remains in scope when its archive state changes.
 

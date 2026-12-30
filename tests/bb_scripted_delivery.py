@@ -53,7 +53,8 @@ def directive(handoff):
 COUNT_FIELDS = ("receivedDirectives", "assistantMessages", "assistantDirectives", "renderedPreviews",
                 "finalDispositions", "fixtureReports", "advanceReceipts", "advanceFailures",
                 "settlementRechecks", "injectedReports", "injectedAdvances", "ownerResumes",
-                "acceptedNotices", "parentWakeUps", "workerTurns", "interventionCount")
+                "acceptedNotices", "parentWakeUps", "workerTurns", "interventionCount", "parentResolutions",
+                "scriptedOwnerInputs", "injectedNoticeInputs", "humanInputs", "nativeInteractions")
 
 
 def safe_counts(values):
@@ -81,7 +82,7 @@ def delivery_counts(trace, parent, handoff, history=None):
                       settlementRechecks=sum(not e["injected"] and e["batch"] > 0 for e in advances),
                       injectedReports=sum(e["action"] == "parent-report" and e.get("injected") is True for e in rows),
                       injectedAdvances=sum(e["injected"] for e in advances),
-                      ownerResumes=sum(e["action"] == "resume-receipt" for e in ordinary))
+                      ownerResumes=sum(e["action"] == "resume-receipt" and e.get("source") == "human" for e in ordinary))
     if history and any(e["type"] == "turn/completed" for e in history):
         messages = assistant_messages(history)
         texts = [e["data"]["item"].get("text") for e in messages]
@@ -93,11 +94,12 @@ def delivery_counts(trace, parent, handoff, history=None):
     return counts
 
 
-def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0, updates=False, concurrent=()):
+def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0, resolutions=0, stopped=False, updates=False, concurrent=()):
     """Join exact commands and messages to independently witnessed BB notices and saved runs."""
     handoff = submission["handoff"]
     counts = delivery_counts(trace, parent, handoff, history)
-    assert counts["receivedDirectives"] == counts["assistantDirectives"] == counts["finalDispositions"] == 1
+    assert counts["receivedDirectives"] == counts["assistantDirectives"] == 1
+    assert counts["finalDispositions"] == int(not stopped)
     assert submission["previewDirective"] == directive(handoff)
     messages = assistant_messages(history)
     launch = next(e for e in history if e["type"] == "turn/started")
@@ -114,6 +116,8 @@ def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0
     winners = [e for e in rows if e["action"] == "start-receipt" and "previewDirective" in e]
     assert len(winners) == 1 and winners[0]["previewDirective"] == directive(handoff)
     assert winners[0]["runId"] == submission["runId"] == attempts[0]["runId"]
+    resumes = [e for e in rows if e["action"] == "resume-receipt"]
+    assert len(resumes) == decisions + resolutions
     matches = completion_notices(history, parent, attempts)
     assert sum(fixture_notice(e) for e in history) == len(attempts)
     assert counts["advanceReceipts"] + counts["advanceFailures"] == len(attempts) + len(concurrent) + counts["settlementRechecks"]
@@ -141,20 +145,30 @@ def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0
         target = attempt if question or final else attempts[index + 1]
         assert report["runId"] == target["runId"] and report["attempt"] == target["attempt"]
         assert report["execution"]["callId"] == target["callId"]
-        if final:
+        if final and stopped:
+            assert report["stopReason"]["kind"] == "checker-progress" and report["checkoutReleased"] is False
+        elif final:
             assert report["disposition"] == "confirmed-archive" and report["checkoutReleased"] is True
         if question:
-            resume, = [e["receipt"] for e in rows if e["action"] == "resume-receipt" and e["predecessor"] == run]
-            assert resume["runId"] == attempts[index + 1]["runId"]
-        if final or question:
+            answer, = [e for e in rows if e["action"] in ("parent-decision-answered", "owner-decision-answered")
+                       and e["runId"] == run and e["decision"] == decision["id"]]
+            resume, = [e for e in resumes if e["predecessor"] == run]
+            source = "parent" if decision["kind"] == "routine" else "human"
+            assert answer["source"] == resume["source"] == source
+            assert rows.index(report) < rows.index(answer) < rows.index(resume)
+            assert resume["receipt"]["runId"] == attempts[index + 1]["runId"]
+            assert resume["receipt"]["attempt"] == attempts[index + 1]["attempt"]
+        if final or (question and decision["kind"] == "scope"):
             reply, = [e for e in messages if e["scope"]["turnId"] == match["start"]["scope"]["turnId"]
                       and match["accepted"]["seq"] < e["seq"] < match["end"]["seq"]
                       and hashlib.sha256(e["data"]["item"]["text"].encode()).hexdigest() == report["replyDigest"]]
-            assert reply["data"]["item"]["text"] == ("Archive confirmed. Checkout released." if final
-                                                     else f"Decision needed for {run}. {decision['question']}")
+            disposition = "Verification stopped. Checkout held." if stopped else "Archive confirmed. Checkout released."
+            assert reply["data"]["item"]["text"] == (disposition if final else f"Decision needed for {run}. {decision['question']}")
         else:
             assert "replyDigest" not in report
-    counts.update(acceptedNotices=len(matches), parentWakeUps=sum(starting_notice(history, m) for m in matches))
+    counts.update(acceptedNotices=len(matches), parentWakeUps=sum(starting_notice(history, m) for m in matches),
+                  parentResolutions=sum(e["source"] == "parent" for e in resumes))
+    assert counts["parentResolutions"] == resolutions
     return counts
 
 
@@ -276,7 +290,7 @@ class ScriptedDelivery:
                 continue
             if event.get("thread") != self.parent or event.get("injected"):
                 continue
-            if event["action"] == "owner-decision-answered" and event.get("runId") in self.runs:
+            if event["action"] in ("owner-decision-answered", "parent-decision-answered") and event.get("runId") in self.runs:
                 owner_runs.append(event["runId"])
             if event["action"] == "owner-failure" and event.get("handoff") == self.handoff:
                 self.run = event.get("runId")
@@ -438,7 +452,7 @@ class ScriptedDelivery:
         for event in self.events:
             if event.get("thread") != self.parent:
                 continue
-            if (event.get("action") == "owner-decision-answered" and event.get("runId") == run
+            if (event.get("action") in ("owner-decision-answered", "parent-decision-answered") and event.get("runId") == run
                     and isinstance(decision, dict) and decision.get("id") and event.get("decision") == decision["id"]):
                 data["answerRecorded"] = True
             if (event.get("action") == "owner-failure" and event.get("runId") == run

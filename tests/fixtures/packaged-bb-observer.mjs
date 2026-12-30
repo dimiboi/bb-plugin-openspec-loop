@@ -1,9 +1,10 @@
 // Runs in the disposable BB runtime, outside the installed Loop package.
-import { appendFileSync, existsSync, readFileSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { Server } from "node:http";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const root = process.env.LOOP_PACKAGED_OBSERVER;
 const file = name => join(root, name);
@@ -45,6 +46,22 @@ Server.prototype.emit = function (event, ...args) {
 };
 
 const fetch = globalThis.fetch;
+// Pause exactly one real SDK read. Peers still reach BB and the journal normally.
+const pause = file("pause-sdk-read");
+const paused = file("sdk-read-paused");
+let reads = 0;
+async function pauseRead(path) {
+  const { route, ordinal } = JSON.parse(readFileSync(pause, "utf8"));
+  if (route !== path || ++reads !== ordinal) return;
+  reads = 0;
+  renameSync(pause, paused);
+  const end = Date.now() + 30_000;
+  while (existsSync(paused)) {
+    if (Date.now() >= end) throw new Error("Fixture SDK read was never released");
+    await delay(25);
+  }
+}
+
 let ownerChecks = 0;
 globalThis.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : input);
@@ -52,6 +69,7 @@ globalThis.fetch = async (input, init) => {
     record("stock-attempt", { transport: "fetch" });
     throw new Error("Workflows is unavailable to the packaged Loop fixture");
   }
+  if (url.pathname.startsWith("/api/v1/threads/") && existsSync(pause)) await pauseRead(url.pathname);
   const reject = file("reject-launch-owner");
   if (existsSync(reject) && url.pathname ===
       "/api/v1/threads/" + readFileSync(reject, "utf8") + "/default-execution-options") {

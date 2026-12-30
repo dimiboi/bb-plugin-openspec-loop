@@ -234,9 +234,9 @@ test("prepared Review and Revise receive the original brief across reload and or
     const saved = current(f, id);
     assert.ok(saved.decision);
     const decisionId = saved.decision.id;
-    assert.throws(() => f.api.answer("thr_fixture_sibling", id, call.input.attempt, decisionId, answer), /owning parent/);
-    assert.throws(() => f.api.answer("parent", id, "stale-attempt", decisionId, answer), /Stale owner decision/);
-    withoutBrief(f.api.answer("parent", id, call.input.attempt, decisionId, answer));
+    assert.throws(() => f.api.answer("thr_fixture_sibling", id, call.input.attempt, decisionId, answer, "human"), /owning parent/);
+    assert.throws(() => f.api.answer("parent", id, "stale-attempt", decisionId, answer, "human"), /Stale owner decision/);
+    withoutBrief(f.api.answer("parent", id, call.input.attempt, decisionId, answer, "human"));
     answers.push({ id: saved.decision.id, answer });
     f.api = f.reload();
     const repeatBegin = () => phaseCall(f, call.call.childThreadId, { ...call.input, action: "begin" });
@@ -247,10 +247,10 @@ test("prepared Review and Revise receive the original brief across reload and or
     const count = f.dispatches.length;
     withoutBrief(await f.api.advance("parent", saved.boundRunId!));
     assert.equal(f.dispatches.length, count);
-    withoutBrief(await f.api.resume("parent", id));
+    withoutBrief(await f.api.resume("parent", saved.boundRunId!, false, { attempt: call.input.attempt, decisions: [decisionId], operation: "revise" }));
     assert.equal(current(f, id).args.entry, "revise");
     await refused(repeatBegin, /current, bound Loop submission/);
-    assert.throws(() => f.api.answer("parent", id, call.input.attempt, decisionId, answer), /Stale owner decision/);
+    assert.throws(() => f.api.answer("parent", id, call.input.attempt, decisionId, answer, "human"), /Stale owner decision/);
   }
   function revisePlan(revision: PhaseCall, showsTimeInUtc: boolean) {
     const direction = revision.response.answers?.at(-1)?.answer;
@@ -418,6 +418,11 @@ test("replaying a stopped checker preserves its first judgment and round", async
     assert.equal(saved.progress?.[phase]?.rounds, 2);
     assert.equal(saved.acceptances?.filter(entry => entry.call === h.calls[0].id).length, 1);
     assert.deepEqual(saved.latest?.result, iterateOutcome);
+    await assert.rejects(f.api.resume("parent", handoff), /exact stopped run/);
+    await f.reload().resume("parent", h.run.id);
+    const restarted = current(f, handoff);
+    assert.equal(restarted.progress?.[phase], undefined);
+    assert.equal(restarted.args.rechecks?.[phase]?.verdict.call, h.calls[0].id);
   });
 });
 
@@ -454,7 +459,7 @@ test("a routine answer while Review is live only takes effect on an explicit set
   assert.ok(saved.decision?.id);
   await assert.rejects(phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" }),
     /pending/);
-  f.api.answer("parent", id, r.args.attempt, saved.decision!.id, "Use A");
+  f.api.answer("parent", id, r.args.attempt, saved.decision!.id, "Use A", "parent");
   await assert.rejects(f.api.resume("parent", id), /running|settle|active/i);
   await assert.rejects(phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" }),
     /pending/);
@@ -473,7 +478,7 @@ test("a routine answer while Review is live only takes effect on an explicit set
   assert.equal(blocked.reviewed, undefined);
   assert.deepEqual(blocked.progress, r.progress);
   assert.deepEqual(blocked.decision, { ...saved.decision, answer: "Use A" });
-  const resumed = await f.api.resume("parent", id);
+  const resumed = await f.api.resume("parent", saved.boundRunId!, false, { attempt: r.args.attempt, decisions: [saved.decision!.id], operation: "continue" });
   assert.ok(resumed?.runId);
   assert.equal("previewDirective" in resumed, false);
   assert.equal(current(f, id).args.entry, "review");
@@ -513,6 +518,44 @@ test("a permission escalation records a native blocker without creating an answe
   assert.equal(saved.latest?.blocker?.kind, "permission");
 });
 
+for (const timing of ["acceptance", "replay"] as const) {
+  test("Apply drift at " + timing + " survives permission evidence and restoration", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, "apply");
+    const { h, thread, r } = await runPhase(f, handoff);
+    const input = { action: "result", phase: "Apply", handoff, attempt: r.args.attempt,
+      result: escalateOutcome, decision: { ...reconnect, kind: "permission", planRevision: false } };
+    const before = f.snapshots.value;
+    if (timing === "replay") {
+      await phaseCall(f, thread, input);
+      f.hooks.events = worker => worker === thread ? [{
+        id: "fixture-approval", seq: 1, threadId: worker, type: "system/permissionGrant/lifecycle", createdAt: 3,
+        scope: lifecycleEvents(worker)[1].scope,
+        data: { interactionId: "fixture-approval", status: "resolved", resolution: { decision: "deny" } },
+      }] : [];
+    }
+    f.snapshots.value = { ...before, full: "changed", meaning: "changed plan" };
+    await phaseCall(f, thread, input);
+    assert.equal(current(f, handoff).decision?.kind, "scope");
+    await phaseCall(f, thread, input);
+    h.calls[0].status = "succeeded";
+    delete f.hooks.events;
+    f.snapshots.value = before;
+    const api = f.reload();
+    const status = (await api.status("parent", h.run.id))!;
+    assert.equal(status.stopReason?.kind, "permission");
+    assert.deepEqual(status.decisions.map(d => d.origin), ["drift"]);
+    assert.equal(status.decisions[0].required, "human");
+    assert.equal(status.decisions[0].fingerprint, "changed");
+    assert.throws(() => api.question("parent", h.run.id, r.args.attempt, reconnect));
+    await assert.rejects(api.resume("parent", h.run.id), /observed drift/);
+    assert.equal(f.dispatches.length, 2);
+    assert.equal(current(f, handoff).writerEvidence.grants.length, 2);
+  });
+}
+
 test("an escalated result without a decision is a terminal parent report with no successor", async t => {
   const f = harness(t);
   const id = (await f.api.start("parent", request))!.handoff;
@@ -523,6 +566,7 @@ test("an escalated result without a decision is a terminal parent report with no
   assert.equal(f.dispatches.length, before);
   assert.equal(current(f, id).decision, undefined);
   assert.equal(current(f, id).latest?.stop, true);
+  await assert.rejects(f.api.resume("parent", id), /unresolved escalation/);
 });
 
 test("plan drift during Apply is a veto: it records a parent decision and starts no automatic Revise", async t => {
@@ -570,7 +614,7 @@ test("plan drift during Apply is a veto: it records a parent decision and starts
   assert.deepEqual(blocked.acceptances?.filter(entry => entry.attempt === r.args.attempt).map(entry => entry.result),
     [nextOutcome, restored, repeated, escalateOutcome]);
 
-  f.api.answer("parent", id, r.args.attempt, saved.decision.id, "Revise the approved plan");
+  f.api.answer("parent", id, r.args.attempt, saved.decision.id, "Revise the approved plan", "human");
   assert.deepEqual(deliveryView(current(f, id))?.remaining, revisionPath);
   f.snapshots.value = reviewedInputs;
   await assert.rejects(phaseCall(f, thread, { ...apply, action: "begin" }), /pending/);
@@ -590,7 +634,7 @@ test("plan drift during Apply is a veto: it records a parent decision and starts
   await f.api.advance("parent", h.run.id);
   assert.equal(f.dispatches.length, before);
   f.snapshots.value = changedInputs;
-  await f.api.resume("parent", id);
+  await f.api.resume("parent", saved.boundRunId!, false, { attempt: r.args.attempt, decisions: [saved.decision.id], operation: "revise" });
   const revised = current(f, id);
   assert.equal(revised.args.entry, "revise");
   assert.equal(revised.args.revisionId, saved.decision.id);
@@ -773,9 +817,16 @@ test("Archive keeps the exact helper failure before or after intent", async t =>
     const authorized = control !== "before intent";
     const matching = control === "matching disk";
     if (authorized) await phaseCall(f, thread, { ...phase, action: "authorize", pid: 4321 });
+    if (authorized) {
+      await assert.rejects(phaseCall(f, thread, { ...phase, action: "result", result: escalateOutcome, decision: reconnect }),
+        /intent/);
+      assert.throws(() => f.api.question("parent", h.run.id, phase.attempt, reconnect), /completed/);
+    }
     const reason = "Archive helper exit code 7\nfixture stderr";
     const result = await phaseCall(f, thread, { ...phase, action: "result", result: { ...escalateOutcome, reason } });
     assert.deepEqual(result, { accepted: true });
+    await assert.rejects(phaseCall(f, thread, { ...phase, action: "authorize", pid: 4321 }), /intent|escalation/i);
+    assert.equal(f.reads.filter(r => r === "gate").length, authorized ? 1 : 0);
     h.calls[0].status = "succeeded";
     f.hooks.observe = () => {
       assert.equal(authorized, true);
@@ -863,7 +914,7 @@ test("explicit Verify-only resume starts a fresh Verify from the saved Apply che
   assert.equal(saved.args.entry, "verify");
   assert.deepEqual(deliveryView(saved)?.remaining, ["Archive"]);
   assert.ok(saved.args.verifyCheckpoint);
-  assert.equal(saved.progress, undefined);
+  assert.equal(saved.progress?.Verify?.rounds, 3);
 
   await runPhase(f, id, iterateOutcome);
   await advanceTo(f, id, "apply");
@@ -992,7 +1043,7 @@ test("resumptions retain exact evidence beyond 48 accepted calls without widenin
   const reviews = [];
   for (let round = 1; round <= 48; round++) {
     await f.api.resume("parent", handoff);
-    const review = await runPhase(f, handoff, { ...escalateOutcome, reason: "Inspect input " + round });
+    const review = await runPhase(f, handoff, { ...nextOutcome, reason: "Inspect input " + round });
     reviews.push(review.h.calls[0].id);
   }
   const api = f.reload();
@@ -1009,7 +1060,7 @@ test("resumptions retain exact evidence beyond 48 accepted calls without widenin
   const saved = current(f, handoff);
   const count = f.dispatches.length;
   await api.advance("parent", runId);
-  await api.advance("parent", saved.boundRunId!);
+  await api.advance("parent", saved.predecessor!);
   assert.equal(f.dispatches.length, count);
   assert.equal(current(f, handoff).latest?.call, reviews.at(-1));
   assert.equal(current(f, handoff).intent, undefined);
@@ -1148,4 +1199,371 @@ test("only the winning first reservation issues a delivery preview", async t => 
   assert.equal(successor.phase, "Apply");
   assert.equal(duplicate.runId, successor.runId);
   assert.equal(f.dispatches.length, 2);
+});
+
+const reconnect = {
+  kind: "routine", planRevision: true, question: "Cover reconnect?",
+  evidence: "Missing reconnect test", consequence: "Add the missing case",
+} as const;
+
+test("routine revision is independent of decision authority", () => {
+  const operation = { action: "result", handoff: "h", attempt: "a", phase: "Apply", result: escalateOutcome };
+  for (const kind of ["routine", "scope", "permission"]) {
+    for (const planRevision of [true, false]) {
+      const decision = { ...reconnect, kind, planRevision };
+      if (kind === "permission" && planRevision)
+        assert.throws(() => phaseInput.parse({ ...operation, decision }));
+      else assert.deepEqual(phaseInput.parse({ ...operation, decision }).decision, decision);
+    }
+  }
+  for (const invalid of [
+    { decision: { ...reconnect, unknown: true } }, { action: "begin", decision: reconnect },
+    { result: nextOutcome, decision: reconnect }, { result: iterateOutcome, decision: reconnect },
+    { result: { ...escalateOutcome, findings: [{ ...issue, location: "" }] } },
+    { result: { ...escalateOutcome, findings: [{ ...issue, unknown: true }] } },
+  ]) assert.throws(() => phaseInput.parse({ ...operation, ...invalid }));
+});
+
+test("parent opens and elevates a bare escalation without replacing the worker response", async t => {
+  const f = harness(t);
+  const { handoff, runId, attempt } = (await f.api.start("parent", request))!;
+  const { thread } = await runPhase(f, handoff, escalateOutcome);
+  const invoke = (args: string[], threadId = "parent") =>
+    loopCommand(f.reload())([...args, "--json"], { threadId } as PluginCliContext);
+  const question = ["question", runId, attempt, "--kind", "routine", "--question", reconnect.question,
+    "--evidence", reconnect.evidence, "--consequence", reconnect.consequence, "--plan-revision"];
+  for (const wrong of [[...question, "--elevate", "x"], [...question, "--kind", "scope"], question.slice(0, -2)])
+    assert.equal((await invoke(wrong)).exitCode, 1);
+  assert.equal((await invoke(question, thread)).exitCode, 1);
+  assert.equal((await invoke(question)).exitCode, 0);
+  assert.equal((await invoke(question)).exitCode, 1);
+  const d = current(f, handoff).decisions![0];
+  const elevate = ["question", runId, attempt, "--elevate", d.id];
+  assert.equal((await invoke(elevate)).exitCode, 0);
+  assert.equal((await invoke(elevate)).exitCode, 1);
+  const answer = ["answer", handoff, attempt, d.id, "--answer", "  Keep both cases.  "];
+  for (const wrong of [answer, [...answer, "--source", "parent"], [...answer, "--source", "human", "--adopt", "input"]])
+    assert.equal((await invoke(wrong)).exitCode, 1);
+  const response = [...answer, "--source", "human"];
+  assert.equal((await invoke(response)).exitCode, 0);
+  assert.equal((await invoke(response)).exitCode, 1);
+  const status = (await f.reload().status("parent", runId))!;
+  const saved = status.decisions[0];
+  assert.equal(saved.origin, "parent");
+  assert.equal(saved.kind, "routine");
+  assert.equal(saved.required, "human");
+  assert.equal(saved.answer, "  Keep both cases.  ");
+  assert.equal(saved.source, "human");
+  assert.ok(saved.openedAt <= saved.elevatedAt! && saved.elevatedAt! <= saved.answeredAt!);
+  assert.equal(saved.call, status.execution.callId);
+  assert.deepEqual(status.execution.acceptance?.result, escalateOutcome);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("owner Stop preserves an eligible bare escalation and remains in force after elevation and answer", async t => {
+  const f = harness(t);
+  const { handoff, runId, attempt } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, escalateOutcome);
+  await f.api.stop("parent", runId);
+  const peer = f.reload();
+  await assert.rejects(peer.resume("parent", runId), /Open a decision/);
+  const { decision } = peer.question("parent", runId, attempt, reconnect);
+  peer.question("parent", runId, attempt, { elevate: decision });
+  assert.throws(() => peer.answer("parent", handoff, attempt, decision, "Add test", "parent"));
+  peer.answer("parent", handoff, attempt, decision, "Add test", "human");
+  const scope = { attempt, decisions: [decision], operation: "revise" as const };
+  await assert.rejects(peer.resume("parent", runId, false, scope), /after-stop/);
+  assert.equal(current(f, handoff).ownerStopped, true);
+  assert.equal(f.dispatches.length, 1);
+  const next = await peer.resume("parent", runId, false, { ...scope, afterStop: true });
+  assert.equal(next.phase, "Revise");
+  assert.equal(f.dispatches.length, 2);
+});
+
+for (const timing of ["before", "after"] as const) {
+  test("observed drift " + timing + " the routine answer requires both decisions", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, "apply");
+    const { r, h } = await runPhase(f, handoff, escalateOutcome, reconnect);
+    const [routine] = current(f, handoff).decisions!;
+    const answer = () => f.api.answer("parent", handoff, r.args.attempt, routine.id, "Add test", "parent");
+    const cmd = (...flags: string[]) => loopCommand(f.reload())(
+      ["resume", h.run.id, "--attempt", r.args.attempt, ...flags, "--json"], { threadId: "parent" } as PluginCliContext);
+    const prior = ["--decision", routine.id, "--operation", "revise"];
+    if (timing === "after") answer();
+    const drift = { ...f.snapshots.value, full: "fixture-drift",
+      ...(timing === "before" ? { meaning: "changed" } : { mainSpecs: "changed" }) };
+    f.snapshots.value = drift;
+    assert.equal((await cmd(...prior)).exitCode, 1);
+    const status = (await f.reload().status("parent", h.run.id))!;
+    const [, observed] = status.decisions;
+    assert.equal(observed.origin, "drift");
+    assert.equal(observed.fingerprint, drift.full);
+    assert.deepEqual(status.governingDecisions, [routine.id, observed.id]);
+    assert.throws(() => f.api.answer("parent", handoff, r.args.attempt, observed.id, "OK", "parent"), /source/);
+    const both = ["--decision", observed.id, ...prior];
+    assert.equal((await cmd(...both)).exitCode, 1);
+    if (timing === "before") answer();
+    f.api.answer("parent", handoff, r.args.attempt, observed.id, "Reconcile", "human");
+    for (const flags of [prior, [...prior, "--decision", routine.id], [...both, "--decision", "other"],
+      [...both.slice(0, -1), "continue"], [...both, "--verify-only"]])
+      assert.equal((await cmd(...flags)).exitCode, 1);
+    f.snapshots.value = { ...drift, full: "replaced" };
+    assert.equal((await cmd(...both)).exitCode, 1);
+    assert.equal(f.dispatches.length, 2);
+    assert.ok(current(f, handoff).decisions!.every(d => !d.reserved));
+    f.snapshots.value = drift;
+    f.hooks.environment = () => current(f, handoff).predecessor === h.run.id ? { status: "provisioning" } : {};
+    assert.equal((await cmd(...both)).exitCode, 0);
+    delete f.hooks.environment;
+    const queued = current(f, handoff);
+    const reservation = queued.executions!.at(-1)!;
+    assert.ok(queued.decisions!.every(d => d.reserved?.run === reservation.id));
+    f.expireLease(handoff);
+    const recover = () => f.reload().resume("parent", reservation.id, false, {
+      attempt: reservation.attempt, decisions: [observed.id, routine.id], operation: "revise" });
+    f.snapshots.value = { ...drift, full: "replaced" };
+    await assert.rejects(recover(), /changed/);
+    assert.equal(f.dispatches.length, 2);
+    f.snapshots.value = drift;
+    const revised = await recover();
+    assert.equal(revised.phase, "Revise");
+    const begin = () => phaseCall(f, revised.execution.workerId!, {
+      handoff, attempt: revised.attempt, phase: "Revise", action: "begin" });
+    f.snapshots.value = { ...drift, full: "replaced" };
+    await assert.rejects(begin(), /changed/);
+    assert.ok(current(f, handoff).decisions!.every(d => !d.delivered));
+    f.snapshots.value = drift;
+    const clearance = await begin();
+    assert.ok("clearance" in clearance);
+    assert.deepEqual(clearance.answers!.map(a => [a.id, a.source, a.answer]),
+      [[routine.id, "parent", "Add test"], [observed.id, "human", "Reconcile"]]);
+    assert.equal(f.dispatches.length, 3);
+    const saved = current(f, handoff);
+    assert.equal(saved.writerEvidence.grants.length, 3);
+    assert.ok(saved.decisions!.every(d => d.delivered?.run === reservation.id));
+    const ui = deliveryView(saved)!;
+    assert.deepEqual(ui.history[1].decisionStates, ["delivered", "delivered"]);
+    assert.doesNotMatch(JSON.stringify(ui), /Reconcile|Missing test|Add test|fixture-drift/);
+  });
+}
+
+test("Apply accounts for a partial patch on clarification and escalates a later correction only once", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, { ...nextOutcome, reason: "Revise or Archive mentioned only in prose" });
+  const first = await advanceTo(f, handoff, "apply");
+  const { h, thread } = await runPhase(f, handoff);
+  f.snapshots.value = { ...f.snapshots.value, full: "partial", implementation: "partial" };
+  const submit = (decision: unknown) => phaseCall(f, thread, {
+    handoff, attempt: first.args.attempt, phase: "Apply", action: "result", result: escalateOutcome, decision });
+  await assert.rejects(submit({ ...reconnect, kind: "permission" }));
+  assert.equal(current(f, handoff).decisions, undefined);
+  assert.deepEqual(await submit(reconnect), { accepted: true });
+  assert.deepEqual(await submit(reconnect), { accepted: true });
+  assert.deepEqual(await submit({ ...reconnect, question: "Replace?" }), { accepted: false, blocked: true });
+  h.calls[0].status = "failed";
+  const status = (await f.api.status("parent", h.run.id))!;
+  assert.equal(status.state, "failed");
+  assert.equal(status.decisions.length, 1);
+  assert.deepEqual(status.execution.acceptance?.requested, reconnect);
+  const [d] = status.decisions;
+  f.api.answer("parent", handoff, first.args.attempt, d.id, "Existing test covers it.", "parent");
+  const fresh = await f.reload().resume("parent", h.run.id, false, {
+    attempt: first.args.attempt, decisions: [d.id], operation: "continue" });
+  assert.equal(fresh.phase, "Apply");
+  assert.notEqual(fresh.execution.workerId, thread);
+  assert.equal(current(f, handoff).reviewed?.full, first.reviewed?.full);
+  await runPhase(f, handoff, nextOutcome);
+  assert.equal(current(f, handoff).applied?.full, "partial");
+  await advanceTo(f, handoff, "verify");
+  await runPhase(f, handoff, nextOutcome);
+  await advanceTo(f, handoff, "archive");
+});
+
+test("Verify carries all findings through a revision and independent implementation checks", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, nextOutcome);
+  await advanceTo(f, handoff, "apply");
+  await runPhase(f, handoff, nextOutcome);
+  await advanceTo(f, handoff, "verify");
+  const first = await runPhase(f, handoff, iterateOutcome);
+  await advanceTo(f, handoff, "apply");
+  const repair = await runPhase(f, handoff, nextOutcome);
+  const verify = await advanceTo(f, handoff, "verify");
+  const second = await runPhase(f, handoff, { ...escalateOutcome, findings: [issue] }, reconnect);
+  const pending = current(f, handoff);
+  assert.equal(pending.progress?.Verify?.rounds, 1);
+  await f.api.advance("parent", second.h.run.id);
+  assert.equal(f.dispatches.length, 5);
+  const id = pending.decision!.id;
+  f.api.answer("parent", handoff, verify.args.attempt, id, "Cover reconnect", "parent");
+  const revise = await f.reload().resume("parent", second.h.run.id, false, {
+    attempt: verify.args.attempt, decisions: [id], operation: "revise" });
+  assert.equal(revise.phase, "Revise");
+  const reset = current(f, handoff);
+  assert.equal(reset.applied, undefined);
+  assert.equal(reset.reviewed, undefined);
+  assert.equal(reset.verified, undefined);
+  assert.equal(reset.assessed, undefined);
+  assert.equal(reset.args.verifyCheckpoint, undefined);
+  assert.deepEqual(reset.progress, pending.progress);
+  const { h, thread } = await runPhase(f, handoff);
+  f.snapshots.value = { ...f.snapshots.value, full: "revised", meaning: "revised" };
+  await phaseCall(f, thread, { action: "result", handoff, attempt: revise.attempt, phase: "Revise", result: nextOutcome });
+  h.calls[0].status = "succeeded";
+  await advanceTo(f, handoff, "review");
+  const native: boolean[] = [];
+  f.hooks.review = input => { native.push(input.unstarted); return { findings: [], requirements: [] }; };
+  await runPhase(f, handoff, nextOutcome);
+  assert.deepEqual(native, [false, false]);
+  const apply = await advanceTo(f, handoff, "apply");
+  assert.equal(apply.args.rechecks?.Review, undefined);
+  const outstanding = apply.args.rechecks!.Verify!;
+  assert.deepEqual(outstanding.previous?.map(a => a.call), [first.h.calls[0].id]);
+  assert.equal(outstanding.verdict.call, second.h.calls[0].id);
+  assert.deepEqual(outstanding.repairs.map(a => a.call), [repair.h.calls[0].id]);
+  const next = await runPhase(f, handoff, nextOutcome);
+  const check = await advanceTo(f, handoff, "verify");
+  assert.equal(check.progress?.Verify?.rounds, 1);
+  assert.deepEqual(check.args.rechecks?.Verify?.repairs.map(a => a.call), [repair.h.calls[0].id, next.h.calls[0].id]);
+  const clean = await runPhase(f, handoff, nextOutcome);
+  assert.notEqual(clean.thread, second.thread);
+  const archive = await advanceTo(f, handoff, "archive");
+  assert.equal(archive.args.rechecks?.Verify, undefined);
+  assert.equal(archive.assessed?.verified.full, "revised");
+});
+
+for (const stage of ["Verify", "Archive"] as const) {
+  test(stage + " pre-intent blocker requires reassessment and fresh clearance", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, "apply");
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, "verify");
+    if (stage === "Verify") f.hooks.prepare = () => { throw Error("Blocked assessment"); };
+    let source = await runPhase(f, handoff, nextOutcome);
+    delete f.hooks.prepare;
+    if (stage === "Archive") {
+      await advanceTo(f, handoff, "archive");
+      source = await runPhase(f, handoff, escalateOutcome);
+    }
+    const { r, h } = source;
+    const { decision } = f.api.question("parent", h.run.id, r.args.attempt, { ...reconnect, planRevision: false });
+    f.api.answer("parent", handoff, r.args.attempt, decision, "Check again.", "parent");
+    const resumed = await f.reload().resume("parent", h.run.id, false, {
+      attempt: r.args.attempt, decisions: [decision], operation: "continue" });
+    assert.equal(resumed.phase, stage);
+    assert.equal(current(f, handoff).args.verifyCheckpoint, undefined);
+    const begin = await phaseCall(f, resumed.execution.workerId!, { handoff, phase: stage,
+      attempt: resumed.attempt, action: "begin" });
+    assert.ok("clearance" in begin && begin.answers?.at(-1)?.answer === "Check again.");
+    if (stage === "Verify") {
+      await runPhase(f, handoff, nextOutcome);
+      await advanceTo(f, handoff, "archive");
+    }
+    assert.equal(f.reads.filter(r => r === "prepare").length, 2);
+    assert.equal(current(f, handoff).intent, undefined);
+  });
+}
+
+test("only an exact owner checker restart can carry its reset through a drift decision", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, nextOutcome);
+  for (let round = 1; round <= 2; round++) {
+    await advanceTo(f, handoff, "apply");
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, "verify");
+    await runPhase(f, handoff, iterateOutcome);
+  }
+  const stopped = current(f, handoff);
+  assert.equal(stopped.latest?.blocker?.kind, "checker-progress");
+  const run = stopped.boundRunId!, attempt = stopped.args.attempt;
+  f.snapshots.value = { ...f.snapshots.value, meaning: "changed", full: "changed" };
+  const api = f.reload();
+  await assert.rejects(api.resume("parent", handoff), /exact stopped run/);
+  await assert.rejects(api.resume("parent", run, false, { attempt, decisions: [], operation: "revise" }), /exact stopped run/);
+  assert.equal(current(f, handoff).decision, undefined);
+  await assert.rejects(api.resume("parent", run), /Owner decision/);
+  const decision = current(f, handoff).decision!.id;
+  api.answer("parent", handoff, attempt, decision, "Reconcile", "human");
+  const scope = { attempt, decisions: [decision], operation: "revise" as const };
+  await assert.rejects(api.resume("parent", run), /governing decision/);
+  await assert.rejects(api.resume("parent", run, false, { ...scope, operation: "continue" }));
+  assert.deepEqual(current(f, handoff).progress, stopped.progress);
+  assert.equal(f.dispatches.length, 5);
+  const fresh = await f.reload().resume("parent", run, false, scope);
+  assert.equal(fresh.phase, "Revise");
+  assert.equal(fresh.progress?.Verify, undefined);
+  assert.equal(current(f, handoff).args.rechecks?.Verify?.verdict.call, stopped.latest?.call);
+  assert.equal(f.dispatches.length, 6);
+  await runPhase(f, handoff, nextOutcome);
+  await advanceTo(f, handoff, "review");
+});
+
+test("the eighth Verify finding stops with the other checker budget and repair history intact", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, nextOutcome);
+  await advanceTo(f, handoff, "apply");
+  const calls = [];
+  for (let round = 1; round <= 8; round++) {
+    const apply = await runPhase(f, handoff);
+    f.snapshots.value = { ...f.snapshots.value, full: "repair-" + round, implementation: "version-" + round };
+    await phaseCall(f, apply.thread, { action: "result", handoff, attempt: apply.r.args.attempt, phase: "Apply", result: nextOutcome });
+    apply.h.calls[0].status = "succeeded";
+    await advanceTo(f, handoff, "verify");
+    f.api = f.reload();
+    const result = await runPhase(f, handoff, { ...iterateOutcome, reason: "Defect " + round });
+    calls.push(result.h.calls[0].id);
+    assert.equal(current(f, handoff).progress?.Verify?.rounds, round);
+    if (round < 8) await advanceTo(f, handoff, "apply");
+  }
+  const stopped = current(f, handoff);
+  const resumed = await f.reload().advance("parent", stopped.boundRunId!);
+  assert.equal(resumed.stopReason?.kind, "checker-progress");
+  assert.equal(f.dispatches.length, 17);
+  f.store.update(stopped, v => {
+    v.progress!.Review = { rounds: 2, repaired: true, fingerprint: "earlier" };
+  });
+  await f.api.resume("parent", stopped.boundRunId!);
+  const fresh = current(f, handoff);
+  assert.equal(fresh.progress?.Verify, undefined);
+  assert.equal(fresh.progress?.Review?.rounds, 2);
+  assert.deepEqual(fresh.args.rechecks?.Verify?.previous?.map(a => a.call), calls.slice(0, -1));
+  assert.equal(fresh.args.rechecks?.Verify?.repairs.length, 7);
+});
+
+test("a Revise clarification preserves the correction and a Repair clarification preserves Review", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, iterateOutcome);
+  for (const [phase, checker] of [["Revise", "Review"], ["Apply", "Verify"]] as const) {
+    const writer = await advanceTo(f, handoff, phase.toLowerCase());
+    const { r, h } = await runPhase(f, handoff, escalateOutcome, { ...reconnect, planRevision: false });
+    const [d] = current(f, handoff).decisions!.slice(-1);
+    f.api.answer("parent", handoff, r.args.attempt, d.id, "Use current requirements", "parent");
+    const fresh = await f.reload().resume("parent", h.run.id, false, {
+      attempt: r.args.attempt, decisions: [d.id], operation: "continue" });
+    assert.equal(fresh.phase, phase);
+    const saved = current(f, handoff);
+    assert.deepEqual(saved.reviewed, writer.reviewed);
+    assert.deepEqual(saved.args.rechecks?.[checker], writer.args.rechecks?.[checker]);
+    assert.equal(saved.progress?.[checker]?.rounds, 1);
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, checker.toLowerCase());
+    await runPhase(f, handoff, nextOutcome);
+    if (phase === "Revise") {
+      await advanceTo(f, handoff, "apply");
+      await runPhase(f, handoff, nextOutcome);
+      await advanceTo(f, handoff, "verify");
+      await runPhase(f, handoff, iterateOutcome);
+    }
+  }
+  await advanceTo(f, handoff, "archive");
 });

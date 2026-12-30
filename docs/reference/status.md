@@ -40,7 +40,11 @@ An omitted key is absent from JSON. A nullable key can be present as JSON `null`
 | `acceptedRounds` | Saved rounds with phase, attempt, worker, call, destination, finding locations and any stop reason. Use `acceptanceId` for a later submission under the same call. `sameWorkspace` compares successive fingerprints for the same checker and is null without a comparable round. | Always, possibly empty | No |
 | `latest` | Latest saved phase acceptance with phase, attempt, worker (`child`), call, fingerprint and result. Compare its attempt with the reported run’s attempt. An older run lookup can show a newer handoff acceptance here. | When accepted | No |
 | `stopReason` | Typed stop and supporting evidence. See [Phase outcome and stop reasons](#phase-outcome-and-stop-reasons). | When available | No |
-| `decision` | Scoped owner decision, including its answer when recorded. Exact current status gives an interrupted-baseline hold precedence over an earlier scope decision. | When recorded | No |
+| `decision` | One recorded decision. An interrupted-baseline hold takes precedence on exact current inspection. Use the full list below for resume. | When recorded | No |
+| `decisions` | [Decision history](#decision-history) for the handoff, including earlier attempts. | Always, possibly empty | No |
+| `governingDecisions` | IDs of every decision still awaiting delivery, including unanswered and reserved decisions. | Always, possibly empty | No |
+| `ownerStopped` | Whether an owner Stop is in force on the delivery. | Always | No |
+| `progress` | Per-checker `Review` and `Verify` entries with finding `rounds`, last checked `fingerprint` and whether a writer subsequently reported a repair (`repaired`). | When recorded, possibly empty | No |
 | `interruptedBaseline` | Exact owner inspection of an interrupted baseline hold. Includes `decisionId`, current `candidateFingerprint`, and `adoptedFingerprint` when an adoption is recorded. | On exact current inspection while the hold exists | No |
 | `active` | Pinned path of the active change directory, even after it moves. | Always | No |
 | `archive` | Archive destination reserved by the intent. Before authorization a changed date can refresh the assessment only when every other verified input matches. The destination is fixed once the intent exists. | When an intent exists | No |
@@ -101,13 +105,26 @@ Use `execution.acceptance.result` for this run’s phase outcome and `outcome.ch
 
 | `stopReason.kind` | Meaning |
 | --- | --- |
-| `permission` | Native permission blocker. Use the original worker and BB interaction when available. A denial first observed at advance remains on that run after resume, alongside any accepted outcome. The attempt panel shows the blocker kind. Use exact owner status for interaction details. |
+| `permission` | Native permission blocker. Use the original worker and BB interaction when available. Loop retains a denial observed at result, inspection or advance on that run. On a native blocker, `denied` is true for a BB denial and false for a pending or resolving interaction without a denial. Worker-reported requests omit this field. The attempt panel shows the blocker kind. Use exact owner status for interaction details. |
 | `clearance` | Loop refused `begin` and recorded the error. |
 | `failed-call` | BB recorded an error for the execution. Check its state for a rejected launch or a failed worker. |
 | `escalated` | Loop saved an `escalate` result for the parent. |
 | `native-review`, `native-archive` | A native OpenSpec prerequisite failed. |
 | `decision`, `revision` | An owner decision or plan revision is required. |
 | `checker-progress` | A checker returned findings after repair on the same fingerprint or reached eight rounds. |
+
+## Decision history
+
+Read `decisions` for the full handoff even when inspecting an older run. Each record links its `id` to the original `handoff`, `run`, `attempt`, `call` and `phase`. Use that run's `execution.acceptance` for its saved result and blocker. The record retains the `origin` (`worker`, `parent` or `drift`), `openedAt`, `question`, `evidence`, `consequence` and original `kind` and `planRevision` proposal. Drift pins the observed `fingerprint`. The required authority (`required`) can rise from `parent` to `human` at `elevatedAt` without changing the original kind.
+
+| Decision `state` | Evidence and next step |
+| --- | --- |
+| `unanswered` | Resolve within authority or obtain the required human direction. |
+| `answered` | `answer`, `source` and `answeredAt` identify the immutable resolution. Wait for settlement and all governing answers. |
+| `reserved` | `operation` is the chosen `continue` or `revise`. `reserved` links the original consuming reservation. The answer still awaits clearance. |
+| `delivered` | `delivered` links the first eligible clearance. Later calls receive applicable answers in recorded answer order. Omit delivered IDs from future resumes. |
+
+Each reservation or delivery link includes `run`, `attempt`, `call` and `at`. A replacement after workerless rejection can deliver on a different run. For [exact resume](../guides/review-repair-resume.md#resume-with-all-governing-decisions), read the **current** handoff again. Supply every ID in `governingDecisions` once. The baseline adoption ID is separate. Neither an old execution nor a historical decision authorizes work.
 
 ## Verify-only owner action
 
@@ -125,7 +142,7 @@ Read `execution.diagnostic` for an unproven launch. Uncertain dispatch retains t
 
 ## Cancellation and owner stop
 
-`execution.cancellation` identifies the exact `workerId`, request time `at` and `source` (`owner`, `external` or `abandoned`). Its `state` is `requested`, `acknowledged` or `uncertain`. A bounded `leaseUntil` protects an outstanding request. An error can accompany uncertainty. After the claim ends, `retry` appears when BB still proves the original worker turn is active and eligible for an explicit owner Stop. An acknowledgement records BB's reply. Read `execution.completion` and check settlement separately. Owner stop stays in force until an eligible resume.
+`execution.cancellation` identifies the exact `workerId`, request time `at` and `source` (`owner`, `external` or `abandoned`). Its `state` is `requested`, `acknowledged` or `uncertain`. A bounded `leaseUntil` protects an outstanding request. An error can accompany uncertainty. After the claim ends, `retry` appears when BB still proves the original worker turn is active and eligible for an explicit owner Stop. An acknowledgement records BB's reply. Read `execution.completion` and check settlement separately. Owner stop stays in force until an eligible resume. An owner-directed decision restart requires `--after-stop` exactly when `ownerStopped` is true. Panel cancellation alone leaves that flag inapplicable.
 
 Stop rechecks the exact queued message or original active turn before claiming cancellation. A positive contradiction in saved evidence blocks cancellation and native Archive authorization even when BB's event history is incomplete. A queued target that starts during the check also blocks cancellation. BB Stop acts on the whole worker thread, and activity can change after dispatch. See the [current evidence requirement](../../openspec/specs/openspec-change-loop/spec.md#requirement-current-evidence-governs-live-phase-actions-and-stop).
 

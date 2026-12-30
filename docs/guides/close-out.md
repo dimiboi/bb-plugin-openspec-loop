@@ -6,11 +6,18 @@ In the [owning parent](../concepts.md#terms), run `bb openspec-loop status <hand
 | --- | --- |
 | BB reports Archive completed | Run `bb openspec-loop advance <completed-run-id> --json`. Use the exact ID from the notice. |
 | `confirmed-archive` | Report the archive, checks, Git status and whether the checkout was released. |
+| A native assessment blocker or Archive escalation before intent | Inspect the [decision and applicable prerequisites](#before-archive-intent). |
 | An archive intent and `settling` or a `settlement` blocker | Keep the checkout and spec root held. Recheck status after the reported work settles. |
 | `inspection` with settlement clear | Report the differences and held paths. Inspect the disk state before asking for the owner's decision. |
 | An archive intent with a lost reply | [Inspect by handoff ID](#inspect-an-existing-intent). |
 | No intent and the owner wants to release the checkout | [Close the settled handoff](#close-without-an-archive-intent). An eligible initial unbound reservation has its own exact abandonment command. |
 | A `quarantine` record | [Follow the reported recheck route](#a-quarantined-handoff) before attempting to resume. |
+
+## Before Archive intent
+
+Inspect the exact call, its saved outcome and any separate native blocker. For a stopped assessment or an Archive escalation needing judgment, follow [the decision procedure](review-repair-resume.md#answer-a-decision-or-stop-a-run). A clarification of a blocked Verify assessment requires fresh independent Verify from matching Apply evidence. A clarification at Archive requires matching clean Verify and a new native assessment. The eligible Archive call receives the ordered answers at clearance and still follows only its assigned helper action.
+
+A revision invalidates earlier dependent proof. Require Revise, fresh independent Review and Apply revisiting affected tasks, then fresh independent Verify and current native assessment. Once intent exists, no question, answer, plan edit, new phase or second helper is eligible. Use settled disk reconciliation or explicit inspected resolution.
 
 ## Read the native archive outcome
 

@@ -1,6 +1,6 @@
 # OpenSpec Loop
 
-OpenSpec Loop is a BB plugin that takes an agreed brief or a ready OpenSpec plan through independent review, implementation, independent verification and native OpenSpec archive. You work in one BB project thread. That **parent thread** keeps the delivery moving and brings decisions back to you.
+OpenSpec Loop is a BB plugin that takes an agreed brief or a ready OpenSpec plan through independent review, implementation, independent verification and native OpenSpec archive. You work in one BB project thread. That **parent thread** handles routine corrections and asks you about changed intent, scope, consequential tradeoffs or irreversible actions.
 
 ## Requirements
 
@@ -9,7 +9,7 @@ OpenSpec Loop is a BB plugin that takes an agreed brief or a ready OpenSpec plan
 - **Planning root** in the checkout or a registered OpenSpec store, using the built-in `spec-driven` layout.
 - **Standalone OpenSpec** 2.3.0 or newer from the [official installer](https://openspec.dev/cli/install.sh). Check `openspec --version` and `command -v openspec` on the host. An npm wrapper first on BB's PATH will fail [host qualification](docs/guides/start.md#pin-the-workspace-and-qualify-the-host).
 
-Install the plugin once, review the source BB shows and confirm the installation.
+Finish or close active deliveries before upgrading. Earlier handoffs and command forms are unsupported. Install the plugin once, review the source BB shows and confirm the installation.
 
 ```sh
 bb plugin install https://github.com/dimiboi/bb-plugin-openspec-loop.git
@@ -36,13 +36,17 @@ Omit the name only when there is exactly one active change. For a registered sto
 ```mermaid
 flowchart LR
   accTitle: OpenSpec Loop phase transitions
-  accDescr: Review findings go through Revise and back to Review. Verify findings go back to Apply. Clean verification leads to Archive.
+  accDescr: Review findings go through Revise and back to Review. Implementation defects go back to Apply. An authorized plan correction from Apply or Verify goes through Revise and fresh Review. Clean verification leads to Archive.
   R[Review] -->|Clean| A[Apply] --> V[Verify] -->|Clean| Z[Archive]
   R -->|Findings| F[Revise] --> R
-  V -->|Findings| A
+  V -->|Repair| A
+  A -->|Authorized revision| F
+  V -->|Authorized revision| F
 ```
 
 Each phase gets a separate Loop run and an independent BB worker. The **handoff ID** stays the same. On each BB completion notice the parent calls `bb openspec-loop advance <completed-run-id> --json` with that notice's run ID. Loop checks the saved outcome and workspace before starting another phase. Leave the checkout to Loop while it holds the claim.
+
+If Apply or Verify finds a missing case for agreed behavior, the parent can [authorize a revision](docs/guides/review-repair-resume.md) on this handoff. A fresh reviewer checks the revised plan. Apply revisits affected work even if its tasks are checked. Independent Verify checks the resulting candidate.
 
 [Follow progress](docs/guides/follow-progress.md) in one chat preview for the delivery. Open the list above the parent composer to find open work even if you missed the launch reply. For details, ask the parent for `bb openspec-loop status <handoff> --json`. A completed worker can still leave an owner decision pending. **Delivery succeeds when `disposition` is `confirmed-archive` and `checkoutReleased` is `true`.** Publishing the resulting code follows your repository's own process.
 
