@@ -105,7 +105,7 @@ For rendered evidence, use a private BB instance with the packaged plugin and [f
 
 ### Verification timing
 
-For greeting and revision runs that reach timing collection, read `verifyTiming` in the local report. Both intervals start at the first independent Verify turn, across all intervening work.
+For greeting and revision runs that reach timing collection, read `verifyTiming` in the local report or the successful scripted command summary. The summary includes only timing values, Verify indices, known command labels and exit codes. Both intervals start at the first independent Verify turn, across all intervening work.
 
 - `firstFindingMs` ends at the first accepted Verify result with findings, including an escalation. A complete record without findings shows `absent`.
 - `cleanAcceptanceMs` ends at the last clean, unblocked Verify acceptance after final checks. A complete record without one shows `not-reached`.
@@ -151,6 +151,16 @@ The brief-delivery controls start with a working greeting CLI and its canonical 
 Run `bash .github/verify.sh trial-decisions` with the same environment as the other trial jobs. For one control, pass `--decision idle`, `--decision active`, `--decision cancel` or `--decision lost` to the scripted trial instead of a revision variant. Use a separate report for each run.
 
 The scripted parent calls the actual decision tool on a material Verify choice. The driver checks the held attempt, invokes BB's interaction API and compares the saved receipt with the exact resolution and successor. The controls exercise a custom answer while idle, an option while active in a non-root owning thread, cancellation and inspected reopening, and recovery without using the returned acknowledgement. Inspect the amended greeting, fresh workers, archive, release and rejection of stale actions. Treat all scripted inputs as controls, including when a browser submits them.
+
+The hosted `trial-decisions` job follows those four controls with a [rendered idle trial](../tests/bb_rendered_decision.py). It reloads the owning conversation, checks one preview and the matching Answer guidance, then enters the exact custom answer in the composer. It closes the browser after submission and uses a fresh session to check archive confirmation and checkout release. Both views must show the saved attempts in order with matching worker links. The same driver checks the resulting files and rejects stale replays after release and during a later delivery of the same change.
+
+To opt in locally, use a non-root Linux account with compatible `google-chrome` and `chromedriver` on PATH and a working Chrome sandbox. Run the following command on a trusted checkout, or set `LOOP_RENDERED_DECISION=1` when running `bash .github/verify.sh trial-decisions` to include it after the API controls.
+
+```sh
+sh tests/pinned-node.sh python3 tests/bb_rendered_decision.py --source . --report /var/tmp/loop-rendered-idle.json --decision idle --timeout 300
+```
+
+ChromeDriver uses loopback and disposable browser profiles. Missing tools, failed browser startup or missing UI evidence fail the check. This scripted observation covers the idle composer only. Human input and active-turn rendering require separate observations.
 
 A detached result has its own system request. Match the exact JSON reference, acceptance and turn. An active steer establishes delivery into a running turn. An idle wake also needs an unambiguous starter. A missing link leaves attribution unknown. Neither event qualifies as a phase completion. A response remains an intervention. The decision report gives separate response, cancellation and permission approval counts. Its `approvals` field counts observed grants independently of who approved them. Missing evidence can leave counts unknown. The nested revision intervention breakdown covers additional events after accounting for the scripted controls and the verified decision.
 

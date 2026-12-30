@@ -60,6 +60,9 @@ case "$1" in
     for mode in idle active cancel lost; do
       pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/$mode.json" --decision "$mode" --timeout 300
     done
+    if [[ ${LOOP_RENDERED_DECISION:-0} == 1 ]]; then
+      pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-idle.json" --decision idle --timeout 300
+    fi
     ;;
   trial-stock-correction)
     trial --same-call-validation
