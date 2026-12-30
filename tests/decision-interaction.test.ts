@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { PluginInteractionRequest, PluginAgentToolContext } from "@get-bb/plugin-sdk";
 import { loopCommand } from "../src/cli.ts";
-import { advanceTo, current, harness, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
+import { deliveryView } from "../src/execution-ui.ts";
+import { advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
 
 const question = { kind: "scope", planRevision: false, question: "Which date format?",
   evidence: "Dates cross time zones.", consequence: "A local date may differ." };
@@ -356,7 +357,7 @@ test("a native permission has no answerable Loop target", async t => {
   assert.equal(f.dispatches.length, 1);
 });
 
-async function earlyApply(t: TestContext, requestDecision = question) {
+async function applying(t: TestContext) {
   const f = harness(t);
   const { handoff } = (await f.api.start("parent", request))!;
   await runPhase(f, handoff, { destination: "next", reason: "Ready" });
@@ -364,10 +365,145 @@ async function earlyApply(t: TestContext, requestDecision = question) {
   const { h, thread } = await runPhase(f, handoff);
   const { attempt } = apply.args;
   const input = { handoff, attempt, phase: "Apply" };
+  return { f, handoff, attempt, h, thread, input };
+}
+
+async function earlyApply(t: TestContext, requestDecision = question) {
+  const { f, handoff, attempt, h, thread, input } = await applying(t);
   await phaseCall(f, thread, { ...input, action: "result", decision: requestDecision,
     result: { destination: "escalate", reason: "Check format" } });
   const decision = current(f, handoff).decision!.id;
   return { f, handoff, attempt, h, thread, input, decision };
+}
+
+test("Apply completes during the receipt permission read without losing the response", async t => {
+  const { f, handoff, attempt, h, thread, decision } = await earlyApply(t);
+  const run = h.run.id;
+  const text = "  Local dates. ";
+  Object.assign(f.bb, { ui: { requestInput: async ({ payload }: { payload: { opening: string } }) => {
+    // The harness has captured the running worker for this read. The next page includes its completion.
+    f.hooks.events = worker => {
+      assert.equal(worker, thread);
+      delete f.hooks.events;
+      h.calls[0].status = "succeeded";
+      return [];
+    };
+    return { outcome: "submitted", value: { opening: payload.opening, text } };
+  } } });
+  const { receipt } = await f.api.present({ handoff, run, attempt, decision, ...choices }, context);
+  const status = (await f.reload().status("parent", run))!;
+  assert.equal(status.execution.state, "completed");
+  const openings = status.decisions[0].presentations![0].openings;
+  assert.deepEqual(openings.map(o => [o.response?.receipt, o.response?.text]), [[receipt, text]]);
+  assert.equal(current(f, handoff).answers, undefined);
+  assert.equal(f.dispatches.length, 2);
+});
+
+for (const interrupted of [true, false]) {
+  test("Apply " + (interrupted ? "interruption" : "completion") + " reaches the form before status", async t => {
+    const { f, handoff, attempt, h, decision } = await earlyApply(t);
+    const run = h.run.id;
+    let forms = 0;
+    Object.assign(f.bb, { ui: { requestInput: async ({ payload }: { payload: { opening: string } }) => {
+      forms++;
+      h.calls[0].status = interrupted ? "cancelled" : "succeeded";
+      return { outcome: "submitted", value: { opening: payload.opening, option: "utc" } };
+    } } });
+    const submit = f.api.present({ handoff, run, attempt, decision, ...choices }, context);
+    if (interrupted) await assert.rejects(submit, /Stale|interrupted/);
+    else await submit;
+    const saved = () => current(f, handoff);
+    const [opening] = saved().decisions![0].presentations![0].openings;
+    assert.equal(opening.outcome, interrupted ? "interrupted" : "received");
+    assert.equal(!!opening.response, !interrupted);
+    assert.equal(saved().answers, undefined);
+    if (interrupted) {
+      await assert.rejects(f.reload().present({ handoff, run, attempt, decision, reopen: opening.opening }, context),
+        /Stale|interrupted/);
+      await f.reload().answer("parent", handoff, attempt, decision, "UTC", "human", { opening: opening.opening });
+      assert.deepEqual(saved().answers?.map(a => a.answer), ["UTC"]);
+    }
+    assert.equal(forms, 1);
+    assert.equal(f.dispatches.length, 2);
+  });
+}
+
+for (const outcome of ["completed", "interrupted", "denied", "rewritten", "conflict"] as const) {
+  test("Apply form when worker evidence is " + outcome, async t => {
+    const { f, handoff, attempt, h, thread, decision } = await earlyApply(t);
+    const run = h.run.id;
+    const view = () => deliveryView(current(f, handoff))!;
+    Object.assign(f.bb, { ui: { requestInput: async ({ payload }: { payload: { opening: string } }) => {
+      h.calls[0].status = outcome === "interrupted" ? "cancelled" : "succeeded";
+      await f.reload().status("parent", run);
+      assert.equal(view().current.cancellation, null);
+      assert.equal(view().current.state, outcome === "interrupted" ? "interrupted" : "completed");
+      assert.equal(view().decision, outcome === "interrupted" ? "blocked" : "presented");
+      assert.equal(view().decisionId, outcome === "interrupted" ? undefined : decision);
+      f.hooks.events = worker => {
+        if (worker !== thread) return [];
+        if (outcome === "conflict") return lifecycleEvents(worker, "another");
+        const event = { id: "fixture-event", seq: 1, threadId: worker, createdAt: 3, scope: lifecycleEvents(worker)[1].scope };
+        if (outcome === "rewritten") return [{ ...event, type: "system/operation", data: { operation: "edit_message" } }];
+        if (outcome === "denied") return [{ ...event, type: "system/permissionGrant/lifecycle",
+          data: { interactionId: "fixture-denial", status: "resolved", resolution: { decision: "deny" } } }];
+        return [];
+      };
+      return { outcome: "submitted", value: { opening: payload.opening, option: "utc" } };
+    } } });
+    const submit = f.api.present({ handoff, run, attempt, decision, ...choices }, context);
+    if (outcome === "completed") await submit;
+    else await assert.rejects(submit, /Stale|denied|rewritten|conflict/i);
+    const saved = current(f, handoff);
+    assert.equal(!!saved.decisions![0].presentations![0].openings[0].response, outcome === "completed");
+    if (outcome === "denied") {
+      assert.equal(saved.executions![1].latePermission?.interactionId, "fixture-denial");
+      assert.equal(view().decision, "blocked");
+      assert.equal(view().decisionId, undefined);
+    }
+    assert.equal(f.dispatches.length, 2);
+  });
+}
+
+for (const source of ["worker escalation", "native approval"] as const) {
+  test("the separate Apply drift form stays visible after " + source, async t => {
+    const { f, handoff, attempt, h, thread, input } = await applying(t);
+    const run = h.run.id;
+    const interaction = { id: "fixture-approval", payload: { kind: "approval" }, status: "pending" };
+    if (source === "native approval") f.hooks.events = worker => worker === thread ? [{
+      type: "system/interaction/lifecycle", seq: 1, id: "fixture-event", threadId: worker, createdAt: 3,
+      scope: lifecycleEvents(worker)[1].scope, data: { interaction },
+    }] : [];
+    f.snapshots.value = { ...f.snapshots.value, meaning: "changed plan", full: "drift" };
+    await phaseCall(f, thread, { ...input, action: "result", ...(source === "worker escalation"
+      ? { decision: { ...question, kind: "permission" }, result: { destination: "escalate", reason: "Permission required" } }
+      : { result: { destination: "next", reason: "Ready" } }) });
+    const [drift] = current(f, handoff).decisions!;
+    const decision = drift.id;
+    assert.equal(drift.origin, "drift");
+    const view = () => deliveryView(current(f, handoff))!;
+    const ask = () => f.reload().present({ handoff, run, attempt, decision, ...choices }, context);
+    if (source === "native approval") {
+      await assert.rejects(ask(), /permission pending/);
+      Object.assign(interaction, { status: "resolved", resolution: { decision: "allow_once" } });
+    }
+    h.calls[0].status = "succeeded";
+    await f.reload().status("parent", run);
+    assert.equal(view().current.blocker, "permission");
+    Object.assign(f.bb, { ui: { requestInput: async ({ payload }: { payload: { opening: string } }) => {
+      assert.equal(view().decision, "presented");
+      assert.equal(view().decisionId, decision);
+      return { outcome: "submitted", value: { opening: payload.opening, option: "utc" } };
+    } } });
+    const { receipt } = await ask();
+    assert.equal(view().decision, "received");
+    assert.equal(view().decisionId, undefined);
+    assert.equal(f.dispatches.length, 2);
+    await f.api.answer("parent", handoff, attempt, decision, undefined, "human", { receipt, interpretation: "Use UTC." });
+    const fresh = await f.reload().resume("parent", run, false, { attempt, decisions: [decision], operation: "revise" });
+    assert.equal(fresh.phase, "Revise");
+    assert.equal(f.dispatches.length, 3);
+  });
 }
 
 for (const denied of [true, false]) {
@@ -407,14 +543,9 @@ for (const change of ["inputs", "parent", "none"] as const) {
   const timing = change === "parent" ? "the parent moves during the snapshot"
     : "inputs " + (change === "inputs" ? "change" : "match") + " during environment lookup";
   test("drift receipt when " + timing, async t => {
-    const f = harness(t);
-    const { handoff } = (await f.api.start("parent", request))!;
-    const next = { destination: "next", reason: "Ready" };
-    await runPhase(f, handoff, next);
-    const { args: { attempt } } = await advanceTo(f, handoff, "apply");
-    const { h, thread } = await runPhase(f, handoff);
+    const { f, handoff, attempt, h, thread, input } = await applying(t);
     f.snapshots.value = { ...f.snapshots.value, meaning: "changed plan", full: "drift" };
-    await phaseCall(f, thread, { handoff, attempt, phase: "Apply", action: "result", result: next });
+    await phaseCall(f, thread, { ...input, action: "result", result: { destination: "next", reason: "Ready" } });
     const [drift] = current(f, handoff).decisions!;
     assert.equal(drift.origin, "drift");
     const observations: string[] = [];

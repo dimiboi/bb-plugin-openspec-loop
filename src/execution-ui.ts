@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { closeoutRows } from "./closeout.ts";
-import { AncestryConflict, attemptChain, currentExecution, decisionState, deliveryDisposition, governing, pendingRevision } from "./execution-projection.ts";
+import { AncestryConflict, attemptChain, currentExecution, decisionEligible, decisionState, deliveryDisposition, governing, pendingRevision } from "./execution-projection.ts";
 import type { Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
 import { executionView, type PhaseExecution } from "./execution-record.ts";
@@ -64,7 +64,7 @@ function remainingChecks(r: Handoff, head: ExecutionView, outcome: LoopRunView["
 
 // Only expose a locator for a saved opening on this exact attempt. This read
 // cannot establish whether BB still has the form, or authorize a submission.
-function decisionProgress(r: Handoff, current: LoopRunView, hold: LoopDeliveryView["hold"]):
+function decisionProgress(r: Handoff, head: PhaseExecution, hold: LoopDeliveryView["hold"]):
     Pick<LoopDeliveryView, "decision" | "decisionId"> {
   if (hold !== "decision") {
     const latest = r.decisions?.at(-1);
@@ -75,10 +75,7 @@ function decisionProgress(r: Handoff, current: LoopRunView, hold: LoopDeliveryVi
   const pending = governing(r).filter(d => !d.answer);
   const target = pending.find(d => decisionState(d) === "presented") ?? pending[0];
   if (!target) return { decision: "waiting" };
-  if (r.ownerStopped || r.quarantine || r.intent || r.outcome || r.inspection || current.cancellation ||
-      current.blocker === "permission" || r.boundRunId !== current.runId || target.handoff !== r.id ||
-      target.run !== current.runId || target.attempt !== current.attempt || target.call !== current.callId ||
-      target.phase !== current.phase) return { decision: "blocked" };
+  if (r.inspection || !decisionEligible(r, head, target)) return { decision: "blocked" };
   const state = decisionState(target);
   if (state === "presented" && target.required === "human") return { decision: state, decisionId: target.id };
   return { decision: state === "unanswered" ? "waiting" : state };
@@ -125,7 +122,7 @@ export function deliveryView(r: Handoff, runId?: string, cursor?: string): LoopD
     current, selected: selected === head ? current : project(selected),
     history: ordered?.slice(start, start + 20).map(project) ?? [],
     nextCursor: ordered?.[start + 20]?.id ?? null, incomplete: !ordered,
-    hold, ...decisionProgress(r, current, hold),
+    hold, ...decisionProgress(r, head, hold),
     disposition: deliveryDisposition(r),
     checkoutReleased: !!r.closed, completed, remaining: ordered ? remainingChecks(r, latest, current.outcome) : [],
   };

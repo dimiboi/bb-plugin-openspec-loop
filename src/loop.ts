@@ -28,14 +28,14 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { checkDeletedWorkerTerminals, checkDispatches, deniedBeforeExecution, recheckDeclines, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
-import { dispatchEvidence, permissionFromEvents, recordDenial, type NativePermission, type PermissionWindow } from "./execution-evidence.ts";
+import { decisionWorkerEvidence, dispatchEvidence, permissionFromEvents, recordDenial, type NativePermission, type PermissionWindow } from "./execution-evidence.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
 import { completedWithoutDispatch, confirmsOriginal, currentExecution, executionView, sameLiveDispatch,
   workerMetadata, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
-import { savedDenial } from "./execution-projection.ts";
+import { interruptedCompletion, savedDenial } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
@@ -2348,17 +2348,15 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         return { decision: openDecision(v, item, "parent", { fromBlocker: acceptanceKey(accepted) }) };
       });
     },
-    ...decisionControls(bb, records, async (r, d) => {
+    ...decisionControls(bb, records, async (r, d, allowStopped) => {
       const e = currentExecution(r)!;
-      if (e.dispatch?.turnId && e.attachment) {
-        const permission = await nativePermission({ id: e.call, turnId: e.dispatch.turnId,
-          startedAt: e.dispatch.startedAt, finishedAt: e.completion?.at }, e.attachment.workerId);
-        // A routine answer can be saved while BB waits. Resume still requires native clearance.
-        if (permission && (permission.denied || d.required !== "parent")) {
-          rememberDenial(e, permission);
-          throw new Error(permission.evidence);
-        }
+      const { permission, completion } = await decisionWorkerEvidence(bb.sdk, bb.pluginId, e);
+      // A routine answer can be saved while BB waits. Resume still requires native clearance.
+      if (permission && (permission.denied || d.required !== "parent")) {
+        rememberDenial(e, permission);
+        throw new Error(permission.evidence);
       }
+      if (!allowStopped && interruptedCompletion(completion)) throw new Error("Stale owner decision.");
       const gate = await launchGate(r);
       if (gate) throw new Error(gate);
       if (d.origin === "drift") {

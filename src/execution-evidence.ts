@@ -64,10 +64,28 @@ export function liveDispatch({ observation }: DispatchEvidence): LiveDispatch["t
 const dispatchTypes = ["client/thread/start", "client/turn/start", "client/turn/requested", "client/turn/rejected",
   "turn/started", "turn/input/accepted", "turn/completed"] as const;
 const dispatchAndErrors = [...dispatchTypes, "provider/error"] as const;
-const withPermissions = [...dispatchAndErrors, "system/permissionGrant/lifecycle", "system/interaction/lifecycle"] as const;
+const permissionTypes = ["system/permissionGrant/lifecycle", "system/interaction/lifecycle"] as const;
 
-export async function executionEvents(sdk: Sdk, threadId: string, permissions = false) {
-  const types = permissions ? withPermissions : dispatchAndErrors;
+export function executionEvents(sdk: Sdk, threadId: string, permissions = false) {
+  return filteredEvents(sdk, threadId, permissions ? [...dispatchAndErrors, ...permissionTypes] : dispatchAndErrors);
+}
+
+// The worker can finish during a response. Check its dispatch and permissions without requiring a stable transcript tail.
+export async function decisionWorkerEvidence(sdk: Sdk, pluginId: string, e: PhaseExecution) {
+  const worker = e.attachment?.workerId;
+  if (!worker || !e.dispatch?.turnId) return {};
+  const events = await filteredEvents(sdk, worker, [...dispatchTypes, ...permissionTypes, "system/operation"]);
+  if (events.some(event => event.type === "system/operation" && event.data.operation === "edit_message"))
+    throw new Error("BB dispatch history was rewritten.");
+  const { observation, completion } = dispatchEvidence(events, pluginId, e);
+  if (mergeDispatch(e.dispatchObservation, observation)?.kind === "conflict")
+    throw new Error("Conflicting BB dispatch evidence for Loop run " + e.id);
+  const permission = permissionFromEvents({ id: e.call, turnId: e.dispatch.turnId, startedAt: e.dispatch.startedAt,
+    finishedAt: e.completion?.at }, worker, events);
+  return { permission, completion };
+}
+
+async function filteredEvents(sdk: Sdk, threadId: string, types: readonly [Event["type"], ...Event["type"][]]) {
   const events: Event[] = [];
   const signal = AbortSignal.timeout(5_000);
   let afterSeq = 0;

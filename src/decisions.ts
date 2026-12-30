@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { currentExecution, governing, savedDenial } from "./execution-projection.ts";
+import { currentExecution, decisionEligible, governing } from "./execution-projection.ts";
 import type { DecisionOpening, DecisionRecord, DecisionResume, DecisionSource, Interpretation, OwnerDecision, Record as Handoff } from "./handoffs.ts";
 
 export function evidenceDigest(value: unknown) {
@@ -75,12 +75,8 @@ export type DecisionTarget = { handoff: string; run: string; attempt: string; de
 export function pendingDecision(r: Handoff, target: DecisionTarget, allowStopped = false) {
   const e = currentExecution(r);
   const d = governing(r).find(item => item.id === target.decision);
-  if (!e || r.id !== target.handoff || r.closed || r.intent || r.outcome || r.quarantine ||
-      r.boundRunId !== target.run || e.id !== target.run || e.attempt !== target.attempt ||
-      !d || d.run !== e.id || d.answer || d.reserved || d.kind === "permission" || savedDenial(r, e) ||
-      e.dispatchObservation?.kind === "conflict" || e.cancellation?.source === "abandoned" ||
-      (!allowStopped && (r.ownerStopped || e.cancellation || e.completion?.kind === "cancelled" ||
-        e.completion?.kind === "interrupted")) || d.binding !== decisionDigest(r, d))
+  if (!e || r.id !== target.handoff || e.id !== target.run || e.attempt !== target.attempt ||
+      !d || !decisionEligible(r, e, d, allowStopped) || d.binding !== decisionDigest(r, d))
     throw new Error("Stale owner decision.");
   return d;
 }

@@ -41,6 +41,19 @@ export function savedDenial(r: Handoff, e: PhaseExecution) {
   if (blocker?.kind === "permission") return blocker;
 }
 
+export function interruptedCompletion(completion: PhaseExecution["completion"]) {
+  return completion?.kind === "cancelled" || completion?.kind === "interrupted";
+}
+
+// Shared by the widget and the decision controls. Writes also verify the source digest and live BB evidence.
+export function decisionEligible(r: Handoff, e: PhaseExecution, d: DecisionRecord, allowStopped = false) {
+  return !r.closed && !r.intent && !r.outcome && !r.quarantine && r.boundRunId === e.id &&
+    d.handoff === r.id && d.run === e.id && d.attempt === e.attempt && d.call === e.call && d.phase === e.phase &&
+    !d.answer && !d.reserved && d.kind !== "permission" && !savedDenial(r, e) &&
+    e.dispatchObservation?.kind !== "conflict" && e.cancellation?.source !== "abandoned" &&
+    (allowStopped || (!r.ownerStopped && !e.cancellation && !interruptedCompletion(e.completion)));
+}
+
 export class AncestryConflict extends Error {}
 
 export function attemptChain(r: Handoff, runId: string): PhaseExecution[] {

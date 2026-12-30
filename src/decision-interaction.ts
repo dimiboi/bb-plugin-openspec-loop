@@ -28,7 +28,7 @@ export async function decisionInteraction(bb: BbPluginApi, threadId: string, ope
 type Resolution = Interpretation & { projectId?: string };
 
 export function decisionControls(bb: BbPluginApi, records: ReturnType<typeof openHandoffs>,
-  check: (r: Handoff, d: DecisionRecord) => Promise<void>) {
+  check: (r: Handoff, d: DecisionRecord, allowStopped: boolean) => Promise<void>) {
 
   type Control = {
     owner: string; project?: string; target: DecisionTarget; recover?: string;
@@ -43,7 +43,7 @@ export function decisionControls(bb: BbPluginApi, records: ReturnType<typeof ope
     if (recover !== undefined && (recover !== currentOpening(original)?.opening ||
         await decisionInteraction(bb, owner, recover) !== "absent"))
       throw new Error("Inspect the original interaction. It may still receive a response.");
-    await check(row, original);
+    await check(row, original, !form);
     form?.signal.throwIfAborted();
     // Read through settlement and compatible notice updates. Check all governing
     // facts again on the row committing the change, with no external wait.
