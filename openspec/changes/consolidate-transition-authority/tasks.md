@@ -28,7 +28,7 @@ Each task is one commit and one call-site move. If an existing test must change,
 
 ## 3. One call-site move per task
 
-- [ ] 3.1 `progress`: replace its acceptance and destination checks with `successor`. Keep the report forms: plain report, report with settlement inspection, missing-acceptance diagnostic and `reconcileIntent`. (AC2; F, `tests/workflow.test.ts` advance cases)
+- [x] 3.1 `progress`: replace its acceptance and destination checks with `successor`. Keep the report forms: plain report, report with settlement inspection, missing-acceptance diagnostic and `reconcileIntent`. (AC2; F, `tests/workflow.test.ts` advance cases)
 - [ ] 3.2 `progress`: replace its row checks before and after settlement with `mayAdvance(…, "progress")` and `mayAdvance(…, "settled")`. (AC2; F)
 - [ ] 3.3 `resume` with `advancing`: replace the entry, quarantine, decision and acceptance guards with `mayAdvance(…, "reserve-ready")`. (AC2; F)
 - [ ] 3.4 Reservation commit: add the store method `reserveAdvance` that evaluates `mayAdvance(fresh, …, "reserve")` inside the transaction. Move the `advancing` guard out of the `resume` callback, and remove `requireDelegation` from `reserveAttempt`. Keep the `Error` and `EvidenceConflict` forms that `resume` catches. (AC3; F, "deletion of the delegated predecessor during reservation", "advance first wins one launch across coordinators", "callback first wins one launch across coordinators")

@@ -9,7 +9,7 @@
 import { z } from "zod";
 import type { Acceptance, Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
-import { currentExecution, governing, savedDenial } from "./execution-projection.ts";
+import { currentExecution, governing, pendingRevision, savedDenial } from "./execution-projection.ts";
 import { matchesDispatchTarget, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 
 export type Path = "parent" | "delegated";
@@ -85,6 +85,29 @@ interface Facts {
   archivedAt?: number | null;
   expired?: boolean;
   now?: number;
+}
+
+type Successor = { refusal: "unaccepted" | "stop" | "denied" | "escalate" | "blocker" | "revision" } |
+  { refusal?: never; acceptance: Acceptance; target: Phase };
+
+// The successor that the current run's accepted outcome names, after `progress` found that run current and complete.
+// An invalid saved verdict throws.
+export function successor(row: Handoff, runId: string): Successor {
+  const e = currentExecution(row)!;
+  const acceptance = currentAcceptance(row, runId);
+  if (!acceptance) return { refusal: "unaccepted" };
+  const parsed = verdict.parse(acceptance.result);
+  checkVerdict(e.phase, parsed);
+  const target = transition(e.phase, parsed.destination);
+  if (acceptance.stop) return { refusal: "stop" };
+  if (savedDenial(row, e)) return { refusal: "denied" };
+  if (target === "escalate") return { refusal: "escalate" };
+  // A native Review blocker still lets Review iterate into Revise.
+  if (acceptance.blocker && !(target === "Revise" && acceptance.blocker.kind === "native-review")) return { refusal: "blocker" };
+  const revision = pendingRevision(row);
+  if (revision && !(revision.answer && row.args.revisionId === revision.id && row.revisedDecision === revision.id &&
+      (target === "Review" || target === "Revise"))) return { refusal: "revision" };
+  return { acceptance, target };
 }
 
 export const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision.answer;

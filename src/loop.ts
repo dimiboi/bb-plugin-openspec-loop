@@ -40,7 +40,7 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
-import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, transition, verdict }
+import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, successor, verdict }
   from "./transition-policy.ts";
 
 export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
@@ -1684,17 +1684,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (r.intent) return reconcileIntent(r);
     if (r.ownerStopped || e.cancellation || !["completed", "failed"].includes(e.completion.kind) || decisionBlockingAttempt(r))
       return report(r, undefined, true);
-    const acceptance = currentAcceptance(r, runId);
-    if (!acceptance) return { ...await report(r, undefined, true), submissionDiagnostic: "No saved phase outcome for Loop run " + runId + "." };
-    const parsed = verdict.parse(acceptance.result);
-    checkVerdict(e.phase, parsed);
-    const target = transition(e.phase, parsed.destination);
-    if (acceptance.stop || savedDenial(r, e) || target === "escalate")
-      return report(r, undefined, true);
-    if (acceptance.blocker && !(target === "Revise" && acceptance.blocker.kind === "native-review")) return report(r, undefined, true);
-    const revision = pendingRevision(r);
-    if (revision && !(revision.answer && r.args.revisionId === revision.id && r.revisedDecision === revision.id &&
-        (target === "Review" || target === "Revise"))) return report(r, undefined, true);
+    const next = successor(r, runId);
+    if (next.refusal === "unaccepted")
+      return { ...await report(r, undefined, true), submissionDiagnostic: "No saved phase outcome for Loop run " + runId + "." };
+    if (next.refusal) return report(r, undefined, true);
+    const { acceptance, target } = next;
     let settled: SettledAttempt;
     try { [settled] = await releaseProof(r); } catch (error) { return report(records.get(r.id), error); }
     const denied = reportSettledDenial(r, settled);
