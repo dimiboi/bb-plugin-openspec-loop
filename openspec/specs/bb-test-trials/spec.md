@@ -145,6 +145,13 @@ The default trials SHALL exercise the packaged Loop through BB with deterministi
 - **THEN** the trial proves two successive repairs with fresh independent checks and a clean result on the final candidate
 - **AND** contrasting controls stop an unchanged repair and an eighth finding, preserve checker counts through reload and a revision and permit an eligible clean result on unchanged inputs
 
+#### Scenario: Exercise decision recovery without human input
+- **WHEN** a packaged scripted parent asks about a material choice on the current Verify attempt
+- **THEN** the controls exercise selection and custom response separately, cancellation, delayed replay and loss of the acknowledgement across reload
+- **AND** waiting, cancellation and stale controls produce no successor, archive or release, and a valid response permits one resolution and one eligible scoped resumption
+- **AND** the driver checks saved decisions and actual worker activity and labels every simulated answer as a control
+- **AND** the clean delivery and combined in-scope repair remain free of human forms
+
 ### Requirement: Opt-in live completion probe
 
 A contributor SHALL be able to request a bounded trial with an explicitly selected economical parent and two real Loop phase workers. A positive result SHALL require that BB woke the original parent after its first turn ended, and that the parent used the exact completion to dispatch the next authorized phase without a nudge.
@@ -248,6 +255,11 @@ Launch SHALL require verified project-local phase skills, successful separate pr
 - **AND** an absent or ambiguous Apply match makes the total unknown even if no unmatched request appears in the event history
 - **AND** any independently identified human input or approval remains visible in the intervention counts
 
+#### Scenario: A detached tool result appears among parent inputs
+- **WHEN** an assessor encounters a decision interaction or a later tool result alongside completion notices
+- **THEN** it distinguishes those events from a matched notice and preserves the exact completion and successful advance requirements
+- **AND** an answer remains an intervention, an active steer proves no idle wake-up and missing links cannot establish unattended progress or exempt unmatched inputs
+
 ### Requirement: Packaged Review and UI evidence
 
 The contributor trial SHALL demonstrate an actual Review through the standalone packaged Loop on disposable BB 0.52.0. It SHALL exercise the rendered delivery UI with Workflows unavailable and coexistence with Workflows running. Observations SHALL use exact attempts and workers.
@@ -294,6 +306,21 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 - **WHEN** the queued worker starts its turn or a successor replaces the target before Stop can be committed
 - **THEN** a stale queue action sends zero BB cancellations and does not retarget
 - **AND** separate eligible queue and active turn controls each send one exact cancellation
+
+#### Scenario: A scripted custom response changes a criterion during Verify
+- **GIVEN** a scripted parent waiting idle on a material Verify choice in disposable packaged BB
+- **WHEN** the browser reloads the owning conversation, follows Answer from the single delivery widget and submits a custom response through the matching composer form
+- **THEN** evidence links one scripted submission to the current decision, exact saved response, parent interpretation and scoped resume without a user command, nudge, delivery restart or second widget
+- **AND** the rendered history at the hold and at release matches the ordered attempts and worker links for the same delivery
+- **AND** the trial verifies amended artifacts, fresh independent Review after Revise, Apply revisiting work, fresh independent Verify, one confirmed native archive and checkout release
+- **AND** the trial checks the amended behavior and unaffected criteria and replays the stale response and completion after release and during a later same-name delivery with zero extra effects
+- **AND** missing rendering evidence prevents a pass and the report counts the browser submission as scripted
+
+#### Scenario: The scripted parent is active or idle at submission
+- **WHEN** separate packaged controls use BB's interaction API to submit a scripted response during a running parent turn and after the asking turn has ended
+- **THEN** the trial distinguishes delivery into the active turn from a new turn attributable to the detached result, checking the actual parent action in each
+- **AND** a missing or competing starter leaves wake-up unproved, independently of saved receipt, visible rendering and successful continuation
+- **AND** the API controls establish neither rendering nor human input
 
 ### Requirement: Settlement blockers in focused delivery cases
 The packaged delivery runner SHALL end the Archive waits in `archive-dispatch` and `apply-drift` when a genuine report shows an unresolved hard settlement blocker on the current run in the case's verified lineage. The runner SHALL preserve each case's expected outcome and SHALL issue no corrective command in response to a blocker.
@@ -425,3 +452,9 @@ The runner SHALL retain a compact local report outside the disposable instance o
 - **WHEN** the trial reports verification timing
 - **THEN** it measures from the first independent Verify start to the first accepted actionable finding and separately to clean acceptance after final checks
 - **AND** it distinguishes absent findings, clean acceptance not reached and unavailable timestamps and reports individual command times and overlap separately
+
+#### Scenario: Interpret evidence from a decision interaction
+- **WHEN** an interaction is presented, submitted, cancelled, repeated or interrupted
+- **THEN** the report distinguishes rendered forms, observed human responses, scripted submissions, native approvals, cancellations, saved receipts, parent resolutions, tool result delivery, notices, resumptions and dispatches
+- **AND** structured links or direct observation establish only the corresponding facts, with ambiguous counts unknown and unavailable person, rendering, model judgment or wake-up evidence reported independently
+- **AND** sanitized evidence omits interaction payloads, private identifiers, questions, response text, interpretations and raw messages on every outcome

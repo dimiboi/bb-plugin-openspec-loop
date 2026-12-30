@@ -18,6 +18,8 @@ import { sameRecord } from "./src/preference-equality.ts";
 import { resolvePickerRoute, type PickerHost, type PickerProject } from "./src/picker-routing.ts";
 import { createPickGuard } from "./src/pick-guard.ts";
 import { phases, type Phase } from "./src/phases.ts";
+import { decisionRendererId } from "./src/decision-contract.ts";
+import { LoopDecision } from "./src/decision-form.tsx";
 import { LoopPreview, LoopProgressBanner, LoopRunPanel } from "./src/execution-app.tsx";
 import { loopPreviewId, loopRunTabId } from "./src/ui-contract.ts";
 
@@ -219,6 +221,7 @@ export default definePluginApp(app => {
       { id: "deliveries", chrome: "bare", component: LoopProgressBanner },
     ],
   });
+  app.slots.pendingInteraction({ id: decisionRendererId, component: LoopDecision });
   app.slots.messageDirective({ id: loopPreviewId, component: LoopPreview });
   app.slots.experimental_tab({
     id: loopRunTabId, context: { kind: "thread" }, availability: "action",

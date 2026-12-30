@@ -67,3 +67,12 @@ test("workers distinguish an omitted reconnect case from changed behavior", () =
   assert.match(verify, /escalate.*plan correction.*more authority.*reproduced defect.*unmet requirement/);
   assert.match(verify, /every established finding.*commands settle/);
 });
+
+test("workers take interpreted direction only at clearance and route questions to the parent", () => {
+  for (const entry of ["review", "revise", "apply", "verify"] as const) {
+    const prompt = assignment({ entry });
+    assert.match(prompt, /human response and the parent's interpretation/);
+    assert.match(prompt, /refer ambiguity to the parent/);
+    assert.doesNotMatch(prompt, /openspec_loop_decision/);
+  }
+});

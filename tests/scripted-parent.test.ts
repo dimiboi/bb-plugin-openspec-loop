@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -31,7 +31,7 @@ const history = successor;
 type Event = { action: string; [key: string]: unknown };
 type Response = object | string | ((clock: { now(ms: number): void; jumpWall(ms: number): void; arm(ms: number): void }) => object);
 
-function fixture(t: TestContext, responses: Response[], concurrent = false) {
+function fixture(t: TestContext, responses: Response[], concurrent = false, composer?: object) {
   const root = mkdtempSync(join(tmpdir(), "loop-scripted-parent-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "submission.json"), JSON.stringify(receipt));
@@ -47,7 +47,7 @@ function fixture(t: TestContext, responses: Response[], concurrent = false) {
   const caps: number[] = [];
   const sleeps: number[] = [];
   const parent = scriptedParent({
-    root, cli: "fixture-bb", thread, revision: { notices: concurrent ? "concurrent" : "single" },
+    root, cli: "fixture-bb", thread, composer, revision: { notices: concurrent ? "concurrent" : "single" },
     wall: () => epoch + elapsed + wallDelta, clock: () => elapsed,
     sleep: async (ms: number) => { sleeps.push(ms); now(ms); },
     log: (action: string, value: Record<string, unknown>) => events.push({ action, ...value }),
@@ -180,6 +180,29 @@ function answered(waiting: ReturnType<typeof pending>, value: string) {
   return { ...waiting, decision: saved, decisions: [saved] };
 }
 const answer = "Reuse the existing formatter and preserve both greeting modes.";
+
+test("the scripted composer resolves only a matching receipt and never copies input into command arguments", async t => {
+  const opening = "fixture-opening";
+  const composer = { receipt: () => ({ handoff, run: current, attempt: receipt.attempt,
+    decision: decision.id, receipt: opening }) };
+  const waiting = pending("completed");
+  for (const [text, ref] of [["  Welcome friend  ", opening], ["HELLO!", opening], ["Welcome", "old-opening"]]) {
+    const status = { ...waiting, decisions: [{ ...waiting.decision, presentations: [
+      { openings: [{ opening, response: { receipt: ref, text } }] }] }] };
+    const resolution = { ...answered(waiting, text).decision, receipt: opening,
+      interpretation: "Use the trimmed salutation for --welcome only and preserve both existing modes." };
+    const f = fixture(t, [status, { accepted: true }, { ...waiting, decisions: [resolution] }, successor], false, composer);
+    await f.parent.submittedAnswer("fixture");
+    if (text.startsWith("  ")) {
+      assert.deepEqual(f.calls.map(c => c[1]), ["status", "answer", "status", "resume"]);
+      assert.deepEqual(f.calls[1].slice(5), ["--receipt", opening, "--interpretation", resolution.interpretation, "--json"]);
+      assert.equal(f.calls.flat().includes(text), false);
+    } else {
+      assert.deepEqual(f.calls.map(c => c[1]), ["status"]);
+      assert.equal(f.events.at(-1)?.failure, "owner-stale");
+    }
+  }
+});
 
 test("owner control answers the exact decision once for either Apply execution outcome", async t => {
   for (const state of ["completed", "failed"]) {
@@ -426,6 +449,7 @@ test("scripted revisits exercise real greeting assertions and preserve checked t
   for (const [variant, expected] of Object.entries({
     combined: ["iterate", "next", "next", "escalate", "next", "next", "next", "iterate", "next", "clean"],
     verify: ["next", "next", "escalate", "next", "next", "next", "clean"],
+    composer: ["next", "next", "escalate", "next", "next", "next", "clean"],
     twice: ["next", "next", "iterate", "next", "iterate", "next", "clean"],
     unchanged: ["next", "next", "iterate", "next", "iterate"],
     clean: ["next", "next", "iterate", "next", "clean"],
@@ -433,8 +457,8 @@ test("scripted revisits exercise real greeting assertions and preserve checked t
   })) {
     const dir = mkdtempSync(join(tmpdir(), "loop-greeting-check-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(join(dir, "tasks.md"),
-      readFileSync(new URL("./fixtures/greeting/openspec/changes/show-greeting/tasks.md", import.meta.url)));
+    const composer = variant === "composer";
+    cpSync(new URL("./fixtures/greeting/openspec/changes/show-greeting", import.meta.url), dir, { recursive: true });
     const accepted: object[] = [];
     const answers: object[] = [];
     const rechecks: Record<string, { verdict: string }> = {};
@@ -443,8 +467,8 @@ test("scripted revisits exercise real greeting assertions and preserve checked t
     let stage = "Review";
     for (const destination of expected) {
       const call = stage + accepted.length;
-      const submitted = revisit(variant, stage, call, dir,
-        { workspace: { changeDir: dir }, evidence: {}, accepted, answers, rechecks }, log);
+      const submitted = revisit(composer ? "verify" : variant, stage, call, dir,
+        { workspace: { changeDir: dir }, evidence: {}, accepted, answers, rechecks }, log, composer);
       if (destination === "clean") {
         assert.equal(submitted, undefined, variant);
         continue;
@@ -455,8 +479,8 @@ test("scripted revisits exercise real greeting assertions and preserve checked t
       if (result.findings.length) rechecks[stage] = { verdict: call };
       else if (destination === "next") delete rechecks[stage];
       if (decision) {
-        assert.equal(decision.kind, variant === "eighth" ? "scope" : "routine");
-        answers.push(decision);
+        assert.equal(decision.kind, composer || variant === "eighth" ? "scope" : "routine");
+        answers.push(composer ? { ...decision, answer: "  Greetings friend  " } : decision);
         stage = "Revise";
       } else if (stage === "Review") stage = destination === "iterate" ? "Revise" : "Apply";
       else if (stage === "Revise") stage = "Review";
@@ -465,6 +489,10 @@ test("scripted revisits exercise real greeting assertions and preserve checked t
     const failures = events.filter(e => e.action === "assertion-failed");
     assert.equal(failures.length, variant === "eighth" ? 8 : ["twice", "unchanged"].includes(variant) ? 2 : 1);
     assert.ok(failures.every(e => e.allChecked));
+    if (composer) {
+      assert.ok(readFileSync(join(dir, "specs/greeting/spec.md"), "utf8").includes("Greetings friend, Ada!"));
+      assert.ok(events.some(e => e.command === "greet.mjs --welcome Ada" && e.status === 0));
+    }
     if (variant === "verify") assert.equal((failures[0].findings as unknown[]).length, 2);
     if (variant === "twice") assert.notDeepEqual(failures[0].findings, failures[1].findings);
     if (variant === "unchanged") assert.deepEqual(failures[0].findings, failures[1].findings);

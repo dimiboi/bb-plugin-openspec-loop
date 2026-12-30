@@ -483,12 +483,14 @@ test("parent and operator instructions distinguish decision authority from resum
       "question <run> <attempt> --kind routine|scope", "question <run> <attempt> --elevate <decision>",
       "answer <handoff> <attempt> <decision> --source parent|human --answer <text>",
       "resume <run> --attempt <attempt> --decision <id> [--decision <id> ...] --operation continue|revise",
+      "openspec_loop_decision", "composer", "reopen", "--clarification <question>",
+      "answer <handoff> <attempt> <decision> --receipt <id> --interpretation <text>",
       "governingDecisions", "--after-stop", "custom answer", "Silence", "original BB interaction",
       "prepared brief private", "scope", "reconnect behavior", "human direction",
     ]) assert.ok(text.includes(form), file + " lacks " + form);
     assert.doesNotMatch(text, /answer <handoff> <attempt> <decision> --answer/);
   }
   const status = readDoc("docs/reference/status.md");
-  for (const state of ["unanswered", "answered", "reserved", "delivered"])
+  for (const state of ["unanswered", "presented", "received", "interrupted", "answered", "reserved", "delivered"])
     assert.ok(status.includes("`" + state + "`"), state);
 });

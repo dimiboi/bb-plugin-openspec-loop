@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { loopCommand, registration } from "./src/cli.ts";
+import { decisionInput } from "./src/decision-contract.ts";
 import { loop, phaseInput } from "./src/loop.ts";
 import { closeoutContract } from "./src/closeout.ts";
 import { registerExecutionUi } from "./src/execution-ui.ts";
@@ -11,7 +12,8 @@ export const parentDeliveryInstructions = `For explicit delivery of an agreed Op
 export const agentConfiguration = (ctx: Parameters<Parameters<BbPluginApi["agents"]["configure"]>[0]>[0],
     pluginId = "openspec-loop") => ({
   tools: ctx.origin.pluginId === pluginId && ctx.origin.kind === null && ctx.pluginMetadata.loopWorker === 1
-    ? ["openspec_loop_phase"] : [],
+    ? ["openspec_loop_phase"] : ctx.environment?.path && ctx.origin.pluginId !== pluginId &&
+      ctx.origin.pluginId !== "workflows" ? ["openspec_loop_decision"] : [],
   skills: ["openspec-loop"],
   ...(!ctx.thread.parentThreadId && !ctx.origin.pluginId && ctx.environment?.path
     ? { instructions: parentDeliveryInstructions } : {}),
@@ -34,6 +36,18 @@ export default function plugin(bb: BbPluginApi) {
         return { content: [{ type: "text", text: JSON.stringify(await api.phase(ctx.threadId, input, ctx.signal)) }] };
       } catch (error) {
         return { isError: true, content: [{ type: "text", text: String(error) }] };
+      }
+    },
+  });
+  bb.agents.registerTool({
+    name: "openspec_loop_decision",
+    description: "Present an existing human Loop decision in the owning composer. Supply options with consequences, recommended option id and rationale. For clarification supply the current receipt and clarification. To reopen after inspection supply only the target and reopen id. Inspect exact status before interpreting any response.",
+    parameters: decisionInput,
+    async execute(input, ctx) {
+      try {
+        return { content: [{ type: "text", text: JSON.stringify(await api.present(input, ctx)) }] };
+      } catch {
+        return { isError: true, content: [{ type: "text", text: "No confirmed decision receipt. Inspect exact Loop status before acting." }] };
       }
     },
   });

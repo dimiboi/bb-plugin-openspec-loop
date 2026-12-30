@@ -8,7 +8,6 @@ import {
   openHandoffs,
   type Record as Handoff,
   type DecisionSource,
-  type Authority,
   type DecisionResume,
   type Rechecks,
   type Interrupted,
@@ -29,7 +28,7 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { checkDeletedWorkerTerminals, checkDispatches, deniedBeforeExecution, recheckDeclines, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
-import { dispatchEvidence, permissionFromEvents, recordDenial, type NativePermission, type PermissionWindow } from "./execution-evidence.ts";
+import { decisionWorkerEvidence, dispatchEvidence, permissionFromEvents, recordDenial, type NativePermission, type PermissionWindow } from "./execution-evidence.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
@@ -38,7 +37,8 @@ import { completedWithoutDispatch, confirmsOriginal, currentExecution, execution
   workerMetadata, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { savedDenial } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
-import { openDecision, matchDecisionResume, decisionProof } from "./decisions.ts";
+import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
+import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
 
 const prose = z.string().regex(/\S/);
@@ -216,13 +216,6 @@ function settledWorker(status: string, display: string | undefined, archivedAt: 
 const activeWorker = (status: string, display: string | undefined) =>
   status === "running" || status === "active" || display === "running" || display === "active";
 
-function evidenceDigest(value: unknown) {
-  const json = JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
-    : item);
-  return createHash("sha256").update(json).digest("hex");
-}
-
 function currentAcceptance(r: Handoff, runId: string) {
   const latest = r.latest;
   const e = r.executions?.find(attempt => attempt.id === runId);
@@ -373,10 +366,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     try {
       const parent = await bb.sdk.threads.get({ threadId: r.owner });
       if (parent.deletedAt != null || parent.archivedAt) return "The owning parent thread is " + (parent.deletedAt != null ? "deleted" : "archived") + ". Nothing is dispatched.";
+      if (parent.originPluginId === bb.pluginId || parent.originPluginId === "workflows") return "A worker cannot act as the owning parent.";
       if (parent.id !== r.owner || parent.environmentId !== r.environmentId || parent.projectId !== r.projectId)
         return "The owning parent is no longer in the pinned project and environment. Nothing is dispatched.";
       const env = await bb.sdk.environments.get({ environmentId: r.environmentId });
-      if (env.id !== r.environmentId || env.status !== "ready") return "The pinned environment is not ready. Nothing is dispatched.";
+      if (env.id !== r.environmentId || !env.path || env.status !== "ready") return "The pinned environment is not ready. Nothing is dispatched.";
       if (env.projectId !== r.projectId) return "The pinned environment belongs to another project. Nothing is dispatched.";
       if (env.hostId !== r.hostId) return "The pinned environment now runs on another host. Nothing is dispatched.";
       if (env.hostLifecycle !== "active") return "The pinned environment's host is not active. Nothing is dispatched.";
@@ -798,7 +792,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       phaseModels: r.args.phaseModels, acceptedRounds,
       stopReason,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }), ...(r.staleRelease && { staleRelease: r.staleRelease }),
-      decisions: (r.decisions ?? []).map(d => ({ ...d, state: decisionState(d) })),
+      decisions: await Promise.all((r.decisions ?? []).map(async record => {
+        const { binding, ...d } = record;
+        const last = currentOpening(record);
+        const interaction = inspectSettlement && last && !record.answer && !last.response
+          ? await decisionInteraction(bb, r.owner, last.opening) : undefined;
+        return { ...d, state: decisionState(record), ...(interaction && { interaction }) };
+      })),
       governingDecisions: governing(r).map(d => d.id), ownerStopped: !!r.ownerStopped, progress: r.progress,
       latest: r.latest, decision: hold ?? r.decision, ...(interruptedBaseline && { interruptedBaseline }),
       outcome: r.outcome, inspection: r.inspection,
@@ -1757,6 +1757,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         entries.set(key, entry);
       }
     }
+    if (r.decisions?.length) {
+      decisionProof(r, current.full);
+      if (!isDeepStrictEqual(r.args.answers, r.answers) || !isDeepStrictEqual(currentExecution(r)?.answers, r.answers))
+        throw new Error("Decision answers changed before clearance.");
+    }
     const answers = (r.args.answers ?? []).map(answer => {
       const source = r.decisionSources?.[answer.id];
       if (!source) throw new Error("Missing source for decision " + answer.id);
@@ -1765,6 +1770,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (!record?.operation) throw new Error("Missing operation for decision " + answer.id);
       const { id, kind, planRevision, source: authority, answeredAt } = answer;
       return { id, answer: answer.answer, kind, planRevision, source: authority, answeredAt,
+        ...(answer.interpretation && { interpretation: answer.interpretation }),
+        ...(answer.receipt && { receipt: answer.receipt }),
+        ...(record.presentations && { responses: decisionResponses(record) }),
         ...(record.origin !== "worker" && !source.finding && {
           question: record.question, evidence: record.evidence, consequence: record.consequence }),
         ...source, operation: record.operation, required: record.required,
@@ -2217,7 +2225,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     function saveResult(v: Handoff) {
       let revisionLink: Acceptance["revision"];
       if (requestedDecision) {
-        const id = openDecision(v, requestedDecision, "worker", { fromRequest: call.id });
+        const id = randomUUID();
         revisionLink = { id, source: "requested" };
       }
       if (drift && !requestedDecision && observation?.kind === "revision")
@@ -2238,7 +2246,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         ...latest, run: v.boundRunId!, meaning: after.meaning,
         ...(input.decision && { requested: input.decision }),
         ...(revisionLink && { revision: revisionLink }),
-        ...(v.decision && observation?.kind === "decision" && { pendingDecisionId: v.decision.id }),
+        ...(observation?.kind === "decision" && { pendingDecisionId: revisionLink?.id ?? v.decision?.id }),
       };
       if (stage === "Review" || stage === "Verify") {
         if (result.destination === "next" && !observation) delete v.progress?.[stage];
@@ -2274,6 +2282,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         v.assessed = assessed;
       }
       (v.acceptances ??= []).push(acceptance);
+      if (requestedDecision) openDecision(v, requestedDecision, "worker", { fromRequest: call.id }, undefined, revisionLink!.id);
     }
     try { records.updatePhase(r, final.proof, saveResult); } catch (error) {
       if (!(error instanceof EvidenceConflict) || input.processes?.length) throw error;
@@ -2323,10 +2332,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         throw new Error("No eligible escalation or pre-intent blocker.");
       return records.update(r, v => {
         if ("elevate" in request) {
-          const d = governing(v).find(d => d.id === request.elevate && d.call === e.call);
-          if (!d || d.required !== "parent" || d.answer) throw new Error("Only an unanswered routine decision can be elevated.");
+          const d = pendingDecision(v, { handoff: v.id, run, attempt, decision: request.elevate }, true);
+          if (d.required !== "parent") throw new Error("Only an unanswered routine decision can be elevated.");
           d.required = "human";
           d.elevatedAt = Date.now();
+          d.binding = decisionDigest(v, d);
           return { decision: d.id };
         }
         const item = decision.parse(request);
@@ -2338,24 +2348,25 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         return { decision: openDecision(v, item, "parent", { fromBlocker: acceptanceKey(accepted) }) };
       });
     },
-    answer(owner: string, id: string, attempt: string, decisionId: string, answer: string, source: Authority) {
-      const r = records.owner(owner, id);
-      const e = currentExecution(r);
-      if (!e || id !== r.id || r.closed || r.intent || r.outcome || e.attempt !== attempt ||
-          e.id !== r.boundRunId || savedDenial(r, e)) throw new Error("Stale owner decision.");
-      records.update(r, v => {
-        const d = governing(v).find(d => d.id === decisionId && d.call === e.call);
-        if (!d || d.answer) throw new Error("Stale owner decision.");
-        if (!answer.trim() || !(source === "human" || source === "parent" && d.required === "parent"))
-          throw new Error("A nonblank answer from the required source is needed.");
-        const { id, kind, question, evidence, consequence, planRevision } = d;
-        const resolution = { answer, source, answeredAt: Date.now() };
-        Object.assign(d, resolution);
-        (v.answers ??= []).push({ id, kind, question, evidence, consequence, planRevision, ...resolution });
-        if (v.decision?.id === id) v.decision.answer = answer;
-      });
-      return { accepted: true };
-    },
+    ...decisionControls(bb, records, async (r, d, allowStopped) => {
+      const e = currentExecution(r)!;
+      const { permission, interrupted } = await decisionWorkerEvidence(bb.sdk, bb.pluginId, e);
+      // A routine answer can be saved while BB waits. Resume still requires native clearance.
+      if (permission && (permission.denied || d.required !== "parent")) {
+        rememberDenial(e, permission);
+        throw new Error(permission.evidence);
+      }
+      if (!allowStopped && interrupted) throw new Error("Stale owner decision.");
+      const gate = await launchGate(r);
+      if (gate) throw new Error(gate);
+      if (d.origin === "drift") {
+        // Observe the fingerprint at the snapshot, with matching BB context on both sides.
+        if ((await host.call("snapshot", r.workspace, options(r))).full !== d.fingerprint)
+          throw new Error("Inputs changed since the observed drift decision " + d.id);
+        const after = await launchGate(r);
+        if (after) throw new Error(after);
+      }
+    }),
     async adopt(owner: string, id: string, attempt: string, decisionId: string, fingerprint: string, explanation?: string) {
       const r = records.owner(owner, id);
       const interrupted = r.interrupted;

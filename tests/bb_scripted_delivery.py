@@ -8,7 +8,7 @@ import time
 from urllib.error import URLError
 
 from bb_live_probe import accepted_notice, completion_notices, original_notice_request, starting_notice
-from bb_test_instance import fixture_event_prefix
+from bb_test_instance import WaitTimeout, fixture_event_prefix
 
 
 class DeliveryFailure(RuntimeError):
@@ -94,7 +94,7 @@ def delivery_counts(trace, parent, handoff, history=None):
     return counts
 
 
-def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0, resolutions=0, stopped=False, updates=False, concurrent=()):
+def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0, resolutions=0, stopped=False, updates=False, concurrent=(), composer=False):
     """Join exact commands and messages to independently witnessed BB notices and saved runs."""
     handoff = submission["handoff"]
     counts = delivery_counts(trace, parent, handoff, history)
@@ -110,7 +110,7 @@ def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0
     if updates:
         assert all(e["data"]["item"]["text"].startswith("Loop ") for e in messages[1:-1])
     else:
-        assert len(messages) == 2 + decisions
+        assert len(messages) == 2 + decisions - int(composer)
     assert counts["fixtureReports"] == len(attempts) and counts["ownerResumes"] == decisions
     rows = [e for e in trace if e.get("thread") == parent and e.get("handoff") == handoff and not e.get("injected")]
     winners = [e for e in rows if e["action"] == "start-receipt" and "previewDirective" in e]
@@ -158,7 +158,7 @@ def verify_delivery(trace, history, parent, submission, attempts, *, decisions=0
             assert rows.index(report) < rows.index(answer) < rows.index(resume)
             assert resume["receipt"]["runId"] == attempts[index + 1]["runId"]
             assert resume["receipt"]["attempt"] == attempts[index + 1]["attempt"]
-        if final or (question and decision["kind"] == "scope"):
+        if final or (question and decision["kind"] == "scope" and not composer):
             reply, = [e for e in messages if e["scope"]["turnId"] == match["start"]["scope"]["turnId"]
                       and match["accepted"]["seq"] < e["seq"] < match["end"]["seq"]
                       and hashlib.sha256(e["data"]["item"]["text"].encode()).hexdigest() == report["replyDigest"]]
@@ -423,7 +423,7 @@ class ScriptedDelivery:
         data = self.report["delivery"] = dict.fromkeys(
             ("phase", "executionState", "notice", "accepted", "fixtureReport", "reply", "successor",
              "injected", "checkoutReleased"), "unavailable")
-        if (isinstance(error, (subprocess.TimeoutExpired, TimeoutError))
+        if (isinstance(error, (subprocess.TimeoutExpired, TimeoutError, WaitTimeout))
                 or isinstance(error, URLError) and isinstance(error.reason, TimeoutError)):
             category = "timeout"
         else:

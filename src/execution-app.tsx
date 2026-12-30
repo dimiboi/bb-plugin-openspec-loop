@@ -23,7 +23,7 @@ import {
 
 const buttonClass = "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs hover:bg-accent focus-visible:outline";
 const reasonLabels: Record<CloseoutRow["reason"], string> = {
-  decision: "Waiting for your decision",
+  decision: "Decision pending",
   "archive-settling": "Archive confirmed, settling the checkout",
   inspection: "Inspection required",
   "archive-hold": "Holding for archive",
@@ -67,6 +67,9 @@ const outcomeLabels: Record<NonNullable<LoopRunView["outcome"]>, string> = {
 
 const decisionLabels = {
   unanswered: "Awaiting an answer",
+  presented: "Form requested",
+  interrupted: "Interaction interrupted",
+  received: "Response received",
   answered: "Answered, awaiting resume",
   reserved: "Reserved, awaiting clearance",
   delivered: "Answer delivered",
@@ -285,10 +288,32 @@ const dispositions = {
   "stale-released": "Stale claim released",
 };
 
-function Progress({ delivery }: { delivery: LoopDeliveryView }) {
+const progressLabels: Record<NonNullable<LoopDeliveryView["decision"]>, string> = {
+  waiting: "Decision pending",
+  presented: "Waiting for your decision",
+  interrupted: "Interrupted · Ask the parent to check the decision",
+  received: "Response received · Awaiting parent interpretation",
+  answered: "Decision answered",
+  reserved: "Resuming · Awaiting clearance",
+  delivered: "Answer delivered",
+  blocked: "Blocked · Ask the parent to inspect the delivery",
+};
+
+function Answer({ id }: { id: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return <>
+    <button type="button" className={buttonClass + " border border-border"}
+      aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Answer</button>
+    {expanded && <p role="status">Check the parent composer at the bottom of this conversation.
+      Only answer if Decision details shows decision <code className="break-all">{id}</code>.
+      If the matching form is missing, ask the parent to inspect the delivery.</p>}
+  </>;
+}
+
+function Progress({ delivery, canGuide }: { delivery: LoopDeliveryView; canGuide: boolean }) {
   const { completed, current, remaining, hold, disposition, decision, checkoutReleased } = delivery;
   const pending = disposition === "pending";
-  const waiting = decision === "waiting" || hold === "decision";
+  const blocked = hold === "decision";
   return <div className="space-y-2">
     {completed.length > 0 && <div className="flex flex-wrap gap-1" aria-label="Completed outcomes">
       {completed.map(({ phase, title, outcome }, index) =>
@@ -298,10 +323,11 @@ function Progress({ delivery }: { delivery: LoopDeliveryView }) {
     </div>}
     <div className="space-y-1 border-l-2 border-border pl-2.5">
       {!pending && <p className="font-medium">{dispositions[disposition]}</p>}
-      {waiting && <p className="font-medium text-warning-text">{reasonLabels.decision}</p>}
-      {decision === "answered" && <p>Decision answered</p>}
+      {decision && <p className={blocked ? "font-medium text-warning-text" : undefined}>{progressLabels[decision]}</p>}
+      {pending && blocked && decision === "presented" && delivery.decisionId && canGuide &&
+        <Answer key={delivery.decisionId} id={delivery.decisionId} />}
       {pending && hold && hold !== "decision" && hold !== "delivery" && <p>{reasonLabels[hold]}</p>}
-      {pending && current.state === "completed" && <p>Pending confirmation</p>}
+      {pending && !blocked && current.state === "completed" && <p>Pending confirmation</p>}
       <p className="text-muted-foreground">{checkoutReleased ? "Checkout released" : "Checkout held"}</p>
     </div>
     {pending && remaining.length > 0 && <p className="text-muted-foreground">
@@ -389,7 +415,7 @@ function useDelivery({ threadId, handoffId, runId }: Lookup, cursor?: string) {
   const delivery = enabled && data && data.current.handoffId === handoffId && data.selected.handoffId === handoffId &&
     data.selected.runId === (runId ?? data.current.runId) && data.history.every(row => row.handoffId === handoffId)
     ? data : null;
-  return { delivery, loading: enabled && !query.data && !query.error, error: !!query.error, refresh: query.refetch };
+  return { delivery, fetching: query.isFetching, loading: enabled && !query.data && !query.error, error: !!query.error, refresh: query.refetch };
 }
 
 type HistoryProps = { lookup: Lookup; select(id: string): void };
@@ -423,7 +449,7 @@ function HistoryPage({ lookup, select, page }: HistoryProps & { page: LoopDelive
 function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scope & { panel?: boolean; embedded?: boolean }) {
   const { runId, select, storageError } = useSelection({ threadId, handoffId });
   const lookup = { threadId, handoffId, runId };
-  const { delivery, loading, error, refresh } = useDelivery(lookup);
+  const { delivery, loading, error, fetching, refresh } = useDelivery(lookup);
   const { open, unavailable } = useOpenDelivery(handoffId, delivery?.current.change ?? "");
   const selected = delivery?.selected;
   const history = useRef<HTMLDetailsElement>(null);
@@ -439,7 +465,9 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
     {runId != null && <button type="button" className={buttonClass} onClick={() => select(null)}>Follow current work</button>}
     {loading ? <p aria-busy="true">Loading Loop delivery…</p> : delivery && selected ? <>
       <Attempt run={delivery.current} expanded={panel && runId == null} />
-      <Progress delivery={delivery} />
+      <Progress delivery={delivery} canGuide={!embedded && !error && !fetching && !delivery.incomplete &&
+        selected.runId === delivery.current.runId && selected.attempt === delivery.current.attempt &&
+        selected.callId === delivery.current.callId && !!selected.decisionStates?.includes("presented")} />
       {runId != null && <section aria-label="Selected attempt" className="space-y-2 border-t border-border pt-3">
         <h3 className="font-medium">Selected attempt</h3><Attempt run={selected} expanded />
       </section>}

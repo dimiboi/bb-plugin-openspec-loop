@@ -69,7 +69,7 @@ export function admission(submissions, log) {
   return { launch, reply: report + "\n\n" + previewDirective };
 }
 
-export function scriptedParent({ root, cli, thread, revision, log,
+export function scriptedParent({ root, cli, thread, revision, log, composer,
   wall = Date.now, clock = () => performance.now(), sleep = delay, run = execute }) {
   const submitted = () => JSON.parse(readFileSync(join(root, "submission.json"), "utf8")).handoff;
   const answered = new Set();
@@ -235,11 +235,23 @@ export function scriptedParent({ root, cli, thread, revision, log,
           return resolve({ handoff, runId: notification, attempt: receipt.attempt,
             decision: receipt.decision.id }, "parent", limit);
         }
+        if (composer && phase === "Verify") {
+          log("parent-report", report);
+          const message = await composer.ask({ handoff, run: notification, attempt: receipt.attempt,
+            decision: receipt.decision.id });
+          if (message) return submittedAnswer(message);
+          return;
+        }
         reply = `Decision needed for ${notification}. ${receipt.decision.question}`;
       }
     }
     log("parent-report", { ...report, ...(reply && { replyDigest: createHash("sha256").update(reply).digest("hex") }) });
     return reply;
+  }
+
+  function submittedAnswer(message) {
+    const { handoff, run: runId, attempt, decision, receipt } = composer.receipt(message);
+    return resolve({ handoff, runId, attempt, decision, receipt }, "human");
   }
 
   function owner(message) {
@@ -269,22 +281,34 @@ export function scriptedParent({ root, cli, thread, revision, log,
           decision.call !== status.execution.callId || decision.origin !== "worker" ||
           accepted?.result?.destination !== "escalate" || accepted.revision?.id !== decision.id ||
           decision.required !== source || decision.kind !== (source === "parent" ? "routine" : "scope") ||
-          decision.planRevision !== true || decision.state !== "unanswered" || decision.answer ||
+          decision.planRevision !== true || (!target.receipt && decision.state !== "unanswered") || decision.answer ||
           status.checkoutReleased || status.ownerStopped || status.settling || status.settlement || answered.has(decision.id))
         throw new Failure("owner-stale");
-      const answer = source === "parent"
+      let fromForm;
+      if (target.receipt) {
+        const response = decision.presentations[0].openings.at(-1).response;
+        const phrase = response?.option?.label ?? response?.text;
+        if (!phrase || response.receipt !== target.receipt || phrase.trim().length > 40 ||
+            !/^[A-Za-z]+(?: [A-Za-z]+){0,3}$/.test(phrase.trim()) || phrase.trim() === "Hello")
+          throw new Failure("owner-stale");
+        fromForm = phrase;
+      }
+      const answer = fromForm ?? (source === "parent"
         ? "Add the missing test for the approved greeting modes without changing their behavior."
         : status.latest?.phase === "Review"
           ? "Restore the plain-text acceptance criterion and retain the JSON addition."
           : revision.scope === "beyond"
             ? "Draft the JSON-only proposal for independent scope review. Do not authorize implementation."
-            : "Reuse the existing formatter and preserve both greeting modes.";
+            : "Reuse the existing formatter and preserve both greeting modes.");
       stage = "answer";
       const timeout = Math.ceil(remaining(limit));
       answered.add(decision.id);
       answerRecorded = "unavailable";
+      const interpretation = "Use the trimmed salutation for --welcome only and preserve both existing modes.";
+      const input = fromForm ? ["--receipt", target.receipt, "--interpretation", interpretation]
+        : ["--source", source, "--answer", answer];
       const ack = parse(await run(cli,
-        ["openspec-loop", "answer", handoff, status.attempt, decision.id, "--source", source, "--answer", answer, "--json"],
+        ["openspec-loop", "answer", handoff, status.attempt, decision.id, ...input, "--json"],
         timeout, limit.category));
       if (ack?.accepted !== true) throw new Failure("answer-refused");
       answerRecorded = true;
@@ -295,7 +319,8 @@ export function scriptedParent({ root, cli, thread, revision, log,
       const saved = recorded.decisions?.find(d => d.id === decision.id);
       if (recorded.runId !== status.runId || recorded.attempt !== status.attempt ||
           recorded.governingDecisions?.length !== 1 || recorded.governingDecisions[0] !== decision.id ||
-          saved?.source !== source || saved.answer !== answer || saved.state !== "answered")
+          saved?.source !== source || saved.answer !== answer || saved.state !== "answered" ||
+          (fromForm && (saved.receipt !== target.receipt || saved.interpretation !== interpretation)))
         throw new Failure("owner-stale");
       stage = "resume";
       const result = receiptFor(await json(limit, "openspec-loop", "resume", status.runId,
@@ -312,5 +337,5 @@ export function scriptedParent({ root, cli, thread, revision, log,
     }
   }
 
-  return { notice, owner, startup };
+  return { notice, owner, startup, submittedAnswer };
 }

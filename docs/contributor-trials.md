@@ -105,7 +105,7 @@ For rendered evidence, use a private BB instance with the packaged plugin and [f
 
 ### Verification timing
 
-For greeting and revision runs that reach timing collection, read `verifyTiming` in the local report. Both intervals start at the first independent Verify turn, across all intervening work.
+For greeting and revision runs that reach timing collection, read `verifyTiming` in the local report or the successful scripted command summary. The summary includes only timing values, Verify indices, known command labels and exit codes. Both intervals start at the first independent Verify turn, across all intervening work.
 
 - `firstFindingMs` ends at the first accepted Verify result with findings, including an escalation. A complete record without findings shows `absent`.
 - `cleanAcceptanceMs` ends at the last clean, unblocked Verify acceptance after final checks. A complete record without one shows `not-reached`.
@@ -145,6 +145,22 @@ These cases print a sanitized JSON failure summary after teardown. Read `operati
 ### Brief preparation and delivery
 
 The brief-delivery controls start with a working greeting CLI and its canonical spec, with no active plan. The scripted control exercises the public preparation commands, interrupted planning, conflicting ownership and ordinary delivery. The guidance control inspects the actual ACP input for a fresh parent before seeding the plan for an independent Review. It checks that only the parent receives the delivery instruction and that the Review leaves the checkout unchanged.
+
+### Composer decisions
+
+Run `bash .github/verify.sh trial-decisions` with the same environment as the other trial jobs. For one control, pass `--decision idle`, `--decision active`, `--decision cancel` or `--decision lost` to the scripted trial instead of a revision variant. Use a separate report for each run.
+
+The scripted parent calls the actual decision tool on a material Verify choice. The driver checks the held attempt, invokes BB's interaction API and compares the saved receipt with the exact resolution and successor. The controls exercise a custom answer while idle, an option while active in a non-root owning thread, cancellation and inspected reopening, and recovery without using the returned acknowledgement. Inspect the amended greeting, fresh workers, archive, release and rejection of stale actions. Treat all scripted inputs as controls, including when a browser submits them.
+
+The hosted `trial-decisions` job follows those four controls with a [rendered idle trial](../tests/bb_rendered_decision.py). It reloads the owning conversation, checks one preview and the matching Answer guidance, then enters the exact custom answer in the composer. It closes the browser after submission and uses a fresh session to check archive confirmation and checkout release. Both views must show the saved attempts in order with matching worker links. The same driver checks the resulting files and rejects stale replays after release and during a later delivery of the same change.
+
+The rendered trial requires the [isolated verification wrapper](../.github/verify-isolated.sh) with its private Linux PID namespace, matching `/proc` mount and `docker-init` as PID 1. It runs with the normal Chrome sandbox and requires compatible `google-chrome` and `chromedriver` on PATH. The ordinary local command runs only the four API controls.
+
+ChromeDriver uses loopback and disposable browser profiles. Teardown checks the private browser session even if the driver has exited. Namespace shutdown also removes detached processes. Missing tools, failed startup or missing UI evidence fail the check. A timeout in the held or released view appears under `rendered-decision` or `rendered-release` respectively. This scripted observation covers the idle composer only. Human input and active-turn rendering require separate observations.
+
+A detached result has its own system request. Match the exact JSON reference, acceptance and turn. An active steer establishes delivery into a running turn. An idle wake also needs an unambiguous starter. A missing link leaves attribution unknown. Neither event qualifies as a phase completion. A response remains an intervention. The decision report gives separate response, cancellation and permission approval counts. Its `approvals` field counts observed grants independently of who approved them. Missing evidence can leave counts unknown. The nested revision intervention breakdown covers additional events after accounting for the scripted controls and the verified decision.
+
+For a human observation, arrange consent and a private disposable session first. Run the idle and active paths separately. Use the `run_scripted_revision` driver with `variant="verify"` and `decision="manual-idle"` or `decision="manual-active"`. Supply the trial instance with an `observe_widget(stage, attempts)` hook returning the observed preview count at the decision and at release. Use `observe_decision_form(interaction)` to check the exact rendered opening separately from preview counts. Return true only after matching the question and delivery to the displayed form. Its `submit_decision(mode, interaction, value)` hook must wait for the person, observe the submission independently and return their exact custom phrase in memory. Do not send an API answer from that hook. Observe the person locating the form from the same widget after reload and submitting a custom greeting. Confirm that the saved words match, the revised criterion and earlier criteria hold, and one delivery history reaches release without a manual command or nudge. Retain only sanitized observations and counts. Keep human, rendering and model behavior evidence open wherever unobserved.
 
 ### Plan revision
 

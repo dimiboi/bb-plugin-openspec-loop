@@ -10,9 +10,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import { QueryClient } from "@tanstack/react-query";
 import { createRpcQueryHooks } from "@get-bb/plugin-sdk/internal/rpc-query-host";
-import type { ComposerDraftSnapshot, ExperimentalThreadActionTabProps, PluginAppBuilder } from "@get-bb/plugin-sdk/app";
+import type { ComposerDraftSnapshot, ExperimentalThreadActionTabProps, PluginAppBuilder, PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import { closeoutRows, type CloseoutRow } from "../src/closeout.ts";
-import type { Record as Handoff } from "../src/handoffs.ts";
+import { deliveryView } from "../src/execution-ui.ts";
+import type { DecisionOpening, Record as Handoff } from "../src/handoffs.ts";
 import { loopRunTabId, loopUiRpcContract, type LoopDeliveryView, type LoopRunView } from "../src/ui-contract.ts";
 
 const owner = "thr_fixture_parent";
@@ -104,6 +105,8 @@ test("Loop delivery preview, composer and action tab", async t => {
   type Directive = Parameters<PluginAppBuilder["slots"]["messageDirective"]>[0];
   type Tab = Parameters<PluginAppBuilder["slots"]["experimental_tab"]>[0];
   type Composer = Parameters<PluginAppBuilder["composer"]["customize"]>[0];
+  type Interaction = Parameters<PluginAppBuilder["slots"]["pendingInteraction"]>[0];
+  const interactions: Interaction[] = [];
   const directives: Directive[] = [];
   const tabs: Tab[] = [];
   const customizations: Composer[] = [];
@@ -111,6 +114,7 @@ test("Loop delivery preview, composer and action tab", async t => {
   app.setup({
     composer: { customize: (customization: Composer) => customizations.push(customization) },
     slots: {
+      pendingInteraction: (item: Interaction) => interactions.push(item),
       messageDirective: (directive: Directive) => directives.push(directive),
       experimental_tab: (tab: Tab) => tabs.push(tab),
       settingsSection: () => {},
@@ -152,7 +156,9 @@ test("Loop delivery preview, composer and action tab", async t => {
   const emptyDraft = { text: "", mentions: [], attachments: [] };
   let draft: ComposerDraftSnapshot = emptyDraft;
   let threadId = owner;
+  let compact = false;
   const runtime = {
+    experimental_useQuestionFormHost: () => ({ density: compact ? "compact" : "default", promptShownAbove: compact ? question : null }),
     experimental_useRpcMutation: ({ method }: { method: string }) => ({
       mutate: async (input: unknown) => { mutations.push({ method, input }); return stopReply(); },
     }),
@@ -195,6 +201,93 @@ test("Loop delivery preview, composer and action tab", async t => {
     render(directives[0].component, { attributes: { handoff }, message: { threadId } });
   const panel = (id = handoffId) => render(tabs[0].component, { threadId: owner, params: { handoffId: id } });
 
+  const question = "Which <temperature> unit should the chart use?";
+  const payload = {
+    handoff: handoffId, run: laterId, attempt: handoffId, decision: laterId.slice(5), change: "feature",
+    phase: "Apply", call: handoffId, question, evidence: "Two stations disagree.", consequence: "This affects exports.",
+    opening: handoffId, options: [
+      { id: "celsius", label: "Celsius", consequence: "Keep existing units." },
+      { id: "local", label: "Local units", consequence: "Convert all values." },
+    ], recommended: "celsius", rationale: "Avoid rounding errors.",
+  };
+  const interaction = { id: "fixture-interaction", threadId: owner, title: "Decision", payload, createdAt: 1, expiresAt: null };
+  await t.test("the native interaction alone shows the saved question and choices in both densities", () => {
+    assert.deepEqual(interactions.map(item => item.id), ["openspec-loop-decision"]);
+    const component = interactions[0].component;
+    const markup = render(component, { interaction });
+    for (const text of [payload.change, handoffId, laterId, payload.decision, payload.evidence, payload.consequence,
+      ...payload.options.flatMap(o => [o.label, o.consequence]), payload.rationale]) assert.ok(markup.includes(text));
+    assert.match(markup, /Which &lt;temperature&gt;.*Celsius.*Recommended.*Local units.*Custom answer/s);
+    assert.doesNotMatch(markup, /<temperature>|checked=/);
+    compact = true;
+    const card = render(component, { interaction: { ...interaction, payload: { ...payload, receipt: handoffId,
+      clarification: "Only for the archive?" } } });
+    compact = false;
+    assert.doesNotMatch(card, /temperature/);
+    assert.match(card, /Only for the archive.*Custom answer/s);
+    const invalid = render(component, { interaction: { ...interaction, payload: { ...payload, recommended: "unknown" } } });
+    assert.match(invalid, /role="alert".*Cancel/s);
+    assert.doesNotMatch(invalid, /temperature|Submit/);
+  });
+
+  await t.test("explicit input, one native submission per opening, and no state carried across openings", async t => {
+    assert.ok(interactions.length);
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = createWindow().document.body;
+    const root = createRoot(container);
+    t.after(async () => {
+      await act(() => root.unmount());
+      Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+    });
+    const calls: unknown[] = [];
+    const show = (opening: string) => act(() => root.render(createElement(interactions[0].component, {
+      interaction: { ...interaction, payload: { ...payload, opening } },
+      submit: async value => { calls.push(value); }, cancel: async () => { calls.push("cancel"); },
+    } satisfies PluginPendingInteractionProps)));
+    const choices = () => container.querySelectorAll<HTMLInputElement>("input[type=radio]");
+    // Domino's click() assumes every radio is in an HTML form. BB hosts the controls.
+    const choose = (index: number) => act(() => {
+      const radio = choices()[index];
+      const click = container.ownerDocument.createEvent("Event");
+      click.initEvent("click", true, true);
+      Reflect.set(Object.getPrototypeOf(radio), "checked", true, radio);
+      radio.dispatchEvent(click);
+    });
+    const button = (label: string) => Array.from(container.querySelectorAll("button")).find(b => b.textContent === label)!;
+    const submit = () => button("Submit answer");
+    await show(payload.opening);
+    assert.equal(submit().disabled, true);
+    assert.equal(choices().length, 3);
+    await choose(1);
+    assert.equal(submit().disabled, false);
+    await act(() => { submit().click(); submit().click(); });
+    assert.deepEqual(calls, [{ opening: payload.opening, option: "local" }]);
+    const opening = laterId.slice(5);
+    await show(opening);
+    assert.equal(submit().disabled, true);
+    await choose(2);
+    const enter = (value: string) => act(() => {
+      const area = container.querySelector("textarea")!;
+      area.value = value;
+      const event = container.ownerDocument.createEvent("Event");
+      event.initEvent("input", true, true);
+      area.dispatchEvent(event);
+    });
+    await enter("   ");
+    assert.equal(submit().disabled, true);
+    const text = "  Keep both!\nAdd a label.  ";
+    await enter(text);
+    assert.equal(submit().disabled, false);
+    await act(() => submit().click());
+    assert.deepEqual(calls[1], { opening, text });
+    await show(payload.opening);
+    assert.equal(submit().disabled, true);
+    await act(() => button("Cancel").click());
+    assert.deepEqual(calls.slice(2), ["cancel"]);
+    assert.equal(storage.size, 0);
+    assert.equal(mutations.length, 0);
+  });
+
   await t.test("promotion and lost reply recovery use a single navigation-only list", () => {
     assert.equal(banner(), "");
     rows = [{ kind: "preparation", id: "fixture-preparation", change: "feature", reason: "preparation" }];
@@ -204,7 +297,7 @@ test("Loop delivery preview, composer and action tab", async t => {
       id: handoffId, request: { change: "feature" }, decision: { question: "Private" }, ownerStopped: true,
     } as Handoff], []);
     const promoted = banner();
-    assert.match(promoted, new RegExp(`feature.*Waiting for your decision.*status ${handoffId} --json`, "s"));
+    assert.match(promoted, new RegExp(`feature.*Decision pending.*status ${handoffId} --json`, "s"));
     assert.doesNotMatch(promoted, /Stopped by you|Private|preparation|Stop worker/);
     click(`Open delivery feature ${handoffId}`);
     assert.deepEqual(opens, [{
@@ -379,12 +472,90 @@ test("Loop delivery preview, composer and action tab", async t => {
     click("Follow current work");
   });
 
+  await t.test("delivery reads expose only typed state and a matching locator through interruption, receipt and resume", () => {
+    const { run, attempt, call, phase, handoff, decision, options, recommended, rationale } = payload;
+    const opening: DecisionOpening = { opening: "private-opening", openedAt: 1 };
+    const saved = {
+      id: handoff, owner, boundRunId: run, args: { attempt }, predecessor: null, request: { change: payload.change },
+      executions: [{ id: run, attempt, call, phase, title: running.title, predecessor: null,
+        selection: running.selection, reservedAt: 1 }],
+      decisions: [{ ...payload, id: decision, required: "human", presentations: [{ options, recommended, rationale, openings: [opening] }] }],
+    } as unknown as Handoff;
+    const current = saved.decisions![0];
+    const read = () => {
+      const result = deliveryView(saved)!;
+      const contract = loopUiRpcContract.loopDeliveryView.output;
+      assert.deepEqual(contract.parse({ delivery: result }).delivery, result);
+      assert.doesNotMatch(JSON.stringify(result), /private|temperature|stations|exports|Celsius|rounding|opening|options|receipt/);
+      return result;
+    };
+    assert.deepEqual(read().current.decisionStates, ["presented"]);
+    assert.equal(read().decisionId, decision);
+    saved.ownerStopped = true;
+    assert.equal(read().decision, "blocked");
+    assert.equal(read().decisionId, undefined);
+    saved.ownerStopped = false;
+    current.call = "unrelated";
+    assert.equal(read().decisionId, undefined);
+    current.call = call;
+    opening.outcome = "cancelled";
+    assert.equal(read().decision, "interrupted");
+    assert.equal(read().decisionId, undefined);
+    current.presentations![0].openings.push({ opening: "private-new", openedAt: 2, outcome: "received",
+      response: { source: "composer", receipt: "private-receipt", receivedAt: 3, text: "private-answer" } });
+    assert.equal(read().decision, "received");
+    assert.equal(read().hold, "decision");
+    assert.equal(read().decisionId, undefined);
+    current.answer = "private-answer";
+    current.interpretation = "private-interpretation";
+    assert.equal(read().decision, "answered");
+    current.reserved = { run: earlyId, attempt: "second", call: "second-call", at: 4 };
+    assert.equal(read().decision, "reserved");
+    current.delivered = current.reserved;
+    assert.equal(read().decision, "delivered");
+    assert.deepEqual(read().history[0].decisionStates, ["delivered"]);
+  });
+
+  await t.test("Answer only locates a matching decision, never a form on a stale or unrelated attempt", () => {
+    const current: LoopRunView = { ...running, decisionStates: ["presented"] };
+    value = { ...delivery(current, [completed, current]), hold: "decision", decision: "presented", decisionId: payload.decision };
+    const action = />Answer<\/button>/;
+    assert.match(preview(), action);
+    activate = "Answer";
+    const instructions = panel();
+    assert.match(instructions, /parent composer.*decision.*If .*missing/s);
+    assert.ok(instructions.includes(payload.decision));
+    assert.doesNotMatch(instructions, /textarea|temperature|Celsius|Submit answer|form is open/);
+    assert.equal(draft.text, "");
+    assert.equal(mutations.length, 0);
+    click("Select attempt");
+    assert.doesNotMatch(panel(), action);
+    click("Follow current work");
+    assert.match(panel(), action);
+    assert.doesNotMatch(preview(laterId.slice(5)), action);
+    error = true;
+    assert.doesNotMatch(preview(), action);
+    error = false;
+    value.incomplete = true;
+    assert.doesNotMatch(panel(), action);
+    value.incomplete = false;
+    for (const [decision, label] of [
+      ["interrupted", "Interrupted"], ["received", "Response received"], ["answered", "Decision answered"],
+      ["reserved", "Resuming"], ["delivered", "Answer delivered"], ["blocked", "Blocked"],
+    ] as const) {
+      value = { ...delivery(running), hold: ["interrupted", "received", "blocked"].includes(decision) ? "decision" : "delivery", decision };
+      const markup = preview();
+      assert.match(markup, new RegExp(label));
+      assert.doesNotMatch(markup, /Waiting for your decision|>Answer<|temperature/);
+    }
+  });
+
   await t.test("confirmation, owner decisions and release are separate saved facts", () => {
     value = delivery(completed);
     assert.match(panel(), /Pending confirmation/);
     value.decision = "waiting";
     value.hold = "decision";
-    assert.match(preview(), /Waiting for your decision/);
+    assert.match(preview(), /Decision pending/);
     value.decision = "answered";
     value.hold = "delivery";
     assert.match(panel(), /Decision answered/);

@@ -120,9 +120,16 @@ Read `decisions` for the full handoff even when inspecting an older run. Each re
 | Decision `state` | Evidence and next step |
 | --- | --- |
 | `unanswered` | Resolve within authority or obtain the required human direction. |
+| `presented` | Loop saved an opening. Check `interaction` before directing the person to the composer. |
+| `interrupted` | Inspect the last opening. No new answer has been established. |
+| `received` | The response is saved. The parent must interpret it or request clarification. |
 | `answered` | `answer`, `source` and `answeredAt` identify the immutable resolution. Wait for settlement and all governing answers. |
 | `reserved` | `operation` is the chosen `continue` or `revise`. `reserved` links the original consuming reservation. The answer still awaits clearance. |
 | `delivered` | `delivered` links the first eligible clearance. Later calls receive applicable answers in recorded answer order. Omit delivered IDs from future resumes. |
+
+Exact inspection of an unanswered opening checks BB. `interaction` can report `pending` or `resolving` for the matching form, `in-flight` while the call is outstanding, `absent` when neither remains, or `unknown` when inspection cannot determine this. Recheck after a missing acknowledgement. Never take absence as a response.
+
+For a form, `presentations` keeps each set of options, recommendation and rationale. A clarification refers to the previous receipt. Each presentation has ordered `openings` with an `opening` ID, `openedAt` and any observed `endedAt` and `outcome`. A saved `response` includes the receipt, source, receipt time and original option or custom text. A form resolution identifies its `receipt` and separate `interpretation`. A direct follow-up links to its `opening` and records any new `clarification` alongside the original history. Keep these details private. A BB timeline label cannot recover the response or identify a person.
 
 Each reservation or delivery link includes `run`, `attempt`, `call` and `at`. A replacement after workerless rejection can deliver on a different run. For [exact resume](../guides/review-repair-resume.md#resume-with-all-governing-decisions), read the **current** handoff again. Supply every ID in `governingDecisions` once. The baseline adoption ID is separate. Neither an old execution nor a historical decision authorizes work.
 

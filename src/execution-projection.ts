@@ -14,7 +14,9 @@ export function governing(r: Handoff) {
 }
 
 export function decisionState(d: DecisionRecord) {
-  return d.delivered ? "delivered" : d.reserved ? "reserved" : d.answer ? "answered" : "unanswered";
+  const last = d.presentations?.at(-1)?.openings.at(-1);
+  return d.delivered ? "delivered" : d.reserved ? "reserved" : d.answer ? "answered" :
+    !last ? "unanswered" : last.response ? "received" : last.outcome ? "interrupted" : "presented";
 }
 
 export function pendingRevision(r: Handoff) {
@@ -37,6 +39,19 @@ export function savedDenial(r: Handoff, e: PhaseExecution) {
     entry.blocker.denied && entry.blocker.interactionId && entry.blocker.call === e.call &&
     entry.blocker.worker === workerId)?.blocker;
   if (blocker?.kind === "permission") return blocker;
+}
+
+export function interruptedCompletion(kind: NonNullable<PhaseExecution["completion"]>["kind"] | undefined) {
+  return kind === "cancelled" || kind === "interrupted";
+}
+
+// Shared by the widget and the decision controls. Writes also verify the source digest and live BB evidence.
+export function decisionEligible(r: Handoff, e: PhaseExecution, d: DecisionRecord, allowStopped = false) {
+  return !r.closed && !r.intent && !r.outcome && !r.quarantine && r.boundRunId === e.id &&
+    d.handoff === r.id && d.run === e.id && d.attempt === e.attempt && d.call === e.call && d.phase === e.phase &&
+    !d.answer && !d.reserved && d.kind !== "permission" && !savedDenial(r, e) &&
+    e.dispatchObservation?.kind !== "conflict" && e.cancellation?.source !== "abandoned" &&
+    (allowStopped || (!r.ownerStopped && !e.cancellation && !interruptedCompletion(e.completion?.kind)));
 }
 
 export class AncestryConflict extends Error {}

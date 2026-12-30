@@ -11,7 +11,7 @@ import time
 
 from bb_test_instance import APP, NODE, REPO, DisposableBB, fixture_events, inventory, stop_on_signals
 from bb_test_instance import (TrialBB, disposable_workers_stopped, packaged_boundaries, qualify_stock_guard)
-from bb_trial_evidence import interaction_counts, observed_widget, verification_timing
+from bb_trial_evidence import interaction_counts, observed_widget, safe_verify_timing, verification_timing
 from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, verify_delivery
 
 FIXTURE = REPO / "tests/fixtures/greeting"
@@ -242,7 +242,8 @@ def collect_scripted(instance, report):
 SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-apply-revision",
                       "scripted-same-call-validation", "unpaid-parent-guidance-transport")
 REVISIT_VARIANTS = ("combined", "verify", "twice", "unchanged", "clean", "eighth")
-TRIAL_VARIANTS = ("default", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
+DECISION_VARIANTS = ("idle", "active", "cancel", "lost")
+TRIAL_VARIANTS = (*DECISION_VARIANTS, "default", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
 TRIAL_PHASES = ("Review", "Revise", "Apply", "Verify", "Archive")
 
 
@@ -256,7 +257,8 @@ def delivery_details(evidence):
                  "decision-replay", "owner-resume", "revise-clearance", "active-replay",
                  "scope-review", "review-completion", "archive-release", "closed-replay",
                  "parent-idle", "assertions", "repair-clearance", "repair-replay", "repair-inspection",
-                 "progress-stop", "restart", "stale-answer"),
+                 "progress-stop", "restart", "stale-answer", "decision-form", "decision-idle", "rendered-decision",
+                 "rendered-release", "later-review", "later-replay"),
         "phase": TRIAL_PHASES,
         "successorPhase": TRIAL_PHASES,
         "successorClearance": ("pending", "gate-error", "cleared"),
@@ -454,13 +456,15 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Trial
     return report
 
 
-def main():
+def main(*, rendered_idle=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=REPO, help="Loop package source (including local edits)")
     parser.add_argument("--report", type=Path, required=True, help="JSON destination outside disposable root")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
     mode.add_argument("--repair", action="store_true", help="Scripted greeting with a Verify finding and repair")
+    mode.add_argument("--decision", choices=DECISION_VARIANTS,
+        help="Scripted native Verify question via the packaged ACP tool bridge")
     mode.add_argument("--revision", choices=["within", "beyond", "delivered", *REVISIT_VARIANTS],
         help="Scripted real-BB plan revision and repair controls (no paid models)")
     mode.add_argument("--live-revision", action="store_true", help="Opt in to native-parent accepted Apply revision probe")
@@ -478,12 +482,24 @@ def main():
         help="Parent advance output mode for scripted revision trials")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    if rendered_idle and args.decision != "idle":
+        parser.error("The rendered trial requires --decision idle")
     limit = 480 if args.live_brief_delivery else 300
     args.timeout = args.timeout if args.timeout is not None else (480 if args.live_brief_delivery else 180)
     parser.error(f"--timeout must be between 10 and {limit} seconds") if not 10 <= args.timeout <= limit else None
     scenario, scenario_name, variant = None, None, "default"
     if args.repair:
         scenario_name, variant = "scripted-greeting", "repair"
+    elif args.decision:
+        from bb_scripted_revision import run_scripted_revision
+        scenario_name, variant = "scripted-apply-revision", args.decision
+        def scenario(instance, report, timeout):
+            if rendered_idle:
+                require(report, "browserObserver", isinstance(instance, rendered_idle))
+            run_scripted_revision(instance, report, timeout, variant="verify", decision=variant)
+            if rendered_idle:
+                require(report, "observedBothViews", all(report["decision"].get(key) == 1
+                        for key in ("pendingPreviews", "renderedPreviews", "renderedForms")))
     elif args.revision:
         from bb_scripted_revision import run_scripted_revision
         scenario_name, variant = "scripted-apply-revision", args.revision
@@ -516,7 +532,8 @@ def main():
     if args.brief_delivery or args.live_brief_delivery or args.brief_guidance_control:
         from bb_brief_delivery import seed_brief
         seed_fixture = seed_brief
-    report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario, seed_fixture=seed_fixture,
+    report = execute(args.source, args.report, native_setup, args.timeout, instance_factory=rendered_idle or TrialBB,
+                     scenario=scenario, seed_fixture=seed_fixture,
                      scenario_name=scenario_name, variant=variant)
     if report["status"] != "passed" and not native_setup:
         print(json.dumps(failure_summary(report)))
@@ -524,6 +541,7 @@ def main():
         print(json.dumps(dict(status="passed", scenario=allowed(report.get("scenario"), SCRIPTED_SCENARIOS),
                               variant=allowed(report.get("variant"), TRIAL_VARIANTS),
                               cleanup=cleanup_details(report["cleanup"]),
+                              verifyTiming=safe_verify_timing(report.get("verifyTiming")),
                               deliveryCounts=safe_counts(report.get("deliveryCounts", {})))))
     else:
         print(json.dumps({"status": report["status"], "report": str(args.report)}))

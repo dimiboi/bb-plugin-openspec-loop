@@ -1,8 +1,9 @@
+import type { Proposal } from "./decision-contract.ts";
 import type { Phase } from "./phases.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, normalize, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginInteractionCancelReason } from "@get-bb/plugin-sdk";
 import type { Selections } from "./phase-skills.ts";
 import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys, type ProcessIdentity } from "./host-contract.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
@@ -66,7 +67,22 @@ export interface OwnerDecision {
   answer?: string;
 }
 export type Authority = "parent" | "human";
-export type Answer = OwnerDecision & { answer: string; source: Authority; answeredAt: number };
+export interface DecisionOpening {
+  opening: string;
+  openedAt: number;
+  endedAt?: number;
+  outcome?: "cancelled" | "interrupted" | "invalid" | "received";
+  reason?: PluginInteractionCancelReason;
+  response?: {
+    receipt: string;
+    receivedAt: number;
+    source: "composer";
+    option?: Proposal["options"][number];
+    text?: string;
+  };
+}
+export interface Interpretation { receipt?: string; opening?: string; clarification?: string; interpretation?: string }
+export type Answer = OwnerDecision & Interpretation & { answer: string; source: Authority; answeredAt: number };
 export type Operation = "continue" | "revise";
 export interface DecisionResume {
   attempt: string;
@@ -75,7 +91,9 @@ export interface DecisionResume {
   afterStop?: boolean;
 }
 type DecisionLink = { run: string; attempt: string; call: string; at: number };
-export interface DecisionRecord extends OwnerDecision {
+export interface DecisionRecord extends OwnerDecision, Interpretation {
+  binding: string;
+  presentations?: (Proposal & { openings: DecisionOpening[] })[];
   handoff: string;
   run: string;
   attempt: string;

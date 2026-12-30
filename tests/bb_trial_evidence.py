@@ -60,6 +60,30 @@ def failed_turn_proof(attempt, events, end, expected_cause):
     }
 
 
+VERIFY_COMMANDS = {"greet.mjs --json Ada": "json", "greet.mjs Ada": "plain", "greet.mjs --welcome Ada": "welcome",
+                   "greet.mjs": "missing-name", "--test greet.test.mjs": "tests"}
+
+
+def safe_verify_timing(timing):
+    """Keep the CLI projection independent of extra report fields and raw commands."""
+    if not isinstance(timing, dict):
+        return "unavailable"
+
+    def number(value, missing="unavailable"):
+        if value == missing:
+            return missing
+        return value if type(value) is int and value >= 0 else "unavailable"
+
+    rows = timing.get("commands")
+    commands = [dict(verify=number(row.get("verify")), exitCode=number(row.get("exitCode")),
+                     elapsedMs=number(row.get("elapsedMs")),
+                     command=row["command"] if row.get("command") in VERIFY_COMMANDS.values() else "unavailable")
+                for row in rows if isinstance(row, dict)] if isinstance(rows, list) else "unavailable"
+    return dict(firstFindingMs=number(timing.get("firstFindingMs"), "absent"),
+                cleanAcceptanceMs=number(timing.get("cleanAcceptanceMs"), "not-reached"),
+                commands=commands, commandOverlapMs=number(timing.get("commandOverlapMs")))
+
+
 def verification_timing(attempts, acceptances, events):
     """Both milestones use the first independent Verify turn, never a sum of command times."""
     runs = [a for a in attempts if a["phase"] == "Verify"]
@@ -76,13 +100,11 @@ def verification_timing(attempts, acceptances, events):
         return "unavailable"
 
     durations, overlap, latest = [], 0, 0
-    commands = {"greet.mjs --json Ada": "json", "greet.mjs Ada": "plain",
-                "greet.mjs": "missing-name", "--test greet.test.mjs": "tests"}
     indices = {run["runId"]: index for index, run in enumerate(runs, 1)}
     records = [e for e in events if e["action"] == "verify-command" and e["runId"] in indices]
     for event in sorted(records, key=lambda e: e["start"] if type(e.get("start")) is int else 0):
         begin, end = event.get("start"), event.get("end")
-        row = dict(verify=indices[event["runId"]], command=commands.get(event.get("command"), "unavailable"),
+        row = dict(verify=indices[event["runId"]], command=VERIFY_COMMANDS.get(event.get("command"), "unavailable"),
                    exitCode=event["status"] if type(event.get("status")) is int else "unavailable")
         if type(begin) is not int or type(end) is not int or end < begin:
             overlap = None
@@ -117,3 +139,34 @@ def interaction_counts(attribution, complete, owner_inputs=0, injected=0):
             nativeInteractions=attribution["automatedCount"] + sum(
                 item["kind"] == "interaction-resolution" for item in attribution["items"]))
     return totals
+
+
+def decision_delivery(events, reference):
+    """Match the exact returned receipt to a BB input, independently of phase notices."""
+    import json
+    from bb_live_probe import accepted_notice, decision_result, starting_notice
+
+    def matches(data):
+        if not (decision_result(data) and data.get("initiator") == "system" and data.get("source") == "tell"
+                and data.get("retryOfRequestId") is None and data.get("retryAttempt") is None):
+            return False
+        parts = data.get("input") or []
+        if len(parts) != 1 or parts[0].get("type") != "text":
+            return False
+        # The pinned BB release separates its heading and the tool's JSON with a blank line.
+        try:
+            return json.loads(parts[0]["text"].partition("\n\n")[2]) == reference
+        except (KeyError, AttributeError, ValueError):
+            return False
+
+    candidates = [e for e in events if e["type"] == "client/turn/requested" and matches(e["data"])]
+    if len(candidates) != 1:
+        return "unknown"
+    request, = candidates
+    match = accepted_notice(events, request)
+    if not match or any(e["type"] == "client/turn/rejected" and
+                        e["data"].get("requestId") == request["data"]["requestId"] for e in events):
+        return "unknown"
+    if match["steered"] and (request["data"].get("target") or {}).get("kind") == "auto":
+        return "active"
+    return "idle" if starting_notice(events, match) else "unknown"

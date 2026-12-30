@@ -1,6 +1,7 @@
 // Adapted from BB Workflows (BB 0.52.0), service.ts. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { PermissionBlocker } from "./handoffs.ts";
+import { interruptedCompletion } from "./execution-projection.ts";
 import { confirmsOriginal, mergeDispatch, promptDigest, type DispatchFacts, type DispatchIdentity, type DispatchObservation,
   type LiveDispatch, type OriginalDispatch, type PhaseExecution } from "./execution-record.ts";
 import { failureCause } from "./worker-settlement.ts";
@@ -64,10 +65,30 @@ export function liveDispatch({ observation }: DispatchEvidence): LiveDispatch["t
 const dispatchTypes = ["client/thread/start", "client/turn/start", "client/turn/requested", "client/turn/rejected",
   "turn/started", "turn/input/accepted", "turn/completed"] as const;
 const dispatchAndErrors = [...dispatchTypes, "provider/error"] as const;
-const withPermissions = [...dispatchAndErrors, "system/permissionGrant/lifecycle", "system/interaction/lifecycle"] as const;
+const permissionTypes = ["system/permissionGrant/lifecycle", "system/interaction/lifecycle"] as const;
 
-export async function executionEvents(sdk: Sdk, threadId: string, permissions = false) {
-  const types = permissions ? withPermissions : dispatchAndErrors;
+export function executionEvents(sdk: Sdk, threadId: string, permissions = false) {
+  return filteredEvents(sdk, threadId, permissions ? [...dispatchAndErrors, ...permissionTypes] : dispatchAndErrors);
+}
+
+// The worker can finish during a response. Check its dispatch and permissions without requiring a stable transcript tail.
+export async function decisionWorkerEvidence(sdk: Sdk, pluginId: string, e: PhaseExecution) {
+  const worker = e.attachment?.workerId;
+  if (!worker || !e.dispatch?.turnId) return {};
+  const events = await filteredEvents(sdk, worker, [...dispatchTypes, ...permissionTypes, "system/operation"]);
+  if (events.some(event => event.type === "system/operation" && event.data.operation === "edit_message"))
+    throw new Error("BB dispatch history was rewritten.");
+  if (mergeDispatch(e.dispatchObservation, observe(events, pluginId, e))?.kind === "conflict")
+    throw new Error("Conflicting BB dispatch evidence for Loop run " + e.id);
+  const { turnId, startedAt } = e.dispatch;
+  // An interruption on the bound turn blocks a form even when its history cannot prove settlement.
+  const interrupted = events.some(event => event.type === "turn/completed" && event.scope.kind === "turn" &&
+    event.scope.turnId === turnId && interruptedCompletion(event.data.status));
+  const permission = permissionFromEvents({ id: e.call, turnId, startedAt, finishedAt: e.completion?.at }, worker, events);
+  return { permission, interrupted };
+}
+
+async function filteredEvents(sdk: Sdk, threadId: string, types: readonly [Event["type"], ...Event["type"][]]) {
   const events: Event[] = [];
   const signal = AbortSignal.timeout(5_000);
   let afterSeq = 0;

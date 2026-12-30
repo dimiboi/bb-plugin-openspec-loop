@@ -1,5 +1,6 @@
 // Deterministic ACP fixture. It runs only in the disposable BB project created
 // by the integration tests and uses the same bb commands as the packaged skill.
+import { decisionTool } from "./decision-tool.mjs";
 import { greetingCommand, revisit } from "./revisit.mjs";
 import { admission, scriptedParent } from "./scripted-parent.mjs";
 import { readInstalledSkill } from "./read-installed-skill.mjs";
@@ -39,8 +40,11 @@ const guidanceControl = () => {
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
+const composer = revisionConfig?.decision && decisionTool(revisionConfig.decision, log,
+  handoff => bb("openspec-loop", "status", handoff),
+  () => Number(readFileSync(join(root, "delivery-deadline"), "utf8")));
 const delivery = existsSync(join(root, "scripted-delivery")) && scriptedParent({
-  root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, log,
+  composer, root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, log,
   revision: existsSync(join(root, "overlap-advance")) ? { notices: "review-pair" } : revisionConfig,
 });
 async function turn(prompt, update, sessionId) {
@@ -120,6 +124,7 @@ async function turn(prompt, update, sessionId) {
       readFileSync(join(root, "owner"), "utf8") !== process.env.BB_THREAD_ID
     )
       return "ready";
+    if (composer && composer.accepts(message)) return delivery.submittedAnswer(message);
     if (revisionConfig && message.includes("LOOP_FIXTURE_SCOPE_REPLY")) {
       if (delivery) return delivery.owner(message);
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
@@ -198,6 +203,7 @@ async function turn(prompt, update, sessionId) {
   const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
   const phase = (action, more = {}) =>
     bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
+  if (composer) await composer.worker();
   let clearance;
   let waitingOn;
   const waiting = (kind, reason) => {
@@ -228,6 +234,10 @@ async function turn(prompt, update, sessionId) {
     await delay(250);
   }
   log("cleared", { stage, runId, nextAction: clearance.nextAction });
+  if (stage === "Review" && existsSync(join(root, "hold-later-review"))) {
+    while (existsSync(join(root, "hold-later-review"))) await delay(100);
+    return "Later review control ended.";
+  }
   if (stage === "Review" && guidance) {
     log("guidance-observed", { role: "phase-worker", runId,
       instructionsPresent: guidanceInSession || message.includes(guidance.marker) });
@@ -339,7 +349,7 @@ async function turn(prompt, update, sessionId) {
       log("repair-ready", { runId });
       while (existsSync(join(root, "hold-first-repair"))) await delay(50);
     }
-    const input = revisit(revisionConfig.variant, stage, runId, checkout, clearance, log);
+    const input = revisit(revisionConfig.variant, stage, runId, checkout, clearance, log, !!composer);
     if (input) {
       const result = issuedResult(phase("result", input));
       if (stage === "Apply" && input.decision) {
@@ -594,12 +604,14 @@ async function request(line) {
   if (m.method === "initialize")
     result = {
       protocolVersion: 1,
+      ...(composer && { _meta: { steering: { supported: true } } }),
       agentCapabilities: { loadSession: true },
       authMethods: [],
       agentInfo: { name: "loop-fixture", version: "1" },
     };
   else if (["session/new", "session/load", "session/resume"].includes(m.method)) {
     checkout = m.params.cwd;
+    if (composer) composer.session(m.params.mcpServers);
     const guidance = guidanceControl();
     guidanceInSession = !!guidance && JSON.stringify(m.params).includes(guidance.marker);
     result = {
@@ -609,6 +621,9 @@ async function request(line) {
     };
   } else if (m.method === "session/set_config_option") {
     result = { configOptions };
+  } else if (m.method === "_session/steering" && composer) {
+    const injected = composer.inject(m.params.prompt.map(p => p.text || "").join("\n"));
+    result = { outcome: injected ? "injected" : "promptRequired" };
   } else if (m.method === "session/prompt") {
     const probeText = m.params.prompt.map(part => part.text || "").join("\n");
     if (probeText.includes("LOOP_FIXTURE_HOLD")) {

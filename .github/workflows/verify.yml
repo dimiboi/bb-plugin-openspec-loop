@@ -24,6 +24,7 @@ jobs:
           - checklist
           - harness
           - trial-greeting
+          - trial-decisions
           - trial-brief-delivery
           - trial-brief-guidance
           - trial-revision-within

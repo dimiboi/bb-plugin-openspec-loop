@@ -349,6 +349,9 @@ class TrialTests(unittest.TestCase):
 
     def test_success_summary_allowlists_counts_independently_of_rendering(self):
         trial = dict(status="passed", scenario="scripted-greeting", cleanup={"portsClosed": True},
+                     verifyTiming=dict(firstFindingMs="absent", cleanAcceptanceMs=83, commandOverlapMs=True,
+                                       commands=[dict(verify=1, elapsedMs=9, exitCode=0, command="plain", text="private"),
+                                                 dict(verify=2, elapsedMs="private", command="private")], raw="private"),
                      deliveryCounts=dict(receivedDirectives=1, assistantMessages=2, workerTurns=4,
                                          renderedPreviews=True, injectedReports=-1, other="private"))
         with patch("sys.stdout", new_callable=io.StringIO) as stdout, patch("bb_trial.execute", return_value=trial), \
@@ -358,6 +361,30 @@ class TrialTests(unittest.TestCase):
         counts = json.loads(stdout.getvalue())["deliveryCounts"]
         self.assertEqual((counts["receivedDirectives"], counts["assistantMessages"], counts["workerTurns"]), (1, 2, 4))
         self.assertEqual((counts["renderedPreviews"], counts["injectedReports"]), ("unavailable", "unavailable"))
+        self.assertEqual(json.loads(stdout.getvalue())["verifyTiming"], dict(
+            firstFindingMs="absent", cleanAcceptanceMs=83, commandOverlapMs="unavailable",
+            commands=[dict(verify=1, elapsedMs=9, exitCode=0, command="plain"),
+                      dict(verify=2, elapsedMs="unavailable", exitCode="unavailable", command="unavailable")]))
+
+    def test_rendered_idle_requires_the_browser_and_both_observations(self):
+        from bb_rendered_decision import RenderedDecision
+        trial = dict(status="passed", scenario="scripted-apply-revision", cleanup={})
+        with patch("bb_scripted_revision.run_scripted_revision") as revision:
+            with patch("sys.stdout", new_callable=io.StringIO), patch("bb_trial.execute", return_value=trial) as run, \
+                    patch("sys.argv", ["bb_rendered_decision.py", "--decision", "idle", "--report", "fixture.json"]):
+                self.assertEqual(main(rendered_idle=RenderedDecision), 0)
+            self.assertIs(run.call_args.kwargs["instance_factory"], RenderedDecision)
+            scenario = run.call_args.kwargs["scenario"]
+            instance = Mock(spec=RenderedDecision)
+            with self.assertRaisesRegex(AssertionError, "browserObserver"):
+                scenario(object(), trial, 300)
+            revision.assert_not_called()
+            trial["decision"] = dict(pendingPreviews=1, renderedForms=1, renderedPreviews="unavailable")
+            with self.assertRaisesRegex(AssertionError, "observedBothViews"):
+                scenario(instance, trial, 300)
+            trial["decision"]["renderedPreviews"] = 1
+            scenario(instance, trial, 300)
+            revision.assert_called_with(instance, trial, 300, variant="verify", decision="idle")
 
     def test_secondary_failure_after_success_has_a_summary(self):
         def finish(instance, report, timeout):
