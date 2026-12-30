@@ -5,7 +5,7 @@ import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, maxProcessProbe, sameAssessment, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
-  openHandoffs, requireDelegation,
+  openHandoffs,
   type Record as Handoff,
   type DecisionSource,
   type DecisionResume,

@@ -278,11 +278,6 @@ function check<B extends Boundary>(boundary: B, s: Facts) {
 }
 const find = (r: Handoff, id: string | null | undefined) => r.executions?.find(e => e.id === id);
 
-// The delegated fact group alone, for the delegated successor that names `predecessor`.
-export function delegation(row: Handoff, predecessor: string | null) {
-  return evaluate(delegationFacts, { row, by: "delegated", prior: find(row, predecessor) });
-}
-
 // The current run of an advance is the completed attempt it names.
 export function mayAdvance<B extends "lookup" | "progress" | "settled" | "resume" | "reserve-ready" | "reserve">(
   row: Handoff, run: string, by: Path, boundary: B, acceptance?: Acceptance) {
