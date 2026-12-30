@@ -39,7 +39,7 @@ Each task is one commit and one call-site move. If an existing test must change,
 - [x] 3.9 `checkDelegation`: remove its row half, which the pre-reservation, pre-dispatch and clearance moves now evaluate at the same points, and keep the launch gate, identity, planning root, skill and permission-mode reads. (AC2, AC3; F, "delegated transition rechecks" cases)
 - [x] 3.10 Trigger filter in `inspect`: evaluate the `trigger` boundary list. (AC2; F, "status racing original attachment", "retirement with only the exact original turn preserves delegated dispatch")
 - [x] 3.11 Status projection: move `continuation` into the policy unchanged and build its terms from the shared predicates where they are identical. Leave its projection-only terms as they are. (AC1, AC2; F, "status racing original attachment", "a successor with late attachment has one exact parent handoff")
-- [ ] 3.12 Settlement: add `observation` to `SettledAttempt`, remove the `"delegated"` purpose from `releaseProof` and the `delegated` parameter from `checkWorker`, and call `soleDispatch` in the three callers that passed it. (AC6; F, "delegated transition rechecks second turn", "late competing turn", "retired competing turn")
+- [x] 3.12 Settlement: add `observation` to `SettledAttempt`, remove the `"delegated"` purpose from `releaseProof` and the `delegated` parameter from `checkWorker`, and call `soleDispatch` in the three callers that passed it. (AC6; F, "delegated transition rechecks second turn", "late competing turn", "retired competing turn")
 - [ ] 3.13 Remove the now unused `requireDelegation` re-export and its import in `src/loop.ts`. Confirm with a search that no file outside the policy lists a launching fact a second time. (AC3; type check, F)
 
 ## 4. Pin every fact

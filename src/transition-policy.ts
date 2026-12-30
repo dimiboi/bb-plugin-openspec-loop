@@ -11,7 +11,7 @@ import { z } from "zod";
 import type { Acceptance, Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
 import { currentExecution, governing, pendingRevision, savedDenial } from "./execution-projection.ts";
-import { matchesDispatchTarget, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
+import { matchesDispatchTarget, type DispatchObservation, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 
 export type Path = "parent" | "delegated";
 
@@ -305,6 +305,13 @@ export function mayClear<B extends "live" | "attached" | "clear-ready" | "clear"
 
 export function mayTrigger(row: Handoff, attempt: PhaseExecution, archivedAt: number | null | undefined) {
   return !check("trigger", { row, by: "delegated", attempt, archivedAt });
+}
+
+// Settlement accounts for all work that ran on an attempt. Retirement can settle later activity, but it cannot
+// attribute that activity to the single dispatch that authorized a delegated transition. `observation` merges the
+// saved dispatch observation with settlement's read.
+export function soleDispatch(settled: { observation?: DispatchObservation }) {
+  return settled.observation?.kind !== "conflict";
 }
 
 // The status projection of a full delivery's grant. Its terms share the launching fact predicates where they are
