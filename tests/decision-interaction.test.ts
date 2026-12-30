@@ -399,14 +399,22 @@ test("Apply completes during the receipt permission read without losing the resp
   assert.equal(f.dispatches.length, 2);
 });
 
-for (const interrupted of [true, false]) {
-  test("Apply " + (interrupted ? "interruption" : "completion") + " reaches the form before status", async t => {
-    const { f, handoff, attempt, h, decision } = await earlyApply(t);
+for (const outcome of ["completion", "interruption", "interruption without provider ID", "interruption without start"] as const) {
+  test("Apply " + outcome + " reaches the form before status", async t => {
+    const { f, handoff, attempt, h, decision, thread } = await earlyApply(t);
+    const interrupted = outcome !== "completion";
     const run = h.run.id;
     let forms = 0;
     Object.assign(f.bb, { ui: { requestInput: async ({ payload }: { payload: { opening: string } }) => {
       forms++;
       h.calls[0].status = interrupted ? "cancelled" : "succeeded";
+      f.hooks.rewriteEvents = ({ threadId, rows }) => {
+        if (threadId !== thread) return rows;
+        if (outcome === "interruption without start") return rows.filter(row => row.type !== "turn/started");
+        if (outcome === "interruption without provider ID")
+          Object.assign(rows.find(row => row.type === "turn/completed")!.data, { providerThreadId: null });
+        return rows;
+      };
       return { outcome: "submitted", value: { opening: payload.opening, option: "utc" } };
     } } });
     const submit = f.api.present({ handoff, run, attempt, decision, ...choices }, context);
@@ -422,6 +430,11 @@ for (const interrupted of [true, false]) {
         /Stale|interrupted/);
       await f.reload().answer("parent", handoff, attempt, decision, "UTC", "human", { opening: opening.opening });
       assert.deepEqual(saved().answers?.map(a => a.answer), ["UTC"]);
+      if (outcome !== "interruption") {
+        await assert.rejects(f.reload().resume("parent", run, false, { attempt, decisions: [decision], operation: "continue" }),
+          /settlement is unavailable/);
+        assert.equal(saved().decisions![0].reserved, undefined);
+      }
     }
     assert.equal(forms, 1);
     assert.equal(f.dispatches.length, 2);

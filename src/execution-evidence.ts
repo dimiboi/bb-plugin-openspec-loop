@@ -1,6 +1,7 @@
 // Adapted from BB Workflows (BB 0.52.0), service.ts. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { PermissionBlocker } from "./handoffs.ts";
+import { interruptedCompletion } from "./execution-projection.ts";
 import { confirmsOriginal, mergeDispatch, promptDigest, type DispatchFacts, type DispatchIdentity, type DispatchObservation,
   type LiveDispatch, type OriginalDispatch, type PhaseExecution } from "./execution-record.ts";
 import { failureCause } from "./worker-settlement.ts";
@@ -77,12 +78,14 @@ export async function decisionWorkerEvidence(sdk: Sdk, pluginId: string, e: Phas
   const events = await filteredEvents(sdk, worker, [...dispatchTypes, ...permissionTypes, "system/operation"]);
   if (events.some(event => event.type === "system/operation" && event.data.operation === "edit_message"))
     throw new Error("BB dispatch history was rewritten.");
-  const { observation, completion } = dispatchEvidence(events, pluginId, e);
-  if (mergeDispatch(e.dispatchObservation, observation)?.kind === "conflict")
+  if (mergeDispatch(e.dispatchObservation, observe(events, pluginId, e))?.kind === "conflict")
     throw new Error("Conflicting BB dispatch evidence for Loop run " + e.id);
-  const permission = permissionFromEvents({ id: e.call, turnId: e.dispatch.turnId, startedAt: e.dispatch.startedAt,
-    finishedAt: e.completion?.at }, worker, events);
-  return { permission, completion };
+  const { turnId, startedAt } = e.dispatch;
+  // An interruption on the bound turn blocks a form even when its history cannot prove settlement.
+  const interrupted = events.some(event => event.type === "turn/completed" && event.scope.kind === "turn" &&
+    event.scope.turnId === turnId && interruptedCompletion(event.data.status));
+  const permission = permissionFromEvents({ id: e.call, turnId, startedAt, finishedAt: e.completion?.at }, worker, events);
+  return { permission, interrupted };
 }
 
 async function filteredEvents(sdk: Sdk, threadId: string, types: readonly [Event["type"], ...Event["type"][]]) {
