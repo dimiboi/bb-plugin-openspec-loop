@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Answer, PermissionBlocker, Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
 import { assignmentTitle, phaseAssignment } from "./assignment.ts";
-import { currentExecution, savedLaterPermission } from "./execution-projection.ts";
+import { currentExecution, decisionState, savedDenial } from "./execution-projection.ts";
 import type { WorkerPreference } from "./phase-preferences.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
@@ -212,7 +212,8 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     notice: e.notice, cleanup: e.cleanup, acceptance,
     ...(superseded?.length && { superseded }),
     clearanceRefused: !!beginRefusal, beginRefusal,
-    blocker: savedLaterPermission(r, e)?.kind ?? acceptance?.blocker?.kind,
+    decisionStates: r.decisions?.filter(d => d.run === e.id).map(decisionState),
+    blocker: savedDenial(r, e)?.kind ?? acceptance?.blocker?.kind,
     selection: e.selection, permissionMode: e.permissionMode,
   };
 }

@@ -86,8 +86,8 @@ The default trials SHALL exercise the packaged Loop through BB with deterministi
 - **AND** a missing or expired replay deadline produces a control timing failure without any new call
 
 #### Scenario: A genuine completion requires an owner decision
-- **WHEN** a Loop-origin completion and matching parent report identify an unanswered plan decision, including after a lost Apply reply with failed execution status
-- **THEN** the scripted owner control may answer once only if the handoff, run, attempt and decision still match
+- **WHEN** a Loop-origin completion and matching parent report identify an unanswered plan decision requiring human direction, including after a lost Apply reply with failed execution status
+- **THEN** the scripted owner control may answer once only if the handoff, run, attempt and decision still match, then request exact resume with the chosen operation only once every governing decision is answered and identified
 - **AND** a stale control cannot answer a later decision or trigger resume
 - **AND** if the authorized resume is refused, the driver reports the refusal and the recorded answer without repeating either action
 
@@ -120,6 +120,30 @@ The default trials SHALL exercise the packaged Loop through BB with deterministi
 - **THEN** the aggregate verification still tests the existing delivery, model, content, permission, ownership, retention, recovery, native closeout, failure reporting and cleanup guarantees
 - **AND** the carry-forward checks retain mixed hidden and archived worker coverage, attribution and pagination negative controls and one successor under overlapping advances
 - **AND** cases whose premise was stock transport, corrective sends or Workflows retention exercise the corresponding Loop boundary or its proven absence
+
+#### Scenario: An in-scope Apply reply is lost
+- **WHEN** the worker reply is lost after Loop accepts a routine plan request and the parent receives the genuine completion
+- **THEN** the scripted parent inspects that acceptance, records one in-scope resolution and requests one qualified revision without a scripted owner answer or human input
+- **AND** the trial checks the failed execution independently from the saved verdict and confirms the fixture's original and requested behavior
+- **AND** delivered replies and beyond-scope requests retain separate controls, including a later second decision and refusal of stale answers
+
+#### Scenario: Verify discovers a plan omission with unfinished findings
+- **WHEN** Verify reproduces a defect and discovers a plan flaw on the same candidate
+- **THEN** the trial checks a prompt escalation after command settlement with every established located finding and no intervening automatic repair
+- **AND** the trial demonstrates a single authorized Revise, fresh independent Review, Apply revisiting completed work and fresh independent Verify
+- **AND** exact call evidence links the findings through the detour and earlier checks cannot authorize closeout
+
+#### Scenario: Combined repair on one delivery
+- **WHEN** Review finds a missing acceptance case, Apply later identifies an in-scope omission and Verify then reproduces a candidate defect repairable under the reviewed plan and existing authority
+- **THEN** the trial observes Review, Revise, Review, Apply with a lost reply after acceptance, parent resolution, Revise, Review, Apply, Verify, Repair, Verify and Archive on one settled chain
+- **AND** a stale notice, reload during repair and inspection of the original attempt leave the saved outcomes intact and cause no duplicate side effects
+- **AND** each checker is independent, each authorized correction has one Revise and no human input is requested
+- **AND** the trial checks observable fixture output, one native invocation, disk confirmation and checkout release
+
+#### Scenario: A second defect remains after repair
+- **WHEN** all fixture tasks are checked and a reproducible assertion still fails after the first repair within the same plan and authority
+- **THEN** the trial proves two successive repairs with fresh independent checks and a clean result on the final candidate
+- **AND** contrasting controls stop an unchanged repair and an eighth finding, preserve checker counts through reload and a revision and permit an eligible clean result on unchanged inputs
 
 ### Requirement: Opt-in live completion probe
 
@@ -303,6 +327,17 @@ The packaged delivery runner SHALL end the Archive waits in `archive-dispatch` a
 - **THEN** the report and saved delivery evidence retain the exact attempt ID, owner inspection identifies the unresolved launch or predecessor evidence, and ordinary close leaves the checkout held
 - **AND** an uncertain launch has no worker controls, cannot resume or advance to another phase, and remains held across reload without another dispatch, release or native invocation
 
+#### Scenario: A decision overlaps competing controls
+- **WHEN** a packaged case overlaps an answer, Stop, duplicate advance or scoped resume with inspection
+- **THEN** the trial checks every governing decision, exact attempt chain, actual BB calls and retained claims
+- **AND** stopped, unsettled, uncertain, unbound or unanswered work and partial decision lists permit no new dispatch through those controls
+- **AND** a fresh eligible resume after settlement produces at most one successor, and conflicting evidence remains available after reload
+
+#### Scenario: A launch or answer reply disappears
+- **WHEN** a reply is lost after an answer or reservation may have committed
+- **THEN** the driver inspects that exact lineage after restart without repeating the action
+- **AND** only a matching eligible explicit recovery can dispatch a proven never-sent expired reservation, and an uncertain dispatch never causes another spawn
+
 ### Requirement: Focused delivery failure evidence
 For a failed focused delivery case, the runner SHALL preserve the first failure and emit a compact, allowlisted summary with the cleanup result. Evidence collection SHALL use bounded, passive observations and keep evidence at failure distinct from later observations.
 
@@ -319,6 +354,11 @@ For a failed focused delivery case, the runner SHALL preserve the first failure 
 - **AND** it reports absence only where coverage is complete and keeps secondary collection and teardown errors from replacing the first failure
 - **AND** legacy procfs denials and structured Linux process coverage errors supply only optional allowlisted operation and error-code context
 - **AND** neither output stream contains raw diagnostics, transcripts, credentials, local paths, PIDs or private identifiers, including when a setup subprocess fails
+
+#### Scenario: A revisit cannot establish its prerequisites
+- **WHEN** a focused decision case cannot prove the binding, applicable input, settlement or independent check
+- **THEN** the runner preserves the first failed action, expected transition, held state and known side-effect counts separately from later observations
+- **AND** it attempts no fallback resume or cleanup of partial work to obtain a pass, and the sanitized failure report omits questions, answers and private evidence
 
 ### Requirement: Local trial reports
 The runner SHALL retain a compact local report outside the disposable instance on success, failure and blocked execution. The report SHALL distinguish BB notifications, parent actions, visible messages, rendered views and driver or human interventions, and identify unavailable evidence explicitly. For failed scripted deliveries reaching reporting, the runner SHALL identify the last observed progress and expose a sanitized summary in the CI log.
@@ -375,3 +415,13 @@ The runner SHALL retain a compact local report outside the disposable instance o
 #### Scenario: A signal interrupts a revision
 - **WHEN** a revision receives a termination or interrupt signal before final evidence collection
 - **THEN** cleanup drops both worker holds and preserves the signal exit status
+
+#### Scenario: A scripted decision is attributed
+- **WHEN** a trial reports a revision or a combined repair
+- **THEN** the report distinguishes routine parent resolutions, scripted owner controls, injected notices, actual human inputs and native interactions using attributable evidence
+- **AND** an unproven count remains unknown, and scripted controls establish neither a real human response nor independent model judgment
+
+#### Scenario: Verify spans multiple repairs
+- **WHEN** the trial reports verification timing
+- **THEN** it measures from the first independent Verify start to the first accepted actionable finding and separately to clean acceptance after final checks
+- **AND** it distinguishes absent findings, clean acceptance not reached and unavailable timestamps and reports individual command times and overlap separately

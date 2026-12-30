@@ -11,6 +11,7 @@ import time
 
 from bb_test_instance import APP, NODE, REPO, DisposableBB, fixture_events, inventory, stop_on_signals
 from bb_test_instance import (TrialBB, disposable_workers_stopped, packaged_boundaries, qualify_stock_guard)
+from bb_trial_evidence import interaction_counts, observed_widget, verification_timing
 from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, verify_delivery
 
 FIXTURE = REPO / "tests/fixtures/greeting"
@@ -163,6 +164,8 @@ def _deliver_greeting(instance, report, delivery):
     assertions["genuineAcceptedNotices"] = all(e.get("accepted") == "observed" for e in notices)
     counts = report["deliveryCounts"] = verify_delivery(fixture_events(root), history, parent_id, submission, attempts)
     assertions["savedNoticeSequencesMatchAcceptedRequests"] = counts["acceptedNotices"] == len(attempts)
+    report["verifyTiming"] = verification_timing(attempts, outcomes, fixture_events(root))
+    counts["renderedPreviews"] = observed_widget(instance, "released", attempts)
     collect_scripted(instance, report)
     require(report, "noInterventions", counts["interventionCount"] == 0)
     report["scripted"]["completionNotices"] = notices
@@ -228,6 +231,7 @@ def collect_scripted(instance, report):
             summary["interventionCount"] = "unknown"
         elif "deliveryCounts" in report:
             report["deliveryCounts"].update(interventionCount=summary["interventionCount"],
+                **interaction_counts(attribution, complete),
                 workerTurns=sum(e["type"] == "turn/completed" for role, rows in events.items() if role != "parent"
                                 for e in rows))
     except Exception:
@@ -237,7 +241,8 @@ def collect_scripted(instance, report):
 
 SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-apply-revision",
                       "scripted-same-call-validation", "unpaid-parent-guidance-transport")
-TRIAL_VARIANTS = ("default", "within", "beyond", "delivered", "repair")
+REVISIT_VARIANTS = ("combined", "verify", "twice", "unchanged", "clean", "eighth")
+TRIAL_VARIANTS = ("default", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
 TRIAL_PHASES = ("Review", "Revise", "Apply", "Verify", "Archive")
 
 
@@ -250,7 +255,8 @@ def delivery_details(evidence):
         "wait": ("submission", "apply-acceptance", "early-replay", "apply-completion",
                  "decision-replay", "owner-resume", "revise-clearance", "active-replay",
                  "scope-review", "review-completion", "archive-release", "closed-replay",
-                 "parent-idle", "assertions"),
+                 "parent-idle", "assertions", "repair-clearance", "repair-replay", "repair-inspection",
+                 "progress-stop", "restart", "stale-answer"),
         "phase": TRIAL_PHASES,
         "successorPhase": TRIAL_PHASES,
         "successorClearance": ("pending", "gate-error", "cleared"),
@@ -455,8 +461,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
     mode.add_argument("--repair", action="store_true", help="Scripted greeting with a Verify finding and repair")
-    mode.add_argument("--revision", choices=["within", "beyond", "delivered"],
-        help="Scripted real-BB accepted Apply revision regression (no paid models)")
+    mode.add_argument("--revision", choices=["within", "beyond", "delivered", *REVISIT_VARIANTS],
+        help="Scripted real-BB plan revision and repair controls (no paid models)")
     mode.add_argument("--live-revision", action="store_true", help="Opt in to native-parent accepted Apply revision probe")
     mode.add_argument("--brief-delivery", action="store_true",
         help="Scripted packaged brief preparation, replay and ownership checks (no paid models)")
@@ -482,6 +488,8 @@ def main():
         from bb_scripted_revision import run_scripted_revision
         scenario_name, variant = "scripted-apply-revision", args.revision
         def scenario(instance, report, timeout):
+            if variant in REVISIT_VARIANTS:
+                return run_scripted_revision(instance, report, timeout, variant=variant, cli_mode=args.cli_mode)
             return run_scripted_revision(instance, report, timeout,
                 scope="beyond" if args.revision == "beyond" else "within",
                 delivery="delivered" if args.revision == "delivered" else "lost", cli_mode=args.cli_mode)

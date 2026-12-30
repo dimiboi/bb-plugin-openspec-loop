@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { dispatchEvidence, exactInput, executionEvents, liveDispatch, matchesExecution } from "./execution-evidence.ts";
+import { dispatchEvidence, exactInput, executionEvents, liveDispatch, matchesExecution, recordDenial } from "./execution-evidence.ts";
 import { confirmsOriginal, currentExecution, executionPrompt, executionView, matchesDispatchTarget, promptDigest, recordDispatch,
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
@@ -449,9 +449,10 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     try {
       thread = await lookupWorker(e, workerId, signal());
       if (thread.id !== workerId) return;
-      if (!e.completion) {
-        const events = await executionEvents(sdk, workerId);
-        dispatch = dispatchEvidence(events, pluginId, e);
+      const decisionSource = row.handoff.decisions?.some(d => d.run === runId && !d.delivered);
+      if (!e.completion || decisionSource)
+        dispatch = dispatchEvidence(await executionEvents(sdk, workerId, true), pluginId, e);
+      if (!e.completion && dispatch) {
         completion = dispatch.completion;
         if (dispatch.problem) bb.log.warn(`Could not decode Loop run ${runId}: ${dispatch.problem}`);
         if (!dispatch.observation && lifecycle?.outcome === "cancelled" && lifecycle.entry.originPluginId === pluginId &&
@@ -479,7 +480,8 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       const newDeletion = (thread?.deletedAt != null || completion?.kind === "deleted") && markDeleted(v, workerId);
       if (newCompletion) v.completion = newCompletion;
       if (newArchive) v.workerArchivedAt = archivedAt;
-      return !!(newCompletion || newDispatch || newArchive || newDeletion);
+      const denied = recordDenial(v, dispatch);
+      return !!(newCompletion || newDispatch || newArchive || newDeletion || denied);
     });
     const fresh = records.execution(runId);
     if (!fresh?.attempt.completion) return;

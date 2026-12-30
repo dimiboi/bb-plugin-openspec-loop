@@ -12,8 +12,9 @@ bb openspec-loop status [<handoff-or-run>] [--json]
 bb openspec-loop advance <completed-run-id> [--json]
 bb openspec-loop close <handoff-or-run> [--abandon-unbound <attempt>] [--json]
 bb openspec-loop stop <handoff-or-run> [--json]
-bb openspec-loop resume <handoff-or-run> [--verify-only] [--json]
-bb openspec-loop answer <handoff> <attempt> <decision> (--answer <text> | --adopt <fingerprint> [--answer <explanation>]) [--json]
+bb openspec-loop resume <handoff-or-run> [--verify-only | --attempt <attempt> --decision <id> [--decision <id> ...] --operation continue|revise [--after-stop]] [--json]
+bb openspec-loop question <run> <attempt> (--kind routine|scope --question <text> --evidence <text> --consequence <text> [--plan-revision] | --elevate <decision>) [--json]
+bb openspec-loop answer <handoff> <attempt> <decision> (--source parent|human --answer <text> | --adopt <fingerprint> [--answer <explanation>]) [--json]
 bb openspec-loop resolve <handoff> <intent> --observation <digest> [--json]
 bb openspec-loop phase <operation-json> [--json]
 ```
@@ -48,12 +49,18 @@ See [Status JSON](status.md) and [Follow progress](../guides/follow-progress.md)
 | Command | Use and constraints |
 | --- | --- |
 | `stop` | Save an owner stop for the current attempt and retain the claim. Request cancellation when Loop can identify the exact active turn or queued first message, including during an inventory outage. Loop saves the stop even during a peer's archive hold. A cancellation failure still returns the report. Check `execution.cancellation` for the outcome and any eligible owner recheck. Use status to inspect completion and settlement. |
-| `answer` | Record an answer for the exact handoff, current attempt and pending decision IDs. For an interrupted baseline, `--adopt` explicitly accepts the inspected fingerprint and optional `--answer` records an explanation. The receipt is `{ "accepted": true }`. Use `resume` after settlement. Native permission decisions use the original BB interaction or applicable policy. |
-| `resume` | Resume after the current attempt and its predecessors settle. The eligible route starts a fresh Review, an owner-directed revision or a Verify from a matching Apply checkpoint. For an explicit direct Verify request, use `--verify-only` on an eligible bound handoff. Ordinary resume can also recover an expired unbound reservation or inspect a closed handoff or one with an archive intent. |
+| `question` | Open one question for a saved escalation lacking one or a stopped native assessment before intent. Use the current completed run and attempt. `--plan-revision` proposes an artifact correction for either kind. Use `--elevate` alone to require human direction on an unanswered routine request. Both forms return the decision ID under `decision`. |
+| `answer` | Save one nonblank answer verbatim for the exact handoff, current attempt and decision. `--source parent` covers routine judgment. Use `--source human` for human direction, required for scope, elevation and observed drift. For an interrupted baseline use `--adopt` separately with optional explanation. Both return `{ "accepted": true }` without starting work. Keep native permissions in BB. |
+| `resume` | After settlement use the matching form below. Inspect the returned execution and claims even on success. |
 | `close` | Close before archive intent after full settlement, including after a proved no-worker rejection. To abandon an initial unbound submission without execution evidence, use `--abandon-unbound` with the exact handoff ID and attempt. Repeating close returns the saved disposition. Closed handoffs are retained for 30 days. |
 | `resolve` | Accept an inspected open archive intent on the owner's instruction. Supply the exact handoff ID, intent ID and saved observation digest. Loop rechecks the disk observation and settlement before release. An exact replay returns the recorded resolution. |
 
-**Check the binding first.** Use `status` to check `execution.state` and the verified `execution.workerId`. Avoid `resume` as a probe, even with `--verify-only`. The current implementation can [complete an expired reservation](../../src/loop.ts) and launch its original phase before checking direct Verify eligibility.
+**Inspect with `status` first.** Check the current run, attempt, verified worker and [decision records](status.md#decision-history). A matching resume can dispatch work.
+
+- **Decision** — Target the exact current completed run, supply its `--attempt`, one `--decision` per `governingDecisions` ID and one `--operation`. Choose `continue` under existing terms or `revise` for artifact changes. Drift requires `revise`. Add `--after-stop` only for an explicitly authorized restart of an owner-stopped run. Missing, stale, extra, duplicate or unanswered decisions cannot authorize work.
+- **Ordinary** — With no decisions awaiting delivery, use the handoff or current run for eligible recovery, including a pending revision or fresh independent Review. An explicit checker restart requires the exact stopped run. A closed handoff returns its disposition. Existing archive intent follows reconciliation.
+- **Verify-only** — Require direct Verify after a failed live Verify on a matching checkpoint. Use only on explicit instruction with eligible advice. Never combine with decision flags.
+- **Launch recovery** — For a proven never-sent expired reservation, target its current run using its original form. For a terminal workerless rejection with undelivered answers, target that rejected run and attempt with the same set and operation to reserve a fresh attempt. Inspect uncertain dispatch without resending.
 
 See [Review, repair and resume](../guides/review-repair-resume.md) and [Close out a handoff](../guides/close-out.md).
 

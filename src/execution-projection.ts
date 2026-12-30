@@ -1,23 +1,24 @@
 import type { PhaseExecution } from "./execution-record.ts";
-import type { Answer, Record as Handoff } from "./handoffs.ts";
+import type { Answer, DecisionRecord, Record as Handoff } from "./handoffs.ts";
 
 export function currentExecution(r: Handoff) {
   return r.executions?.find(e => e.attempt === r.args.attempt);
 }
 
 export function ownerAnswers(r: Handoff): Answer[] {
-  const answers = [...(r.answers ?? r.args.answers ?? [])];
-  if (r.decision?.answer && !answers.some((a) => a.id === r.decision!.id))
-    answers.push({ ...r.decision, answer: r.decision.answer });
-  return answers;
+  return r.answers ?? [];
+}
+
+export function governing(r: Handoff) {
+  return r.decisions?.filter(d => !d.delivered) ?? [];
+}
+
+export function decisionState(d: DecisionRecord) {
+  return d.delivered ? "delivered" : d.reserved ? "reserved" : d.answer ? "answered" : "unanswered";
 }
 
 export function pendingRevision(r: Handoff) {
-  const revision = r.decision?.planRevision
-    ? r.decision
-    : ownerAnswers(r)
-        .reverse()
-        .find((a) => a.planRevision);
+  const revision = r.decisions?.filter(d => d.operation === "revise").at(-1);
   return revision?.id !== r.reviewedDecision ? revision : undefined;
 }
 
@@ -26,14 +27,15 @@ export function deliveryDisposition(r: Handoff) {
     : r.closed ? "owner-resolved" : r.inspection ? "inspection" : "pending";
 }
 
-export function savedLaterPermission(r: Handoff, e: PhaseExecution) {
+export function savedDenial(r: Handoff, e: PhaseExecution) {
   const workerId = e.attachment?.workerId;
   if (!workerId) return;
   if (e.latePermission?.worker === workerId && e.latePermission.call === e.call) return e.latePermission;
   const blocker = r.acceptances?.find(entry =>
-    entry.superseded && entry.run === e.id && entry.attempt === e.attempt &&
-    entry.call === e.call && entry.phase === e.phase && entry.child === workerId &&
-    entry.blocker?.kind === "permission" && entry.blocker.interactionId)?.blocker;
+    entry.run === e.id && entry.attempt === e.attempt && entry.call === e.call &&
+    entry.phase === e.phase && entry.child === workerId && entry.blocker?.kind === "permission" &&
+    entry.blocker.denied && entry.blocker.interactionId && entry.blocker.call === e.call &&
+    entry.blocker.worker === workerId)?.blocker;
   if (blocker?.kind === "permission") return blocker;
 }
 

@@ -388,6 +388,8 @@ test("Loop delivery preview, composer and action tab", async t => {
     value.decision = "answered";
     value.hold = "delivery";
     assert.match(panel(), /Decision answered/);
+    value = delivery({ ...completed, decisionStates: ["answered", "reserved", "delivered"] });
+    assert.match(panel(), /Answered, awaiting resume.*Reserved, awaiting clearance.*Answer delivered/s);
     assert.doesNotMatch(panel(), /Waiting for your decision/);
     value = { ...delivery(completed), hold: "inspection", disposition: "inspection" };
     assert.match(panel(), /Inspection required/);

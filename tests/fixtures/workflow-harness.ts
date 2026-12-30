@@ -322,7 +322,7 @@ export function current(f: Fixture, id: string) {
   return f.store.get(id);
 }
 
-export async function runPhase(f: Fixture, id: string, result?: unknown) {
+export async function runPhase(f: Fixture, id: string, result?: unknown, decision?: unknown) {
   const r = current(f, id);
   const stage = stages[r.args.entry as keyof typeof stages];
   const h = f.publish(id, stage);
@@ -331,7 +331,7 @@ export async function runPhase(f: Fixture, id: string, result?: unknown) {
   if (r.skills[stage as keyof typeof r.skills])
     await phaseCall(f, thread, { action: "opened", handoff: id, attempt: r.args.attempt, phase: stage });
   const response = result === undefined ? undefined
-    : await phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt, phase: stage, result });
+    : await phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt, phase: stage, result, decision });
   if (result !== undefined) {
     h.calls[0].status = "succeeded";
     await f.api.execution.settled({ outcome: "completed", thread: await f.bb.sdk.threads.get({ threadId: thread }), lastAssistantText: null });

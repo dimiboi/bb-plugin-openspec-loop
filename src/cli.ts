@@ -11,9 +11,10 @@ const usages = {
   status: "[<handoff-or-run>]",
   close: "<handoff-or-run> [--abandon-unbound <attempt>]",
   stop: "<handoff-or-run>",
-  resume: "<handoff-or-run> [--verify-only]",
+  resume: "<handoff-or-run> [--verify-only | --attempt <attempt> --decision <id> [--decision <id> ...] --operation continue|revise [--after-stop]]",
   advance: "<completed-run-id>",
-  answer: "<handoff> <attempt> <decision> (--answer <text> | --adopt <fingerprint> [--answer <explanation>])",
+  question: "<run> <attempt> (--kind routine|scope --question <text> --evidence <text> --consequence <text> [--plan-revision] | --elevate <decision>)",
+  answer: "<handoff> <attempt> <decision> (--source parent|human --answer <text> | --adopt <fingerprint> [--answer <explanation>])",
   resolve: "<handoff> <intent> --observation <digest>",
   phase: "<operation-json>",
 };
@@ -45,6 +46,17 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           store: { type: "string" },
           checkout: { type: "string" },
           answer: { type: "string" },
+          source: { type: "string" },
+          elevate: { type: "string" },
+          kind: { type: "string" },
+          question: { type: "string" },
+          evidence: { type: "string" },
+          consequence: { type: "string" },
+          "plan-revision": { type: "boolean" },
+          attempt: { type: "string" },
+          decision: { type: "string", multiple: true },
+          operation: { type: "string" },
+          "after-stop": { type: "boolean" },
           adopt: { type: "string" },
           observation: { type: "string" },
           "abandon-unbound": { type: "string" },
@@ -52,10 +64,20 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         },
       });
       const [id, attempt, decision] = positionals;
-      if (command !== "prepare" && (v.brief !== undefined || v["existing-plan"] !== undefined)) throw new Error(help);
-      if (command !== "close" && v["abandon-unbound"] !== undefined) throw new Error(help);
-      if (command !== "resume" && v["verify-only"] !== undefined) throw new Error(help);
-      if (command !== "answer" && v.adopt !== undefined) throw new Error(help);
+      const allowed: Record<string, string[]> = {
+        prepare: ["brief", "existing-plan", "store", "checkout"],
+        start: ["store", "checkout"], close: ["abandon-unbound"], resolve: ["observation"],
+        question: v.elevate !== undefined ? ["elevate"] : ["kind", "question", "evidence", "consequence", "plan-revision"],
+        answer: v.adopt !== undefined ? ["adopt", "answer"] : ["source", "answer"],
+        resume: v["verify-only"] ? ["verify-only"] : ["attempt", "decision", "operation", "after-stop"],
+      };
+      const seen = new Set<string>();
+      for (const token of tokens) {
+        if (token.kind !== "option" || token.name === "json") continue;
+        if (!allowed[command]?.includes(token.name) || token.name !== "decision" && seen.has(token.name))
+          throw new Error(help);
+        seen.add(token.name);
+      }
       let result;
       switch (command) {
         case "prepare":
@@ -89,15 +111,27 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           break;
         case "resume":
           if (positionals.length !== 1) throw new Error(help);
-          result = await api.resume(owner, id, v["verify-only"]);
+          if (seen.size && !v["verify-only"]) {
+            if (!v.attempt || !v.decision?.length || !["continue", "revise"].includes(v.operation ?? ""))
+              throw new Error(help);
+            result = await api.resume(owner, id, false, { attempt: v.attempt, decisions: v.decision,
+              operation: z.enum(["continue", "revise"]).parse(v.operation), afterStop: v["after-stop"] });
+          } else result = await api.resume(owner, id, v["verify-only"]);
           break;
         case "advance":
           if (positionals.length !== 1) throw new Error(help);
           result = await api.advance(owner, id);
           break;
+        case "question":
+          if (positionals.length !== 2) throw new Error(help);
+          result = api.question(owner, id, attempt, v.elevate !== undefined ? { elevate: v.elevate } : {
+            kind: z.enum(["routine", "scope"]).parse(v.kind), planRevision: !!v["plan-revision"],
+            question: v.question!, evidence: v.evidence!, consequence: v.consequence!,
+          });
+          break;
         case "answer":
           if (positionals.length !== 3 || !(v.adopt?.trim() || v.answer?.trim())) throw new Error(help);
-          result = v.adopt === undefined ? api.answer(owner, id, attempt, decision, v.answer!)
+          result = v.adopt === undefined ? api.answer(owner, id, attempt, decision, v.answer!, z.enum(["parent", "human"]).parse(v.source))
             : await api.adopt(owner, id, attempt, decision, v.adopt, v.answer);
           break;
         case "resolve":

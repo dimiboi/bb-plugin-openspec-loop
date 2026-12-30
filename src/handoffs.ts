@@ -65,8 +65,35 @@ export interface OwnerDecision {
   planRevision: boolean;
   answer?: string;
 }
-export type Answer = OwnerDecision & { answer: string };
+export type Authority = "parent" | "human";
+export type Answer = OwnerDecision & { answer: string; source: Authority; answeredAt: number };
+export type Operation = "continue" | "revise";
+export interface DecisionResume {
+  attempt: string;
+  decisions: string[];
+  operation: Operation;
+  afterStop?: boolean;
+}
+type DecisionLink = { run: string; attempt: string; call: string; at: number };
+export interface DecisionRecord extends OwnerDecision {
+  handoff: string;
+  run: string;
+  attempt: string;
+  call: string;
+  phase: Phase;
+  origin: "worker" | "parent" | "drift";
+  required: Authority;
+  openedAt: number;
+  elevatedAt?: number;
+  fingerprint?: string;
+  source?: Authority;
+  answeredAt?: number;
+  operation?: Operation;
+  reserved?: DecisionLink;
+  delivered?: DecisionLink;
+}
 export interface DecisionSource {
+  checkerRestart?: "Review" | "Verify";
   fromRequest?: string;
   fromBlocker?: string;
   fromReview?: string;
@@ -79,7 +106,7 @@ export interface DecisionSource {
   finding?: Pick<OwnerDecision, "question" | "evidence" | "consequence">;
   evidence?: string;
 }
-export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: Acceptance; repairs: Acceptance[] } };
+export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: Acceptance; previous?: Acceptance[]; repairs: Acceptance[] } };
 export interface VerifyCheckpoint {
   fingerprint: string;
   historyDigest: string;
@@ -119,6 +146,7 @@ export interface Submission {
   attempt: string;
   entry: "review" | "revise" | "apply" | "verify" | "archive";
   verifyCheckpoint?: VerifyCheckpoint;
+  binding?: string;
   change: string;
   workspace: Workspace;
   skills: Selections;
@@ -133,7 +161,7 @@ export interface Submission {
 }
 // The durable journal of one launch. Only the transaction that moves `reserved` to `dispatching` may send.
 type Reservation = { reason: "start" | "advance" } |
-  { reason: "resume"; resumeForm: "ordinary" | "verify-only"; resumeFingerprint?: string };
+  { reason: "resume"; resumeForm: "ordinary" | "verify-only" | "decision"; resumeFingerprint?: string };
 type SubmissionJournal = Reservation & {
   version: 1;
   state: "reserved" | "dispatching" | "acknowledged" | "bound";
@@ -160,6 +188,7 @@ export interface Writer {
   processes?: ProcessEntry[];
 }
 export interface Acceptance {
+  at?: number;
   run: string;
   attempt: string;
   call: string;
@@ -183,6 +212,7 @@ export interface Acceptance {
 export interface PermissionBlocker {
   kind: "permission";
   evidence: string;
+  denied?: boolean;
   interactionId?: string;
   worker?: string;
   call?: string;
@@ -212,6 +242,9 @@ export interface Record {
   // The change files as first admitted, for comparison when a later revision changes the plan.
   approved?: { path: string; content: string }[];
   reviewed?: Evidence;
+  // Drift baseline while an authorized plan correction has invalidated Review.
+  revisionBaseline?: Evidence;
+  returns?: Partial<{ [phase in Phase]: { call: string; fingerprint: string; operation: Operation; work: string }[] }>;
   // The accepted clean Verify, which Archive needs in whatever attempt it continues.
   verified?: Evidence;
   checks?: string[];
@@ -257,6 +290,7 @@ export interface Record {
     processes?: ProcessEntry[];
   };
   decision?: OwnerDecision;
+  decisions?: DecisionRecord[];
   decisionSources?: { [id: string]: DecisionSource };
   answers?: Answer[];
   inspection?: Outcome;
@@ -494,13 +528,17 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     return r;
   }
 
-  function currentPhase(expected: Record, proof: LiveDispatch) {
-    const r = get(expected.id);
-    if (!matchesPhaseDispatch(expected, proof) || !matchesPhaseDispatch(r, proof)) throw evidenceChanged(expected);
+  function samePhase(r: Record, expected: Record, proof: LiveDispatch) {
+    if (!matchesPhaseDispatch(expected, proof) || !matchesPhaseDispatch(r, proof)) return false;
     const { dispatch, dispatchObservation } = currentExecution(r)!;
     // Both observations agree with the fresh proof. Compare the remaining handoff inputs normally.
     const executions = expected.executions?.map(e => e.id === proof.runId ? { ...e, dispatch, dispatchObservation } : e);
-    return current({ ...expected, executions }, r);
+    return sameRow(r, { ...expected, executions });
+  }
+  function currentPhase(expected: Record, proof: LiveDispatch) {
+    const r = get(expected.id);
+    if (!samePhase(r, expected, proof)) throw evidenceChanged(expected);
+    return r;
   }
 
   function writeChecked<T>(read: () => Record, fn: (r: Record) => T) {
@@ -699,6 +737,19 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     current,
     currentPhase,
     updatePhase,
+    retainDrift: db.transaction((expected: Record, applyResult: LiveDispatch | undefined, append: (row: Record) => boolean) => {
+      const row = get(expected.id);
+      const source = currentExecution(expected), latest = currentExecution(row);
+      if (row.closed || row.intent || !source || latest?.id !== source.id ||
+          latest.attempt !== source.attempt || latest.call !== source.call ||
+          !isDeepStrictEqual(row.revisionBaseline ?? row.reviewed, expected.revisionBaseline ?? expected.reviewed))
+        throw evidenceChanged(expected);
+      // Stop, a concurrent answer or a peer Archive hold can block work while the observation still stands.
+      const live = applyResult && samePhase(row, expected, applyResult) && !archiveHold(row.hostId, row.workspace.planningRoot);
+      if (!append(row)) throw evidenceChanged(expected);
+      save(row);
+      return live ? row : undefined;
+    }).immediate,
     close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
       const row = get(expected.id);
       if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");

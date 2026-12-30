@@ -140,13 +140,6 @@ export function scriptedParent({ root, cli, thread, revision, log,
     if (inspection) return { receipt: inspection, failure: "inspection" };
     if (errors.length) return { receipt: receipts[0], failure: errors[0].failure };
 
-    const owner = receipts.filter(receipt => receipt.decision?.id && !receipt.decision.answer);
-    if (owner.length) {
-      const current = owner[0];
-      return owner.length === receipts.length && owner.every(r =>
-        r.attempt === current.attempt && r.decision.id === current.decision.id)
-        ? { receipt: current } : { receipt: current, failure: "ambiguous" };
-    }
     const blocked = receipts.find(receipt => receipt.quarantine || receipt.submissionDiagnostic ||
       receipt.beginRefusal);
     if (blocked) return { receipt: blocked, failure: "blocked" };
@@ -158,6 +151,15 @@ export function scriptedParent({ root, cli, thread, revision, log,
         r.attempt === receipt.attempt && r.settling.run === notification && r.settling.since === since))
         return { receipt, since };
     }
+    const owner = receipts.filter(receipt => receipt.decision?.id && !receipt.decision.answer);
+    if (owner.length && !finishing.length) {
+      const current = owner[0];
+      return owner.length === receipts.length && owner.every(r =>
+        r.attempt === current.attempt && r.decision.id === current.decision.id)
+        ? { receipt: current } : { receipt: current, failure: "ambiguous" };
+    }
+    if (!finishing.length && receipts.every(r => r.stopReason?.kind === "checker-progress" &&
+      r.attempt === receipts[0].attempt && r.checkoutReleased === false)) return { receipt: receipts[0] };
     const archive = receipts.find(receipt => receipt.disposition === "confirmed-archive");
     if (archive && !finishing.length) return { receipt: archive, failure: "archive-held" };
     return { receipt: receipts[0], failure: finishing.length ? "ambiguous" : "blocked" };
@@ -170,9 +172,9 @@ export function scriptedParent({ root, cli, thread, revision, log,
     const control = /LOOP_FIXTURE_INJECTED_NOTICE (\d+) (OpenSpec Loop [^\r\n]+? ended \(\w+\)\.)/.exec(message);
     const cliMode = revision?.cliMode ?? "json";
     const context = { handoff, notification, injected };
-    let receipt, failure;
+    let receipt, failure, limit;
     try {
-      const limit = injected
+      limit = injected
         ? budget(control?.[2] === text ? control[1] : undefined, "control-deadline")
         : budget(readDeadline(root));
       let batch = 0;
@@ -225,56 +227,82 @@ export function scriptedParent({ root, cli, thread, revision, log,
       if (failure) reply = `Loop needs inspection for ${notification} (${failure}).`;
       else if (receipt.runId === notification && receipt.disposition === "confirmed-archive" && receipt.checkoutReleased)
         reply = "Archive confirmed. Checkout released.";
-      else if (receipt.runId === notification && receipt.decision && !receipt.decision.answer)
+      else if (receipt.runId === notification && receipt.stopReason?.kind === "checker-progress")
+        reply = "Verification stopped. Checkout held.";
+      else if (receipt.runId === notification && receipt.decision && !receipt.decision.answer) {
+        if (receipt.decision.kind === "routine") {
+          log("parent-report", report);
+          return resolve({ handoff, runId: notification, attempt: receipt.attempt,
+            decision: receipt.decision.id }, "parent", limit);
+        }
         reply = `Decision needed for ${notification}. ${receipt.decision.question}`;
+      }
     }
     log("parent-report", { ...report, ...(reply && { replyDigest: createHash("sha256").update(reply).digest("hex") }) });
     return reply;
   }
 
-  async function owner(message) {
+  function owner(message) {
+    return resolve(undefined, "human", undefined, message);
+  }
+
+  async function resolve(target, source, limit, message) {
     const handoff = submitted();
-    let target, answerRecorded = false, stage = "status";
+    let answerRecorded = false, stage = "status";
     try {
-      const raw = /^LOOP_FIXTURE_SCOPE_REPLY ([^\r\n]+)$/m.exec(message)?.[1];
-      if (!raw) throw new Failure("malformed");
-      target = parse(raw);
+      if (!target) {
+        const raw = /^LOOP_FIXTURE_SCOPE_REPLY ([^\r\n]+)$/m.exec(message)?.[1];
+        if (!raw) throw new Failure("malformed");
+        target = parse(raw);
+      }
       if (!object(target) || !["handoff", "runId", "attempt", "decision"].every(key =>
         typeof target[key] === "string" && target[key]))
         throw new Failure("malformed");
       if (target.handoff !== handoff) throw new Failure("owner-stale");
-      const limit = budget(readDeadline(root));
+      limit ??= budget(readDeadline(root));
       const status = receiptFor(await json(limit, "openspec-loop", "status", handoff), handoff);
-      const decision = status.decision;
-      if (status.runId !== target.runId || status.attempt !== target.attempt ||
-          decision?.id !== target.decision || decision.kind !== "scope" || decision.planRevision !== true ||
-          decision.answer || status.checkoutReleased || answered.has(decision.id))
+      const decision = status.decisions?.find(d => d.id === target.decision);
+      const accepted = status.execution.acceptance;
+      if (!decision || status.runId !== target.runId || status.attempt !== target.attempt ||
+          status.governingDecisions?.length !== 1 || status.governingDecisions[0] !== decision.id ||
+          decision.handoff !== handoff || decision.run !== target.runId || decision.attempt !== target.attempt ||
+          decision.call !== status.execution.callId || decision.origin !== "worker" ||
+          accepted?.result?.destination !== "escalate" || accepted.revision?.id !== decision.id ||
+          decision.required !== source || decision.kind !== (source === "parent" ? "routine" : "scope") ||
+          decision.planRevision !== true || decision.state !== "unanswered" || decision.answer ||
+          status.checkoutReleased || status.ownerStopped || status.settling || status.settlement || answered.has(decision.id))
         throw new Failure("owner-stale");
-      const answer = status.latest?.phase === "Review"
-        ? "Restore the plain-text acceptance criterion and retain the JSON addition."
-        : revision.scope === "beyond"
-          ? "Draft the JSON-only proposal for independent scope review. Do not authorize implementation."
-          : "Reuse the existing formatter and preserve both greeting modes.";
+      const answer = source === "parent"
+        ? "Add the missing test for the approved greeting modes without changing their behavior."
+        : status.latest?.phase === "Review"
+          ? "Restore the plain-text acceptance criterion and retain the JSON addition."
+          : revision.scope === "beyond"
+            ? "Draft the JSON-only proposal for independent scope review. Do not authorize implementation."
+            : "Reuse the existing formatter and preserve both greeting modes.";
       stage = "answer";
       const timeout = Math.ceil(remaining(limit));
       answered.add(decision.id);
       answerRecorded = "unavailable";
       const ack = parse(await run(cli,
-        ["openspec-loop", "answer", handoff, status.attempt, decision.id, "--answer", answer, "--json"],
+        ["openspec-loop", "answer", handoff, status.attempt, decision.id, "--source", source, "--answer", answer, "--json"],
         timeout, limit.category));
       if (ack?.accepted !== true) throw new Failure("answer-refused");
       answerRecorded = true;
-      log("owner-decision-answered", { decision: decision.id, runId: status.runId });
+      log(source === "parent" ? "parent-decision-answered" : "owner-decision-answered",
+        { handoff, decision: decision.id, runId: status.runId, source });
       stage = "confirm-answer";
       const recorded = receiptFor(await json(limit, "openspec-loop", "status", handoff), handoff);
+      const saved = recorded.decisions?.find(d => d.id === decision.id);
       if (recorded.runId !== status.runId || recorded.attempt !== status.attempt ||
-          recorded.decision?.id !== decision.id || recorded.decision.answer !== answer)
+          recorded.governingDecisions?.length !== 1 || recorded.governingDecisions[0] !== decision.id ||
+          saved?.source !== source || saved.answer !== answer || saved.state !== "answered")
         throw new Failure("owner-stale");
       stage = "resume";
-      const result = receiptFor(await json(limit, "openspec-loop", "resume", handoff), handoff);
+      const result = receiptFor(await json(limit, "openspec-loop", "resume", status.runId,
+        "--attempt", status.attempt, "--decision", decision.id, "--operation", "revise"), handoff);
       if (!result.runId || result.runId === status.runId || result.attempt === status.attempt)
         throw new Failure("resume-refused");
-      log("resume-receipt", { handoff, predecessor: target.runId, receipt: result });
+      log("resume-receipt", { handoff, source, predecessor: target.runId, receipt: result });
     } catch (error) {
       if (!(error instanceof Failure)) throw error;
       const runId = typeof target?.runId === "string" ? target.runId : null;

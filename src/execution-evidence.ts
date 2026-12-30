@@ -1,6 +1,7 @@
 // Adapted from BB Workflows (BB 0.52.0), service.ts. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { mergeDispatch, promptDigest, type DispatchFacts, type DispatchIdentity, type DispatchObservation,
+import type { PermissionBlocker } from "./handoffs.ts";
+import { confirmsOriginal, mergeDispatch, promptDigest, type DispatchFacts, type DispatchIdentity, type DispatchObservation,
   type LiveDispatch, type OriginalDispatch, type PhaseExecution } from "./execution-record.ts";
 import { failureCause } from "./worker-settlement.ts";
 
@@ -12,6 +13,46 @@ interface DispatchEvidence {
   original?: OriginalDispatch;
   completion?: PhaseExecution["completion"];
   problem?: string;
+  permission?: NativePermission;
+}
+
+export type NativePermission = PermissionBlocker & { denied: boolean; interactionId: string; worker: string; call: string };
+export type PermissionWindow = { id: string; turnId: string; startedAt: number; finishedAt?: number; permission?: NativePermission };
+
+export function permissionFromEvents(call: PermissionWindow, worker: string,
+  events: Event[]): NativePermission | undefined {
+  const interactions = new Map<string, { status: string; denied: boolean }>();
+  for (const event of events) {
+    if (event.createdAt < call.startedAt || event.createdAt > (call.finishedAt ?? Infinity) ||
+        (event.scope.kind === "turn" && event.scope.turnId !== call.turnId)) continue;
+    if (event.type === "system/permissionGrant/lifecycle") {
+      interactions.set(event.data.interactionId, { status: event.data.status, denied: event.data.resolution?.decision === "deny" });
+    } else if (event.type === "system/interaction/lifecycle" && event.data.interaction.payload.kind === "approval") {
+      const { id, status, resolution } = event.data.interaction;
+      interactions.set(id, { status, denied: !!resolution && "decision" in resolution && resolution.decision === "deny" });
+    }
+  }
+  const states = [...interactions];
+  const blocker = states.find(([, state]) => state.denied) ??
+    states.find(([, state]) => state.status === "pending" || state.status === "resolving");
+  if (!blocker) return;
+  const [id, { status, denied }] = blocker;
+  return { kind: "permission", denied, interactionId: id, worker, call: call.id,
+    evidence: "BB permission " + (denied ? "denied" : status) + " at interaction " + id +
+    " in worker " + worker + " for call " + call.id + ". Use the original BB interaction or applicable policy." };
+}
+
+// A clean reader may have settled this attempt first. Merge only the denial from the same original turn.
+export function recordDenial(e: PhaseExecution, observed?: DispatchEvidence) {
+  const { original, completion, permission } = observed ?? {};
+  if (!permission?.denied || e.latePermission || permission.call !== e.call ||
+      !e.attachment || permission.worker !== e.attachment.workerId || e.acknowledgedWorker !== e.attachment.workerId ||
+      !original?.turnId || !confirmsOriginal(e.dispatch, original) || !completion || !e.completion ||
+      completion.requestId !== original.requestId || completion.turnId !== original.turnId ||
+      e.completion.requestId !== completion.requestId || e.completion.turnId !== completion.turnId ||
+      e.completion.kind !== completion.kind || e.completion.at !== completion.at) return false;
+  e.latePermission = permission;
+  return true;
 }
 
 export function liveDispatch({ observation }: DispatchEvidence): LiveDispatch["target"] | undefined {
@@ -22,9 +63,11 @@ export function liveDispatch({ observation }: DispatchEvidence): LiveDispatch["t
 }
 const dispatchTypes = ["client/thread/start", "client/turn/start", "client/turn/requested", "client/turn/rejected",
   "turn/started", "turn/input/accepted", "turn/completed"] as const;
-const types = [...dispatchTypes, "provider/error"] as const;
+const dispatchAndErrors = [...dispatchTypes, "provider/error"] as const;
+const withPermissions = [...dispatchAndErrors, "system/permissionGrant/lifecycle", "system/interaction/lifecycle"] as const;
 
-export async function executionEvents(sdk: Sdk, threadId: string) {
+export async function executionEvents(sdk: Sdk, threadId: string, permissions = false) {
+  const types = permissions ? withPermissions : dispatchAndErrors;
   const events: Event[] = [];
   const signal = AbortSignal.timeout(5_000);
   let afterSeq = 0;
@@ -161,5 +204,8 @@ export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExec
       if (cause) completion.providerCause = cause;
     }
   }
-  return { observation, original, completion };
+  const worker = e.attachment?.workerId;
+  const permission = worker && permissionFromEvents(
+    { id: e.call, turnId, startedAt: original.startedAt, finishedAt: end.createdAt }, worker, events);
+  return { observation, original, completion, ...(permission && { permission }) };
 }

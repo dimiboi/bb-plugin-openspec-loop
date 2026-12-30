@@ -610,5 +610,68 @@ class RevisionFailureTests(unittest.TestCase):
             self.assertFalse((root / "hold-first-revise").exists())
 
 
+class RevisitControls(unittest.TestCase):
+    def test_interruption_releases_combined_repair_hold(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            marker = root / "hold-first-repair"
+
+            def interrupt():
+                self.assertTrue(marker.exists())
+                raise SystemExit(143)
+
+            with patch.object(ScriptedDelivery, "arm", side_effect=interrupt):
+                with self.assertRaises(SystemExit) as stopped:
+                    run_scripted_revision(SimpleNamespace(root=root, bb=Mock()), {}, variant="combined")
+            self.assertEqual(stopped.exception.code, 143)
+            self.assertFalse(marker.exists())
+
+    def test_hosted_revisit_variants_have_exact_worker_and_closeout_expectations(self):
+        from bb_scripted_revision import revisit_plan
+        from bb_trial import REVISIT_VARIANTS
+        for variant in REVISIT_VARIANTS:
+            with self.subTest(variant=variant):
+                phases, outcomes = zip(*revisit_plan(variant))
+                self.assertEqual(phases[0], "Review")
+                self.assertEqual(phases.count("Verify"), {"eighth": 8, "twice": 3}.get(variant, 2))
+                self.assertEqual(phases.count("Review"), 1 + phases.count("Revise"))
+                self.assertEqual(outcomes.count("escalate"), int(variant in ("combined", "verify", "eighth")))
+                for index, outcome in enumerate(outcomes):
+                    if outcome == "escalate":
+                        self.assertEqual(phases[index+1:index+5], ("Revise", "Review", "Apply", "Verify"))
+                if variant in ("eighth", "unchanged"):
+                    self.assertNotIn("Archive", phases)
+                    self.assertEqual((phases[-1], outcomes[-1]), ("Verify", "iterate"))
+                else:
+                    self.assertEqual((phases[-2:], outcomes[-2:]), (("Verify", "Archive"), ("next", None)))
+
+    def test_repair_rejects_replaced_finding_and_wrong_grant(self):
+        from bb_scripted_revision import check_revisit
+        review = dict(phase="Review", call="review", result=dict(destination="next"))
+        apply = dict(phase="Apply", call="apply", result=dict(destination="next"))
+        verify = dict(phase="Verify", call="verify", attempt="first", child="thr_fixture_verify", run="loop_fixture_verify",
+                      fingerprint="before", result=dict(destination="iterate", findings=[dict(location="greet.mjs")]))
+        repair = dict(phase="Apply", call="repair", result=dict(destination="next"))
+        saved = [review, apply, verify, repair]
+        runs = [dict(phase=a["phase"], runId="loop_fixture_" + a["call"], workerId="thr_fixture_" + a["call"],
+                     answers=[]) for a in saved]
+        events = [dict(action="revisit-input", runId=r["runId"], thread=r["workerId"], answers=[],
+                       calls=[dict(review, match={"meaning": True}), dict(apply, match={"full": True}), copy.deepcopy(verify)],
+                       evidence=dict(Review="review", Apply="apply"), rechecks={"Verify": dict(verdict="verify", repairs=[])})
+                  for r in runs]
+
+        def inspect():
+            check_revisit("twice", runs, saved, events, {}, lambda name, passed: self.assertTrue(passed, name))
+
+        # Each defect must fail at its own check before any later missing evidence.
+        events[-1]["calls"][-1]["result"]["findings"] = []
+        with self.assertRaisesRegex(AssertionError, "exactVerifyFindingAt3"):
+            inspect()
+        events[-1]["calls"][-1] = verify
+        events[-1]["evidence"]["Review"] = "apply"
+        with self.assertRaisesRegex(AssertionError, "freshReviewAt3"):
+            inspect()
+
+
 if __name__ == "__main__":
     unittest.main()

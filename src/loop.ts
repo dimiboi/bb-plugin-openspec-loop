@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { attemptChain, deliveryDisposition, ownerAnswers, pendingRevision } from "./execution-projection.ts";
+import { attemptChain, deliveryDisposition, governing, decisionState, ownerAnswers, pendingRevision } from "./execution-projection.ts";
 import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, maxProcessProbe, sameAssessment, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
@@ -8,6 +8,8 @@ import {
   openHandoffs,
   type Record as Handoff,
   type DecisionSource,
+  type Authority,
+  type DecisionResume,
   type Rechecks,
   type Interrupted,
   type VerifyCheckpoint,
@@ -16,7 +18,6 @@ import {
   type AutomaticStep,
   type EvidenceRecord,
   type Acceptance,
-  type PermissionBlocker,
   type OwnerDecision,
   type Submission,
   type Preparation,
@@ -28,19 +29,20 @@ import {
 } from "./handoffs.ts";
 import { phaseSkills, type Selections, type SkillPhase } from "./phase-skills.ts";
 import { checkDeletedWorkerTerminals, checkDispatches, deniedBeforeExecution, recheckDeclines, Settling, settlingCause, workerEvents } from "./worker-settlement.ts";
-import { dispatchEvidence } from "./execution-evidence.ts";
+import { dispatchEvidence, permissionFromEvents, recordDenial, type NativePermission, type PermissionWindow } from "./execution-evidence.ts";
 import { preferences, type PhasePreferences } from "./phase-preferences.ts";
 import { phaseByEntry, phases } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
 import { completedWithoutDispatch, confirmsOriginal, currentExecution, executionView, sameLiveDispatch,
-  workerMetadata, type PhaseExecution } from "./execution-record.ts";
-import { savedLaterPermission } from "./execution-projection.ts";
+  workerMetadata, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
+import { savedDenial } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
+import { openDecision, matchDecisionResume, decisionProof } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
 
 const prose = z.string().regex(/\S/);
-const finding = z.object({ location: prose, evidence: prose, expected: prose });
+const finding = z.strictObject({ location: prose, evidence: prose, expected: prose });
 export const destination = z.enum(["next", "iterate", "escalate"]);
 export const verdict = z.strictObject({
   destination,
@@ -48,13 +50,13 @@ export const verdict = z.strictObject({
   findings: z.array(finding).default([]),
   checks: z.array(z.string()).default([]),
 });
-const decision = z.object({
+const decision = z.strictObject({
   kind: z.enum(["routine", "scope", "permission"]),
   question: prose,
   evidence: prose,
   consequence: prose,
   planRevision: z.boolean(),
-}).refine(value => !value.planRevision || value.kind === "scope", "A plan revision requires a scope decision.");
+}).refine(value => !value.planRevision || value.kind !== "permission", "A native permission cannot request plan revision.");
 const processEntry = z.strictObject({
   pid: z.number().int().min(2),
   label: z.string().optional(),
@@ -68,7 +70,10 @@ export const phaseInput = z.strictObject({
   processes: z.array(processEntry).optional(),
   decision: decision.optional(),
   pid: z.number().int().min(2).optional(),
-});
+}).refine(value => value.action === "result" || !(value.result || value.decision || value.processes),
+  "Submit phase evidence only with result.")
+  .refine(value => !(value.decision || value.processes) || value.result?.destination === "escalate",
+    "Submit decisions and pending processes only with an escalate result.");
 type Input = z.infer<typeof phaseInput>;
 type Verdict = z.infer<typeof verdict>;
 type Destination = z.infer<typeof destination>;
@@ -85,8 +90,6 @@ export function supportedBbVersion(version: string | undefined) {
   return diff >= 0;
 }
 const settlingWindow = 10 * 60_000;
-type NativePermission = { blocker: PermissionBlocker; denied: boolean };
-type PermissionWindow = { id: string; turnId: string; startedAt: number; finishedAt?: number; permission?: NativePermission };
 type VerdictLike = {
   destination?: unknown; findings?: unknown; checks?: unknown; reason?: unknown;
 };
@@ -150,8 +153,12 @@ function outstandingRechecks(r: Handoff): Rechecks {
   const result = asVerdict(accepted.result);
   if (stage === "Review" || stage === "Verify") {
     if (result?.destination === "next" && !accepted.blocker) delete open[stage];
-    if (result?.destination === "iterate" && permitsCheckerFinding(accepted.blocker))
-      open[stage] = { verdict: accepted, repairs: [] };
+    if ((result?.destination === "iterate" && permitsCheckerFinding(accepted.blocker)) ||
+        (result?.destination === "escalate" && Array.isArray(result.findings) && result.findings.length)) {
+      const prior = open[stage];
+      open[stage] = { verdict: accepted, repairs: prior?.repairs ?? [],
+        ...(prior && { previous: [...prior.previous ?? [], prior.verdict] }) };
+    }
   } else if ((stage === "Apply" || stage === "Revise") && result?.destination === "next" && !accepted.blocker) {
     open[stage === "Apply" ? "Verify" : "Review"]?.repairs.push(accepted);
   }
@@ -163,10 +170,9 @@ const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision
 function decisionBlockingAttempt(r: Handoff, clearingBaseline?: string) {
   const hold = r.interrupted?.hold;
   if (hold && hold.id !== clearingBaseline) return hold;
-  const decision = r.decision;
-  if (decision && (!decision.answer ||
-    !r.args.answers?.some(answer => answer.id === decision.id && answer.answer === decision.answer)))
-    return decision;
+  const pending = governing(r).find(d => !d.reserved);
+  if (pending) return pending;
+  if (awaitingOwner(r.decision)) return r.decision;
 }
 
 function permitsCheckerFinding(blocker: Acceptance["blocker"]) {
@@ -186,6 +192,10 @@ function clearBeginRefusal(r: Handoff) {
 
 function decisionAcceptances(source: DecisionSource) {
   return [source.fromRequest, source.fromBlocker, source.fromReview, source.firstBlock, source.retryBlock];
+}
+
+function sameImplementationAndSpecs(before: Evidence | undefined, current: Evidence) {
+  return before?.implementation === current.implementation && before.mainSpecs === current.mainSpecs;
 }
 
 function verifyRetryInputs(r: Handoff, current: Evidence, fingerprint: string | undefined) {
@@ -250,6 +260,8 @@ function verifyRetryCheckpoint(r: Handoff, chain: SettledAttempt[]): VerifyCheck
   }
   return { fingerprint: accepted.fingerprint, historyDigest };
 }
+
+class ScopeDrift extends Error {}
 
 const acceptanceWindow = 24;
 const autoRounds = 8;
@@ -342,7 +354,18 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (saved.closed || saved.ownerStopped) return report(saved);
     const attempt = currentExecution(r);
     if (!attempt) throw new Error("Missing reserved Loop attempt for " + r.id);
-    await execution.launch(r, attempt, expired, beforeDispatch);
+    const decisionLaunch = r.submission?.reason === "resume" && r.submission.resumeForm === "decision";
+    await execution.launch(r, attempt, expired, decisionLaunch ? async () => {
+      await qualifySubmission(r);
+      await host.call("openspec", {}, options(r));
+      await checkPlanningRoot(r);
+      if (await resumeIdentity(r) !== r.admitted.identity || !attempt.predecessor)
+        throw new Error("Missing or changed decision workspace or predecessor.");
+      const chain = await releaseProof(r, attempt.predecessor);
+      const current = await continuationInputs(r);
+      checkBoundDecisions(r, current);
+      await checkDecisionPermissions(r, chain);
+    } : beforeDispatch);
     return report(records.get(r.id), undefined, false, attempt.id);
   }
   // Fresh check that the delivery still belongs where it was admitted. Returns the refusal cause, or undefined to proceed.
@@ -361,17 +384,19 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       return "The owning parent or pinned environment cannot be checked: " + String(error instanceof Error ? error.message : error) + ". Nothing is dispatched.";
     }
   }
-  async function completeUnbound(r: Handoff, verifyOnly: boolean) {
+  async function completeUnbound(r: Handoff, verifyOnly: boolean, id: string, scoped?: DecisionResume) {
     const e = currentExecution(r);
     const j = r.submission;
     if (!e || !j || j.state !== "reserved" || j.leaseUntil > Date.now() || e.dispatchedAt || e.completion ||
         r.ownerStopped || r.closed || r.intent) return;
     const form = j.reason === "resume" ? j.resumeForm : "ordinary";
-    if (form !== (verifyOnly ? "verify-only" : "ordinary"))
+    matchDecisionResume(r, id, scoped);
+    if (form !== (scoped ? "decision" : verifyOnly ? "verify-only" : "ordinary"))
       throw new Error("Use the same resume form as the reserved Loop attempt.");
     await qualifySubmission(r);
     await host.call("openspec", {}, options(r));
     const fail = (why: string) => new Error("Cannot complete the reserved submission for handoff " + r.id + ": " + why + heldClaims(r));
+    if (scoped) return launch(r, true);
     return launch(r, true, async () => {
       const identity = await resumeIdentity(r);
       if (identity !== r.admitted.identity) throw fail("the pinned change directory is missing or changed.");
@@ -382,7 +407,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           throw fail("BB predecessor evidence differs from the reserved Verify checkpoint.");
         return;
       }
-      const current = await host.call("snapshot", r.workspace, options(r));
+      const current = await continuationInputs(r);
       if (j.reason === "start" && (current.plan !== r.admitted.plan || current.mainSpecs !== r.admitted.mainSpecs))
         throw fail("the admitted plan or canonical specs changed.");
       if (j.reason === "advance" && current.full !== r.latest?.fingerprint)
@@ -687,36 +712,15 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   async function nativePermission(call: PermissionWindow, worker: string) {
     return permissionFromEvents(call, worker, await workerEvents(bb.sdk, worker));
   }
-  function permissionFromEvents(call: PermissionWindow, worker: string,
-    events: Awaited<ReturnType<typeof workerEvents>>): NativePermission | undefined {
-    const interactions = new Map<string, { status: string; denied: boolean }>();
-    for (const event of events) {
-      if (event.createdAt < call.startedAt || event.createdAt > (call.finishedAt ?? Infinity) ||
-          (event.scope.kind === "turn" && event.scope.turnId !== call.turnId)) continue;
-      if (event.type === "system/permissionGrant/lifecycle") {
-        interactions.set(event.data.interactionId, { status: event.data.status, denied: event.data.resolution?.decision === "deny" });
-      } else if (event.type === "system/interaction/lifecycle" && event.data.interaction.payload.kind === "approval") {
-        const { id, status, resolution } = event.data.interaction;
-        interactions.set(id, { status, denied: !!resolution && "decision" in resolution && resolution.decision === "deny" });
-      }
-    }
-    for (const [id, { status, denied }] of interactions)
-      if (denied || status === "pending" || status === "resolving")
-        return { denied, blocker: { kind: "permission", interactionId: id, worker, call: call.id,
-          evidence: "BB permission " + (denied ? "denied" : status) + " at interaction " + id +
-          " in worker " + worker + " for call " + call.id + ". Use the original BB interaction or applicable policy." } };
+  function rememberDenial(attempt: PhaseExecution, permission?: NativePermission) {
+    if (permission?.denied && !attempt.latePermission)
+      records.updateExecution(attempt.id, (_row, current) => recordDenial(current,
+        { original: attempt.dispatch, completion: attempt.completion, permission }));
   }
 
-  function reportAdvancePermission(r: Handoff, attempt: PhaseExecution, { blocker, denied }: NativePermission) {
-    if (denied) {
-      records.updateExecution(attempt.id, (_row, current) => {
-        if (current.latePermission || current.call !== blocker.call || current.attachment?.workerId !== blocker.worker ||
-            !current.completion || !isDeepStrictEqual(current.completion, attempt.completion)) return false;
-        current.latePermission = blocker;
-        return true;
-      });
-    }
-    return report(records.get(r.id), undefined, false, attempt.id, blocker);
+  function reportAdvancePermission(r: Handoff, attempt: PhaseExecution, permission: NativePermission) {
+    rememberDenial(attempt, permission);
+    return report(records.get(r.id), undefined, false, attempt.id, permission);
   }
 
   function reportSettledDenial(r: Handoff, settled: SettledAttempt) {
@@ -724,7 +728,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (permission?.denied) return reportAdvancePermission(r, settled.attempt, permission);
   }
 
-  async function report(r: Handoff, failure?: unknown, inspectSettlement = false, runId?: string, permission?: PermissionBlocker) {
+  async function report(r: Handoff, failure?: unknown, inspectSettlement = false, runId?: string, permission?: NativePermission) {
     const attempt = r.executions?.find(e => e.id === runId) ?? currentExecution(r);
     if (!attempt) throw new Error("Missing retained Loop attempt for " + r.id);
     const view = executionView(r, attempt);
@@ -737,9 +741,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (inspectSettlement && direct.current && !r.closed && attempt.completion && !r.intent) {
       try {
         const chain = await releaseProof(r);
-        permission = chain[0].permissionWindow?.permission?.blocker;
+        permission = chain[0].permissionWindow?.permission;
         if (failedVerify(r, attempt)) {
-          const checkpoint = await strictVerifyCheckpoint(r, chain, await resumeIdentity(r), outstandingRechecks(r));
+          const checkpoint = await strictVerifyCheckpoint(r, chain, await resumeIdentity(r), outstandingRechecks(r), true);
           records.current(r);
           recovery = { kind: "verify-only", command: "bb openspec-loop resume " + r.id + " --verify-only --json",
             apply: r.latest, checkpoint };
@@ -767,7 +771,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     });
     const beginRefusal = direct.current && r.beginRefusal ? direct.beginRefusal : undefined;
     const blocker = direct.acceptance?.blocker;
-    const stopReason = savedLaterPermission(r, attempt) ?? permission ?? (blocker?.kind === "permission" ? blocker
+    const stopReason = savedDenial(r, attempt) ?? permission ?? (blocker?.kind === "permission" ? blocker
       : beginRefusal ? { kind: "clearance" as const, evidence: beginRefusal.error }
       : direct.completion?.kind === "failed" ? { kind: "failed-call" as const, evidence: direct.completion.error }
       : blocker ?? (asVerdict(direct.acceptance?.result)?.destination === "escalate"
@@ -779,6 +783,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       adoptedFingerprint: r.decisionSources?.[hold.id]?.adoption?.fingerprint,
     } : undefined;
     if (interruptedBaseline) records.current(r);
+    if (inspectSettlement) rememberDenial(attempt, permission);
     return {
       disposition, checkoutReleased: r.closed === true, settlement: r.closed || settling ? undefined : settlement,
       ...(settling && !r.closed && { settling }), automaticSteps: r.automatic ?? [],
@@ -793,6 +798,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       phaseModels: r.args.phaseModels, acceptedRounds,
       stopReason,
       ...(r.ownerClosure && { ownerClosure: r.ownerClosure }), ...(r.staleRelease && { staleRelease: r.staleRelease }),
+      decisions: (r.decisions ?? []).map(d => ({ ...d, state: decisionState(d) })),
+      governingDecisions: governing(r).map(d => d.id), ownerStopped: !!r.ownerStopped, progress: r.progress,
       latest: r.latest, decision: hold ?? r.decision, ...(interruptedBaseline && { interruptedBaseline }),
       outcome: r.outcome, inspection: r.inspection,
       active: r.workspace.changeDir, archive: r.intent?.destination, lastAction: r.intent?.lastAction,
@@ -952,7 +959,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if ((await bb.sdk.threads.interactions.list({ threadId: thread.id })).length)
       throw new Error("BB worker still has an interaction");
     await checkBackgroundTasks(thread.id);
-    await checkCommands(r, thread.id);
+    await checkCommands(r, e, thread.id);
     await checkProcesses(r);
     const current = await execution.verifyWorker(r, e, thread.id);
     if (current.updatedAt !== thread.updatedAt || current.status !== thread.status || current.archivedAt !== thread.archivedAt ||
@@ -1000,11 +1007,14 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const active = sessions.find(session => session.status !== "exited");
     if (active) throw new Error("Unsettled terminal command " + active.id + " (" + active.status + ")");
   }
-  async function checkCommands(r: Handoff, threadId: string) {
+  async function checkCommands(r: Handoff, e: PhaseExecution, threadId: string) {
     await checkTerminals(threadId);
     const pending = new Map<string, { id: string; seq: number }>();
     const background = new Map<string, string>();
     const events = await workerEvents(bb.sdk, threadId);
+    const dispatch = dispatchEvidence(events, bb.pluginId, e);
+    if (dispatch.permission?.denied && governing(r).some(d => d.run === e.id))
+      records.updateExecution(e.id, (_row, current) => recordDenial(current, dispatch));
     for (const event of events) {
       if (event.type === "item/backgroundTask/completed") {
         background.delete(event.data.item.id);
@@ -1033,7 +1043,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
     if (background.size) throw new Error("Unsettled background tasks: " + [...background.values()].join(", "));
     if (pending.size) throw new Error("Unsettled foreground operation: " + [...pending.values()].map(item => item.id).join(", "));
-    return events;
+    return { events, dispatch };
   }
   async function checkQueuedWork(child: Awaited<ReturnType<typeof bb.sdk.threads.get>>) {
     if (child.queuedMessageCount !== 0 || (await bb.sdk.threads.queue.list({ threadId: child.id })).length !== 0)
@@ -1077,8 +1087,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (child.activeBackgroundAgentCount !== 0) throw new Error("Active or unproven background agents");
     if ((await bb.sdk.threads.interactions.list({ threadId: workerId })).length) throw new Error("pending or resolving interaction");
     await checkBackgroundTasks(workerId);
-    const events = await checkCommands(r, workerId);
-    const dispatch = dispatchEvidence(events, bb.pluginId, e);
+    const { events, dispatch } = await checkCommands(r, e, workerId);
     if (dispatch.problem) throw new Error(dispatch.problem);
     if (!confirmsOriginal(e.dispatch, dispatch.original))
       throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
@@ -1104,7 +1113,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (dispatch.completion && dispatch.original?.turnId !== undefined) {
       const { turnId, startedAt } = dispatch.original;
       const call = { id: e.call, turnId, startedAt, finishedAt: dispatch.completion.at };
-      return { ...call, permission: permissionFromEvents(call, workerId, events) };
+      return { ...call, permission: dispatch.permission };
     }
   }
 
@@ -1243,28 +1252,31 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         found.map(p => "pid:" + p.pid + " " + p.command + " in " + p.path).join(", "));
   }
   function scopeChange(r: Handoff, current: Evidence) {
-    if (
-      !r.started ||
-      !r.reviewed ||
-      (r.reviewed.meaning === current.meaning && r.reviewed.mainSpecs === current.mainSpecs)
-    )
-      return;
+    const baseline = r.revisionBaseline ?? r.reviewed;
+    if (!r.started || !baseline || r.intent) return;
+    // The exact opened Revise may edit the plan until its result, including partial work on interruption.
+    // Its grant never covers canonical changes.
+    const c = r.clearance;
+    const editingPlan = c?.phase === "Revise" && c.opened && c.call !== r.latest?.call &&
+      c.call === currentExecution(r)?.call && c.before.implementation === current.implementation;
+    if (baseline.mainSpecs === current.mainSpecs && (baseline.meaning === current.meaning || editingPlan)) return;
     const completed = new Set([
       ...(r.applied?.completedTasks ?? []),
       ...(r.clearance?.before.completedTasks ?? []),
       ...(current.completedTasks ?? []),
     ]);
     return {
+      kind: "scope" as const,
       planRevision: true,
       question: "How should the changed acceptance criteria be reconciled with the approved plan?",
       evidence:
         r.workspace.changeDir +
         ": reviewed meaning " +
-        r.reviewed.meaning +
+        baseline.meaning +
         ", observed " +
         current.meaning +
         "; reviewed main specs " +
-        r.reviewed.mainSpecs +
+        baseline.mainSpecs +
         ", observed " +
         current.mainSpecs,
       consequence:
@@ -1272,23 +1284,78 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         ([...completed].join(" | ") || "all affected work in tasks.md"),
     };
   }
-  // Clearance passes the live call. Resume passes none: an owner-answered plan revision continues through Revise and Review.
-  function requireScopeAnswer(r: Handoff, current: Evidence, revisionAllowed: boolean) {
-    const revision = pendingRevision(r);
-    if (revision) {
-      if (revisionAllowed && revision.answer) return;
-      throw new Error("Owner decision and independent plan review required: " + revision.id);
+  function pendingDrift(r: Handoff) {
+    return governing(r).find(d => d.origin === "drift" && !d.reserved);
+  }
+  function observeScope(r: Handoff, current: Evidence, { checkerRestart, applyResult }: {
+    checkerRestart?: DecisionSource["checkerRestart"]; applyResult?: LiveDispatch;
+  }) {
+    // A reserved revision has its own trusted baseline. A new observation cannot replace its original authorization.
+    const drift = pendingDrift(r);
+    if (drift) {
+      if (!applyResult && current.full !== drift.fingerprint)
+        throw new ScopeDrift("Inputs changed since the observed drift decision " + drift.id);
+      return r;
     }
     const changed = scopeChange(r, current);
-    if (changed) {
-      records.update(r, v => {
-        const id = randomUUID();
-        v.decision = { ...changed, id };
-        (v.decisionSources ??= {})[id] = { finding: changed };
-      });
-      throw new Error("Owner decision required: " + changed.question + " " + changed.evidence);
+    if (!changed) return r;
+    const live = records.retainDrift(r, applyResult, v => {
+      if (pendingDrift(v)) return false;
+      openDecision(v, changed, "drift", { finding: changed, checkerRestart }, current.full);
+      return true;
+    });
+    if (live) return live;
+    throw new ScopeDrift("Owner decision required: " + changed.question + " " + changed.evidence);
+  }
+
+  async function continuationInputs(r: Handoff, checkerRestart?: DecisionSource["checkerRestart"]) {
+    const current = await host.call("snapshot", r.workspace, options(r));
+    observeScope(r, current, { checkerRestart });
+    return current;
+  }
+
+  function requireCheckpoint(r: Handoff, phase: "Review" | "Apply" | "Verify", fingerprint?: string) {
+    const reference = r.evidence?.[phase];
+    const accepted = r.acceptances?.find(a => !a.superseded && a.phase === phase && a.attempt === reference?.attempt &&
+      a.call === reference.call && acceptanceKey(a) === acceptanceKey(reference));
+    const result = accepted && verdict.safeParse(accepted.result).data;
+    if (!accepted || accepted.stop || accepted.blocker || accepted.fingerprint !== fingerprint ||
+        result?.destination !== "next" || result.findings.length)
+      throw new Error("Missing eligible " + phase + " checkpoint for decision continuation.");
+    return accepted;
+  }
+
+  function requireContinuation(r: Handoff, entry: Submission["entry"], current: Evidence, rechecks: Rechecks) {
+    if (entry === "review" || entry === "revise") return;
+    if (pendingRevision(r) || rechecks.Review || !r.reviewed || current.meaning !== r.reviewed.meaning ||
+        current.mainSpecs !== r.reviewed.mainSpecs) throw new Error("Fresh independent Review required.");
+    requireCheckpoint(r, "Review", r.reviewed.full);
+    if (entry === "apply") {
+      const source = r.evidence?.Apply;
+      if ((!r.started && current.full !== r.reviewed.full) || !source || source.full !== current.full)
+        throw new Error("Inputs differ from the accounted Apply work.");
+      return;
+    }
+    requireCheckpoint(r, "Apply", r.applied?.full);
+    if (current.full !== r.applied?.full) throw new Error("Inputs differ from the accepted Apply checkpoint.");
+    if (entry === "archive") {
+      requireCheckpoint(r, "Verify", r.verified?.full);
+      if (current.full !== r.verified?.full || rechecks.Verify || !r.checks)
+        throw new Error("Fresh clean Verify required before Archive.");
     }
   }
+
+  function escalationReturn(r: Handoff, e: PhaseExecution, scoped: DecisionResume, fingerprint: string, open: Rechecks) {
+    // Compare the outstanding work by checker, never by wording, reply or new decision ID.
+    const work = Object.keys(open).sort().join(",");
+    const history = r.returns?.[e.phase] ?? [];
+    const repeated = history.find(item => item.operation === scoped.operation && item.fingerprint === fingerprint && item.work === work);
+    if (repeated || history.length >= autoRounds)
+      throw new Error("Unresolved escalation " + (repeated ? "repeats" : "reached the return limit since") +
+        " call " + (repeated ?? history[0]).call + ". Change approach within authority or stop.");
+    return { call: e.call, operation: scoped.operation, fingerprint, work };
+  }
+
   async function checkPlanningRoot(r: Handoff) {
     const current = await host.call(
       "preflight",
@@ -1306,29 +1373,63 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       );
   }
   async function resumeIdentity(r: Handoff) {
-    if (awaitingOwner(r.decision)) throw new Error("Answer the pending decision " + r.decision!.id);
     return host.call("identity", r.workspace, options(r));
   }
   async function strictVerifyCheckpoint(r: Handoff, chain: Awaited<ReturnType<typeof releaseProof>>,
-    identity: Awaited<ReturnType<typeof resumeIdentity>>, rechecks: Rechecks) {
+    identity: Awaited<ReturnType<typeof resumeIdentity>>, rechecks: Rechecks, inspect = false) {
     const candidate = verifyRetryCheckpoint(r, chain);
     if (r.outcome || r.inspection || pendingRevision(r) || !identity || identity !== r.admitted.identity)
       throw new Error("Verify-only resume requires the pinned change directory and a reviewed plan.");
     if (rechecks.Review)
       throw new Error("Verify-only resume requires an independently cleared Review.");
     await checkPlanningRoot(r);
-    verifyRetryInputs(r, await host.call("snapshot", r.workspace, options(r)), candidate.fingerprint);
+    const inputs = inspect ? await host.call("snapshot", r.workspace, options(r)) : await continuationInputs(r);
+    verifyRetryInputs(r, inputs, candidate.fingerprint);
     return candidate;
   }
   function failedVerify(r: Handoff, attempt: PhaseExecution) {
     return attempt.phase === "Verify" && attempt.completion?.kind === "failed" && r.latest?.phase === "Apply" && !r.verified;
   }
-  async function resume(owner: string, id: string, verifyOnly = false,
+  function decisionBinding(r: Handoff, fingerprint: string) {
+    const source = decisionProof(r, fingerprint);
+    const e = currentExecution(r)!;
+    return evidenceDigest({ source, fingerprint, run: e.id, call: e.call, predecessor: e.predecessor,
+      phase: e.phase, entry: r.args.entry, revision: r.args.revisionId, baseline: r.revisionBaseline, rechecks: r.args.rechecks, reviewed: r.reviewed,
+      applied: r.applied, verified: r.verified, assessed: r.assessed, skills: r.skills, models: r.args.phaseModels });
+  }
+  function checkBoundDecisions(r: Handoff, current: Evidence) {
+    const pending = governing(r);
+    const e = currentExecution(r)!;
+    if (!pending.length || pending.some(d => !d.reserved || !d.operation) ||
+        r.submission?.reason !== "resume" || r.submission.resumeForm !== "decision" ||
+        current.full !== r.submission.resumeFingerprint ||
+        !isDeepStrictEqual(r.args.answers, r.answers) || !isDeepStrictEqual(e.answers, r.answers) ||
+        r.args.binding !== decisionBinding(r, current.full))
+      throw new Error("Decision inputs, sources or answers changed since reservation.");
+    requireContinuation(r, r.args.entry, current, r.args.rechecks ?? {});
+  }
+  async function checkDecisionPermissions(r: Handoff, chain: SettledAttempt[]) {
+    for (const { attempt, permissionWindow } of chain) {
+      if (!governing(r).some(d => d.run === attempt.id)) continue;
+      if (!permissionWindow || attempt.dispatchObservation?.kind === "conflict")
+        throw new Error("Missing or conflicting decision dispatch evidence for call " + attempt.call);
+      const permission = permissionWindow.permission ?? await nativePermission(permissionWindow, attempt.attachment!.workerId);
+      if (permission) {
+        await reportAdvancePermission(r, attempt, permission);
+        throw new Error(permission.evidence);
+      }
+      const denied = savedDenial(r, attempt);
+      if (denied) throw new Error(denied.evidence);
+    }
+  }
+  async function resume(owner: string, id: string, verifyOnly = false, scoped?: DecisionResume,
     advancing?: { runId: string; entry: Submission["entry"]; acceptance: Acceptance }) {
     const nextPhase = advancing?.entry;
     let r = records.owner(owner, id);
     let e = currentExecution(r);
-    if (advancing && (e?.id !== advancing.runId || r.ownerStopped || savedLaterPermission(r, e))) return report(r);
+    if (advancing && (e?.id !== advancing.runId || r.ownerStopped || savedDenial(r, e))) return report(r);
+    if (scoped && (scoped.attempt !== e?.attempt || id !== e.id || verifyOnly || r.closed || r.intent))
+      throw new Error("Decision resume requires the exact current run and attempt before Archive intent.");
     if (id.startsWith("loop_") && id !== e?.id) return report(r);
     if (r.closed && !verifyOnly) return report(r);
     if (!e || r.closed || r.intent) {
@@ -1336,7 +1437,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       return (await status(owner, id))!;
     }
     if (!e.completion && !e.dispatchedAt)
-      return (await completeUnbound(r, verifyOnly)) ?? report(records.get(r.id));
+      return (await completeUnbound(r, verifyOnly, id, scoped)) ?? report(records.get(r.id));
     if (!e.completion) {
       await execution.inspect(e.id);
       r = records.owner(owner, id);
@@ -1347,7 +1448,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         return report(r);
       }
     }
-    if (r.quarantine && (!r.quarantine.restored || advancing))
+    if (r.quarantine && (!r.quarantine.restored || advancing || scoped))
       throw new Error("The Loop attempt is quarantined." + heldClaims(r));
     if (advancing && decisionBlockingAttempt(r)) return report(r);
     await host.call("openspec", {}, options(r));
@@ -1359,18 +1460,29 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const denied = advancing && reportSettledDenial(r, chain[0]);
     if (denied) return denied;
     const identity = await resumeIdentity(r);
+    const accepted = currentAcceptance(r, e.id);
+    if (!advancing && !governing(r).some(d => d.origin !== "drift") &&
+        asVerdict(accepted?.result)?.destination === "escalate" && accepted?.blocker?.kind !== "permission")
+      throw new Error("Open a decision against the unresolved escalation before resume.");
+    if (verifyOnly && governing(r).length) throw new Error("Verify-only cannot consume a decision.");
+    const restart = accepted?.blocker?.kind === "checker-progress" && (e.phase === "Review" || e.phase === "Verify")
+      ? e.phase : undefined;
+    // A drift hold can defer the exact ordinary restart until its required human decision is consumed.
+    if (restart && (id !== e.id || verifyOnly || advancing || (scoped && !governing(r).some(d =>
+      d.origin === "drift" && d.run === e.id && d.call === e.call && r.decisionSources?.[d.id]?.checkerRestart === restart))))
+      throw new Error("Restart checker progress only by ordinary owner resume of the exact stopped run.");
     const rechecks = outstandingRechecks(r);
     let checkpoint: VerifyCheckpoint | undefined;
     const failedLiveVerify = failedVerify(r, e);
-    if (verifyOnly || (nextPhase === undefined && failedLiveVerify)) {
+    if (verifyOnly || (!scoped && nextPhase === undefined && failedLiveVerify)) {
       try {
         checkpoint = await strictVerifyCheckpoint(r, chain, identity, rechecks);
       } catch (error) {
-        if (verifyOnly) throw error;
+        if (verifyOnly || error instanceof ScopeDrift || error instanceof EvidenceConflict) throw error;
       }
     }
     const revision = pendingRevision(r);
-    const resumeInputs = !checkpoint && !advancing ? await host.call("snapshot", r.workspace, options(r)) : undefined;
+    const resumeInputs = !checkpoint && !advancing ? await continuationInputs(r, scoped ? undefined : restart) : undefined;
     const answers = ownerAnswers(r);
     // The bound run's last call ended without an accepted result: its partial work stays untrusted until a writer clears it.
     const lastCall = e.attachment && { id: e.call, phase: e.phase, childThreadId: e.attachment.workerId };
@@ -1400,8 +1512,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       const phase = lastCall.phase as Interrupted["phase"];
       const own = r.clearance?.call === lastCall.id ? (r.clearance.original ?? r.clearance.before) : undefined;
       const revise = phase === "Revise";
-      const trusted = open?.trusted ?? own ?? checkedInputs ?? r.applied ?? r.reviewed;
-      const before = !revise ? undefined : reviewIterate ? checkedInputs : open?.phase === "Revise" ? open.before : own;
+      const trusted = open?.trusted ?? own ?? checkedInputs ?? r.revisionBaseline ?? r.applied ?? r.reviewed;
+      // Keep the first trusted inputs for Review. A later Revise must account for its own grant.
+      const before = !revise ? undefined : reviewIterate ? checkedInputs :
+        own ?? (open?.phase === "Revise" ? r.revisionBaseline : undefined);
       interrupted = { phase, call: lastCall.id,
         ...(lastCall.childThreadId && { worker: lastCall.childThreadId }),
         ...(grant && { grant }),
@@ -1414,11 +1528,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           evidence: "The interrupted writer failed before clearance and the prior inputs cannot be proved." };
       else if (revise && trusted) {
         const base = before ?? (open?.phase === "Apply" ? undefined : trusted);
-        const live = base && (resumeInputs ?? await host.call("snapshot", r.workspace, options(r)));
+        const live = base && (resumeInputs ?? await continuationInputs(r));
         if (!base)
           hold = { question: "Should the change continue from the inspected inputs?",
             evidence: "The Revise failed before clearance while an Apply interruption was open." };
-        else if (live!.implementation !== base.implementation || live!.mainSpecs !== base.mainSpecs)
+        else if (!sameImplementationAndSpecs(base, live!))
           hold = { question: "The interrupted Revise left edits outside the planning artifacts. Should the change continue with them?",
             evidence: "Implementation or canonical specs differ from before the interrupted Revise." };
       }
@@ -1431,11 +1545,29 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       });
       throw new Error("Inspect pending baseline decision " + decision.id + " with exact owner status. " + hold.evidence);
     }
-    if (resumeInputs && r.started) r = requireScopeAnswer(r, resumeInputs, !!revision?.answer) ?? r;
-    const entry: Submission["entry"] | undefined = nextPhase ?? (checkpoint ? "verify" : revision && r.revisedDecision !== revision.id
-      ? "revise" : identity && identity === r.admitted.identity ? "review" : undefined);
+    matchDecisionResume(r, id, scoped);
+    const pending = governing(r);
+    const recovering = !!scoped && pending.some(d => d.reserved);
+    if (recovering) checkBoundDecisions(r, resumeInputs!);
+    if (scoped && !recovering && (!e.attachment || e.id !== r.boundRunId || !accepted && pending.some(d => d.origin !== "drift")))
+      throw new Error("Missing exact bound decision source.");
+    if (scoped && (!identity || identity !== r.admitted.identity))
+      throw new Error("The decision workspace is missing or changed.");
+    let entry = nextPhase;
+    if (scoped) entry = !recovering && scoped.operation === "revise" ? "revise" : r.args.entry;
+    else if (checkpoint) entry = "verify";
+    else if (!entry && identity && identity === r.admitted.identity)
+      entry = revision && r.revisedDecision !== revision.id ? "revise" : "review";
     if (!entry) throw new Error("Cannot resume handoff " + r.id + ": The pinned change directory is missing or changed. " +
       "Close it with bb openspec-loop close " + r.id + " and start again once the change exists.");
+    const returning = scoped && !recovering ? escalationReturn(r, e, scoped, resumeInputs!.full, rechecks) : undefined;
+    let reassessed: Handoff["assessed"];
+    if (scoped) {
+      requireContinuation(r, entry, resumeInputs!, rechecks);
+      if (entry === "archive")
+        reassessed = await host.call("prepare", { workspace: r.workspace, change: r.request.change,
+          id: randomUUID(), checks: r.checks!, verified: r.verified! }, options(r));
+    }
     const applicable = entry === "verify" ? phases.slice(2) : phases;
     const phaseModels = await resolveWorkerPreferences(bb.sdk, owner, r.projectId, r.environmentId,
       applicable, r.args.phaseModels, "frozen");
@@ -1449,12 +1581,24 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         throw new Error("Saved phase acceptance is not current for " + advancing.runId + ".");
       const call = chain[0].permissionWindow;
       if (call?.id !== accepted.call) throw new Error("Saved phase acceptance conflicts with the completed Loop attempt.");
-      if ((await host.call("snapshot", r.workspace, options(r))).full !== accepted.fingerprint)
+      if ((await continuationInputs(r)).full !== accepted.fingerprint)
         throw new Error("Inputs changed after the accepted phase. Use ordinary resume for a fresh independent check.");
       const permission = await nativePermission(call, accepted.child);
       if (permission) return reportAdvancePermission(r, chain[0].attempt, permission);
     }
-    if (open?.hold && (await host.call("snapshot", r.workspace, options(r))).full !== resumeInputs?.full)
+    if (scoped) {
+      await checkPlanningRoot(r);
+      const gate = await launchGate(r);
+      if (gate) throw new Error(gate);
+      if (await resumeIdentity(r) !== r.admitted.identity) throw new Error("The decision workspace changed.");
+      const fresh = await releaseProof(r);
+      await checkDecisionPermissions(r, fresh);
+      const current = await continuationInputs(r);
+      if (current.full !== resumeInputs?.full)
+        throw new EvidenceConflict("Decision inputs changed before reservation.");
+      decisionProof(r, current.full);
+    }
+    if (open?.hold && (await continuationInputs(r)).full !== resumeInputs?.full)
       throw new EvidenceConflict("Interrupted inputs changed before resume. Inspect the current fingerprint first.");
     const attempt = randomUUID(), completedRun = e.id;
     try {
@@ -1464,7 +1608,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           throw new Error("Cannot advance handoff " + v.id + ": it was stopped or already moved past run " + completedRun + ".");
         // The quarantine leaves only in the transaction that reserves the new attempt.
         if (v.quarantine) {
-          if (!v.quarantine.restored || advancing) throw new Error("The Loop attempt is quarantined.");
+          if (!v.quarantine.restored || advancing || scoped) throw new Error("The Loop attempt is quarantined.");
           const held = records.held(owner);
           if (held.preparations.length || held.handoffs.some(other => other.id !== v.id))
             throw new Error("Close the owner's other handoff or preparation before resuming the quarantine.");
@@ -1488,25 +1632,39 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           prior: v.latest?.result,
           decision: answers.at(-1),
           answers,
-          revisionId: revision?.id,
+          revisionId: scoped?.operation === "revise" && !recovering ? pending.at(-1)!.id : revision?.id,
+          binding: undefined,
           rechecks,
           interrupted,
           evidence: v.evidence,
           verifyCheckpoint: checkpoint,
         };
-        // Explicit owner resume starts new rounds. Only Loop-owned successors continue checker progress.
-        if (!advancing) delete v.progress;
+        if (restart) delete v.progress?.[restart];
+        if (returning) ((v.returns ??= {})[e.phase] ??= []).push(returning);
+        if (entry === "revise") {
+          v.revisionBaseline = resumeInputs ?? v.revisionBaseline ?? v.reviewed;
+          delete v.reviewed;
+        }
+        if (entry !== "verify" && entry !== "archive") delete v.applied;
         if (entry === "archive") {
-          // Archive needs the accepted clean Verify snapshot and its native assessment.
+          if (reassessed) v.assessed = reassessed;
         } else {
           delete v.verified;
           delete v.assessed;
           delete v.checks;
         }
         reserveAttempt(v, phaseByEntry[entry], advancing ? { reason: "advance" } : {
-          reason: "resume", resumeForm: verifyOnly ? "verify-only" : "ordinary",
+          reason: "resume", resumeForm: scoped ? "decision" : verifyOnly ? "verify-only" : "ordinary",
           ...(resumeInputs && { resumeFingerprint: resumeInputs.full }),
         });
+        if (scoped) {
+          const successor = currentExecution(v)!;
+          for (const d of governing(v)) {
+            d.operation = scoped.operation;
+            d.reserved ??= { run: successor.id, attempt, call: successor.call, at: successor.reservedAt };
+          }
+          v.args.binding = decisionBinding(v, resumeInputs!.full);
+        }
         return v;
       });
     } catch (error) {
@@ -1534,7 +1692,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const parsed = verdict.parse(acceptance.result);
     checkVerdict(e.phase, parsed);
     const target = transition(e.phase, parsed.destination);
-    if (acceptance.stop || savedLaterPermission(r, e) || target === "escalate")
+    if (acceptance.stop || savedDenial(r, e) || target === "escalate")
       return report(r, undefined, true);
     if (acceptance.blocker && !(target === "Revise" && acceptance.blocker.kind === "native-review")) return report(r, undefined, true);
     const revision = pendingRevision(r);
@@ -1547,7 +1705,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const current = records.get(r.id);
     if (current.ownerStopped || current.closed || currentExecution(current)?.id !== runId || decisionBlockingAttempt(current))
       return report(current);
-    return resume(owner, r.id, false, { runId, entry: target.toLowerCase() as Submission["entry"], acceptance });
+    return resume(owner, r.id, false, undefined, { runId, entry: target.toLowerCase() as Submission["entry"], acceptance });
   }
 
   async function live(r: Handoff, thread: string, input: Input, bound: { call?: string } = {}) {
@@ -1573,13 +1731,18 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (!accepted) throw new Error("Missing acceptance " + key + " for " + phase + " evidence.");
       entries.set(key, accepted);
     }
-    const rechecks: Partial<Record<keyof Rechecks, { verdict: string; repairs: string[] }>> = {};
+    const rechecks: Partial<Record<keyof Rechecks, { verdict: string; previous?: string[]; repairs: string[] }>> = {};
     for (const checker of ["Review", "Verify"] as const) {
       const recheck = open?.[checker];
       if (!recheck) continue;
-      entries.set(acceptanceKey(recheck.verdict), recheck.verdict);
-      for (const repair of recheck.repairs) entries.set(acceptanceKey(repair), repair);
-      rechecks[checker] = { verdict: acceptanceKey(recheck.verdict), repairs: recheck.repairs.map(acceptanceKey) };
+      for (const item of [recheck.verdict, ...recheck.previous ?? [], ...recheck.repairs]) {
+        const key = acceptanceKey(item);
+        if (!r.acceptances?.some(a => !a.superseded && acceptanceKey(a) === key && isDeepStrictEqual(a, item)))
+          throw new Error("Missing exact recheck acceptance " + key);
+        entries.set(key, item);
+      }
+      rechecks[checker] = { verdict: acceptanceKey(recheck.verdict),
+        ...(recheck.previous && { previous: recheck.previous.map(acceptanceKey) }), repairs: recheck.repairs.map(acceptanceKey) };
     }
     for (const entry of recent) {
       // Move recent entries to the end in acceptance order.
@@ -1594,11 +1757,18 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         entries.set(key, entry);
       }
     }
-    const answers = open && (r.args.answers ?? []).map(answer => {
+    const answers = (r.args.answers ?? []).map(answer => {
       const source = r.decisionSources?.[answer.id];
-      if (!source) return answer;
+      if (!source) throw new Error("Missing source for decision " + answer.id);
       includeDecisionAcceptances(answer.id, source);
-      return { id: answer.id, answer: answer.answer, kind: answer.kind, planRevision: answer.planRevision, ...source };
+      const record = r.decisions?.find(d => d.id === answer.id);
+      if (!record?.operation) throw new Error("Missing operation for decision " + answer.id);
+      const { id, kind, planRevision, source: authority, answeredAt } = answer;
+      return { id, answer: answer.answer, kind, planRevision, source: authority, answeredAt,
+        ...(record.origin !== "worker" && !source.finding && {
+          question: record.question, evidence: record.evidence, consequence: record.consequence }),
+        ...source, operation: record.operation, required: record.required,
+        run: record.run, attempt: record.attempt, call: record.call, origin: record.origin };
     });
     for (const { revision: link } of entries.values()) {
       if (link?.firstBlock && !entries.has(link.firstBlock))
@@ -1624,7 +1794,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           ...(requested && { requested }), ...(context && { blocker: context }) };
       }),
       evidence: Object.fromEntries(latest.map(([phase, entry]) => [phase, acceptanceKey(entry)] as const)),
-      ...(open && { rechecks, answers }),
+      ...(open && { rechecks }), ...((open || answers.length) && { answers }),
     };
   }
   async function checkedSkill(r: Handoff, stage: SkillPhase, source: NonNullable<Selections[SkillPhase]>,
@@ -1683,12 +1853,16 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         r.submission?.reason === "resume" && r.submission.resumeFingerprint
       ? { decision: hold.id, fingerprint: r.submission.resumeFingerprint } : undefined;
     const blockedDecision = decisionBlockingAttempt(r, baseline?.decision);
-    if (blockedDecision && (action === "begin" || action === "opened"))
+    if (blockedDecision && action !== "result")
       throw new Error("Owner decision or independent plan review pending: " + blockedDecision.id + ". " + blockedDecision.evidence);
+    if (!r.intent && action !== "result" && asVerdict(currentAcceptance(r, direct.id)?.result)?.destination === "escalate")
+      throw new Error("An accepted escalation ends this call. Wait for the owning parent.");
     if (action === "begin") {
       await directInventory(r, direct, thread);
       const directVerify = !!r.args.verifyCheckpoint;
       const firstDirectVerify = stage === "Verify" && directVerify && initialVerifyGrant(r, call.id);
+      const firstDecision = !r.clearance && r.submission?.reason === "resume" && r.submission.resumeForm === "decision";
+      let decisionChain: SettledAttempt[] | undefined;
       let predecessor: Acceptance | undefined;
       let predecessorCall: PermissionWindow | undefined;
       if (firstDirectVerify) {
@@ -1700,7 +1874,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         if (pendingRevision(r) || r.args.rechecks?.Review || !r.admitted.identity)
           throw new Error("Verify-only clearance requires the pinned change directory and an independently cleared Review.");
       } else if (!r.clearance && direct.predecessor) {
-        const [prior] = await releaseProof(r, direct.predecessor);
+        const chain = await releaseProof(r, direct.predecessor);
+        const [prior] = chain;
+        if (firstDecision) decisionChain = chain;
         if (r.submission?.reason === "advance") {
           predecessor = currentAcceptance(r, direct.predecessor);
           predecessorCall = prior.permissionWindow;
@@ -1710,9 +1886,18 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       } else {
         await checkProcesses(r);
       }
-      const before = await host.call("snapshot", r.workspace, opts);
+      const before = await continuationInputs(r);
       if (baseline && before.full !== baseline.fingerprint)
         throw new Error("The interrupted baseline changed after resume. Inspect the owner decision " + baseline.decision + ".");
+      if (firstDecision) {
+        const gate = await launchGate(r);
+        if (gate) throw new Error(gate);
+        if (!decisionChain) throw new Error("Missing decision predecessor.");
+        checkBoundDecisions(r, before);
+        await qualifySubmission(r);
+        await host.call("openspec", {}, opts);
+        await checkPlanningRoot(r);
+      }
       if (firstDirectVerify) verifyRetryInputs(r, before, r.args.verifyCheckpoint?.fingerprint);
       if (
         stage === "Review" &&
@@ -1726,7 +1911,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (!r.intent) {
         const revisionAllowed = !!revision?.answer &&
           (stage === "Revise" || (stage === "Review" && r.revisedDecision === revision.id));
-        requireScopeAnswer(r, before, revisionAllowed);
+        if (revision && !revisionAllowed)
+          throw new Error("Owner decision and independent plan review required: " + revision.id);
       }
       if (
         stage === "Verify" &&
@@ -1739,12 +1925,16 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (stage === "Apply") {
         if (
           !r.reviewed ||
-          (r.applied
+          (r.started
             ? before.meaning !== r.reviewed.meaning || before.mainSpecs !== r.reviewed.mainSpecs
             : before.full !== r.reviewed.full)
         )
           throw new Error("Reviewed inputs changed. Resume for independent Review.");
       }
+      // An interrupted correction must still match the inputs qualified at resume before receiving a fresh grant.
+      if (stage === "Revise" && r.interrupted?.phase === "Revise" && r.submission?.reason === "resume" &&
+          !sameImplementationAndSpecs(r.revisionBaseline, before))
+        throw new Error("The implementation or canonical specs changed after Revise recovery.");
       if (stage === "Archive" && !r.intent && (!r.assessed || before.full !== r.verified?.full))
         throw new Error("Fresh clean Verify is required.");
       // Only a new clearance for an advance inherits the predecessor's exact input fingerprint.
@@ -1781,11 +1971,16 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         ? await host.call("approvedPlan", r.workspace, opts) : undefined;
       const final = await recheckDispatch();
       await directInventory(r, direct, thread);
-      if ((await host.call("snapshot", r.workspace, opts)).full !== before.full)
+      if ((await continuationInputs(r)).full !== before.full)
         throw new Error("Inputs changed during " + stage + " clearance.");
       if (predecessorCall && predecessor) {
         const permission = await nativePermission(predecessorCall, predecessor.child);
-        if (permission) throw new Error(permission.blocker.evidence);
+        if (permission) throw new Error(permission.evidence);
+      }
+      if (decisionChain) {
+        await checkDecisionPermissions(r, decisionChain);
+        const permission = await nativePermission(final.call, thread);
+        if (permission) throw new Error(permission.evidence);
       }
       const evidence = stage === "Archive" ? clearanceEvidence(r, before)
         : clearanceEvidence(r, before, outstandingRechecks(r));
@@ -1795,6 +1990,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
         records.updatePhase(r, final.proof, (v) => {
+          if (firstDecision) {
+            checkBoundDecisions(v, before);
+            for (const d of governing(v)) d.delivered = { run: direct.id, attempt: direct.attempt, call: call.id, at: Date.now() };
+          }
           const grants = v.writerEvidence.grants;
           if (!grants.some(w => w.run === v.boundRunId && w.call === call.id && w.child === thread))
             grants.push({ run: v.boundRunId!, attempt: v.args.attempt, call: call.id, child: thread, phase: stage });
@@ -1833,7 +2032,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (action === "opened") {
       if (!source) throw new Error("This phase has no selected skill.");
       const content = await checkedSkill(r, stage as SkillPhase, source, opts);
-      if ((await host.call("snapshot", r.workspace, opts)).full !== c.before.full)
+      if ((await continuationInputs(r)).full !== c.before.full)
         throw new Error("Inputs changed before phase work. Repeat the independent check.");
       await checkPlanningRoot(r);
       records.updatePhase(r, proof, (v) => {
@@ -1888,6 +2087,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         instruction: "Your background tasks are still running, so no result was recorded. Wait for them to exit inside this call, or stop them, then submit action result again in this same worker and call. If you stopped a task you could not wait for, return escalate and name it.",
       } };
     }
+    if (r.intent && input.decision) throw new Error("An Archive intent precludes another decision.");
     const result = input.result;
     checkVerdict(stage, result);
     if (input.decision && result.destination !== "escalate")
@@ -1897,7 +2097,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const replay = currentAcceptance(r, direct.id);
     const matchesResult = (entry: Acceptance) => isDeepStrictEqual(entry.result, result) &&
       isDeepStrictEqual(entry.requested, input.decision);
-    const after = await host.call("snapshot", r.workspace, opts);
+    async function resultInputs() {
+      if (stage !== "Apply") return continuationInputs(r);
+      const current = await host.call("snapshot", r.workspace, opts);
+      r = observeScope(r, current, { applyResult: proof });
+      return current;
+    }
+    const after = await resultInputs();
     if (stage === "Verify" && !blockedDecision && !!r.args.verifyCheckpoint && initialVerifyGrant(r, call.id))
       verifyRetryInputs(r, after, r.args.verifyCheckpoint?.fingerprint);
     if ((stage === "Verify" || stage === "Review") && c.before.full !== after.full)
@@ -1919,26 +2125,22 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       }
     }
     const permission = await nativePermission(call, thread);
-    if (permission) observation = permission.blocker;
-    const drift = stage === "Apply" && !blockedDecision ? scopeChange(r, after) : undefined;
+    if (permission) observation = permission;
+    const drift = pendingDrift(r);
     let requestedDecision: Pick<OwnerDecision, "kind" | "question" | "evidence" | "consequence" | "planRevision"> | undefined;
-    if (blockedDecision && !permission) {
+    if (blockedDecision && blockedDecision.id !== drift?.id && !permission) {
       observation = { kind: blockedDecision.planRevision ? "revision" : "decision", evidence: blockedDecision.evidence };
     } else if (!permission) {
       if (drift) {
         observation = { kind: "revision", evidence: drift.evidence };
-        requestedDecision = drift;
-      } else if (!replay && result.destination === "escalate" && input.decision) {
+      }
+      if (!replay && result.destination === "escalate" && input.decision) {
         if (input.decision.kind === "permission") {
-          observation ??= { kind: "permission", evidence: input.decision.evidence };
+          observation = { kind: "permission", evidence: input.decision.evidence };
         } else requestedDecision = input.decision;
       }
     }
-    const guard = r.interrupted?.phase === "Revise" ? r.interrupted.before ?? r.interrupted.trusted ?? c.before : c.before;
-    if (
-      stage === "Revise" &&
-      (after.implementation !== guard.implementation || after.mainSpecs !== guard.mainSpecs)
-    )
+    if (stage === "Revise" && !sameImplementationAndSpecs(c.before, after))
       throw new Error("Planning changed the implementation or canonical specs.");
     let assessed: Handoff["assessed"];
     if (!replay && stage === "Verify" && result.destination === "next" && !observation) {
@@ -1959,13 +2161,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           evidence: "Native closeout assessment at " + r.workspace.changeDir + " failed. " + String(error) };
       }
     }
-    if ((await host.call("snapshot", r.workspace, opts)).full !== after.full)
+    if ((await resultInputs()).full !== after.full)
       throw new Error("Inputs changed while recording phase evidence.");
     const final = await recheckDispatch();
-    if (!permission) {
+    if (!permission?.denied) {
       const latePermission = await nativePermission(final.call, thread);
       if (latePermission) {
-        observation = latePermission.blocker;
+        observation = latePermission;
         requestedDecision = undefined;
         assessed = undefined;
       }
@@ -2002,9 +2204,12 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const stalled = (stage === "Review" || stage === "Verify") && result.destination === "iterate" &&
       permitsCheckerFinding(observation) &&
       ((!!checked?.repaired && checked.fingerprint === after.full) || (checked?.rounds ?? 0) + 1 >= autoRounds);
-    if (stalled) observation ??= { kind: "checker-progress", evidence: checked?.repaired && checked.fingerprint === after.full
-      ? "The checker reported findings again on unchanged inputs after repair."
-      : "The checker reached the limit of " + autoRounds + " rounds." };
+    if (stalled) {
+      const cause = checked?.repaired && checked.fingerprint === after.full
+        ? "The checker reported findings again on unchanged inputs after repair."
+        : "The checker reached the limit of " + autoRounds + " rounds.";
+      observation = { kind: "checker-progress", evidence: observation ? cause + " " + observation.evidence : cause };
+    }
     if (requestedDecision) observation ??= { kind: requestedDecision.planRevision ? "revision" : "decision",
       evidence: requestedDecision.evidence };
     const stopped = stalled || reviewUnavailable || result.destination === "escalate" ||
@@ -2012,13 +2217,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     function saveResult(v: Handoff) {
       let revisionLink: Acceptance["revision"];
       if (requestedDecision) {
-        const id = randomUUID();
-        v.decision = { ...requestedDecision, id };
-        (v.decisionSources ??= {})[id] = drift
-          ? { fromBlocker: call.id, question: drift.question, consequence: drift.consequence }
-          : { fromRequest: call.id };
-        revisionLink = { id, source: drift ? "blocker" : "requested" };
+        const id = openDecision(v, requestedDecision, "worker", { fromRequest: call.id });
+        revisionLink = { id, source: "requested" };
       }
+      if (drift && !requestedDecision && observation?.kind === "revision")
+        revisionLink = { id: drift.id, source: "blocker" };
       const latest = {
         fingerprint: after.full,
         phase: stage,
@@ -2031,7 +2234,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         ...(stopped && { stop: true as const }),
       };
       v.latest = latest;
-      const { at: _at, ...acceptance } = {
+      const acceptance = {
         ...latest, run: v.boundRunId!, meaning: after.meaning,
         ...(input.decision && { requested: input.decision }),
         ...(revisionLink && { revision: revisionLink }),
@@ -2054,11 +2257,14 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if ((stage === "Apply" && result.destination === "next" && !observation) ||
           (stage === "Review" && result.destination !== "escalate" && !stopped && v.interrupted?.phase === "Review"))
         delete v.interrupted;
+      if (result.destination === "next" && !observation) delete v.returns?.[stage];
+      if (stage === "Revise" && observation?.kind !== "permission") v.revisionBaseline = after;
       if (stage === "Revise" && result.destination === "next" && !observation && v.args.revisionId)
         v.revisedDecision = v.args.revisionId;
       if (stage === "Review" && result.destination === "next" && !observation) {
         if (v.args.revisionId) v.reviewedDecision = v.args.revisionId;
         v.reviewed = after;
+        delete v.revisionBaseline;
         delete v.applied;
       }
       if (stage === "Apply" && result.destination === "next" && !observation) v.applied = after;
@@ -2105,13 +2311,48 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (direct) await execution.stop(r, direct);
       return report(records.get(r.id));
     },
-    answer(owner: string, id: string, attempt: string, decisionId: string, answer: string) {
+    question(owner: string, run: string, attempt: string, request: z.infer<typeof decision> | { elevate: string }) {
+      const r = records.owner(owner, run);
+      const e = currentExecution(r);
+      if (!e || r.closed || r.intent || r.outcome || r.quarantine || r.boundRunId !== run ||
+          e.id !== run || e.attempt !== attempt || !e.completion || !["completed", "failed"].includes(e.completion.kind) ||
+          e.cancellation || savedDenial(r, e))
+        throw new Error("Question requires the exact current completed Loop call.");
+      const accepted = currentAcceptance(r, run);
+      if (!accepted || accepted.blocker?.kind === "permission" || accepted.requested?.kind === "permission")
+        throw new Error("No eligible escalation or pre-intent blocker.");
+      return records.update(r, v => {
+        if ("elevate" in request) {
+          const d = governing(v).find(d => d.id === request.elevate && d.call === e.call);
+          if (!d || d.required !== "parent" || d.answer) throw new Error("Only an unanswered routine decision can be elevated.");
+          d.required = "human";
+          d.elevatedAt = Date.now();
+          return { decision: d.id };
+        }
+        const item = decision.parse(request);
+        const bare = asVerdict(accepted.result)?.destination === "escalate" && !accepted.requested;
+        if (item.kind === "permission" || v.decisions?.some(d => d.call === e.call && d.origin !== "drift") ||
+            !(bare || accepted.blocker?.kind === "native-archive" ||
+              (accepted.stop && accepted.blocker?.kind === "native-review")))
+          throw new Error("No eligible escalation or pre-intent blocker.");
+        return { decision: openDecision(v, item, "parent", { fromBlocker: acceptanceKey(accepted) }) };
+      });
+    },
+    answer(owner: string, id: string, attempt: string, decisionId: string, answer: string, source: Authority) {
       const r = records.owner(owner, id);
-      if (r.closed || r.outcome || r.args.attempt !== attempt || r.decision?.id !== decisionId || r.decision.answer)
-        throw new Error("Stale owner decision.");
-      records.update(r, (v) => {
-        v.decision!.answer = answer;
-        v.answers = ownerAnswers(v);
+      const e = currentExecution(r);
+      if (!e || id !== r.id || r.closed || r.intent || r.outcome || e.attempt !== attempt ||
+          e.id !== r.boundRunId || savedDenial(r, e)) throw new Error("Stale owner decision.");
+      records.update(r, v => {
+        const d = governing(v).find(d => d.id === decisionId && d.call === e.call);
+        if (!d || d.answer) throw new Error("Stale owner decision.");
+        if (!answer.trim() || !(source === "human" || source === "parent" && d.required === "parent"))
+          throw new Error("A nonblank answer from the required source is needed.");
+        const { id, kind, question, evidence, consequence, planRevision } = d;
+        const resolution = { answer, source, answeredAt: Date.now() };
+        Object.assign(d, resolution);
+        (v.answers ??= []).push({ id, kind, question, evidence, consequence, planRevision, ...resolution });
+        if (v.decision?.id === id) v.decision.answer = answer;
       });
       return { accepted: true };
     },
@@ -2121,7 +2362,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       if (r.closed || r.intent || r.args.attempt !== attempt || !interrupted?.hold || interrupted.hold.id !== decisionId)
         throw new Error("Stale interrupted-baseline decision.");
       await releaseProof(r);
-      if ((await host.call("snapshot", r.workspace, options(r))).full !== fingerprint)
+      if ((await continuationInputs(r)).full !== fingerprint)
         throw new Error("Interrupted inputs changed since inspection. Inspect the current fingerprint first.");
       records.update(r, v => {
         (v.decisionSources ??= {})[decisionId] = {

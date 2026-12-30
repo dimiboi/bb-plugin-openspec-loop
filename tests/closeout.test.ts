@@ -291,7 +291,7 @@ test("owner and phase writes invalidate the exact owner and attempt surfaces", a
   const decision = f.store.get(r.id).decision!;
   assert.equal(held(f, "parent")[0].reason, "decision");
   f.invalidated.length = 0;
-  f.api.answer("parent", r.id, r.args.attempt, decision.id, "Revise it.");
+  f.api.answer("parent", r.id, r.args.attempt, decision.id, "Revise it.", "human");
   assert.deepEqual(f.invalidated, [expected]);
   assert.equal(held(f, "parent")[0].reason, "delivery");
   f.invalidated.length = 0;

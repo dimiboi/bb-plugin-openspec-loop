@@ -176,11 +176,17 @@ The loop SHALL give the plan reviser and the read-only reviewer distinct workflo
 - **AND** the assignment instructs the worker to omit the raw brief and verbatim excerpts from result text, including findings, and from decision evidence and diagnostics
 - **AND** Loop validates the existing result schema and preserves accepted worker text as submitted
 
+#### Scenario: An agreed plan is revised during implementation
+- **WHEN** a settled, authorized revision corrects the plan while implementation edits and checked tasks exist
+- **THEN** a fresh independent reviewer checks the full revised plan against current canonical requirements, the applicable approved scope and ordered answers, including the effect on completed work
+- **AND** Loop repeats native assessment for the current stage of implementation and requires clean independent Review on the revised inputs before granting Apply
+- **AND** further findings go through Revise and fresh Review under the same progress limits
+
 ### Requirement: Independent implementation verification
 The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned workspace. Each verification SHALL assess the agreed scope, the plan, implementation and check evidence. A Verify `next` SHALL have zero findings and `iterate` one or more, at submission and when consumed. Verify SHALL run and report all agreed final checks on the final candidate before `next`. Its free-text checks are notes Loop SHALL NOT parse or require.
 
 #### Scenario: Tests pass with an unresolved defect
-- **WHEN** tasks are checked and tests pass but the verifier finds an unmet requirement
+- **WHEN** tasks are checked and tests pass but the verifier finds an unmet requirement that Apply can satisfy under the reviewed plan and existing authority
 - **THEN** the verifier returns `iterate` with the finding, a repair call receives it, and an independent verifier checks the resulting work before Archive can begin
 
 #### Scenario: Inputs change after a verdict
@@ -188,8 +194,8 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 - **THEN** the affected independent check runs again on the current inputs before the loop advances
 
 #### Scenario: The plan changes after implementation starts
-- **WHEN** a requirement, design decision, or task meaning changes after Apply starts, even if the affected tasks are already checked
-- **THEN** Loop detects the observed drift and does not advance to Verify or Archive. It records a parent/owner decision and requires Revise and fresh independent Review before Apply continues
+- **WHEN** Loop observes an unauthorized change to a requirement, design decision or task meaning after Apply starts, even if the affected tasks are already checked
+- **THEN** Loop detects the observed drift and does not advance to Verify or Archive. It requires an explicit human decision through the parent, Revise and fresh independent Review before Apply continues
 - **AND** the implementer revisits the affected completed tasks under the revised and independently cleared plan before the verifier checks the result
 
 #### Scenario: Verify submits an invalid clean verdict
@@ -209,7 +215,7 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 - **THEN** its assignment directs the worker to run the focused check first
 
 #### Scenario: Verify reproduces a defect before final checks finish
-- **WHEN** Verify reproduces a defect in the current candidate that prevents acceptance
+- **WHEN** Verify reproduces a defect that prevents acceptance and can be repaired under the reviewed plan and existing authority without another decision
 - **THEN** the assignment directs Verify to report all actionable failures already established by that check together, without extending the investigation to collect more findings
 - **AND** the verifier promptly submits located evidence with destination `iterate` once its commands settle, without starting remaining expensive checks on that candidate
 - **AND** a fresh independent Verify checks the repaired candidate after Apply returns `next`
@@ -228,6 +234,19 @@ The loop SHALL assign Apply and Verify to distinct workflow calls in the pinned 
 - **WHEN** a repository has a check whose result depends on the canonical specs that archive changes, such as documentation coverage of spec requirements
 - **THEN** no Apply, Repair or Verify assignment carries a direction specific to that check, such as running it on an archived scratch copy
 - **AND** the repository's own agreed checks and contributor guidance cover it, and Verify runs it like any other agreed final check
+
+#### Scenario: Verify identifies a flaw in the plan
+- **WHEN** Verify needs a plan correction or more authority, including when a check also reproduces a defect or a requirement is unmet despite passing tests
+- **THEN** the assignment directs Verify to submit `escalate` promptly once its commands settle, with the issue, required decision and every actionable finding already established, including location, evidence and expected correction
+- **AND** Verify skips remaining expensive checks on that candidate and reports all those findings together even if some are independently repairable
+- **AND** no automatic repair or Archive is eligible, and an authorized revision requires Revise, fresh independent Review and Apply revisiting affected completed work before fresh independent Verify
+- **AND** the earlier implementation, checked tasks and findings remain available for the recheck, including when every task was checked
+- **AND** neither the proposer nor a writer certifies the revision or its implementation
+
+#### Scenario: Only the implementation needs repair
+- **WHEN** Verify locates only implementation defects repairable within current authority under unchanged reviewed meaning and canonical specs
+- **THEN** Apply repair retains the applicable independent Review, supersedes affected implementation and verification proof and invalidates any dependent archive assessment
+- **AND** fresh independent Verify checks the repaired candidate and runs all agreed final checks before returning clean
 
 ### Requirement: OpenSpec skill selection by worker phase
 
@@ -271,7 +290,7 @@ The loop SHALL carry each round’s actionable findings to the implementation re
 
 #### Scenario: All tracked tasks are complete when Verify finds defects
 
-- **WHEN** Verify reports in-scope defects with every tracked task checked
+- **WHEN** Verify reports defects repairable within existing authority and the reviewed plan with every tracked task checked
 - **THEN** Apply receives the findings as outstanding repair work, fixes them under the reviewed plan and reports the changes and checks in its result
 - **AND** the reviewed planning text is preserved and the independent verifier receives the findings to recheck
 
@@ -283,25 +302,26 @@ The loop SHALL carry each round’s actionable findings to the implementation re
 
 #### Scenario: A repair resolves only some findings
 
-- **WHEN** the verifier checks a repair and finds a remaining or new defect
+- **WHEN** the verifier checks a repair and finds remaining or new defects requiring only authorized implementation work
 - **THEN** the coordinator returns the current findings to the implementer under the existing round and progress limits
 - **AND** Archive becomes eligible only after the verifier independently returns `next` with zero findings for the current inputs and the existing closeout checks pass
 
 #### Scenario: A repair needs a new acceptance criterion
 
 - **WHEN** addressing a finding would change an approved acceptance criterion
-- **THEN** the implementer returns `escalate` with a typed scope decision before editing the plan, and the coordinator routes it to the owner because a changed acceptance criterion is beyond-scope, then obtains independent review after an owner-directed Revise
+- **THEN** the implementer returns `escalate` with a typed scope decision before editing the plan
+- **AND** a change to the criterion requires explicit human direction through the parent, Revise and independent Review
 
 #### Scenario: An implementer receives the reviewed plan
 
 - **WHEN** Loop issues the initial Apply assignment
 - **THEN** the prompt identifies marking an existing checkbox complete as the sole permitted edit to the reviewed artifacts, including the proposal, design, spec deltas and tasks
 - **AND** it directs the worker to put implementation notes, repair details and test evidence in the phase result
-- **AND** it directs the worker to return `escalate` with a typed scope decision before editing if the work requires a plan change
+- **AND** it directs the worker to return `escalate` before editing the plan, requesting a routine revision for a correction within the agreed terms or a scope decision for new authority
 
 #### Scenario: A repair worker receives findings after all tasks are checked
 
-- **WHEN** Verify returns findings on a fully checked plan
+- **WHEN** Verify returns `iterate` with findings on a fully checked plan
 - **THEN** the repair assignment delivers those findings with the same editing, reporting and plan-revision instructions as initial Apply
 - **AND** it directs the worker to repair in-scope defects even when every task is already complete
 
@@ -315,6 +335,16 @@ The loop SHALL carry each round’s actionable findings to the implementation re
 - **THEN** Loop saves the full repair explanation and checks once from the worker’s phase result
 - **AND** the fresh verifier receives the original findings, repair evidence and checks from Loop, even after a reload
 - **AND** an independent clean Verify on current inputs supplies the original checks for native archive and confirmed closeout
+
+#### Scenario: A repair exposes an omitted acceptance case
+- **WHEN** a repair needs a missing test case for behavior already required by the approved plan
+- **THEN** the worker may request a routine revision and the owning parent can authorize that correction within scope
+- **AND** the repair remains outstanding through Revise and fresh Review, and Apply checks the existing patch against the revised plan before fresh Verify
+
+#### Scenario: Findings outlive a detour
+- **WHEN** a checker escalates with located findings or other work intervenes before its existing findings are cleared
+- **THEN** the next applicable writer and checker receive the outstanding findings and linked repairs by exact call, including after reload
+- **AND** only an eligible clean result from that independent checker clears its outstanding work, and a clean Review cannot clear Verify findings
 
 ### Requirement: Explicit intake of an existing plan
 
@@ -1387,6 +1417,13 @@ Loop SHALL accept a model phase result only as an object with `destination` equa
 - **THEN** only Loop's native disk observation and settlement proof can confirm the archive
 - **AND** a model result from Archive can only report an escalation or block
 
+#### Scenario: A worker separates the proposed action from the authority needed
+- **WHEN** a worker submits an escalation with a decision, question, evidence, consequence and boolean `planRevision`
+- **THEN** either `routine` or `scope` can request continuing under the existing plan or revising it, and neither request starts another phase
+- **AND** a native `permission` request cannot request a revision or open a Loop decision
+- **WHEN** the combination is invalid, an unknown field is present or the request accompanies another destination
+- **THEN** the same live worker can correct it in the same call before any result is saved
+
 ### Requirement: Typed process and permission evidence
 Loop SHALL accept worker process evidence as typed process identifiers and SHALL derive permission scope from BB or host observations, never from worker-declared roots or an unrestricted flag.
 
@@ -1435,7 +1472,7 @@ Loop SHALL derive task completion and plan meaning from OpenSpec's structured ta
 
 ### Requirement: Decisions and escalation outcomes
 
-The loop SHALL resolve routine handoffs within the approved scope and bring decisions requiring new authority or a change in acceptance criteria to the parent. The outstanding decision SHALL survive interruption. An outstanding decision SHALL retain its ID and original evidence and block the next non-escalation phase until a fresh owner-authorized bound attempt receives the answer. Material changes SHALL also require Revise and independent Review.
+The owning parent SHALL resolve routine issues within approved scope and obtain explicit human direction for changed intent, criteria, consequential choices or new authority. Loop SHALL retain each decision and its original evidence through interruption and block dependent work until explicit, qualified resume delivers the answer to a fresh bound attempt. Material plan changes SHALL require Revise and independent Review.
 
 #### Scenario: Worker needs fresh authorization
 - **WHEN** a worker needs a new external write, additional permission, or a material scope decision
@@ -1473,19 +1510,19 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **AND** for a valid result submitted under an existing clearance, Loop preserves the submitted result and any valid process reports, records the blocker separately, and records zero new applied snapshots
 
 #### Scenario: A pending decision blocks advance
-- **WHEN** any non-escalation phase or `advance` is requested while an owner decision is pending
-- **THEN** Loop refuses clearance or reserves no successor until the exact decision is answered and an explicit resume passes its checks
+- **WHEN** any non-escalation phase or `advance` is requested while a decision is pending or answered but unconsumed
+- **THEN** Loop refuses clearance or reserves no successor until all governing decisions are answered and an explicit resume naming the exact set passes its checks
 
 #### Scenario: The owner answers before the Apply worker settles
 - **WHEN** the owner records the exact scoped answer while the Apply worker is still live
 - **THEN** Apply remains blocked in that attempt
-- **AND** after the existing resume conditions are satisfied, a fresh owner-authorized bound attempt carrying the clarification can proceed through the normal Apply checks
+- **AND** if no revision is required and all resume conditions are satisfied, a fresh owner-authorized bound attempt carrying the clarification can proceed through the normal Apply checks
 - **AND** for a material answer, accepted Revise work and an independent clean Review for the decision are required before Apply can proceed
 
 #### Scenario: An Apply or Repair completion has plan drift
 - **WHEN** Apply or Repair submits a valid `next` result and Loop observes drift in planning content other than checkbox state or in relevant main specs against the reviewed inputs
 - **THEN** Loop preserves the accepted `next` result and records the observed difference separately
-- **AND** Loop does not automatically route to Revise, retry Apply, or advance to Verify or Archive. It records a parent/owner decision, and Verify remains ineligible until Revise and fresh independent Review clear the plan
+- **AND** Loop does not automatically route to Revise, retry Apply, or advance to Verify or Archive. It requires a human scope answer through the parent, and Verify remains ineligible until Revise and fresh independent Review clear the plan
 
 #### Scenario: Progress follows the checked workspace
 - **WHEN** Review after Revise or Verify after Repair reports `iterate`
@@ -1495,10 +1532,46 @@ The loop SHALL resolve routine handoffs within the approved scope and bring deci
 - **AND** a valid `next` result with zero findings remains eligible on the same inputs
 
 #### Scenario: An answered routine decision is carried into clearance
-- **WHEN** an authorized parent resolves a routine decision within the agreed scope and the fresh eligible worker receives the saved answer
-- **THEN** clearance preserves its routine decision kind and separate source link, without presenting it as a plan revision
+- **WHEN** an authorized parent resolves a routine clarification within the agreed scope and the fresh eligible worker receives the saved answer
+- **THEN** clearance preserves its routine decision kind and separate source link, with the chosen operation separate from that authority
 - **AND** material scope changes and irreversible choices require explicit human direction conveyed by the owning parent, and BB handles native authority in its original interaction
 - **AND** Loop records the exact parent action and target, with no independent proof of human identity from that record
+
+#### Scenario: A reconnect test is missing
+- **WHEN** Apply escalates before editing artifacts because the plan omits a case for the agreed reconnect behavior
+- **THEN** the parent checks the applicable brief, approved criteria, evidence and previous answers and can resolve a routine revision without a human response
+- **AND** the plan changes only in Revise after settlement and qualified resume
+
+#### Scenario: A proposed correction would change reconnect behavior
+- **WHEN** a routine request turns out to require a choice between materially different behaviors
+- **THEN** the parent elevates it to require human direction and presents the question, evidence, alternatives, consequences and a recommendation, allowing a custom answer
+- **AND** Loop preserves the original request, records the elevation and refuses a parent-only answer or downgrade
+- **AND** silence confers no authority, and changing agreed behavior requires revision and independent checks
+
+#### Scenario: An unexpected issue has no structured question
+- **WHEN** the current completed call has an accepted escalation without a decision or a saved pre-intent blocker needing judgment
+- **THEN** the parent can inspect it and open a routine or human decision linked to that exact source without replacing any verdict
+- **AND** an unresolved escalation stays held, and a cause described only in prose cannot create a decision or select a phase
+- **AND** a missing result alone, permission, settlement problem, owner stop or uncertain dispatch supplies no such authority
+
+#### Scenario: A proposed revision coincides with drift
+- **WHEN** Loop independently detects unexplained changes to reviewed plan meaning or relevant canonical specs after implementation starts, including alongside a routine answer or request
+- **THEN** the observed drift requires its own explicit human direction and recheck of those inputs, even if the files are later restored
+- **AND** an intended revision cannot authorize the drift or displace outstanding evidence
+
+#### Scenario: An Apply answer precedes a separate drift decision
+- **GIVEN** a routine Apply question on the current attempt, answered or still pending
+- **WHEN** Loop detects drift requiring human direction before reservation
+- **THEN** Loop retains both decisions with their own sources, answers or pending states and the observed drift fingerprint across reload
+- **AND** the earlier resume naming the routine decision alone remains ineligible even after the human answers
+- **AND** only a qualified revision naming both decisions once each can consume both resolutions atomically with one Revise reservation
+- **AND** a changed drift fingerprint at resume, dispatch recovery or first clearance preserves the hold and prevents the affected action
+- **AND** on matching inputs the eligible worker receives both answers in saved order even if the request listed them in reverse
+
+#### Scenario: An unchanged escalation repeats
+- **WHEN** a fresh call reaches the same unresolved source and checked inputs and the parent proposes the same operation again
+- **THEN** Loop identifies the prior attempt and refuses repeated unchanged continuation even if wording or decision identifiers differ
+- **AND** the parent must change approach within authority or stop, and cycling through answers or revisions cannot create an unbounded repair path
 
 ### Requirement: Verify-only owner action after a failed Verify
 
@@ -1747,6 +1820,13 @@ Loop SHALL retain accepted results by exact call throughout handoff retention an
 - **AND** a later blocker stays distinct from a prior acceptance
 - **AND** workers receive bounded recent context plus required references, and retention alone grants no clearance, continuation or archive authority
 
+#### Scenario: A second decision follows a first revision
+- **WHEN** the parent answers another decision on the same handoff and an eligible successor obtains clearance
+- **THEN** the worker receives the applicable ordered answers, requested and chosen operations, authority and exact source references, including earlier decisions still governing the work
+- **AND** owner inspection links each original question, evidence, consequence, request, any elevation, answer, source, times and consumption to its own delivery, run, attempt and call
+- **AND** resolutions by the parent are distinguished from human direction conveyed by the parent, and neither rewrites a worker result
+- **AND** saved history shows the phase and decision state on the original attempt and keeps sensitive details in authorized inspection and clearance
+
 ### Requirement: Loop phase execution
 
 Loop SHALL assign each reserved phase attempt an immutable run ID before dispatch and retain its predecessor and execution evidence with the handoff. It SHALL dispatch at most one BB worker in the pinned workspace and attach the exact worker before clearance. Loop SHALL use BB's inherited effective permission policy and SHALL require no Workflows plugin or new operator configuration.
@@ -1837,7 +1917,7 @@ Loop SHALL assign each reserved phase attempt an immutable run ID before dispatc
 #### Scenario: A crash separates reservation from launch
 
 - **WHEN** the reservation lease expires and the reservation is proven never to have entered dispatch
-- **THEN** only an explicit eligible owner resume using the matching ordinary or Verify-only form can revalidate and dispatch that reservation
+- **THEN** only an explicit eligible owner resume using the matching ordinary, Verify-only or decision form can revalidate and dispatch that reservation
 - **AND** it keeps the original predecessor and checkpoint and withholds dispatch if owner identity, inputs, settlement or the matching resume form cannot be established
 - **AND** start replays and advance only inspect, and elapsed time cannot authorize a resend when dispatch may have begun
 
@@ -1852,6 +1932,13 @@ Loop SHALL assign each reserved phase attempt an immutable run ID before dispatc
 - **WHEN** an eligible owner runs Loop with Workflows unavailable
 - **THEN** Loop uses its own phase path, progress and notices through confirmed native Archive and checkout release
 - **AND** it makes zero calls to a Workflows runtime route
+
+#### Scenario: A decision was consumed just before launch failed
+- **WHEN** a reserved decision successor expires before it entered dispatch
+- **THEN** only explicit recovery targeting that reservation with its original decision set and operation can dispatch it once after revalidating its inputs, answers, predecessor and all launch gates
+- **WHEN** a decision successor instead has proven terminal rejection before worker creation
+- **THEN** an eligible explicit recovery of that exact rejected attempt carries the same decision set and operation into one fresh reservation after settlement
+- **AND** neither route reconsumes any decision or loses an answer before first eligible clearance, and an uncertain dispatch permits neither route
 
 ### Requirement: BB dispatch coverage for settlement
 
@@ -2380,7 +2467,7 @@ On a conflicting start or preparation, Loop SHALL classify a handoff as stale on
 
 ### Requirement: Parent-authorized phase transitions
 
-Loop SHALL run one phase per authorized attempt and SHALL choose the next assignment from its saved typed acceptance and the fixed transition table. Worker prose and copied receipts SHALL confer no authority. Lifecycle handling SHALL record execution facts and can notify or clean up the exact worker, while the parent retains delivery controls.
+Loop SHALL run one phase per authorized attempt and choose each successor from the fixed rules for the saved outcome, qualified recovery or explicitly resolved exception. Worker prose and copied receipts SHALL confer no authority. Lifecycle handling SHALL record execution facts and can notify or clean up the exact worker, while the parent retains delivery controls.
 
 #### Scenario: A saved acceptance survives a lost worker reply
 
@@ -2389,7 +2476,7 @@ Loop SHALL run one phase per authorized attempt and SHALL choose the next assign
 - **AND** a terminal worker event without an acceptance confers no transition
 
 #### Scenario: Entry to each phase is fixed
-- **WHEN** Loop reserves the successor of an accepted phase
+- **WHEN** Loop advances an eligible accepted phase
 - **THEN** Review `next` enters Apply, Review `iterate` enters Revise, Revise `next` enters Review, Apply `next` enters Verify, Verify `iterate` enters Apply repair, and Verify `next` enters Archive
 - **AND** the worker assignment names only that fixed phase
 
@@ -2425,7 +2512,7 @@ Loop SHALL run one phase per authorized attempt and SHALL choose the next assign
 
 #### Scenario: Checker progress survives successor attempts
 - **WHEN** a checker returns `iterate` and Loop starts the corrective phase as a later attempt
-- **THEN** the checker's round count and last checked fingerprint are preserved across that transition
+- **THEN** the checker's round count, repair state and last checked fingerprint are preserved across that transition, ordinary and Verify-only resume, answers, revisions and reload
 - **AND** eight rounds, or a repeated finding after a repair on the same fingerprint, forces a stop with the findings preserved
 #### Scenario: A failed dispatch does not reuse an earlier acceptance
 - **WHEN** a successor records a terminal no-worker rejection or a held and uncertain launch while the previous phase still has a saved acceptance
@@ -2451,6 +2538,28 @@ Loop SHALL run one phase per authorized attempt and SHALL choose the next assign
 - **WHEN** the fresh checker submits iterate and repeats the submission
 - **THEN** Loop counts that checker once, keeps the stop and findings, and reserves no repair or Archive through advance
 - **AND** the existing eight-round bound and eligibility of a fresh clean judgment apply
+
+#### Scenario: The parent chooses a revision
+- **WHEN** a qualified decision resume chooses revision, including from Apply, Repair, Verify or before Archive intent
+- **THEN** Loop enters Revise on the same handoff and requires fresh independent Review, Apply and fresh independent Verify before Archive
+- **AND** conclusions depending on the old plan or superseded direction become ineligible, including direct Verify and any earlier archive assessment, while exact prior evidence, grants, patch and task history remain inspectable
+
+#### Scenario: The parent chooses a clarification
+- **WHEN** all governing answers permit continuing with intact prerequisites
+- **THEN** Review receives a fresh independent Review, Revise resumes its pending correction, and Apply or Repair needs valid independent Review and accounted partial edits
+- **AND** a Verify clarification requires a matching accepted Apply and unchanged reviewed inputs and starts a fresh independent Verify without using failed-Verify recovery
+- **AND** changed dependencies require the earlier affected work and fresh checks, and missing proof keeps the claims held
+- **AND** the parent selects an operation and cannot nominate a target phase
+
+#### Scenario: A problem arises before native intent
+- **WHEN** a clean Verify has a native archive assessment blocker or Archive escalates before intent
+- **THEN** the parent can open or resolve a decision on the exact source, and continuation requires applicable clean Verify evidence, a current successful native assessment and the normal archive gates
+- **AND** once intent exists, only settled reconciliation or explicit inspected resolution can close out the handoff, with no plan editing, further helper or new phase
+
+#### Scenario: The owner restarts a stopped checker
+- **WHEN** the owner explicitly directs a new round for the exact run stopped on unchanged repair or the eighth finding
+- **THEN** only that stopped checker's budget can restart, with previous findings and evidence preserved and all applicable checks still required
+- **AND** a routine resume cannot start new rounds or bypass the stop, and an eligible clean judgment can still progress on unchanged inputs
 
 ### Requirement: Structured BB failure evidence
 
@@ -2479,7 +2588,7 @@ Loop SHALL use structured BB event fields, machine error codes and provider meta
 
 ### Requirement: Owner controls for Loop execution
 
-Loop SHALL apply owning-parent context and exact target checks to parent CLI controls, including start, stop, answers, advance, resume, close, release and resolution. Advance SHALL progress only from an exact completed attempt's saved acceptance. Continuation and resume SHALL require the applicable current-input and settlement checks. External cancellation SHALL be confined to its execution.
+Loop SHALL apply owning-parent context and exact target checks to parent CLI controls, including start, stop, questions, answers, advance, resume, close, release and resolution. Advance SHALL progress only from an exact completed attempt's saved acceptance. Continuation and resume SHALL require the applicable current-input and settlement checks. External cancellation SHALL be confined to its execution.
 
 #### Scenario: Parent controls receive BB CLI context
 
@@ -2559,7 +2668,7 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 
 #### Scenario: The owner explicitly resumes after a proved no-worker rejection
 
-- **WHEN** the owner requests ordinary resume of a terminal rejected attempt and its exact rejection proves no worker was created and no work can still dispatch
+- **WHEN** the owner requests ordinary resume of a terminal rejected attempt without a decision awaiting delivery and its exact rejection proves no worker was created and no work can still dispatch
 - **THEN** Loop applies the existing resume eligibility, input and full predecessor settlement checks
 - **AND** an eligible resume reserves a fresh attempt and keeps the rejected attempt and diagnostic inspectable
 - **AND** a rejection alone cannot qualify for Verify-only resume, advance delivery or resend the original spawn
@@ -2637,6 +2746,27 @@ Loop SHALL apply owning-parent context and exact target checks to parent CLI con
 - **WHEN** the owner requests ordinary resume
 - **THEN** Loop checks the full live input fingerprint against the current Revise attempt's exact accepted Review predecessor
 - **AND** matching inputs allow ordinary settled resume, while changed or unproved inputs retain a baseline hold and create no successor, including when only planning inputs changed
+
+#### Scenario: A recorded answer needs exact resume
+- **WHEN** the owning parent records a nonblank answer with its source for the current handoff, attempt and decision
+- **THEN** Loop retains one immutable resolution and starts nothing
+- **AND** only explicit resume naming the exact completed run, attempt, every governing decision and one permitted operation can consume the answers together
+- **AND** missing, extra, duplicate, stale or unanswered decisions prevent reservation and leave every resolution intact
+- **AND** a bare resume, Verify-only request, advance, stale answer or mismatched operation cannot consume or replay it
+- **AND** baseline adoption remains a separate explicit fingerprint action and cannot answer a question or bypass drift
+
+#### Scenario: Controls race while a decision is pending
+- **WHEN** an answer, Stop, duplicate advance, scoped resume or inspection overlaps another control or loses a reply
+- **THEN** Loop checks the latest binding, complete decision set, answers, stop, permissions, settlement and applicable inputs at reservation, commits consumption and the sole successor together and preserves compatible evidence
+- **AND** a competing stop or conflicting proof prevents stale dispatch, and a fresh owner-directed restart after Stop must acknowledge the saved stop separately from the answer
+- **AND** late permission evidence remains attributable and cannot be resolved by a Loop answer
+- **AND** reload and exact inspection recover the winning state without another answer, reservation or spawn
+
+#### Scenario: A scoped successor requests its first clearance
+- **WHEN** the resumed call first requests clearance after the accepted answer
+- **THEN** Loop requires the same qualified full input fingerprint, complete decision set, answers, chosen operation, predecessor proof and all live clearance gates
+- **AND** replaced inputs, a conflicting observation, an interrupted baseline without applicable authority or an unaccounted writer leave the claim held with zero new grants
+- **AND** compatible observations of the original dispatch permit one eligible grant
 
 ### Requirement: Current evidence governs live phase actions and Stop
 

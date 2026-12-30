@@ -470,8 +470,25 @@ test("parent guidance keeps delivery previews distinct from exact advance", () =
   const skill = readDoc("skills/openspec-loop/SKILL.md");
   for (const phrase of ["winning start returns `previewDirective`", "once as a standalone line",
     "Never invent or repeat a directive", "advance <completed-run-id>", "Yield quietly", "Do not resubmit",
-    "Report actionable holds, decisions and final disposition once", "explicitly asks for ongoing updates"])
+    "Report actionable holds, decisions requiring human direction and final disposition once", "explicitly asks for ongoing updates"])
     assert.ok(skill.includes(phrase), phrase);
   assert.match(readDoc("docs/reference/cli.md"), /Only the winning `start` returns `previewDirective`/);
   assert.match(readDoc("docs/guides/start.md"), /open the saved delivery above the parent composer/);
+});
+
+test("parent and operator instructions distinguish decision authority from resume", () => {
+  for (const file of ["skills/openspec-loop/SKILL.md", "docs/guides/review-repair-resume.md"]) {
+    const text = readDoc(file);
+    for (const form of [
+      "question <run> <attempt> --kind routine|scope", "question <run> <attempt> --elevate <decision>",
+      "answer <handoff> <attempt> <decision> --source parent|human --answer <text>",
+      "resume <run> --attempt <attempt> --decision <id> [--decision <id> ...] --operation continue|revise",
+      "governingDecisions", "--after-stop", "custom answer", "Silence", "original BB interaction",
+      "prepared brief private", "scope", "reconnect behavior", "human direction",
+    ]) assert.ok(text.includes(form), file + " lacks " + form);
+    assert.doesNotMatch(text, /answer <handoff> <attempt> <decision> --answer/);
+  }
+  const status = readDoc("docs/reference/status.md");
+  for (const state of ["unanswered", "answered", "reserved", "delivered"])
+    assert.ok(status.includes("`" + state + "`"), state);
 });

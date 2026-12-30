@@ -18,7 +18,7 @@ For plugin usage, start with the [README](README.md). To change Loop, review the
 | --- | --- |
 | [`server.ts`](server.ts) | Registers the CLI and the worker-only phase tool with BB, and connects server-side coordinator dependencies. |
 | [`host.ts`](host.ts) | Handles workspace-host RPC for intake, snapshots, skill and path identity, native review and closeout, permissions and process checks. |
-| [`src/loop.ts`](src/loop.ts) and [`src/handoffs.ts`](src/handoffs.ts) | Coordinate handoffs, phase clearance, evidence, settlement and durable claims. |
+| [`src/loop.ts`](src/loop.ts), [`src/decisions.ts`](src/decisions.ts) and [`src/handoffs.ts`](src/handoffs.ts) | Coordinate handoffs, decision authority and resume, phase clearance, evidence, settlement and durable claims. |
 | [`src/assignment.ts`](src/assignment.ts), [`src/phase-execution.ts`](src/phase-execution.ts) and [`src/execution-record.ts`](src/execution-record.ts) | Define one assignment per attempt, dispatch and attach BB workers, and retain exact execution evidence. |
 | [`src/cli.ts`](src/cli.ts) | Parse parent commands and render CLI errors. |
 | [`src/worker-settlement.ts`](src/worker-settlement.ts) and [`src/host-detached.ts`](src/host-detached.ts) | Check worker activity, retries and detached processes before releasing claims. |
@@ -51,6 +51,7 @@ For documentation, run the first command. For coordinator or executor changes, c
 
 ```sh
 node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts
+node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/decision-cli.test.ts tests/assignments.test.ts
 node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/phase-execution.test.ts
 sh tests/pinned-node.sh python3 tests/review-integration.py --case review
 sh tests/pinned-node.sh python3 tests/review-integration.py --case matching
@@ -67,9 +68,9 @@ The [CI wrapper](.github/verify-isolated.sh) runs each hosted check as the runne
 | Required checks | Local equivalent |
 | --- | --- |
 | `checklist` | `bash .github/verify.sh checklist` runs unit tests, typecheck, plugin type checks, archived docs, plugin build and strict OpenSpec validation. |
-| `stock-*` | The existing hosted job names run the [packaged delivery matrix](docs/contributor-trials.md#packaged-delivery-matrix). Three jobs also run the Review and lost Archive reply controls. |
+| `stock-*` | The existing hosted job names run the [packaged delivery matrix](docs/contributor-trials.md#packaged-delivery-matrix). Additional controls cover Review, lost replies, competing decisions, Stop, late denial and launch recovery. |
 | `harness` | `npm run test:harness` runs the Python harness tests. |
-| `trial-*` | [Deterministic contributor trials](docs/contributor-trials.md#deterministic-trials) cover greeting, brief delivery, guidance, revision and same-call validation. |
+| `trial-*` | [Deterministic contributor trials](docs/contributor-trials.md#deterministic-trials) cover greeting, brief delivery, guidance, [revision and repair variants](docs/contributor-trials.md#plan-revision) and same-call validation. |
 | **Repository verification** | GitHub requires every matrix job to pass before this aggregate check passes. |
 
 The archived docs check (`npm run test:docs:archived`) runs on a scratch copy after archiving each active change there. This checks links against the resulting canonical specs without modifying the checkout. Keep the hosted job names and required aggregate check in sync with branch protection.
@@ -78,7 +79,7 @@ The archived docs check (`npm run test:docs:archived`) runs on a scratch copy af
 
 Measure both intervals from the start of the first independent Verify call. The first ends when Loop first accepts an actionable finding. The second ends when Loop accepts a clean Verify after the final candidate's agreed checks.
 
-After clean Verify acceptance or the end of the run, use the run record to report both intervals. Mark the finding milestone as absent if the record shows no accepted actionable finding. Mark final acceptance as not reached if the run ends without it. Mark a duration as unavailable if a required timestamp is missing. Report individual command durations and overlapping work separately.
+After clean Verify acceptance or the end of the run, use the run record to report both intervals. Mark the finding milestone as absent if the record shows no accepted actionable finding. Mark final acceptance as not reached if the run ends without it. Mark a duration as unavailable if a required timestamp is missing. Report individual command durations and overlapping work separately. For greeting and revision controls, inspect [`verifyTiming` in the local trial report](docs/contributor-trials.md#verification-timing).
 
 ## Disposable contributor trials
 

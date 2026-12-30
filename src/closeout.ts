@@ -1,6 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { currentExecution } from "./execution-projection.ts";
+import { currentExecution, governing } from "./execution-projection.ts";
 import type { Preparation, Record } from "./handoffs.ts";
 
 export const reasons = [
@@ -20,7 +20,7 @@ export type CloseoutRow = z.infer<typeof row>;
 function reason(r: Record): CloseoutRow["reason"] {
   const hold = r.interrupted?.hold;
   const adoption = hold && r.decisionSources?.[hold.id]?.adoption;
-  if ((r.decision && !r.decision.answer) || (hold && !adoption)) return "decision";
+  if (governing(r).some(d => !d.answer) || (r.decision && !r.decision.answer) || (hold && !adoption)) return "decision";
   if (r.outcome) return "archive-settling";
   if (r.inspection) return "inspection";
   if (r.intent) return "archive-hold";
