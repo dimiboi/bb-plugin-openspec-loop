@@ -519,14 +519,11 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
                       interventionCount=count, workerTurns=sum(e["type"] == "turn/completed"
                       for rows in worker_events.values() for e in rows))
         summary["parentWakeUps"] = counts["parentWakeUps"]
+        if trial:
+            trial.verify_release(runs, attribution, complete)
         check("noUnplannedInterventions", complete and attribution["count"] == 0
             and owner_inputs == expected_decisions - int(bool(trial)) and excluded == len(summary["controls"]) - owner_inputs)
         if trial:
-            trial.summary["approvals"] = attribution["observedApprovals"]
-            counts.update(renderedPreviews=trial.summary["renderedPreviews"],
-                          humanInputs=trial.summary["humanResponses"], nativeInteractions=counts["nativeInteractions"] + 1,
-                          scriptedOwnerInputs=trial.summary["scriptedResponses"], interventionCount=1)
-            summary.update(interventionCount=1, scriptedOwnerAnswerInputs=trial.summary["scriptedResponses"])
             trial.later(runs, record)
         report["status"] = "passed"
     except Exception as error:
@@ -554,4 +551,4 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             advanceReceiptCount=sum(e["action"] == "advance-receipt" for e in observed))
         if "delivery" in report:
             # Progress after releasing holds is outside the failed wait.
-            summary["interventionEvidence"] = "incomplete"
+            summary.setdefault("interventionEvidence", "incomplete")

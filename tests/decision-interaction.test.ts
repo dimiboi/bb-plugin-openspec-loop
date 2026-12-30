@@ -356,7 +356,7 @@ test("a native permission has no answerable Loop target", async t => {
   assert.equal(f.dispatches.length, 1);
 });
 
-async function earlyApply(t: TestContext) {
+async function earlyApply(t: TestContext, requestDecision = question) {
   const f = harness(t);
   const { handoff } = (await f.api.start("parent", request))!;
   await runPhase(f, handoff, { destination: "next", reason: "Ready" });
@@ -364,10 +364,75 @@ async function earlyApply(t: TestContext) {
   const { h, thread } = await runPhase(f, handoff);
   const { attempt } = apply.args;
   const input = { handoff, attempt, phase: "Apply" };
-  await phaseCall(f, thread, { ...input, action: "result", decision: question,
+  await phaseCall(f, thread, { ...input, action: "result", decision: requestDecision,
     result: { destination: "escalate", reason: "Check format" } });
   const decision = current(f, handoff).decision!.id;
   return { f, handoff, attempt, h, thread, input, decision };
+}
+
+for (const denied of [true, false]) {
+  test("a routine Apply answer leaves native approval pending until BB " + (denied ? "denies" : "allows"), async t => {
+    const { f, handoff, attempt, h, thread, decision } = await earlyApply(t,
+      { ...question, kind: "routine", planRevision: true });
+    const run = h.run.id;
+    const interaction = { id: "fixture-approval", payload: { kind: "approval" }, status: "pending" };
+    f.hooks.events = worker => worker === thread ? [{ type: "system/interaction/lifecycle", seq: 1,
+      id: "fixture-event", threadId: worker, createdAt: 3, scope: { kind: "turn", turnId: "spawn-turn" },
+      data: { interaction } }] : [];
+    const resume = () => f.reload().resume("parent", run, false, { attempt, decisions: [decision], operation: "revise" });
+    const answer = "Add the missing date test.";
+    await f.api.answer("parent", handoff, attempt, decision, answer, "parent");
+    const pending = (await f.reload().status("parent", run))!;
+    assert.equal(pending.execution.completion, undefined);
+    assert.equal(interaction.status, "pending");
+    assert.equal(pending.decisions[0].answer, answer);
+    await assert.rejects(resume(), /running|settle|active|permission pending/i);
+    assert.equal(f.dispatches.length, 2);
+    Object.assign(interaction, { status: "resolved", resolution: { decision: denied ? "deny" : "allow_once" } });
+    h.calls[0].status = "succeeded";
+    if (denied) {
+      await assert.rejects(resume(), /BB permission denied/);
+      assert.equal(current(f, handoff).executions![1].latePermission?.interactionId, interaction.id);
+    } else {
+      assert.equal((await resume()).phase, "Revise");
+    }
+    const saved = current(f, handoff);
+    assert.deepEqual(saved.answers?.map(a => a.answer), [answer]);
+    assert.equal(!!saved.decisions![0].reserved, !denied);
+    assert.equal(f.dispatches.length, denied ? 2 : 3);
+  });
+}
+
+for (const changed of [true, false]) {
+  test("drift receipt when inputs " + (changed ? "change" : "match") + " during environment lookup", async t => {
+    const f = harness(t);
+    const { handoff } = (await f.api.start("parent", request))!;
+    const next = { destination: "next", reason: "Ready" };
+    await runPhase(f, handoff, next);
+    const { args: { attempt } } = await advanceTo(f, handoff, "apply");
+    const { h, thread } = await runPhase(f, handoff);
+    f.snapshots.value = { ...f.snapshots.value, meaning: "changed plan", full: "drift" };
+    await phaseCall(f, thread, { handoff, attempt, phase: "Apply", action: "result", result: next });
+    const [drift] = current(f, handoff).decisions!;
+    assert.equal(drift.origin, "drift");
+    let lookups = 0;
+    Object.assign(f.bb, { ui: { requestInput: async ({ payload }: { payload: { opening: string } }) => {
+      f.hooks.environment = () => {
+        lookups++;
+        if (changed) f.snapshots.value = { ...f.snapshots.value, full: "newer inputs" };
+      };
+      return { outcome: "submitted", value: { opening: payload.opening, option: "utc" } };
+    } } });
+    const receipt = f.api.present({ handoff, attempt, run: h.run.id, decision: drift.id, ...choices }, context);
+    if (changed) await assert.rejects(receipt, /Inputs changed/);
+    else await receipt;
+    const saved = current(f, handoff);
+    const openings = saved.decisions![0].presentations![0].openings;
+    assert.equal(lookups, 1);
+    assert.equal(openings.filter(o => o.response).length, changed ? 0 : 1);
+    assert.equal(saved.answers, undefined);
+    assert.equal(f.dispatches.length, 2);
+  });
 }
 
 test("an early Apply reply leaves the original worker blocked until a fresh authorized attempt", async t => {

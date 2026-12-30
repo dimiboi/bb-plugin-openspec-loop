@@ -2349,19 +2349,20 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       });
     },
     ...decisionControls(bb, records, async (r, d) => {
-      if (d.origin === "drift" && (await host.call("snapshot", r.workspace, options(r))).full !== d.fingerprint)
-        throw new Error("Inputs changed since the observed drift decision " + d.id);
       const e = currentExecution(r)!;
       if (e.dispatch?.turnId && e.attachment) {
         const permission = await nativePermission({ id: e.call, turnId: e.dispatch.turnId,
           startedAt: e.dispatch.startedAt, finishedAt: e.completion?.at }, e.attachment.workerId);
-        if (permission) {
+        // A routine answer can be saved while BB waits. Resume still requires native clearance.
+        if (permission && (permission.denied || d.required !== "parent")) {
           rememberDenial(e, permission);
           throw new Error(permission.evidence);
         }
       }
       const gate = await launchGate(r);
       if (gate) throw new Error(gate);
+      if (d.origin === "drift" && (await host.call("snapshot", r.workspace, options(r))).full !== d.fingerprint)
+        throw new Error("Inputs changed since the observed drift decision " + d.id);
     }),
     async adopt(owner: string, id: string, attempt: string, decisionId: string, fingerprint: string, explanation?: string) {
       const r = records.owner(owner, id);

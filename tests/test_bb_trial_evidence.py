@@ -150,6 +150,69 @@ class DecisionEvidenceTests(unittest.TestCase):
         self.assertEqual(attribution["count"], "unknown")
         self.assertEqual(attribution["knownHumanCount"], 0)
 
+    def test_final_widget_timeout_keeps_verified_interaction_evidence(self):
+        from bb_decision import DecisionTrial
+        from bb_live_probe import classify_interventions
+        from bb_trial_evidence import interaction_counts
+        from contextlib import nullcontext
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        response = dict(source="composer", receipt="opening", text="Hello")
+        final = dict(outcome=dict(archive="archive"), decisions=[dict(id="question", source="human",
+            receipt="opening", answer="Hello", interpretation="Use this greeting",
+            presentations=[dict(openings=[dict(response=response)])])])
+        runs = [dict(workerId="worker")]
+        events = [dict(action="decision-tools", parent=parent, thread=thread)
+                  for parent, thread in [(True, "owner"), (False, "worker")]]
+        pending = event("system/interaction/lifecycle", 2, interaction=dict(id="form", status="pending"))
+        resolved = event("system/interaction/lifecycle", 3, interaction=dict(id="form", status="resolved",
+                         resolution=dict(kind="plugin_submitted")))
+        approval = event("system/permissionGrant/lifecycle", 2, interactionId="approval", status="resolved",
+                         resolution=dict(decision="allow_once", actor=dict(kind="system")))
+        for case in ("timeout", "timeout with approval", "rendered", "missing worker", "missing lifecycle"):
+            with self.subTest(case=case):
+                timeout = case.startswith("timeout")
+                widget = Mock(return_value=1, side_effect=TimeoutError if timeout else None)
+                instance = SimpleNamespace(checkout=Path("fixture"), observe_widget=widget)
+                counts = dict(renderedPreviews="unavailable", interventionCount="unknown")
+                revision = dict(interventionCount="unknown")
+                driver = SimpleNamespace(instance=instance, report=dict(deliveryCounts=counts, revision=revision),
+                                         parent="owner")
+                trial = DecisionTrial("idle", driver, lambda name, passed: self.assertTrue(passed, name))
+                trial.ids, trial.reference = ["form"], self.reference
+                trial.answer, trial.value = "Hello", dict(text="Hello")
+                trial.summary.update(receipts=1, resolutions=1, resumptions=1, humanResponses=0, scriptedResponses=1)
+                history = [pending, *([] if case == "missing lifecycle" else [resolved]), *self.rows]
+                with patch.object(Path, "read_text", return_value="Hello, Ada! sole field is message"), \
+                        patch("bb_decision.subprocess.check_output", return_value="Hello, Ada!\n"):
+                    if case == "missing lifecycle":
+                        with self.assertRaisesRegex(AssertionError, "nativeFormLifecycle"):
+                            trial.verify(history, events, final, runs)
+                        self.assertEqual(trial.summary["cancellations"], "unknown")
+                        widget.assert_not_called()
+                        continue
+                    parent = trial.verify(history, events, final, runs)
+                complete = case != "missing worker"
+                worker = [approval] if case == "timeout with approval" else []
+                attribution = classify_interventions({"parent": parent, "worker": worker})
+                counts.update(interaction_counts(attribution, complete))
+                if complete:
+                    counts["interventionCount"] = attribution["count"]
+                with self.assertRaises(TimeoutError) if timeout else nullcontext():
+                    trial.verify_release(runs, attribution, complete)
+                widget.assert_called_once_with("released", runs)
+                self.assertEqual(trial.summary["cancellations"], 0)
+                self.assertEqual(trial.summary["approvals"], len(worker) if complete else "unknown")
+                self.assertEqual(trial.summary["renderedPreviews"], "unavailable" if timeout else 1)
+                self.assertEqual(counts["renderedPreviews"], trial.summary["renderedPreviews"])
+                self.assertEqual(counts["interventionCount"], 1 if complete else "unknown")
+                self.assertEqual(revision["interventionCount"], counts["interventionCount"])
+                if complete:
+                    self.assertEqual(counts["scriptedOwnerInputs"], 1)
+                    self.assertEqual(counts["nativeInteractions"], 1 + len(worker))
+                    self.assertEqual(revision["scriptedOwnerAnswerInputs"], 1)
+
     def test_partial_decision_trace_survives_missing_starter_and_later_failure(self):
         from bb_decision import DecisionTrial
         from types import SimpleNamespace

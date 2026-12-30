@@ -181,10 +181,6 @@ class DecisionTrial:
                    and "sole field is message" in canonical and
                    subprocess.check_output([NODE, "greet.mjs", "--welcome", "Ada"], cwd=checkout,
                                            text=True, timeout=10) == greeting + "\n")
-        self.summary["renderedPreviews"] = observed_widget(self.instance, "released", runs)
-        if self.manual:
-            self.check("observedBothViews", self.summary["pendingPreviews"] == self.summary["renderedPreviews"]
-                       == self.summary["renderedForms"] == 1)
         # Exclude only the exact, separately proven interactions from generic attribution.
         lifecycle = [e for e in history if _interaction(e).get("id") in self.ids]
         expected = ["pending", "interrupted"] if self.mode == "cancel" else []
@@ -202,6 +198,24 @@ class DecisionTrial:
         self.summary["cancellations"] = len(self.ids) - 1
         self.check("recordedDecision", all(self.summary[key] == 1 for key in ("receipts", "resolutions", "resumptions")))
         return [e for e in history if e not in lifecycle and e not in results]
+
+    def verify_release(self, runs, attribution, complete):
+        # Restore the separately verified response to the totals before asking the browser.
+        counts = self.driver.report["deliveryCounts"]
+        revision = self.driver.report["revision"]
+        if complete:
+            self.summary["approvals"] = attribution["observedApprovals"]
+            if type(attribution["count"]) is int:
+                counts["nativeInteractions"] += 1
+                counts["interventionCount"] += 1
+                counts["humanInputs"] += self.summary["humanResponses"]
+                counts["scriptedOwnerInputs"] += self.summary["scriptedResponses"]
+                revision.update(interventionCount=counts["interventionCount"],
+                                scriptedOwnerAnswerInputs=counts["scriptedOwnerInputs"])
+        counts["renderedPreviews"] = self.summary["renderedPreviews"] = observed_widget(self.instance, "released", runs)
+        if self.manual:
+            self.check("observedBothViews", self.summary["pendingPreviews"] == self.summary["renderedPreviews"]
+                       == self.summary["renderedForms"] == 1)
 
     def replay_answer(self):
         try:
