@@ -70,7 +70,7 @@ The [CI wrapper](.github/verify-isolated.sh) runs each hosted check as the runne
 | `checklist` | `bash .github/verify.sh checklist` runs unit tests, typecheck, plugin type checks, archived docs, plugin build and strict OpenSpec validation. |
 | `stock-*` | The existing hosted job names run the [packaged delivery matrix](docs/contributor-trials.md#packaged-delivery-matrix). Additional controls cover Review, lost replies, competing decisions, Stop, late denial and launch recovery. |
 | `harness` | `npm run test:harness` runs the Python harness tests. |
-| `trial-*` | [Deterministic contributor trials](docs/contributor-trials.md#deterministic-trials) cover greeting, brief delivery, guidance, [revision and repair variants](docs/contributor-trials.md#plan-revision) and same-call validation. |
+| `trial-*` | [Deterministic contributor trials](docs/contributor-trials.md#deterministic-trials) cover greeting, brief delivery, guidance, [revision and repair variants](docs/contributor-trials.md#plan-revision), [composer decisions](docs/contributor-trials.md#composer-decisions) and same-call validation. |
 | **Repository verification** | GitHub requires every matrix job to pass before this aggregate check passes. |
 
 The archived docs check (`npm run test:docs:archived`) runs on a scratch copy after archiving each active change there. This checks links against the resulting canonical specs without modifying the checkout. Keep the hosted job names and required aggregate check in sync with branch protection.

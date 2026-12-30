@@ -14,7 +14,9 @@ export function governing(r: Handoff) {
 }
 
 export function decisionState(d: DecisionRecord) {
-  return d.delivered ? "delivered" : d.reserved ? "reserved" : d.answer ? "answered" : "unanswered";
+  const last = d.presentations?.at(-1)?.openings.at(-1);
+  return d.delivered ? "delivered" : d.reserved ? "reserved" : d.answer ? "answered" :
+    !last ? "unanswered" : last.response ? "received" : last.outcome ? "interrupted" : "presented";
 }
 
 export function pendingRevision(r: Handoff) {

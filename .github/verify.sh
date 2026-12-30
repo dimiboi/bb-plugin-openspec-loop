@@ -56,6 +56,11 @@ case "$1" in
       pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/$variant.json" --revision "$variant" --timeout 300
     done
     ;;
+  trial-decisions)
+    for mode in idle active cancel lost; do
+      pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/$mode.json" --decision "$mode" --timeout 300
+    done
+    ;;
   trial-stock-correction)
     trial --same-call-validation
     ;;

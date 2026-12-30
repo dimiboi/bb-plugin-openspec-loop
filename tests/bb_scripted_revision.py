@@ -1,5 +1,6 @@
 """Real BB accepted Apply response-loss regressions on the portable greeting repo."""
 import json
+import sqlite3
 from pathlib import Path
 
 from bb_test_instance import NODE, REPO, packaged_boundaries
@@ -9,7 +10,7 @@ from bb_trial_evidence import (failed_turn_proof, interaction_counts, observed_w
 from bb_trial import REVISIT_VARIANTS, fixture_events, greeting_outputs, require
 
 
-def configure_revision_fixture(instance, scope="within", delivery="lost", cli_mode="json", notices="concurrent", variant=None):
+def configure_revision_fixture(instance, scope="within", delivery="lost", cli_mode="json", notices="concurrent", variant=None, decision=None):
     """Configure workers only; callers own parent launch and notice injection.
 
     ``single`` notices never hold the response or inject driver controls, so this
@@ -25,7 +26,7 @@ def configure_revision_fixture(instance, scope="within", delivery="lost", cli_mo
     root, bb = instance.root, instance.bb
     (root / "greeting-control").touch()
     (root / "revision-config.json").write_text(json.dumps(dict(
-        scope=scope, delivery=delivery, cliMode=cli_mode, notices=notices, **({"variant": variant} if variant else {}))))
+        scope=scope, delivery=delivery, cliMode=cli_mode, notices=notices, **({"decision": decision} if decision else {}), **({"variant": variant} if variant else {}))))
     bb("plugin", "enable", "provider-acp")
     agent = dict(id="loop-fixture", displayName="Loop fixture", command=NODE,
         args=[str(REPO / "tests/fixtures/agent.mjs")], env={"LOOP_FIXTURE_ROOT": str(root)},
@@ -95,7 +96,7 @@ def revisit_plan(variant):
     return [review, apply, finding, apply] + ([finding, apply] if variant == "twice" else []) + [clean, archive]
 
 
-def check_revisit(variant, runs, saved, events, final, check):
+def check_revisit(variant, runs, saved, events, final, check, composer=False):
     """Match what each worker actually received to the journal, including open repair work."""
     inputs = [e for e in events if e["action"] == "revisit-input"]
     check("oneInputPerWorker", [e["runId"] for e in inputs] == [r["runId"] for r in runs if r["phase"] != "Archive"])
@@ -133,7 +134,7 @@ def check_revisit(variant, runs, saved, events, final, check):
                       for ref in [*prior, *repairs[checker]]))
         if result["destination"] == "escalate":
             decision = by_id[entry["revision"]["id"]]
-            source = "human" if variant == "eighth" else "parent"
+            source = "human" if composer or variant == "eighth" else "parent"
             successor = runs[index + 1]
             check("exactRevisionSource", decision["run"] == run["runId"] and decision["attempt"] == run["attempt"]
                 and decision["call"] == run["callId"] and decision["source"] == source and decision["operation"] == "revise"
@@ -175,12 +176,18 @@ def check_revisit(variant, runs, saved, events, final, check):
               and all(not a.get("blocker") for a in verifications[:-1]))
 
 
-def run_scripted_revision(instance, report, timeout=180, scope="within", delivery="lost", cli_mode="json", variant=None):
+def run_scripted_revision(instance, report, timeout=180, scope="within", delivery="lost", cli_mode="json", variant=None, decision=None):
     if variant:
         delivery = "lost" if variant == "combined" else "delivered"
     stopped = variant in ("eighth", "unchanged")
-    resolutions = int(variant in ("combined", "verify"))
-    expected_decisions = (2 if scope == "beyond" else 1) if not variant else int(variant == "eighth")
+    if decision:
+        if variant != "verify" or decision not in ("manual-idle", "manual-active", "idle", "active", "lost", "cancel"):
+            raise ValueError("Invalid decision control")
+        if decision.startswith("manual-") and not all(callable(getattr(instance, hook, None))
+                for hook in ("submit_decision", "observe_widget", "observe_decision_form")):
+            raise ValueError("Manual observation requires a consenting tester and browser observer")
+    resolutions = int(not decision and variant in ("combined", "verify"))
+    expected_decisions = (2 if scope == "beyond" else 1) if not variant else int(bool(decision) or variant == "eighth")
     root, bb = instance.root, instance.bb
     report["scenario"] = "scripted-apply-revision"
     summary = report["revision"] = dict(scope=scope, delivery=delivery, cliMode=cli_mode,
@@ -188,11 +195,11 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
     def check(name, condition):
         summary["assertions"][name] = bool(condition)
         require(report, name, condition)
-    configure_revision_fixture(instance, scope, delivery, cli_mode, variant=variant)
+    configure_revision_fixture(instance, scope, delivery, cli_mode, variant=variant, decision=decision)
     repair_hold = root / "hold-first-repair"
     hold = root / "hold-revision-response"
     revise_hold = root / "hold-first-revise"
-    driver = None
+    driver = trial = None
     events = []
     try:
         if variant == "combined":
@@ -201,10 +208,20 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             hold.touch()
             revise_hold.touch()
         driver = ScriptedDelivery(instance, report, timeout, fixture_events)
-        parent = bb("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
-            "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture",
-            "--prompt", "LOOP_FIXTURE_START", timeout=remaining(driver.deadline))
+        spawn = ("thread", "spawn", "--project", instance.project_id, "--environment", str(instance.checkout),
+                 "--machine", instance.machine["id"], "--provider", "acp-loop-fixture", "--model", "fixture")
+        link = ()
+        if decision == "active":
+            # The owning conversation can itself be a child. Keep its parent out of the delivery.
+            outer = bb(*spawn, "--prompt", "Fixture ready", timeout=remaining(driver.deadline))
+            outer_id = outer.get("thread", outer)["id"]
+            bb("thread", "wait", outer_id, "--status", "idle", "--timeout", "30s", timeout=remaining(driver.deadline))
+            link = ("--parent-thread", outer_id, "--parent-notifications", "off")
+        parent = bb(*spawn, *link, "--prompt", "LOOP_FIXTURE_START", timeout=remaining(driver.deadline))
         parent_id = parent.get("thread", parent)["id"]
+        if link:
+            check("nonRootOwner", bb("thread", "show", parent_id, timeout=remaining(driver.deadline))[
+                "thread"]["parentThreadId"] == outer_id)
         ctx = {"BB_THREAD_ID": parent_id}
         report["milestone"] = "revision-parent-launched"
         driver.parent = parent_id
@@ -238,7 +255,19 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             return decision["id"]
 
         decision_ids = []
-        if variant == "combined":
+        if decision:
+            from bb_decision import DecisionTrial
+            trial = DecisionTrial(decision, driver, check)
+            trial.submit()
+            decision_ids.append(trial.reference["decision"])
+            # Do not let a later archive failure erase the response or its attribution.
+            from bb_trial_evidence import decision_delivery
+            driver.wait("owner-resume", lambda rows: any(e["action"] == "resume-receipt" and
+                        e.get("handoff") == driver.handoff and e.get("predecessor") == trial.reference["run"]
+                        for e in rows), trial.reference["run"])
+            trial.observe_saved(_handoff_record(instance, driver.handoff))
+            trial.summary["delivery"] = decision_delivery(trial.history(), trial.reference)
+        elif variant == "combined":
             ready = driver.wait("repair-clearance", lambda events: next(
                 (e for e in events if e["action"] == "repair-ready"), None))
             runs = list_runs()
@@ -322,7 +351,11 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
             genuine = next(e for e in _events(instance) if e["action"] == "parent-report" and not e.get("injected"))
             driver.wait_name = "closed-replay"
             runs_before_duplicate = len(list_runs())
-            replay_notice("duplicate of genuine completion after closeout", genuine["notice"], "closed-replay", genuine["notification"])
+            if trial:
+                trial.replay_answer()
+            replay_notice("duplicate of genuine completion after closeout",
+                          trial.notice if trial else genuine["notice"], "closed-replay",
+                          trial.reference["run"] if trial else genuine["notification"])
         driver.wait_name, driver.run = "parent-idle", final["notification"]
         bb("thread", "wait", parent_id, "--status", "idle", "--timeout", "30s", context=ctx)
         driver.wait_name = "assertions"
@@ -377,7 +410,7 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         events = _events(instance)
         report["verifyTiming"] = verification_timing(runs, saved, events)
         if variant:
-            check_revisit(variant, runs, saved, events, final, check)
+            check_revisit(variant, runs, saved, events, final, check, composer=bool(trial))
         summary["orderedSteps"] = [phase.lower() for phase in expected_phases]
         summary["acceptedVerifyChecks"] = record.get("checks", [])
         summary["savedDestinationsByRun"] = destinations
@@ -443,9 +476,11 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
         genuine = evidence["parent"]
         counts = report["deliveryCounts"] = verify_delivery(events, genuine, parent_id, submission, runs,
                                                              decisions=expected_decisions, resolutions=resolutions, stopped=stopped,
-                                                             concurrent={run["runId"] for run in runs})
+                                                             concurrent={run["runId"] for run in runs}, composer=bool(trial))
         genuine_notices = counts["acceptedNotices"]
         check("genuineCompletionNotices", genuine_notices == len(runs))
+        if trial:
+            evidence["parent"] = trial.verify(genuine, events, final, runs)
         excluded, owner_inputs = 0, 0
         for role, rows in evidence.items():
             kept = []
@@ -485,11 +520,24 @@ def run_scripted_revision(instance, report, timeout=180, scope="within", deliver
                       for rows in worker_events.values() for e in rows))
         summary["parentWakeUps"] = counts["parentWakeUps"]
         check("noUnplannedInterventions", complete and attribution["count"] == 0
-            and owner_inputs == expected_decisions and excluded == len(summary["controls"]) - owner_inputs)
+            and owner_inputs == expected_decisions - int(bool(trial)) and excluded == len(summary["controls"]) - owner_inputs)
+        if trial:
+            trial.summary["approvals"] = attribution["observedApprovals"]
+            counts.update(renderedPreviews=trial.summary["renderedPreviews"],
+                          humanInputs=trial.summary["humanResponses"], nativeInteractions=counts["nativeInteractions"] + 1,
+                          scriptedOwnerInputs=trial.summary["scriptedResponses"], interventionCount=1)
+            summary.update(interventionCount=1, scriptedOwnerAnswerInputs=trial.summary["scriptedResponses"])
+            trial.later(runs, record)
         report["status"] = "passed"
     except Exception as error:
         if driver is not None:
             driver.freeze(error)
+            if trial:
+                # A failed wait may have captured only part of the decision.
+                try:
+                    trial.observe_saved(_handoff_record(instance, driver.handoff))
+                except (KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error):
+                    pass
         raise
     finally:
         repair_hold.unlink(missing_ok=True)

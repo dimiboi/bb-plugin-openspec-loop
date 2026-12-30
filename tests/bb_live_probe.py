@@ -21,6 +21,12 @@ PHASES = ("Review", "Apply")
 SKILL_WORKFLOWS = {"Revise": "update", "Apply": "apply", "Verify": "verify"}
 
 
+def decision_result(data):
+    subject = data.get("systemMessageSubject") or {}
+    return (data.get("systemMessageKind") == "tool-result-delivered"
+            and subject.get("kind") == "tool-call" and subject.get("toolName") == "openspec_loop_decision")
+
+
 def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
     """Count extra inputs and approvals conservatively; aliases only in output.
 
@@ -28,7 +34,7 @@ def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
     accepted BB request IDs of their matched notices. Approvals without
     actor evidence and pending interactions leave attribution incomplete.
     """
-    items, pending, automated = [], set(), set()
+    items, pending, automated, approvals = [], set(), set(), set()
     known_human, known_other, unknown = 0, 0, 0
     for index, (thread, events) in enumerate(events_by_thread.items()):
         is_parent = (index == 0 if parent is None else thread == parent)
@@ -37,7 +43,11 @@ def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
         for event in events:
             data = event.get("data", {})
             if event.get("type") == "client/turn/requested":
-                if not initial:
+                if decision_result(data):
+                    # Delivery is a system input, separate from the underlying response.
+                    items.append({"role": role, "kind": "decision-result", "actor": "system"})
+                    known_other += 1
+                elif not initial:
                     initial = True
                 elif not (is_parent and data.get("originPluginId") == "openspec-loop"
                           and data.get("requestId") in notice_ids):
@@ -62,12 +72,14 @@ def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
             key = (role, interaction.get("id", interaction.get("interactionId", event.get("seq"))))
             resolution = interaction.get("resolution")
             status = interaction.get("status")
-            if resolution is None and status in ("pending", "requested", "open"):
+            if resolution is None and status in ("pending", "requested", "open", "resolving"):
                 pending.add(key)
                 continue
             pending.discard(key)
             if resolution is None and status not in ("resolved", "approved", "answered"):
                 continue
+            if (resolution or {}).get("decision") in ("allow_once", "allow_for_session", "approved"):
+                approvals.add(key)
             actor = (resolution or {}).get("actor", {})
             # Only positive attribution qualifies as automation. Stock records
             # often omit it; their decision/grantedPermissions alone prove none.
@@ -75,7 +87,11 @@ def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
                 automated.add(key)
             elif key not in seen:
                 seen.add(key)
-                items.append({"role": role, "kind": "interaction-resolution",
+                origin = interaction.get("origin") or {}
+                decision = (origin.get("kind") == "plugin" and origin.get("pluginId") == "openspec-loop"
+                            and origin.get("rendererId") == "openspec-loop-decision"
+                            and (resolution or {}).get("kind") == "plugin_submitted")
+                items.append({"role": role, "kind": "decision-response" if decision else "interaction-resolution",
                               "actor": "human" if isinstance(actor, dict) and actor.get("kind") == "user" else "unknown"})
                 if isinstance(actor, dict) and actor.get("kind") == "user":
                     known_human += 1
@@ -84,7 +100,7 @@ def classify_interventions(events_by_thread, *, parent=None, notice_ids=()):
     return {"count": "unknown" if unknown or pending else known_human + known_other,
             "knownInterventionCount": known_human + known_other,
             "knownHumanCount": known_human, "unknownCount": unknown, "pendingCount": len(pending),
-            "automatedCount": len(automated), "items": items}
+            "automatedCount": len(automated), "observedApprovals": len(approvals), "items": items}
 
 
 def _turns(events, kind):
@@ -130,7 +146,8 @@ def _event_before(first, second):
 def original_notice_request(event):
     data = event.get("data", {})
     return (event.get("type") == "client/turn/requested" and data.get("originPluginId") == "openspec-loop"
-            and data.get("source") == "tell" and data.get("retryOfRequestId") is None
+            and data.get("source") == "tell" and data.get("systemMessageKind") != "tool-result-delivered"
+            and data.get("retryOfRequestId") is None
             and data.get("retryAttempt") is None)
 
 

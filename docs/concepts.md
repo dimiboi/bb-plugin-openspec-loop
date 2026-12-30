@@ -51,7 +51,7 @@ Loop matches the saved acceptance to the exact run, attempt, phase, call and wor
 
 ## Who decides and what changes
 
-The parent compares available options with the agreed brief, accepted plan, evidence and latest authorized answers. It can correct the means within scope. For example, an omitted test for agreed reconnect behavior can lead to a routine plan revision. Choosing new reconnect behavior requires explicit human direction. Native permissions stay in BB.
+The parent compares available options with the agreed brief, accepted plan, evidence and latest authorized answers. It can correct the means within scope. For example, an omitted test for agreed reconnect behavior can lead to a routine plan revision. Choosing new reconnect behavior requires explicit human direction. The parent presents the decision in [the owning conversation](guides/follow-progress.md#answer-in-the-composer). Loop retains the response there for the parent to interpret. A submitted form, a recorded resolution and a worker receiving the answer are three separate events. Native permissions stay in BB.
 
 The worker can propose an artifact change or clarification under either authority. The parent records who answered, interprets the answer and chooses `continue` under existing terms or `revise` to correct the plan. Loop checks the [exact decision set](guides/review-repair-resume.md#resume-with-all-governing-decisions) and reserves one eligible successor. An answer alone starts nothing. A separate observation of plan or canonical drift can still require human direction.
 

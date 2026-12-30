@@ -47,7 +47,19 @@ bb openspec-loop question <run> <attempt> --kind routine|scope --question <text>
 bb openspec-loop question <run> <attempt> --elevate <decision> --json
 ```
 
-Record the actual source and exact nonblank answer once for each question. Use `parent` for the parent's routine judgment and `human` for direction the person supplied. Loop relies on the parent for attribution. The latest authorized answer governs the criterion it amends. The current attempt stays blocked even if the answer arrives before settlement.
+For a human choice the owning parent uses `openspec_loop_decision` with the four saved identifiers (`handoff`, `run`, `attempt`, `decision`), distinct `options` containing an ID, label and consequence, the recommended ID and a rationale. The question appears in the [composer](follow-progress.md#answer-in-the-composer). End the turn when BB detaches the tool. A later result can reach an active turn or start a new one. It is separate from the phase completion notice.
+
+Check exact status against the original request. If the response is ambiguous, ask a focused follow-up using the same tool with the latest `receipt`, a `clarification` and revised alternatives. Otherwise use the receipt to record how the response affects the plan. Loop retains the original words separately.
+
+```text
+bb openspec-loop answer <handoff> <attempt> <decision> --receipt <id> --interpretation <text> --json
+```
+
+After a lost result, use an existing saved receipt even if BB no longer shows the form. If none exists, inspect the last opening. Reuse a pending form. Wait if the outcome is uncertain. After a confirmed interruption, an explicit new request uses the four identifiers and `reopen` with the last opening ID. Keep the decision open on cancellation. Never retry automatically.
+
+For a routine decision or explicit human direction in the owning conversation when rendering is unavailable, record the exact answer directly. Include `--opening <id>` after a prior ended opening and `--interpretation <text>` to explain a human answer. A direct answer cannot supersede a form response.
+
+If a clarification form ended without receiving a response, record the explicit human reply with its opening ID and an interpretation. If the last opening already has a response and a new form is unavailable, first ask a distinct follow-up in the owning conversation. Only after the person answers, use `--source human --opening <id> --clarification <question> --answer <text> --interpretation <text>`. This preserves both responses. Neither route clears Stop or lets the interrupted worker continue. Use `parent` for the parent's routine judgment and `human` for direction the person supplied. Loop relies on the parent for attribution. The latest authorized answer governs the criterion it amends. The current attempt stays blocked even if the answer arrives before settlement.
 
 ```text
 bb openspec-loop answer <handoff> <attempt> <decision> --source parent|human --answer <text> --json

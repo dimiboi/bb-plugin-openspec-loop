@@ -47,7 +47,15 @@ Choose **Open in right panel** on the preview or open the change above the compo
 
 The panel distinguishes queued, attached and running work. Elapsed time starts at the observed turn start. A completed worker can still await confirmation. Check saved outcomes, clearance refusals and blockers alongside current activity and remaining checks. **Open worker** goes to a verified worker when available. Archive confirmation and checkout release are separate facts.
 
-On the original attempt, each decision progresses from **Awaiting an answer** through **Answered, awaiting resume** and **Reserved, awaiting clearance** to **Answer delivered**. These labels survive later calls. The local view omits the private brief, questions, answers, finding text and permission details. Use [exact owner status](../reference/status.md#decision-history) for the request, authority, answer source, chosen operation and linked calls. A waiting label can represent a routine parent decision.
+## Answer in the composer
+
+When the parent needs your direction, use **Answer** in the delivery view to find the original question in the owning conversation's composer. Match the delivery and decision before answering, especially if several changes are open. Compare the consequences and recommendation. Select an option or write a custom answer and submit once. There is no command to run. BB can also display this interaction in a compact child card.
+
+If the form is missing after reload, the parent can [inspect the request](review-repair-resume.md#answer-a-decision-or-stop-a-run). A saved opening alone cannot confirm that a form is still available. Cancellation leaves the decision open. A native BB approval stays in its own interaction.
+
+The original attempt shows whether the question is waiting, a response needs interpretation, the parent has recorded a resolution or the answer is moving to a worker. A routine decision may need only the parent. The local view omits question text, answers, interpretations and private evidence. The parent can inspect the [exact history](../reference/status.md#decision-history).
+
+## Inspect or stop a worker
 
 Use **Draft inspection request** with an empty parent composer or **Copy inspection request** if you already have a draft. Neither action sends a message or runs a command. Review and send the request yourself. It asks the owning parent to run only `bb openspec-loop status <run-id> --json` for the selected attempt and report the evidence. **Status for the current Archive run can reconcile an existing intent and release the checkout** after disk proof and settlement. Status for an earlier attempt leaves that intent alone. The request gives no instruction to advance or resume.
 

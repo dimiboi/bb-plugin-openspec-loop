@@ -242,7 +242,8 @@ def collect_scripted(instance, report):
 SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-apply-revision",
                       "scripted-same-call-validation", "unpaid-parent-guidance-transport")
 REVISIT_VARIANTS = ("combined", "verify", "twice", "unchanged", "clean", "eighth")
-TRIAL_VARIANTS = ("default", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
+DECISION_VARIANTS = ("idle", "active", "cancel", "lost")
+TRIAL_VARIANTS = (*DECISION_VARIANTS, "default", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
 TRIAL_PHASES = ("Review", "Revise", "Apply", "Verify", "Archive")
 
 
@@ -256,7 +257,7 @@ def delivery_details(evidence):
                  "decision-replay", "owner-resume", "revise-clearance", "active-replay",
                  "scope-review", "review-completion", "archive-release", "closed-replay",
                  "parent-idle", "assertions", "repair-clearance", "repair-replay", "repair-inspection",
-                 "progress-stop", "restart", "stale-answer"),
+                 "progress-stop", "restart", "stale-answer", "decision-form", "decision-idle", "later-review", "later-replay"),
         "phase": TRIAL_PHASES,
         "successorPhase": TRIAL_PHASES,
         "successorClearance": ("pending", "gate-error", "cleared"),
@@ -461,6 +462,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
     mode.add_argument("--repair", action="store_true", help="Scripted greeting with a Verify finding and repair")
+    mode.add_argument("--decision", choices=DECISION_VARIANTS,
+        help="Scripted native Verify question via the packaged ACP tool bridge")
     mode.add_argument("--revision", choices=["within", "beyond", "delivered", *REVISIT_VARIANTS],
         help="Scripted real-BB plan revision and repair controls (no paid models)")
     mode.add_argument("--live-revision", action="store_true", help="Opt in to native-parent accepted Apply revision probe")
@@ -484,6 +487,11 @@ def main():
     scenario, scenario_name, variant = None, None, "default"
     if args.repair:
         scenario_name, variant = "scripted-greeting", "repair"
+    elif args.decision:
+        from bb_scripted_revision import run_scripted_revision
+        scenario_name, variant = "scripted-apply-revision", args.decision
+        def scenario(instance, report, timeout):
+            return run_scripted_revision(instance, report, timeout, variant="verify", decision=variant)
     elif args.revision:
         from bb_scripted_revision import run_scripted_revision
         scenario_name, variant = "scripted-apply-revision", args.revision

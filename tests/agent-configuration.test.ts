@@ -18,7 +18,7 @@ test("ordinary parents receive actionable delivery instructions as well as the s
     const config = agentConfiguration({ ...parent, provider: { ...parent.provider, id } });
     assert.equal(config.instructions, parentDeliveryInstructions);
     assert.deepEqual(config.skills, ["openspec-loop"]);
-    assert.deepEqual(config.tools, []);
+    assert.deepEqual(config.tools, ["openspec_loop_decision"]);
   }
   assert.match(parentDeliveryInstructions, /explicit delivery of an agreed OpenSpec Explore brief/);
   assert.match(parentDeliveryInstructions, /agreed named OpenSpec plan/);
@@ -57,11 +57,20 @@ test("other child and plugin sessions receive no parent delivery activation", ()
   for (const ctx of contexts) {
     const config = agentConfiguration(ctx);
     assert.equal(config.instructions, undefined);
-    assert.deepEqual(config.tools, []);
+    assert.deepEqual(config.tools, ["openspec_loop_decision"]);
   }
 });
 
 test("sessions without an environment checkout do not receive parent delivery activation", () => {
-  for (const environment of [null, { ...parent.environment!, path: null }])
-    assert.equal(agentConfiguration({ ...parent, environment }).instructions, undefined);
+  for (const environment of [null, { ...parent.environment!, path: null }]) {
+    const config = agentConfiguration({ ...parent, environment });
+    assert.equal(config.instructions, undefined);
+    assert.deepEqual(config.tools, []);
+  }
+});
+
+test("Loop workers receive only the phase tool, even with a checkout", () => {
+  const origin = { kind: null, pluginId: "openspec-loop" };
+  assert.deepEqual(agentConfiguration({ ...parent, origin, pluginMetadata: { loopWorker: 1 } }).tools, ["openspec_loop_phase"]);
+  assert.deepEqual(agentConfiguration({ ...parent, origin }).tools, []);
 });

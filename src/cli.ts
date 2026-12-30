@@ -14,7 +14,7 @@ const usages = {
   resume: "<handoff-or-run> [--verify-only | --attempt <attempt> --decision <id> [--decision <id> ...] --operation continue|revise [--after-stop]]",
   advance: "<completed-run-id>",
   question: "<run> <attempt> (--kind routine|scope --question <text> --evidence <text> --consequence <text> [--plan-revision] | --elevate <decision>)",
-  answer: "<handoff> <attempt> <decision> (--source parent|human --answer <text> | --adopt <fingerprint> [--answer <explanation>])",
+  answer: "<handoff> <attempt> <decision> (--source parent|human --answer <text> [--interpretation <text>] [--opening <id>] [--clarification <question>] | --receipt <id> --interpretation <text> | --adopt <fingerprint> [--answer <explanation>])",
   resolve: "<handoff> <intent> --observation <digest>",
   phase: "<operation-json>",
 };
@@ -47,6 +47,10 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           checkout: { type: "string" },
           answer: { type: "string" },
           source: { type: "string" },
+          receipt: { type: "string" },
+          opening: { type: "string" },
+          clarification: { type: "string" },
+          interpretation: { type: "string" },
           elevate: { type: "string" },
           kind: { type: "string" },
           question: { type: "string" },
@@ -68,7 +72,8 @@ export function loopCommand(api: ReturnType<typeof loop>) {
         prepare: ["brief", "existing-plan", "store", "checkout"],
         start: ["store", "checkout"], close: ["abandon-unbound"], resolve: ["observation"],
         question: v.elevate !== undefined ? ["elevate"] : ["kind", "question", "evidence", "consequence", "plan-revision"],
-        answer: v.adopt !== undefined ? ["adopt", "answer"] : ["source", "answer"],
+        answer: v.adopt !== undefined ? ["adopt", "answer"] : v.receipt !== undefined
+          ? ["receipt", "interpretation"] : ["source", "answer", "interpretation", "opening", "clarification"],
         resume: v["verify-only"] ? ["verify-only"] : ["attempt", "decision", "operation", "after-stop"],
       };
       const seen = new Set<string>();
@@ -130,9 +135,11 @@ export function loopCommand(api: ReturnType<typeof loop>) {
           });
           break;
         case "answer":
-          if (positionals.length !== 3 || !(v.adopt?.trim() || v.answer?.trim())) throw new Error(help);
-          result = v.adopt === undefined ? api.answer(owner, id, attempt, decision, v.answer!, z.enum(["parent", "human"]).parse(v.source))
-            : await api.adopt(owner, id, attempt, decision, v.adopt, v.answer);
+          if (positionals.length !== 3 || !(v.adopt?.trim() || v.answer?.trim() || v.receipt?.trim() && v.interpretation?.trim()))
+            throw new Error(help);
+          result = v.adopt !== undefined ? await api.adopt(owner, id, attempt, decision, v.adopt, v.answer)
+            : await api.answer(owner, id, attempt, decision, v.answer, v.receipt ? "human" : z.enum(["parent", "human"]).parse(v.source),
+              { receipt: v.receipt, interpretation: v.interpretation, opening: v.opening, clarification: v.clarification, projectId: ctx.projectId });
           break;
         case "resolve":
           if (positionals.length !== 2 || !v.observation) throw new Error(help);

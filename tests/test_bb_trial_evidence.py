@@ -95,3 +95,82 @@ class TrialEvidenceTests(unittest.TestCase):
         events.append(event("client/turn/requested", 4))
         self.assertEqual(interaction_counts(classify_interventions({"parent": events}), True, 2, 3),
                          dict(scriptedOwnerInputs=2, injectedNoticeInputs=3))
+
+
+class DecisionEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.reference = dict(handoff="delivery", run="execution", attempt="first",
+                              decision="question", receipt="opening")
+        self.request = event("client/turn/requested", 4, requestId="response", source="tell",
+            initiator="system", systemMessageKind="tool-result-delivered",
+            systemMessageSubject=dict(kind="tool-call", toolName="openspec_loop_decision"),
+            target=dict(kind="new-turn"), input=[dict(type="text", text="BB message\n\n" + json.dumps(self.reference))])
+        self.rows = [self.request, event("turn/started", 5),
+                     event("turn/input/accepted", 6, clientRequestId="response")]
+
+    def test_receipt_is_neither_a_completion_nor_an_unattributed_wake(self):
+        from bb_trial_evidence import decision_delivery
+        from bb_live_probe import original_notice_request
+        self.assertEqual(decision_delivery(self.rows, self.reference), "idle")
+        other = event("client/turn/requested", 3, requestId="other", target={"kind": "new-turn"})
+        for rows in [self.rows[:2], self.rows[1:], self.rows * 2, [other, *self.rows],
+                     [*self.rows, event("client/turn/rejected", 7, requestId="response")]]:
+            self.assertEqual(decision_delivery(rows, self.reference), "unknown")
+        self.assertEqual(decision_delivery(self.rows, {**self.reference, "receipt": "stale"}), "unknown")
+        self.request["data"]["originPluginId"] = "openspec-loop"
+        self.assertFalse(original_notice_request(self.request))
+        self.rows[1] = event("turn/started", 2)
+        self.request["data"]["target"] = {"kind": "auto"}
+        self.assertEqual(decision_delivery(self.rows, self.reference), "active")
+        self.request["data"]["initiator"] = "user"
+        self.assertEqual(decision_delivery(self.rows, self.reference), "unknown")
+
+    def test_decision_is_an_intervention_even_if_tool_result_was_delivered(self):
+        import json
+        from bb_live_probe import classify_interventions
+        start = event("client/turn/requested", 1, requestId="start")
+        interaction = dict(id="private-id", status="resolved", resolution={"kind": "plugin_submitted"},
+            origin=dict(kind="plugin", pluginId="openspec-loop", rendererId="openspec-loop-decision"))
+        submit = event("system/interaction/lifecycle", 2, interaction=interaction)
+        attribution = classify_interventions({"owner": [start, submit, self.request]})
+        self.assertEqual(attribution["count"], "unknown")
+        self.assertEqual([item["kind"] for item in attribution["items"]], ["decision-response", "decision-result"])
+        self.assertNotIn("private-id", json.dumps(attribution))
+        self.assertNotIn("opening", json.dumps(attribution))
+
+    def test_native_approvals_stay_separate_from_responses_and_actor_evidence(self):
+        from bb_live_probe import classify_interventions
+        grant = event("system/interaction/lifecycle", 1, interaction={
+            "id": "permission", "status": "resolved", "resolution": {"decision": "allow_once"}})
+        denied = event("system/interaction/lifecycle", 2, interaction={
+            "id": "refused", "status": "resolved", "resolution": {"decision": "deny"}})
+        attribution = classify_interventions({"owner": [grant, grant, denied, self.request]})
+        self.assertEqual(attribution["observedApprovals"], 1)
+        self.assertEqual(attribution["count"], "unknown")
+        self.assertEqual(attribution["knownHumanCount"], 0)
+
+    def test_partial_decision_trace_survives_missing_starter_and_later_failure(self):
+        from bb_decision import DecisionTrial
+        from types import SimpleNamespace
+        import json
+        report = {}
+        trial = DecisionTrial("idle", SimpleNamespace(instance=None, report=report), None)
+        trial.reference = self.reference
+        trial.value = {"opening": "opening", "text": "Private greeting"}
+        record = dict(id="delivery", decisions=[dict(id="question", run="execution", attempt="first",
+            presentations=[dict(openings=[dict(opening="opening", response=dict(source="composer",
+                receipt="opening", text="Private greeting"))])],
+            source="human", answer="Private greeting", receipt="opening", interpretation="Private meaning",
+            reserved=dict(run="next", attempt="second", call="call"))],
+            executions=[dict(id="next", attempt="second", call="call", phase="Revise")])
+        trial.observe_saved(record)
+        self.assertEqual(report["decision"]["delivery"], "unknown")
+        self.assertEqual(report["decision"]["renderedForms"], "unavailable")
+        for key in ["receipts", "resolutions", "resumptions"]:
+            self.assertEqual(report["decision"][key], 1)
+        self.assertNotIn("Private", json.dumps(report))
+        other = DecisionTrial("idle", SimpleNamespace(instance=None, report={}), None)
+        other.reference, other.value = self.reference, trial.value
+        other.observe_saved({**record, "id": "later"})
+        self.assertEqual(other.summary["receipts"], "unknown")

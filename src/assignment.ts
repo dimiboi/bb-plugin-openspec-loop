@@ -11,7 +11,7 @@ const reviewDirectionParts = [
   "Report as findings any tracked task whose acceptance needs the change to be archived first, with the expected correction to sequence the work so the check passes before archive or move it to the plan's workflow follow-up.",
 ];
 
-const beginInstructions = "Call openspec_loop_phase begin with handoff, attempt and phase. Obtain clearance before accessing the change. Wait read-only if pending. Successful begin supplies the pinned workspace, selected skill, prior accepted outcomes, owner answers and any pending revision. Resolve outcome references to acceptanceId when present, otherwise to call in accepted.";
+const beginInstructions = "Call openspec_loop_phase begin with handoff, attempt and phase. Obtain clearance before accessing the change. Wait read-only if pending. Successful begin supplies the pinned workspace, selected skill, prior accepted outcomes, owner answers and any pending revision. Read each human response and the parent's interpretation together. Preserve unaffected criteria and refer ambiguity to the parent before acting. Resolve outcome references to acceptanceId when present, otherwise to call in accepted.";
 
 const preparedScopeInstructions = "When begin supplies an original brief, check the plan against its agreed outcome, constraints and acceptance criteria. " +
   "Use the recorded owner answers in order. The latest authorized direction governs where it changes the brief or an earlier answer. Preserve unaffected criteria. " +

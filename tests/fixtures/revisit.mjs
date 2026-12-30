@@ -25,7 +25,14 @@ const omission = { location: "tasks.md", evidence: "No explicit regression case 
 const routine = { kind: "routine", planRevision: true, question: "Add the missing plain-text regression case?",
   evidence: omission.evidence, consequence: "Revise the test plan while preserving both greeting modes." };
 
-export function revisit(variant, stage, runId, checkout, clearance, log) {
+const welcome = {
+  kind: "scope", planRevision: true,
+  question: "Which salutation should --welcome print before the name? Choose one or enter one to four words in English letters (40 characters at most, different from Hello).",
+  evidence: "The agreed CLI covers only plain and JSON output. A requested alternate greeting needs a product choice.",
+  consequence: "Add --welcome as a third mode and preserve plain and JSON output.",
+};
+
+export function revisit(variant, stage, runId, checkout, clearance, log, composer = false) {
   const { accepted, evidence, answers, rechecks, workspace } = clearance;
   // Resolve by exact call, including after a detour through independent Review.
   const calls = new Map(accepted.map(a => [a.acceptanceId ?? a.call, a]));
@@ -37,6 +44,9 @@ export function revisit(variant, stage, runId, checkout, clearance, log) {
       ({ call, run, attempt, child, phase, result, match, acceptanceId })) });
   const file = join(workspace.changeDir, "tasks.md");
   const tasks = readFileSync(file, "utf8");
+  const delta = join(workspace.changeDir, "specs/greeting/spec.md");
+  const phrase = composer && answers[0]?.answer.trim();
+  const greeting = phrase + ", Ada!";
   const next = reason => ({ result: { destination: "next", reason, findings: [], checks: [] } });
   if (stage === "Review") {
     if (variant === "combined" && !tasks.includes(keyTask)) {
@@ -45,6 +55,11 @@ export function revisit(variant, stage, runId, checkout, clearance, log) {
           expected: keyTask }] } };
     }
     if (answers.length) assert.ok(tasks.includes(plainTask));
+    if (phrase) {
+      const plan = readFileSync(delta, "utf8");
+      assert.ok(plan.includes("sole field is message") && plan.includes("Hello, Ada!") &&
+        plan.includes("--welcome") && plan.includes(greeting) && tasks.includes(greeting));
+    }
     return next("Compared both output contracts and the test plan.");
   }
   if (stage === "Revise") {
@@ -52,6 +67,17 @@ export function revisit(variant, stage, runId, checkout, clearance, log) {
     assert.equal(task, answers.length ? plainTask : keyTask);
     assert.ok(!tasks.includes(task));
     appendFileSync(file, "- [ ] " + task + "\n");
+    if (phrase) {
+      appendFileSync(file, "- [ ] Verify that --welcome Ada prints " + greeting + "\n");
+      appendFileSync(delta, `
+### Requirement: Alternate greeting
+The CLI SHALL support --welcome without changing plain or JSON output.
+
+#### Scenario: Explicit alternate greeting
+- **WHEN** invoked as \`greet --welcome Ada\`
+- **THEN** stdout is \`${greeting}\` followed by a newline
+`);
+    }
     return next("Added the missing acceptance case.");
   }
 
@@ -76,6 +102,11 @@ export function revisit(variant, stage, runId, checkout, clearance, log) {
     if (variant === "unchanged" || variant === "eighth" || (variant === "combined" && !rounds) ||
         (variant === "verify" && !answers.length))
       candidate = incorrect(variant === "eighth" && rounds ? "greeting" + (rounds + 1) : "greeting");
+    if (phrase) {
+      candidate = source.replace("if (json) args.shift();",
+        "const alternate = args[0] === '--welcome';\nif (json || alternate) args.shift();")
+        .replace("Hello,", "${alternate ? " + JSON.stringify(phrase) + " : 'Hello'},");
+    }
     writeFileSync(implementation, candidate);
     if (variant === "combined" && !answers.length)
       return { decision: routine, result: { destination: "escalate", reason: omission.evidence, findings: [], checks: [] } };
@@ -103,9 +134,10 @@ export function revisit(variant, stage, runId, checkout, clearance, log) {
       expected: "Return " + JSON.stringify(error.expected) + " for the JSON greeting." };
     const findings = plan ? [finding, omission] : [finding];
     log("assertion-failed", { runId, findings, allChecked: true, mistaken });
-    return { ...(plan && { decision: routine }), result: { destination: plan ? "escalate" : "iterate",
+    return { ...(plan && { decision: composer ? welcome : routine }), result: { destination: plan ? "escalate" : "iterate",
       reason: plan ? omission.evidence : "The JSON greeting assertion failed.", findings,
       checks: ["node greet.mjs --json Ada"] } };
   }
+  if (phrase) assert.equal(greetingCommand(checkout, runId, log, "greet.mjs", "--welcome", "Ada"), greeting + "\n");
   // Fall through to the ordinary full Verify checks.
 }

@@ -76,7 +76,7 @@ def verification_timing(attempts, acceptances, events):
         return "unavailable"
 
     durations, overlap, latest = [], 0, 0
-    commands = {"greet.mjs --json Ada": "json", "greet.mjs Ada": "plain",
+    commands = {"greet.mjs --json Ada": "json", "greet.mjs Ada": "plain", "greet.mjs --welcome Ada": "welcome",
                 "greet.mjs": "missing-name", "--test greet.test.mjs": "tests"}
     indices = {run["runId"]: index for index, run in enumerate(runs, 1)}
     records = [e for e in events if e["action"] == "verify-command" and e["runId"] in indices]
@@ -117,3 +117,34 @@ def interaction_counts(attribution, complete, owner_inputs=0, injected=0):
             nativeInteractions=attribution["automatedCount"] + sum(
                 item["kind"] == "interaction-resolution" for item in attribution["items"]))
     return totals
+
+
+def decision_delivery(events, reference):
+    """Match the exact returned receipt to a BB input, independently of phase notices."""
+    import json
+    from bb_live_probe import accepted_notice, decision_result, starting_notice
+
+    def matches(data):
+        if not (decision_result(data) and data.get("initiator") == "system" and data.get("source") == "tell"
+                and data.get("retryOfRequestId") is None and data.get("retryAttempt") is None):
+            return False
+        parts = data.get("input") or []
+        if len(parts) != 1 or parts[0].get("type") != "text":
+            return False
+        # The pinned BB release separates its heading and the tool's JSON with a blank line.
+        try:
+            return json.loads(parts[0]["text"].partition("\n\n")[2]) == reference
+        except (KeyError, AttributeError, ValueError):
+            return False
+
+    candidates = [e for e in events if e["type"] == "client/turn/requested" and matches(e["data"])]
+    if len(candidates) != 1:
+        return "unknown"
+    request, = candidates
+    match = accepted_notice(events, request)
+    if not match or any(e["type"] == "client/turn/rejected" and
+                        e["data"].get("requestId") == request["data"]["requestId"] for e in events):
+        return "unknown"
+    if match["steered"] and (request["data"].get("target") or {}).get("kind") == "auto":
+        return "active"
+    return "idle" if starting_notice(events, match) else "unknown"
