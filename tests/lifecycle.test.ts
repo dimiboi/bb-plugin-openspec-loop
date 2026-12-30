@@ -1937,20 +1937,33 @@ test("settlement retains a denial even when another interaction is pending", asy
   assert.equal(f.dispatches.length, 2);
 });
 
-for (const timing of ["before", "during"] as const) {
-  test("Stop " + timing + " the resume snapshot preserves observed drift after restoration", async t => {
+function holdPeerArchive(f: ReturnType<typeof harness>) {
+  const { record } = f.store.create({ ...target, owner: "other",
+    workspace: { ...workspace, checkout: "/other", changeDir: workspace.changeDir + "-other" } },
+    { change: "feature-other" });
+  f.db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)")
+    .run(record.hostId, record.workspace.planningRoot, record.id, "peer-intent");
+  return record.id;
+}
+
+for (const [timing, held] of [["before", false], ["during", false], ["during", true]] as const) {
+  const when = timing + " the resume snapshot" + (held ? " with a peer Archive hold" : "");
+  test("Stop " + when + " preserves observed drift after restoration", async t => {
     const { f, id, scope, run } = await answeredApply(t);
     const peer = f.reload();
     const before = current(f, id);
     const resume = (afterStop: boolean) => f.reload().resume("parent", run, false,
       { ...scope, operation: "continue", afterStop });
+    let hold: string | undefined;
     if (timing === "before") await peer.stop("parent", run);
     f.hooks.snapshot = async () => {
       delete f.hooks.snapshot;
       if (timing === "during") await peer.stop("parent", run);
+      if (held) hold = holdPeerArchive(f);
       return { ...f.snapshots.value, full: "unapproved", meaning: "changed plan" };
     };
-    await assert.rejects(resume(timing === "before"), /decision|changed concurrently/);
+    await assert.rejects(resume(timing === "before"), /Owner decision required/);
+    if (hold) assert.equal(f.db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=?").run(hold).changes, 1);
     await assert.rejects(resume(true), /observed drift/);
     const saved = current(f, id);
     assert.equal(saved.ownerStopped, true);
@@ -2296,6 +2309,28 @@ for (const mode of ["advance", "verify-only"] as const) {
     assert.equal(saved.decisions?.at(-1)?.origin, "drift");
     assert.equal(currentExecution(saved)?.dispatchedAt, undefined);
     assert.equal(f.dispatches.length, count);
+  });
+}
+
+for (const held of [true, false]) {
+  test("Apply drift " + (held ? "with" : "without") + " a peer Archive hold", async t => {
+    const { f, id } = await reviewed(t);
+    const { args: { attempt } } = await advanceTo(f, id, "apply");
+    const { thread } = await runPhase(f, id);
+    let reads = 0;
+    f.hooks.snapshot = () => {
+      if (++reads === 1 && held) holdPeerArchive(f);
+      return { ...f.snapshots.value, full: "unapproved", meaning: "changed plan" };
+    };
+    const submit = phaseCall(f, thread, { action: "result", handoff: id, attempt, phase: "Apply", result: accepted });
+    if (held) await assert.rejects(submit, /Owner decision required/);
+    else assert.deepEqual(await submit, { accepted: true });
+    const saved = current(f, id);
+    assert.equal(saved.decisions?.[0].fingerprint, "unapproved");
+    assert.equal(reads, held ? 1 : 2);
+    assert.equal(saved.acceptances?.length, held ? 1 : 2);
+    assert.equal(saved.applied, undefined);
+    assert.equal(f.dispatches.length, 2);
   });
 }
 

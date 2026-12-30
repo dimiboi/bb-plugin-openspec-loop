@@ -737,20 +737,19 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     current,
     currentPhase,
     updatePhase,
-    retainDrift(expected: Record, applyResult: LiveDispatch | undefined, append: (row: Record) => boolean) {
-      return writeChecked(() => get(expected.id), row => {
-        const source = currentExecution(expected), latest = currentExecution(row);
-        if (row.closed || row.intent || !source || latest?.id !== source.id ||
-            latest.attempt !== source.attempt || latest.call !== source.call ||
-            !isDeepStrictEqual(row.revisionBaseline ?? row.reviewed, expected.revisionBaseline ?? expected.reviewed))
-          throw evidenceChanged(expected);
-        // A Stop or answer can invalidate the action without invalidating the observation.
-        // Only the exact live Apply call may keep reporting a result after the write.
-        const live = applyResult && samePhase(row, expected, applyResult);
-        if (!append(row)) throw evidenceChanged(expected);
-        return live ? row : undefined;
-      });
-    },
+    retainDrift: db.transaction((expected: Record, applyResult: LiveDispatch | undefined, append: (row: Record) => boolean) => {
+      const row = get(expected.id);
+      const source = currentExecution(expected), latest = currentExecution(row);
+      if (row.closed || row.intent || !source || latest?.id !== source.id ||
+          latest.attempt !== source.attempt || latest.call !== source.call ||
+          !isDeepStrictEqual(row.revisionBaseline ?? row.reviewed, expected.revisionBaseline ?? expected.reviewed))
+        throw evidenceChanged(expected);
+      // Stop, a concurrent answer or a peer Archive hold can block work while the observation still stands.
+      const live = applyResult && samePhase(row, expected, applyResult) && !archiveHold(row.hostId, row.workspace.planningRoot);
+      if (!append(row)) throw evidenceChanged(expected);
+      save(row);
+      return live ? row : undefined;
+    }).immediate,
     close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
       const row = get(expected.id);
       if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");
