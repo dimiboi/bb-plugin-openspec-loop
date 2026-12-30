@@ -12,7 +12,7 @@ import {
   completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
   type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
-import { delegation, matchesPhaseDispatch, mayAdvance, mayDispatch, type Path } from "./transition-policy.ts";
+import { delegation, matchesPhaseDispatch, mayAdvance, mayClear, mayDispatch, type Path } from "./transition-policy.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export { matchesPhaseDispatch };
@@ -582,6 +582,14 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   function updatePhase<T>(expected: Record, proof: LiveDispatch, fn: (r: Record) => T) {
     return writeChecked(() => currentPhase(expected, proof), fn);
   }
+  // A new clearance. `currentPhase` holds the live dispatch on the read and fresh rows, then the policy decides on the
+  // fresh row before `change` records the grant.
+  function grantClearance<T>(expected: Record, proof: LiveDispatch, change: (r: Record) => T) {
+    return updatePhase(expected, proof, r => {
+      if (mayClear(r, "clear")) throw new EvidenceConflict("No current delegation from " + currentExecution(r)!.predecessor);
+      return change(r);
+    });
+  }
   // The advance reservation. An advance acts only on the completed run it was authorized for: a stop or successor
   // that landed meanwhile wins. The policy decides on the fresh row before `change` reserves the successor.
   function reserveAdvance<T>(expected: Record, run: string, by: Path, change: (r: Record) => T) {
@@ -784,6 +792,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     current,
     currentPhase,
     updatePhase,
+    grantClearance,
     retainDrift: db.transaction((expected: Record, applyResult: LiveDispatch | undefined, append: (row: Record) => boolean) => {
       const row = get(expected.id);
       const source = currentExecution(expected), latest = currentExecution(row);

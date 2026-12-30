@@ -1995,8 +1995,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         if (before.full !== r.clearance.before.full && !r.intent)
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
-        records.updatePhase(r, final.proof, (v) => {
-          if (direct.trigger === "delegated") requireDelegation(v, direct.predecessor);
+        records.grantClearance(r, final.proof, (v) => {
           if (firstDecision) {
             checkBoundDecisions(v, before);
             for (const d of governing(v)) d.delivered = { run: direct.id, attempt: direct.attempt, call: call.id, at: Date.now() };
