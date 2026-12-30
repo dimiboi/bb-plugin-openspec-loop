@@ -403,8 +403,10 @@ for (const denied of [true, false]) {
   });
 }
 
-for (const changed of [true, false]) {
-  test("drift receipt when inputs " + (changed ? "change" : "match") + " during environment lookup", async t => {
+for (const change of ["inputs", "parent", "none"] as const) {
+  const timing = change === "parent" ? "the parent moves during the snapshot"
+    : "inputs " + (change === "inputs" ? "change" : "match") + " during environment lookup";
+  test("drift receipt when " + timing, async t => {
     const f = harness(t);
     const { handoff } = (await f.api.start("parent", request))!;
     const next = { destination: "next", reason: "Ready" };
@@ -415,21 +417,27 @@ for (const changed of [true, false]) {
     await phaseCall(f, thread, { handoff, attempt, phase: "Apply", action: "result", result: next });
     const [drift] = current(f, handoff).decisions!;
     assert.equal(drift.origin, "drift");
-    let lookups = 0;
+    const observations: string[] = [];
     Object.assign(f.bb, { ui: { requestInput: async ({ payload }: { payload: { opening: string } }) => {
       f.hooks.environment = () => {
-        lookups++;
-        if (changed) f.snapshots.value = { ...f.snapshots.value, full: "newer inputs" };
+        observations.push("environment");
+        if (change === "inputs") f.snapshots.value = { ...f.snapshots.value, full: "newer inputs" };
+      };
+      f.hooks.snapshot = () => {
+        observations.push("snapshot");
+        if (change === "parent") f.hooks.thread = id => id === "parent" ? { environmentId: "moved" } : {};
+        return f.snapshots.value;
       };
       return { outcome: "submitted", value: { opening: payload.opening, option: "utc" } };
     } } });
     const receipt = f.api.present({ handoff, attempt, run: h.run.id, decision: drift.id, ...choices }, context);
-    if (changed) await assert.rejects(receipt, /Inputs changed/);
+    if (change === "inputs") await assert.rejects(receipt, /Inputs changed/);
+    else if (change === "parent") await assert.rejects(receipt, /no longer in the pinned project and environment/);
     else await receipt;
     const saved = current(f, handoff);
     const openings = saved.decisions![0].presentations![0].openings;
-    assert.equal(lookups, 1);
-    assert.equal(openings.filter(o => o.response).length, changed ? 0 : 1);
+    assert.deepEqual(observations, change === "none" ? ["environment", "snapshot", "environment"] : ["environment", "snapshot"]);
+    assert.equal(openings.filter(o => o.response).length, change === "none" ? 1 : 0);
     assert.equal(saved.answers, undefined);
     assert.equal(f.dispatches.length, 2);
   });

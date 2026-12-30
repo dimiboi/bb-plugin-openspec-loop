@@ -2361,8 +2361,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       }
       const gate = await launchGate(r);
       if (gate) throw new Error(gate);
-      if (d.origin === "drift" && (await host.call("snapshot", r.workspace, options(r))).full !== d.fingerprint)
-        throw new Error("Inputs changed since the observed drift decision " + d.id);
+      if (d.origin === "drift") {
+        // Observe the fingerprint at the snapshot, with matching BB context on both sides.
+        if ((await host.call("snapshot", r.workspace, options(r))).full !== d.fingerprint)
+          throw new Error("Inputs changed since the observed drift decision " + d.id);
+        const after = await launchGate(r);
+        if (after) throw new Error(after);
+      }
     }),
     async adopt(owner: string, id: string, attempt: string, decisionId: string, fingerprint: string, explanation?: string) {
       const r = records.owner(owner, id);
