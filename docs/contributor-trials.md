@@ -13,12 +13,15 @@ Run the packaged control with the full BB 0.52.0 package. Each case uses a priva
 
 ```sh
 sh tests/pinned-node.sh python3 tests/review-integration.py --case review
+sh tests/pinned-node.sh python3 tests/review-integration.py --case lost-admission
 sh tests/pinned-node.sh python3 tests/review-integration.py --case matching
 sh tests/pinned-node.sh python3 tests/review-integration.py --case conflict
 sh tests/pinned-node.sh python3 tests/review-integration.py --case stop
 ```
 
-The Review case checks a direct named start for the worker’s environment, selection, inherited permissions and exact completion notice. It then promotes a preparation whose plan omits one criterion. The deterministic worker supplies a located finding and requests authority to change a different criterion twice. The case records and resumes both decisions, restarting the disposable BB server and host daemon after the first answer. It checks the original brief, ordered answers, the repaired plan and the evolved evidence through first Apply clearance. It checks actual BB dispatch input, clearance, diagnostics and delivery reports for the brief boundary and preservation of the worker’s paraphrased evidence.
+The Review case checks a direct named start, the standalone handoff directive in the launch turn and the worker’s environment, selection and inherited permissions. It verifies that the exact completion notice woke the parent and compares the selected delivery entry with the accepted Review. It then promotes a preparation whose plan omits one criterion. The deterministic worker supplies a located finding and requests authority to change a different criterion twice. The case records and resumes both decisions, restarting the disposable BB server and host daemon after the first answer. It checks the original brief, ordered answers, the repaired plan and the evolved evidence through first Apply clearance. It checks actual BB dispatch input, clearance, diagnostics and delivery reports for the brief boundary and preservation of the worker’s paraphrased evidence.
+
+The `lost-admission` control discards the first start command’s output before the parent can read it. The driver restarts the server and host after Review and finds the original handoff in the composer’s saved list. It compares the delivery view with owner status, confirms one dispatch and checks that BB recorded no assistant preview. This control never resends start.
 
 The Archive cases drop the helper reply and verify one invocation, the disposition and whether settlement permits release. All cases check service and worker shutdown, closed ports and scratch removal.
 
@@ -30,14 +33,16 @@ Run the [15 cases](../tests/stock-integration.py) serially with the same pinned 
 sh tests/pinned-node.sh npm run test:stock
 ```
 
-The matrix installs Loop from the checkout in a private BB server and host for each control. It verifies Workflows is disabled and checks for attempted CLI, RPC and worker dispatch access. It compares retained Loop attempts with BB spawn requests, worker events and independent native invocation counts. Each case prints a JSON result with its observed progress and teardown status. The [hosted job runner](../.github/verify.sh) also runs the packaged Review and lost Archive reply controls under the existing job names.
+The matrix installs Loop from the checkout in a private BB server and host for each control. It verifies Workflows is disabled and checks for attempted CLI, RPC and worker dispatch access. It compares retained Loop attempts with BB spawn requests, worker events and independent native invocation counts. Each case prints a JSON result with its observed progress and teardown status. The [hosted job runner](../.github/verify.sh) also runs the packaged Review, lost admission and lost Archive reply controls under the existing job names.
 
 ## Deterministic trials
 
 The trials install the selected Loop package with Workflows disabled and fail if it attempts to use a Workflows route. Use the pinned Node version and a full BB app package as described in the [test environment](../CONTRIBUTING.md#test-environment).
 
 ```sh
+sh tests/pinned-node.sh npm run test:harness
 sh tests/pinned-node.sh npm run test:trial -- --source . --report /var/tmp/loop-greeting.json
+sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-repair.json --repair
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-brief.json --brief-delivery
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-guidance.json --brief-guidance-control
 sh tests/pinned-node.sh npm run test:trial -- --report /var/tmp/loop-revision.json --revision within
@@ -62,6 +67,27 @@ failure. The report retains compact partial evidence without provider transcript
 credentials or local filesystem paths. A failure returns exit code 1. Blocked or
 inconclusive execution returns 2. Usage that BB cannot establish is `unavailable`.
 
+### Compare a transcript with the delivery
+
+The ordinary greeting and brief controls expect two visible assistant messages. The first includes the one winning start directive on a line of its own. The last reports confirmed archive and checkout release. Review, Apply, Verify and Archive each have their own notice and exact parent advance. The parent records each handling decision in a private fixture trace and ends routine turns quietly. The `fresh` stock case separately requests one status report and ongoing chat updates.
+
+Use `--repair` to exercise a longer delivery without intervention. The first Apply writes the wrong JSON key. Verify runs the CLI, reports that finding and requests repair. A new Apply fixes the key and an independent Verify checks both output modes before Archive. The hosted `trial-greeting` check runs both variants with separate reports.
+
+Read `deliveryCounts` in the local report or the sanitized command summary. The counts come from independent observations.
+
+| Count | Evidence |
+| --- | --- |
+| `receivedDirectives` | Preview instructions in parent command receipts, including any unexpected extra instructions. |
+| `assistantMessages`, `assistantDirectives`, `finalDispositions` | Completed BB assistant messages, directive occurrences and final messages. The driver checks the exact handoff, matching notice turn and expected message text. |
+| `renderedPreviews` | The CLI harness leaves this `unavailable`. Only a separate browser observation can establish rendering. |
+| `fixtureReports`, `advanceReceipts`, `advanceFailures`, `settlementRechecks` | Genuine notice handling records and actual CLI outcomes. A concurrent batch can have two outcomes for one notice. Further calls must be serial checks of the same settling run. |
+| `acceptedNotices`, `parentWakeUps`, `workerTurns` | Saved Loop sends linked to BB requests and acceptances, notices proven to start a parent turn, and completed worker turns. A notice accepted during an active turn counts only as delivery. |
+| `injectedReports`, `injectedAdvances`, `ownerResumes`, `interventionCount` | Tagged replay controls, explicit resumes and interventions. Each scripted answer and resume counts as one intervention. Injected replays count separately. |
+
+Missing transcript or rendering evidence stays `unavailable`. Deterministic ACP verifies the scripted protocol. It cannot establish how a native model would behave.
+
+For rendered evidence, use a private BB instance with the packaged plugin and [follow the delivery](guides/follow-progress.md). Count distinct previews in the original conversation, once per handoff across remounts. Open the same delivery from chat and above the composer. Select a past attempt, let a successor run, reload, and compare the selected run and verified worker link with exact owner status. Check that the open list still finds the delivery in a long conversation and after a lost reply. Repeat alongside ordinary Workflows, checking separate tabs, workers and Stop targets. Record observed and unavailable checks and teardown separately. Never infer a rendered view from an RPC response.
+
 ### Diagnose a stalled delivery
 
 The greeting, scripted brief delivery and revision trials use `--timeout` (180 seconds by default) for each stretch of work between driver actions. The clock starts before spawning the parent, releasing a worker hold or sending an owner instruction. Consecutive observations share the remaining time. For example, waiting for submission and then for Apply to accept a revision uses one budget. An injected duplicate has its own acknowledgement deadline and cannot extend delivery.
@@ -71,7 +97,7 @@ When a trial fails and reaches reporting, the command prints a sanitized JSON su
 | Observation | Interpretation |
 | --- | --- |
 | `notice` and `accepted` | BB requested a genuine completion turn and the parent accepted its input. An injected replay is counted separately under `injected`. |
-| `fixtureReport` and `reply` | The fixture recorded its decision and BB recorded a parent reply. A trace alone cannot establish reply delivery. |
+| `fixtureReport` and `reply` | The fixture recorded its decision and BB recorded a parent reply. A trace alone cannot establish reply delivery. A quiet successor normally has no reply. |
 | `successor` | The saved execution chain links a new run to this exact predecessor and handoff, even if a command reply was lost. Look at that next run before diagnosing a dispatch stall. |
 | `successorPhase`, `successorStatus` and `successorClearance` | These describe the linked worker separately from the completed run. The last observed clearance was pending, the command failed (`gate-error`), or the worker cleared. A command error alone cannot identify its cause. |
 | `category` and `checkoutReleased` | A `settlement` blocker ends the trial with the checkout held. Only `settling` progress permits a brief same-ID recheck within the remaining budget and Loop's ten-minute window. Successful closeout requires both `confirmed-archive` and release. |
@@ -85,7 +111,7 @@ After an owner resume, a linked run can fail before its worker receives clearanc
 
 ### Diagnose packaged settlement failures
 
-The `archive-dispatch` case expects `failedDispatch` in Archive on its own reserved run and preview with zero Archive worker launches, zero native invocations and a held checkout. Once the full predecessor chain settles, one explicit ordinary close releases the checkout. The uncertain dispatch and unsettled predecessor controls keep it held. The `apply-drift` case expects one native Archive invocation and a released checkout on the chain started by the explicit resume. Both waits follow the exact predecessor and per-phase attempt from Loop's binding reports. A matching hard `settlement` report ends the wait promptly. `settling` still allows a later confirmation and release for the same run within the original deadline.
+The `archive-dispatch` case expects `failedDispatch` in Archive on its own reserved run, a matching rejection in delivery history, zero Archive worker launches, zero native invocations and a held checkout. Once the full predecessor chain settles, one explicit ordinary close releases the checkout. The uncertain dispatch and unsettled predecessor controls keep it held. The `apply-drift` case expects one native Archive invocation and a released checkout on the chain started by the explicit resume. Both waits follow the exact predecessor and per-phase attempt from Loop's binding reports. A matching hard `settlement` report ends the wait promptly. `settling` still allows a later confirmation and release for the same run within the original deadline.
 
 Both waits require a complete trace for success. A partial append can finish within the original deadline. A blocker in the readable prefix still ends the wait. If the trace exceeds 1 MiB and no earlier failure is established, the case fails with `trace-oversize`. An unreadable poll leaves `trace` unavailable and preserves the last verified progress.
 
@@ -138,7 +164,10 @@ The native Codex parent receives one request to deliver the prepared greeting ch
 
 Use `--live` for the parent wake-up probe. The intended selection is Codex `gpt-6-luna`, medium reasoning for the parent and
 low reasoning for two children, with ordinary service. The single assignment
-authorizes one Review and its first Apply successor. A bounded fixture barrier
+authorizes one Review and its first Apply successor. It requests the initial Review
+preview once, quiet advance with the completed Review run ID and the Apply
+outcome without another advance. The verdict still measures wake-up and
+continuation. A bounded fixture barrier
 releases the Review check only after the parent ends its launch turn and BB observes the worker start the check. The driver sends one initial parent assignment. The driver stops excess dispatches or a timed-out trial.
 `--timeout` accepts 10–300 seconds. These work limits are not a monetary ceiling.
 

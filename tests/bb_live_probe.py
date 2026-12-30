@@ -607,11 +607,13 @@ def run_live(instance, report, timeout=180):
                                                 "selection": CHILD})
         assignment = instance.root / "live-assignment.txt"
         assignment.write_text(
-            "Use the installed openspec-loop skill. Start Review once for the prepared show-greeting change. "
-            "Return its preview and end your turn immediately. Do not monitor, sleep or poll. "
-            "When BB sends Review completion, run bb openspec-loop advance with that exact completed run ID "
-            "to launch Apply; emit the new preview and end your turn. On Apply completion report its outcome "
-            "without advancing. Authorize only those two phases. Do not retry, modify the plan or release the fixture barrier.\n")
+            "Use the installed openspec-loop skill. Authorize only Review and Apply. "
+            "Start Review once for the prepared show-greeting change. "
+            "Emit only the initial Review preview once on its own line and end your turn immediately. "
+            "Do not monitor, sleep or poll. When BB sends Review completion, run "
+            "bb openspec-loop advance <completed-review-run-id> --json with that exact completed Review run ID "
+            "to launch Apply and end your turn quietly. On Apply completion report its outcome without advancing again. "
+            "Do not retry, modify the plan or release the fixture barrier.\n")
         operation = "prepare-origin-environment"
         prepared = instance.bb("environment", "create", "--project", instance.project_id,
                                "--machine", instance.machine["id"], "--provider", "project-checkout",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
+import { deliveryView } from "../src/execution-ui.ts";
 import { loopCommand } from "../src/cli.ts";
 import { checkVerdict, phaseInput, supportedBbVersion, transition, verdict } from "../src/loop.ts";
 import { advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
@@ -95,6 +96,10 @@ test("Review iterate runs Revise and re-checks; Revise next returns to Review", 
 
   await runPhase(f, id, nextOutcome);
   const recheck = await advanceTo(f, id, "review");
+  const revision = deliveryView(recheck)!;
+  assert.deepEqual(revision.history.map(row => row.phase), ["Review", "Revise", "Review"]);
+  assert.deepEqual(revision.completed.map(row => row.outcome), ["iterate", "next"]);
+  assert.deepEqual(revision.remaining, ["Apply", "Verify", "Archive"]);
   assert.equal(recheck.progress?.Review?.rounds, 1);
   assert.equal(recheck.progress?.Review?.repaired, true);
   assert.deepEqual(recheck.args.rechecks?.Review?.repairs.map(repair => repair.phase), ["Revise"]);
@@ -145,8 +150,13 @@ test("prepared Review and Revise receive the original brief across reload and or
   const launch = (await f.api.start("parent", request))!;
   assert.ok(launch.execution.workerId, launch.submissionDiagnostic);
   withoutBrief(launch);
+  const promoted = f.api.execution.delivery({ ownerThreadId: "parent", handoffId: preparation.id })!;
+  withoutBrief(deliveryView(promoted));
+  assert.equal(deliveryView(promoted)?.current.runId, launch.runId);
   const id = launch.handoff;
   assert.equal(id, preparation.id);
+  assert.equal("previewDirective" in launch && launch.previewDirective, '::openspec-loop-preview{handoff="' + id + '"}');
+  assert.equal("previewDirective" in (await f.api.start("parent", request))!, false);
   assert.equal(f.api.preparationStatus("parent", id), null);
   f.api = f.reload();
 
@@ -297,6 +307,7 @@ test("native Review findings allow checker repair but still veto a clean result"
   f.hooks.review = () => ({ findings: [{ evidence: "Native prerequisite missing" }], requirements: [] });
   await runPhase(f, id, iterateOutcome);
   assert.equal(current(f, id).latest?.blocker?.kind, "native-review");
+  assert.deepEqual(deliveryView(current(f, id))?.remaining, ["Revise", "Review", "Apply", "Verify", "Archive"]);
   const repair = await advanceTo(f, id, "revise");
   assert.deepEqual(repair.args.rechecks?.Review?.verdict.result, iterateOutcome);
   await runPhase(f, id, nextOutcome);
@@ -320,6 +331,7 @@ test("Review iterate cannot skip an unavailable native reassessment", async t =>
   await f.api.advance("parent", h.run.id);
   assert.equal(f.dispatches.length, before);
   assert.equal(current(f, id).latest?.blocker?.kind, "native-review");
+  assert.deepEqual(deliveryView(current(f, id))?.remaining, []);
   assert.equal(current(f, id).latest?.stop, true);
 });
 
@@ -335,6 +347,11 @@ test("Verify iterate runs Apply repair and then returns to Verify", async t => {
   assert.equal(current(f, id).progress?.Verify?.rounds, 1);
   await runPhase(f, id, nextOutcome);
   const recheck = await advanceTo(f, id, "verify");
+  const repair = deliveryView(recheck)!;
+  assert.deepEqual(repair.history.map(row => row.phase), ["Review", "Apply", "Verify", "Apply", "Verify"]);
+  assert.deepEqual(repair.completed.map(row => row.phase), ["Review", "Verify", "Apply"]);
+  assert.match(repair.completed[2].title, /^Repair:/);
+  assert.deepEqual(repair.remaining, ["Archive"]);
   assert.equal(recheck.progress?.Verify?.repaired, true);
   assert.deepEqual(recheck.args.rechecks?.Verify?.repairs.map(repair => repair.phase), ["Apply"]);
   await runPhase(f, id, nextOutcome);
@@ -397,6 +414,7 @@ test("replaying a stopped checker preserves its first judgment and round", async
     assert.equal(report.stopReason?.kind, "checker-progress");
     assert.equal(f.dispatches.length, before);
     const saved = current(f, handoff);
+    assert.deepEqual(deliveryView(saved)?.remaining, [], "a stopped checker has no fixed successor");
     assert.equal(saved.progress?.[phase]?.rounds, 2);
     assert.equal(saved.acceptances?.filter(entry => entry.call === h.calls[0].id).length, 1);
     assert.deepEqual(saved.latest?.result, iterateOutcome);
@@ -457,6 +475,7 @@ test("a routine answer while Review is live only takes effect on an explicit set
   assert.deepEqual(blocked.decision, { ...saved.decision, answer: "Use A" });
   const resumed = await f.api.resume("parent", id);
   assert.ok(resumed?.runId);
+  assert.equal("previewDirective" in resumed, false);
   assert.equal(current(f, id).args.entry, "review");
   assert.ok(current(f, id).args.answers?.some(answer => answer.id === saved.decision!.id && answer.answer === "Use A"));
   assert.deepEqual(current(f, id).args.rechecks, r.args.rechecks);
@@ -465,6 +484,8 @@ test("a routine answer while Review is live only takes effect on an explicit set
   const input = { handoff: id, attempt: current(f, id).args.attempt, phase: stage };
   const clearance = await phaseCall(f, worker, { ...input, action: "begin" });
   assert.ok("clearance" in clearance);
+  assert.deepEqual(clearance.accepted.filter(entry => entry.superseded).map(entry => entry.acceptanceId),
+    blocked.acceptances?.filter(entry => entry.superseded).map(entry => entry.acceptanceId));
   assert.deepEqual(clearance.accepted.find(entry => entry.call === h.calls[0].id)?.blocker, {
     kind: "routine", evidence: decision.evidence, fromRequest: h.calls[0].id,
   });
@@ -539,6 +560,8 @@ test("plan drift during Apply is a veto: it records a parent decision and starts
   await phaseCall(f, thread, { ...apply, action: "result", result: escalateOutcome, decision: requestAgain, processes });
   const blocked = current(f, id);
   assert.deepEqual(blocked.decision, saved.decision);
+  const revisionPath = ["Revise", "Review", "Apply", "Verify", "Archive"];
+  assert.deepEqual(deliveryView(blocked)?.remaining, revisionPath);
   assert.deepEqual(blocked.decisionSources, saved.decisionSources);
   assert.deepEqual(blocked.latest?.result, nextOutcome);
   assert.deepEqual(blocked.acceptances?.at(-1)?.requested, requestAgain);
@@ -548,6 +571,7 @@ test("plan drift during Apply is a veto: it records a parent decision and starts
     [nextOutcome, restored, repeated, escalateOutcome]);
 
   f.api.answer("parent", id, r.args.attempt, saved.decision.id, "Revise the approved plan");
+  assert.deepEqual(deliveryView(current(f, id))?.remaining, revisionPath);
   f.snapshots.value = reviewedInputs;
   await assert.rejects(phaseCall(f, thread, { ...apply, action: "begin" }), /pending/);
   await assert.rejects(phaseCall(f, thread, { ...apply, action: "opened" }), /pending/);
@@ -713,6 +737,28 @@ test("the exact Archive worker CLI authorizes the helper, then Loop closes after
   assert.equal(observations, 1);
 });
 
+test("exact Archive status alone can reconcile intent and release the checkout, unlike earlier Review status", async t => {
+  const f = harness(t);
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  for (const next of ["apply", "verify", "archive"]) {
+    await runPhase(f, handoff, nextOutcome);
+    await advanceTo(f, handoff, next);
+  }
+  const { r, h, thread } = await runPhase(f, handoff);
+  await phaseCall(f, thread, { phase: "Archive", handoff, attempt: r.args.attempt, action: "authorize", pid: 4321 });
+  h.calls[0].status = "succeeded";
+  const review = (await f.api.status("parent", runId))!;
+  assert.equal(review.phase, "Review");
+  assert.equal(review.disposition, "pending");
+  assert.equal(review.checkoutReleased, false);
+  assert.equal(f.reads.includes("observe"), false);
+  const archive = (await f.api.status("parent", h.run.id))!;
+  assert.equal(archive.disposition, "confirmed-archive");
+  assert.equal(archive.checkoutReleased, true);
+  assert.equal(f.reads.filter(read => read === "observe").length, 1);
+  assert.equal(f.dispatches.length, 4);
+});
+
 test("Archive keeps the exact helper failure before or after intent", async t => {
   for (const control of ["before intent", "matching disk", "conflicting disk"] as const) await t.test(control, async t => {
     const f = harness(t);
@@ -807,10 +853,15 @@ test("explicit Verify-only resume starts a fresh Verify from the saved Apply che
 
   const status = await f.api.status("parent", id);
   assert.equal((status?.recovery as { kind?: string } | undefined)?.kind, "verify-only");
+  const failed = deliveryView(current(f, id))!;
+  assert.equal(failed.current.state, "failed");
+  assert.equal(failed.current.outcome, null);
+  assert.deepEqual(failed.remaining, [], "a failed Verify cannot predict Archive as its successor");
   const resumed = await f.api.resume("parent", id, true);
   assert.ok(resumed?.runId);
   const saved = current(f, id);
   assert.equal(saved.args.entry, "verify");
+  assert.deepEqual(deliveryView(saved)?.remaining, ["Archive"]);
   assert.ok(saved.args.verifyCheckpoint);
   assert.equal(saved.progress, undefined);
 
@@ -887,10 +938,90 @@ test("a refused begin records its exact error and a successful clearance clears 
   });
   await assert.rejects(phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" }),
     /pending/);
-  assert.equal(current(f, id).beginRefusal?.worker, thread);
+  const refusal = current(f, id).beginRefusal;
+  assert.equal(refusal?.worker, thread);
   f.store.update(current(f, id), row => { delete row.decision; });
   await phaseCall(f, thread, { action: "begin", handoff: id, attempt: r.args.attempt, phase: "Review" });
   assert.equal(current(f, id).beginRefusal, undefined);
+  const cleared = (await f.reload().status("parent", h.run.id))!;
+  assert.equal(cleared.beginRefusal, undefined);
+  assert.equal(cleared.stopReason, undefined);
+  assert.equal(cleared.execution.clearanceRefused, true);
+  assert.deepEqual(cleared.execution.beginRefusal, refusal);
+  await phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt, phase: "Review", result: nextOutcome });
+  h.calls[0].status = "succeeded";
+  await advanceTo(f, id, "apply");
+  const api = f.reload();
+  assert.equal((await api.status("parent", id))?.execution.clearanceRefused, false);
+  assert.deepEqual((await api.status("parent", h.run.id))?.execution.beginRefusal, refusal);
+});
+
+test("resumptions retain exact evidence beyond 48 accepted calls without widening clearance", async t => {
+  const f = harness(t);
+  const initial = (await f.api.start("parent", request))!;
+  const { handoff } = initial;
+  f.hooks.review = () => { throw new Error("Cannot read the plan"); };
+  await assert.rejects(runPhase(f, handoff), /Cannot read the plan/);
+  const refusal = current(f, handoff).beginRefusal;
+  assert.ok(refusal);
+  f.publish(handoff, "Review").calls[0].status = "failed";
+  delete f.hooks.review;
+
+  const { runId, attempt } = await f.api.resume("parent", handoff);
+  const { h, thread } = await runPhase(f, handoff);
+  const scope = { handoff, attempt, phase: "Review", action: "result" };
+  await phaseCall(f, thread, { ...scope, result: nextOutcome });
+  f.hooks.events = worker => worker === thread ? [{
+    id: "fixture-denial", seq: 1, threadId: worker, type: "system/permissionGrant/lifecycle", createdAt: 3,
+    scope: lifecycleEvents(worker)[1].scope,
+    data: { interactionId: "fixture-denial", status: "resolved", resolution: { decision: "deny" } },
+  }] : [];
+  assert.deepEqual(await phaseCall(f, thread, { ...scope, result: escalateOutcome }), { accepted: false, blocked: true });
+  h.calls[0].status = "succeeded";
+  const blocked = await f.api.advance("parent", runId);
+  assert.equal(blocked.stopReason?.kind, "permission");
+  assert.equal(f.dispatches.length, 2);
+  const [original, audit] = current(f, handoff).acceptances!;
+  assert.ok(audit.superseded && audit.acceptanceId);
+  delete f.hooks.events;
+
+  await f.api.resume("parent", handoff);
+  await runPhase(f, handoff, nextOutcome);
+  await advanceTo(f, handoff, "apply");
+  const apply = await runPhase(f, handoff, nextOutcome);
+  const reviews = [];
+  for (let round = 1; round <= 48; round++) {
+    await f.api.resume("parent", handoff);
+    const review = await runPhase(f, handoff, { ...escalateOutcome, reason: "Inspect input " + round });
+    reviews.push(review.h.calls[0].id);
+  }
+  const api = f.reload();
+  const prior = (await api.status("parent", initial.runId))!;
+  assert.deepEqual(prior.execution.beginRefusal, refusal);
+  assert.equal(prior.execution.acceptance, undefined);
+  assert.equal(prior.beginRefusal, undefined);
+  const first = (await api.status("parent", runId))!;
+  assert.deepEqual(first.execution.acceptance, original);
+  assert.deepEqual(first.execution.superseded, [audit]);
+  assert.deepEqual(first.stopReason, blocked.stopReason);
+  assert.equal(first.acceptedRounds.length, 51);
+  assert.equal(first.acceptedRounds[1].sameWorkspace, true);
+  const saved = current(f, handoff);
+  const count = f.dispatches.length;
+  await api.advance("parent", runId);
+  await api.advance("parent", saved.boundRunId!);
+  assert.equal(f.dispatches.length, count);
+  assert.equal(current(f, handoff).latest?.call, reviews.at(-1));
+  assert.equal(current(f, handoff).intent, undefined);
+
+  const resumed = await api.resume("parent", handoff);
+  assert.equal(resumed.execution.acceptance, undefined);
+  const clearance = await phaseCall(f, resumed.execution.workerId!, {
+    action: "begin", handoff, attempt: resumed.attempt, phase: "Review",
+  });
+  assert.ok("clearance" in clearance);
+  assert.deepEqual(clearance.accepted.map(entry => entry.call), [apply.h.calls[0].id, ...reviews.slice(-24)]);
+  assert.deepEqual(clearance.evidence, { Review: reviews.at(-1), Apply: apply.h.calls[0].id });
 });
 
 test("supported BB versions are gated to the declared minimum", () => {
@@ -985,4 +1116,36 @@ test("a stopped or cancelled Archive still reconciles an existing intent exactly
     assert.equal(observations, 1);
     assert.equal(f.dispatches.length, 4);
   }
+});
+
+test("only the winning first reservation issues a delivery preview", async t => {
+  const f = harness(t);
+  const cli = loopCommand(f.api);
+  const call = async (...argv: string[]) => {
+    const result = await cli(argv, { threadId: "parent" } as PluginCliContext);
+    assert.equal(result.exitCode, 0, result.stderr);
+    return JSON.parse(result.stdout!);
+  };
+  const failed = await cli(["start", "../invalid", "--json"], { threadId: "parent" } as PluginCliContext);
+  assert.equal(failed.exitCode, 1);
+  assert.equal(JSON.parse(failed.stdout!).previewDirective, undefined);
+  const receipts = await Promise.all([call("start", request.change), call("start", request.change, "--json")]);
+  const first = receipts[0];
+  const replay = await call("start", request.change);
+  const status = await call("status", first.runId, "--json");
+  await runPhase(f, first.handoff, nextOutcome);
+  const successor = await call("advance", first.runId);
+  const duplicate = await call("advance", first.runId, "--json");
+  assert.deepEqual([...receipts, replay, status, successor, duplicate].flatMap(r => r.previewDirective ?? []),
+    ['::openspec-loop-preview{handoff="' + first.handoff + '"}']);
+  for (const r of [...receipts, replay, status, successor, duplicate]) {
+    assert.equal(r.handoff, first.handoff);
+    assert.equal(r.execution.runId, r.runId);
+    assert.equal(r.execution.phase, r.phase);
+    assert.ok(r.execution.state);
+  }
+  assert.equal(replay.runId, first.runId);
+  assert.equal(successor.phase, "Apply");
+  assert.equal(duplicate.runId, successor.runId);
+  assert.equal(f.dispatches.length, 2);
 });

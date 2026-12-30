@@ -728,6 +728,17 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(setup[:2], [("save", request) for request in self.expected_preference_requests(instance)])
             self.assertEqual([kind for kind, _ in setup], ["save", "save", "spawn"])
             spawn = setup[2][1]
+            prompt = Path(spawn[spawn.index("--prompt-file") + 1]).read_text()
+            self.assertIn("Authorize only Review and Apply", prompt)
+            self.assertIn("Start Review once", prompt)
+            self.assertIn("Emit only the initial Review preview once on its own line", prompt)
+            self.assertEqual(prompt.lower().count("preview"), 1)
+            self.assertIn("Do not monitor, sleep or poll", prompt)
+            self.assertIn("bb openspec-loop advance <completed-review-run-id> --json", prompt)
+            self.assertIn("exact completed Review run ID to launch Apply", prompt)
+            self.assertIn("end your turn quietly", prompt)
+            self.assertIn("On Apply completion report its outcome without advancing again", prompt)
+            self.assertEqual(prompt.count("bb openspec-loop advance"), 1)
             for flag, value in (("--project", instance.project_id), ("--provider", PARENT["provider"]),
                                 ("--model", PARENT["model"]), ("--reasoning-level", PARENT["reasoningLevel"]),
                                 ("--service-tier", "default"), ("--permission-mode", "accept-edits")):

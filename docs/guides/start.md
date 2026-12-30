@@ -53,7 +53,7 @@ An exact replay while the handoff is open returns the original reservation or bo
 
 The [checkout claim](../concepts.md#terms) covers the physical Git worktree root on that BB host and plugin database. Aliases of the same root share the claim. Separate linked worktrees can proceed independently when parent, active-change and archive-hold claims allow it. On a conflict, use the diagnostic's inspection command in the named owning parent.
 
-If the launch reply is lost, inspect the existing handoff by its ID. Use the same reserved run and its diagnostic while worker creation is uncertain. [Handle a held launch](follow-progress.md#read-the-launch-receipt) before reporting a worker.
+Only the first reservation returns a delivery preview. If the launch reply is lost, open the saved delivery above the parent composer and inspect the existing handoff by its ID. Never repeat start to recover a preview. Use the same reserved run and its diagnostic while worker creation is uncertain. [Handle a held launch](follow-progress.md#read-the-launch-receipt) before reporting a worker.
 
 ## Release a stale claim
 

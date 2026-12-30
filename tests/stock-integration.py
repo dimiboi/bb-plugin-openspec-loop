@@ -17,11 +17,13 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 
-from bb_test_instance import (APP, CLI, NODE, REPO, DisposableBB, WaitTimeout, archive_closeout, bounded_cli, check_attempt_receipt,
+from bb_test_instance import (rpc, APP, CLI, NODE, REPO, DisposableBB, WaitTimeout, archive_closeout, bounded_cli, check_attempt_receipt,
                               disposable_workers_stopped, fixture_event_prefix, fixture_events as events, inventory,
                               packaged_boundaries as boundary, packaged_observer, qualify_stock_guard, stop_on_signals,
                               time_left, until, wait_for_settling)
 from bb_trial import configure_greeting_fixture, seed
+from bb_live_probe import accepted_notice, completion_notices
+from bb_scripted_delivery import ScriptedDelivery, assistant_messages, directive, fixture_notice, verify_delivery
 
 WORKER_PROVIDER = "acp-loop-fixture"
 WORKER_MODEL = "fixture"
@@ -48,8 +50,8 @@ OPERATIONS = {
     "native-archive", "archive-release", "checkout-reuse", "predecessor-hold",
     "dispatch-expiry", "permission-request", "parent-progress", "parent-follow-up",
 }
-TRACE_ACTIONS = {"cleared", "live-archive", "waiting", "parent-receipt",
-                 "loop-phase-notice", "assignment-checked", "retired-observe-rejected", "overlapping-advances",
+TRACE_ACTIONS = {"cleared", "live-archive", "waiting", "start-receipt",
+                 "parent-report", "assignment-checked", "retired-observe-rejected",
                  "permission-response"}
 OPERATIONS.update("wait-" + action for action in TRACE_ACTIONS)
 
@@ -140,14 +142,6 @@ def worker_selection(provider=WORKER_PROVIDER):
     return dict(provider=provider, model=WORKER_MODEL, reasoningLevel=WORKER_REASONING)
 
 
-def rpc(bb, root, method, value=None, context=None):
-    if value is None:
-        return bb("plugin", "rpc", "call", "openspec-loop", method, context=context)
-    path = root / "rpc-input.json"
-    path.write_text(json.dumps(value))
-    return bb("plugin", "rpc", "call", "openspec-loop", method, "--input-file", str(path), context=context)
-
-
 def raw_bb(env, checkout, *args):
     return subprocess.run([NODE, CLI, *args, "--json"], cwd=checkout, env=env,
                           capture_output=True, text=True, timeout=55)
@@ -231,12 +225,18 @@ class Delivery:
 
     def cli(self, op, *args, context=None, timeout=55):
         self.progress["operation"] = op
-        return self.bb("openspec-loop", op, *args, context=self.context if context is None else context, timeout=timeout)
+        receipt = self.bb("openspec-loop", op, *args, context=self.context if context is None else context, timeout=timeout)
+        if op == "start" and receipt["handoff"] != self.handoff:
+            assert receipt["previewDirective"] == directive(receipt["handoff"])
+        else:
+            assert "previewDirective" not in receipt
+        return receipt
 
     def refuse(self, op, *args, contains, context=None):
         self.progress["operation"] = op
         result = raw_bb({**self.instance.env, **(self.context if context is None else context)}, self.checkout,
                         "openspec-loop", op, *args)
+        assert "::openspec-loop-preview" not in result.stdout + result.stderr
         expected = (contains,) if isinstance(contains, str) else contains
         assert result.returncode and any(text in (result.stdout + result.stderr) for text in expected), result
         return result
@@ -292,12 +292,14 @@ class Delivery:
                          all(row.get(key) == value for key, value in expected.items())), None) if complete else None
         return until(match, timeout=75 if deadline is None else time_left(deadline))
 
-    def preview(self, receipt):
+    def panel(self, receipt):
         execution = receipt["execution"]
-        assert receipt["previewDirective"] == '::openspec-loop-preview{run="' + receipt["runId"] + '"}', receipt
         data = {"ownerThreadId": self.owner, "runId": receipt["runId"]}
         view = rpc(self.bb, self.root, "loopRunView", data)["run"]
-        for key in ("runId", "phase", "state", "canStop"):
+        delivery = rpc(self.bb, self.root, "loopDeliveryView", {**data, "handoffId": self.handoff})["delivery"]
+        selected, = [e for e in delivery["history"] if e["runId"] == receipt["runId"]]
+        assert selected == delivery["selected"] == view
+        for key in ("runId", "handoffId", "attempt", "callId", "phase", "state", "canStop"):
             assert view[key] == execution[key], (view, receipt)
         assert view["workerId"] == execution.get("workerId"), view
         return view
@@ -392,17 +394,12 @@ class Delivery:
         run = receipt["runId"]
         def exact_input():
             raw = self.history(self.owner, deadline)
-            requested = [row for row in raw if row["type"] == "client/turn/requested" and
-                         row["data"].get("originPluginId") == "openspec-loop" and
-                         any(f"run {run} ended (" in item.get("text", "") for item in row["data"]["input"])]
-            if not requested:
-                return None
-            event, = requested
-            text, = event["data"]["input"]
-            assert text["visibility"] == "agent-only"
-            linked = [row for row in raw if row["type"] == "turn/input/accepted" and
-                      row["data"].get("clientRequestId") == event["data"]["requestId"]]
-            return linked[0] if linked else None
+            attempts = self.instance.loop_attempts(self.owner, self.handoff)
+            match, = [m for m, attempt in zip(completion_notices(raw, self.owner, attempts), attempts)
+                      if attempt["runId"] == run]
+            if match:
+                assert fixture_notice(match["notice"], run)
+                return match["accepted"]
         accepted = until(exact_input, timeout=time_left(deadline))
         time_left(deadline)
         return accepted
@@ -572,6 +569,8 @@ def verify_case(delivery, kind):
     completion = failed["execution"]["completion"]
     assert completion["kind"] == "failed" and completion["providerCause"] == "Fixture Verify provider refused the prompt", failed
     assert not failed["execution"].get("acceptance") and not failed["checkoutReleased"]
+    failed_view = delivery.panel(failed)
+    assert failed_view["diagnostic"] and completion["providerCause"] not in json.dumps(failed_view)
     record, holds = delivery.saved()
     saved_apply = record["latest"]
     assert saved_apply["phase"] == "Apply" and saved_apply["result"]["destination"] == "next" and not holds
@@ -813,12 +812,12 @@ def archive_dispatch(delivery, control):
     assert all(saved["latest"][key] == accepted[key] for key in ("phase", "call", "attempt", "child", "result"))
     assert rejected["disposition"] == "pending" and not rejected["checkoutReleased"], rejected
     delivery.progress.update(phase="Archive", state=rejected["execution"]["state"], checkoutReleased=False)
-    view = delivery.preview(rejected)
+    view = delivery.panel(rejected)
     assert view["workerId"] is None and not view["active"] and not view["canStop"] and view["diagnostic"]
     assert not delivery.native()
     assert not rpc(delivery.bb, root, "loopStopRun",
-                   dict(ownerThreadId=delivery.owner, runId=run,
-                        workerId=verify["execution"]["workerId"]))["cancellationRecorded"]
+                   dict(ownerThreadId=delivery.owner, runId=run, handoffId=delivery.handoff,
+                        target="running", workerId=verify["execution"]["workerId"]))["cancellationRecorded"]
     if control == "uncertain":
         assert rejected["execution"]["state"] == "held" and not rejected.get("failedDispatch")
         assert not rejected["execution"].get("completion")
@@ -836,9 +835,10 @@ def archive_dispatch(delivery, control):
         delivery.instance.restart()
         for op in ("status", "resume", "advance"):
             same = delivery.cli(op, run)
-            assert same["runId"] == run and same["previewDirective"] == rejected["previewDirective"]
+            assert same["runId"] == run
             assert same["execution"]["state"] == "held" and not same["checkoutReleased"], same
             assert not same["execution"].get("workerId")
+        assert delivery.panel(same) == view
         delivery.refuse("close", run, contains=(spawned["worker"], "unproven quarantine"))
         assert not any(e.get("action") == "cleared" and e.get("runId") == run for e in events(root))
         assert not delivery.saved()[0].get("closed") and len(delivery.spawns()) == 4
@@ -864,15 +864,15 @@ def archive_dispatch(delivery, control):
             delivery.progress["operation"] = "predecessor-hold"
             until(accepted_hold, timeout=20)
             delivery.refuse("close", run, contains=worker)
-            assert not delivery.saved()[0].get("closed") and delivery.preview(delivery.cli("status", run)) == view
+            assert not delivery.saved()[0].get("closed") and delivery.panel(delivery.cli("status", run)) == view
         else:
-            assert delivery.preview(delivery.cli("status", run)) == view
+            assert delivery.panel(delivery.cli("status", run)) == view
             assert view["closeout"] == {"archiveConfirmed": False, "checkoutReleased": False}
             closed = delivery.cli("close", run)
             assert closed["disposition"] == "owner-closed" and closed["checkoutReleased"], closed
             assert closed["ownerClosure"]["child"] is None
             assert closed["ownerClosure"]["reason"] == rejected["execution"]["completion"]["error"]
-            assert delivery.preview(delivery.cli("status", run)) == {
+            assert delivery.panel(delivery.cli("status", run)) == {
                 **view, "closeout": {"archiveConfirmed": False, "checkoutReleased": True},
             }
             delivery.progress["checkoutReleased"] = True
@@ -881,12 +881,12 @@ def archive_dispatch(delivery, control):
     delivery.progress["nativeInvocations"] = 0
 
 
-def fresh_case(delivery, initial):
+def fresh_case(delivery, initial, driver):
     root, owner = delivery.root, delivery.owner
     review_id = initial["runId"]
-    receipt = delivery.event("parent-receipt", command="start", runId=review_id)
-    assert receipt["preview"] == initial["previewDirective"]
-    assert "completion notice" in receipt["report"] and f"bb openspec-loop advance {review_id} --json" in receipt["report"]
+    assert initial["previewDirective"] == directive(delivery.handoff)
+    message, = assistant_messages(delivery.history(owner))
+    assert message["data"]["item"]["text"].splitlines()[-1] == initial["previewDirective"]
     delivery.event("cleared", stage="Review", runId=review_id)
     assert delivery.bb("thread", "show", owner)["thread"]["status"] == "idle"
     delivery.worker(delivery.cli("status", review_id), "Review", None, terminal=False)
@@ -911,20 +911,19 @@ def fresh_case(delivery, initial):
     assert (pending.get("settling") or pending.get("settlement")) and not pending.get("outcome"), pending
     assert not pending["checkoutReleased"] and pending["runId"] == archive
     assert len(delivery.native()) == 1
-    expected, = [attempt for attempt in delivery.instance.loop_attempts(owner, delivery.handoff)
-                 if attempt["runId"] == archive]
-    deadline = time.monotonic() + 75
+    driver.arm()
     (root / "pause-after-helper").unlink()
-    genuine = delivery.event("loop-phase-notice", phase="Archive", runId=archive, thread=owner, deadline=deadline)
-    final = archive_closeout(lambda end: bounded_cli(delivery.cli, end, "advance", archive),
-                            expected, deadline, first=genuine["receipt"])
+    final = driver.completion("archive-release")
+    assert final["runId"] == archive
     delivery.confirm(final)
     chain = delivery.saved()[0]["executions"]
     assert [e["phase"] for e in chain] == ["Review", "Apply", "Verify", "Archive"]
     previous = None
+    worker_turns = 0
     for row in chain:
         status = delivery.cli("status", row["id"])
-        delivery.worker(status, row["phase"], previous)
+        worker_events = delivery.worker(status, row["phase"], previous)
+        worker_turns += sum(e["type"] == "turn/completed" for e in worker_events)
         delivery.notice(status)
         if row["phase"] != "Archive":
             delivery.event("assignment-checked", stage=row["phase"], runId=row["id"])
@@ -938,16 +937,25 @@ def fresh_case(delivery, initial):
     delivery.event("retired-observe-rejected", runId=archive)
     assert delivery.event("cleared", stage="Archive", runId=archive)["nextAction"]["kind"] == "run-helper"
     assert not final["execution"].get("acceptance")
-    # Replayed notice is injected at the parent and cannot authorize a second command.
-    delivery.bb("thread", "tell", owner, f"OpenSpec Loop Archive run {archive} ended (completed).")
+    # A tagged duplicate has its own budget and cannot supply genuine evidence.
+    driver.replay("closed-replay", final["notice"], archive)
     delivery.bb("thread", "wait", owner, "--status", "idle", "--timeout", "30s")
-    raw = delivery.instance.thread_events(owner)
-    assert any(e["type"] == "client/turn/requested" and not e["data"].get("originPluginId") and
-               any(f"run {archive} ended (" in p.get("text", "") for p in e["data"]["input"]) for e in raw)
+    raw = delivery.history(owner)
+    replay, = [e for e in raw if e["type"] == "client/turn/requested" and not e["data"].get("originPluginId")
+               and any("LOOP_FIXTURE_INJECTED_NOTICE" in p.get("text", "") and final["notice"] in p["text"]
+                       for p in e["data"]["input"])]
+    assert accepted_notice(raw, replay)
+    rows, complete = delivery.trace()
+    assert complete
+    runs = delivery.instance.loop_attempts(owner, delivery.handoff)
+    counts = verify_delivery(rows, raw, owner, initial, runs, updates=True, concurrent={review_id})
+    counts["workerTurns"] = worker_turns
+    assert counts["injectedReports"] == counts["injectedAdvances"] == 1
+    delivery.progress["deliveryCounts"] = counts
     assert delivery.cli("advance", archive)["outcome"] == final["outcome"]
     assert delivery.cli("resume", delivery.handoff)["outcome"] == final["outcome"]
     assert len(delivery.spawns()) == 4 and len(delivery.native()) == 1
-    assert delivery.event("overlapping-advances")["sameSuccessor"]
+    (root / "owner").unlink()
     reuse(delivery)
 def model_case(instance, progress):
     root, bb, base = instance.root, instance.bb, instance.base
@@ -1002,9 +1010,12 @@ def interrupt(delivery, launch, *, via_panel=False):
     delivery.event("cleared", stage=launch["phase"], runId=run)
     active = delivery.cli("status", run)
     delivery.worker(active, launch["phase"], launch["execution"]["predecessor"], terminal=False)
-    assert delivery.preview(active)["canStop"]
+    assert delivery.panel(active)["canStop"]
     if via_panel:
-        stop = dict(ownerThreadId=delivery.owner, runId=run, workerId=worker)
+        stop = dict(ownerThreadId=delivery.owner, handoffId=delivery.handoff,
+                    runId=run, workerId=worker, target="running")
+        assert not rpc(delivery.bb, delivery.root, "loopStopRun", {**stop, "target": "queued"})["cancellationRecorded"]
+        assert not delivery.cli("status", run)["execution"].get("cancellation")
         assert rpc(delivery.bb, delivery.root, "loopStopRun", stop)["cancellationRecorded"]
         assert not rpc(delivery.bb, delivery.root, "loopStopRun", stop)["cancellationRecorded"]
     else:
@@ -1039,6 +1050,8 @@ def ownership_case(delivery):
     delivery.refuse("close", launch["runId"], contains="thread", context={})
     assert rpc(delivery.bb, root, "loopRunView",
                dict(ownerThreadId=other["BB_THREAD_ID"], runId=launch["runId"]))["run"] is None
+    assert rpc(delivery.bb, root, "loopDeliveryView", dict(ownerThreadId=other["BB_THREAD_ID"],
+               handoffId=delivery.handoff, runId=launch["runId"]))["delivery"] is None
     stopped = interrupt(delivery, launch, via_panel=True)
     (root / "pause-first").unlink()
     instance.restart()
@@ -1075,15 +1088,19 @@ def ownership_case(delivery):
     assert delivery.saved()[0]["executions"][-1]["answers"][-1]["answer"] == answer
     assert resumed["attempt"] != stopped["attempt"] and len(delivery.spawns()) == 2
     assert not rpc(delivery.bb, root, "loopStopRun", dict(ownerThreadId=delivery.owner, runId=launch["runId"],
-                   workerId=worker))["cancellationRecorded"]
+                   handoffId=delivery.handoff, target="running", workerId=worker))["cancellationRecorded"]
     interrupt(delivery, resumed)
     (root / "pause-first").unlink()
 
 
 def retention_case(delivery):
+    delivery.refuse("start", "missing-change", contains="Write the plan in the parent first.")
+    assert not delivery.instance.loop_records(delivery.owner)
+    assert not any(e["action"] == "spawn-request" for e in boundary(delivery.root))
     (delivery.root / "drop-before-spawn").touch()
     missing = delivery.start()
     assert missing["execution"]["state"] == "held" and not missing["execution"].get("workerId")
+    assert delivery.panel(missing)["diagnostic"]
     assert len(delivery.spawns()) == 1
     assert not any(e["action"] == "spawn-created" for e in boundary(delivery.root))
     delivery.refuse("close", missing["runId"], contains=("dispatch", "unproven quarantine"))
@@ -1097,6 +1114,7 @@ def retention_case(delivery):
     run = uncertain["runId"]
     assert uncertain["execution"]["state"] == "held" and not uncertain["execution"].get("workerId")
     assert not uncertain.get("failedDispatch")
+    assert delivery.panel(uncertain)["diagnostic"]
     delivery.retained(uncertain, "Review", None)
     stale = delivery.cli("start", "show-greeting")
     assert stale["runId"] == run and len(delivery.spawns()) == 1
@@ -1108,7 +1126,7 @@ def retention_case(delivery):
     until(lambda: time.time() >= dispatch_expires, timeout=65)
     for op in ("status", "resume", "advance"):
         result = delivery.cli(op, run)
-        assert result["runId"] == run and result["previewDirective"] == uncertain["previewDirective"]
+        assert result["runId"] == run
         assert result["execution"]["state"] == "held" and not result["checkoutReleased"]
         assert result["quarantine"]["reason"] == "ambiguous-dispatch"
     delivery.refuse("close", run, contains=("dispatch", "unproven quarantine"))
@@ -1198,14 +1216,17 @@ def run(root, case, control, progress, cleanup=None):
                 model_case(instance, progress)
                 return
             if case == "fresh":
-                for flag in ("packaged-matrix", "direct-delivery", "pause-first", "pause-after-helper",
+                driver = ScriptedDelivery(instance, {}, 180, events)
+                for flag in ("pause-first", "pause-after-helper",
                              "check-retired-observe", "check-assignment-delivery", "overlap-advance"):
                     (root / flag).touch()
                 ctx = parent(instance, prompt="LOOP_FIXTURE_START")
                 delivery = Delivery(instance, progress, ctx)
                 launch = json.loads((root / "submission.json").read_text())
                 delivery.handoff = launch["handoff"]
-                fresh_case(delivery, launch)
+                driver.parent = delivery.owner
+                driver.wait("submission", lambda _: driver.handoff)
+                fresh_case(delivery, launch, driver)
                 return
             ctx = parent(instance, permission="accept-edits") if control == "permission" else None
             delivery = Delivery(instance, progress, ctx)

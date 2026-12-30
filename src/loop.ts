@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { attemptChain, deliveryDisposition, ownerAnswers, pendingRevision } from "./execution-projection.ts";
 import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, maxProcessProbe, sameAssessment, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
   openHandoffs,
   type Record as Handoff,
-  type Answer,
   type DecisionSource,
   type Rechecks,
   type Interrupted,
@@ -173,26 +173,15 @@ function permitsCheckerFinding(blocker: Acceptance["blocker"]) {
   return !blocker || blocker.kind === "native-review" || blocker.kind === "checker-progress";
 }
 
-function ownerAnswers(r: Handoff): Answer[] {
-  const answers = [...(r.answers ?? r.args.answers ?? [])];
-  if (r.decision?.answer && !answers.some((a) => a.id === r.decision!.id))
-    answers.push({ ...r.decision, answer: r.decision.answer });
-  return answers;
-}
-
 function acceptanceKey(entry: Pick<Acceptance, "call" | "acceptanceId">) {
   return entry.acceptanceId ?? entry.call;
 }
 
-function keepAcceptance(r: Handoff, acceptance: Acceptance) {
-  const history = [...(r.acceptances ?? []), acceptance];
-  const referenced = new Set(Object.values(r.decisionSources ?? {}).flatMap(decisionAcceptances));
-  for (const entry of history) {
-    if (entry.revision?.firstBlock) referenced.add(entry.revision.firstBlock);
-  }
-  const latest = new Set(Object.values(r.evidence ?? {}).map(acceptanceKey));
-  r.acceptances = history.filter((entry, index) => index >= history.length - acceptanceKeep ||
-    referenced.has(acceptanceKey(entry)) || latest.has(acceptanceKey(entry)));
+function clearBeginRefusal(r: Handoff) {
+  if (!r.beginRefusal) return;
+  const e = currentExecution(r)!;
+  e.beginRefusal = r.beginRefusal;
+  delete r.beginRefusal;
 }
 
 function decisionAcceptances(source: DecisionSource) {
@@ -263,13 +252,12 @@ function verifyRetryCheckpoint(r: Handoff, chain: SettledAttempt[]): VerifyCheck
 }
 
 const acceptanceWindow = 24;
-const acceptanceKeep = 48;
 const autoRounds = 8;
 export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sdk)) {
   // A failed refresh must never fail the write that caused it.
   const records = openHandoffs(bb.storage.database(), (owner, runId) => {
-    const tags = ["loop-closeout:" + owner];
-    if (runId) tags.push(ownerExecutionsTag(owner), executionTag(runId));
+    const tags = ["loop-closeout:" + owner, ownerExecutionsTag(owner)];
+    if (runId) tags.push(executionTag(runId));
     try { void Promise.resolve(bb.rpc.experimental_invalidate(tags)).catch(() => {}); } catch { /* ignored */ }
   });
   const execution = phaseExecution(bb, records, {
@@ -355,7 +343,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const attempt = currentExecution(r);
     if (!attempt) throw new Error("Missing reserved Loop attempt for " + r.id);
     await execution.launch(r, attempt, expired, beforeDispatch);
-    return report(records.get(r.id));
+    return report(records.get(r.id), undefined, false, attempt.id);
   }
   // Fresh check that the delivery still belongs where it was admitted. Returns the refusal cause, or undefined to proceed.
   async function launchGate(r: Handoff) {
@@ -547,7 +535,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       pending,
       released,
     );
-    return created.submit ? launch(created.record) : report(created.record);
+    if (!created.submit) return report(created.record);
+    return { ...await launch(created.record), previewDirective: loopPreviewDirective(created.record.id) };
   }
   // threads.get answers a deleted thread with HTTP 404 "Thread not found" (code thread_not_found) and the SDK
   // thread carries deletedAt. Any other lookup error leaves the owner's state unknown, which is never stale.
@@ -764,8 +753,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const waiting = settlingCause(failure);
     const settling = waiting && attempt.completion && Date.now() - attempt.completion.at <= settlingWindow
       ? { run: attempt.id, ...waiting.detail, since: attempt.completion.at } : undefined;
-    const disposition = r.outcome ? "confirmed-archive" : r.staleRelease ? "stale-released" : r.ownerClosure ? "owner-closed"
-      : r.closed ? "owner-resolved" : r.inspection ? "inspection" : "pending";
+    const disposition = deliveryDisposition(r);
     const previousCheck = new Map<string, string>();
     const acceptedRounds = (r.acceptances ?? []).filter(entry => !entry.superseded).map(accepted => {
       const { phase, attempt, child, call, fingerprint, blocker, acceptanceId } = accepted;
@@ -777,9 +765,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         destination: result.data?.destination, findingLocations: result.data?.findings.map(item => item.location) ?? [],
         sameWorkspace: previous === undefined ? null : previous === fingerprint, ...(blocker && { stopReason: blocker }) };
     });
+    const beginRefusal = direct.current && r.beginRefusal ? direct.beginRefusal : undefined;
     const blocker = direct.acceptance?.blocker;
     const stopReason = savedLaterPermission(r, attempt) ?? permission ?? (blocker?.kind === "permission" ? blocker
-      : direct.current && r.beginRefusal ? { kind: "clearance" as const, evidence: r.beginRefusal.error }
+      : beginRefusal ? { kind: "clearance" as const, evidence: beginRefusal.error }
       : direct.completion?.kind === "failed" ? { kind: "failed-call" as const, evidence: direct.completion.error }
       : blocker ?? (asVerdict(direct.acceptance?.result)?.destination === "escalate"
         ? { kind: "escalated" as const, result: direct.acceptance?.result } : undefined));
@@ -795,9 +784,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       ...(settling && !r.closed && { settling }), automaticSteps: r.automatic ?? [],
       inspectionReason: r.outcome ? undefined : r.inspection?.differences[0],
       handoff: r.id, change: r.request.change, attempt: direct.attempt,
-      submissionDiagnostic: direct.diagnostic, ...(direct.current && r.beginRefusal && { beginRefusal: r.beginRefusal }),
+      submissionDiagnostic: direct.diagnostic, ...(beginRefusal && { beginRefusal }),
       ...(r.quarantine && !r.closed && { quarantine: r.quarantine }), ...(recovery && { recovery }),
-      execution: direct, previewDirective: loopPreviewDirective(direct.runId), runId: direct.runId,
+      execution: direct, runId: direct.runId,
       state: r.staleRelease ? "stale-released" : r.ownerClosure ? "owner-closed" : r.closed ? (r.outcome ? "archived" : "resolved") : direct.state,
       phase: direct.phase,
       failedDispatch: direct.completion?.kind === "rejected" || undefined,
@@ -911,15 +900,15 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       }
     }
     for (const [workerId, attempt] of missing) {
-      if (workerId !== attaching && await isDeletedWorker(workerId)) continue;
+      if (workerId !== attaching && await isDeletedWorker(attempt, workerId)) continue;
       throw new Error("BB worker inventory omits worker " + workerId + " for Loop run " + attempt.id);
     }
     return new Map(listed.map(worker => [worker.id, worker]));
   }
 
-  async function isDeletedWorker(workerId: string) {
+  async function isDeletedWorker(attempt: PhaseExecution, workerId: string) {
     try {
-      const thread = await bb.sdk.threads.get({ threadId: workerId });
+      const thread = await execution.lookupWorker(attempt, workerId);
       return thread.id === workerId && thread.deletedAt != null;
     } catch (error) {
       if (error instanceof experimental_BbHttpError && error.status === 404 && error.code === "thread_not_found") return true;
@@ -939,8 +928,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     });
   }
   async function observeWorkerPurge({ threadId, projectId }: { threadId: string; projectId: string }) {
-    const found = records.executionForWorker(threadId);
-    if (found && found.handoff.projectId === projectId && !found.handoff.closed) {
+    const found = execution.observeWorker(threadId, projectId, true);
+    if (found && !found.handoff.closed) {
       try {
         await checkDeletedWorker(found.handoff, found.attempt, threadId);
         records.updateExecution(found.attempt.id, (r, e) => {
@@ -1070,34 +1059,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (hasPendingInteraction !== false) throw new Error("Worker inventory has pending or unproven interaction status");
     if (queuedWork !== "none") throw new Error("Worker inventory has queued or unproven work");
   }
-  function attemptChain(r: Handoff, runId: string): PhaseExecution[] {
-    const executions = r.executions ?? [];
-    const head = currentExecution(r);
-    const byId = new Map(executions.map(e => [e.id, e]));
-    const unique = (values: string[]) => new Set(values).size === executions.length;
-    if (!head || head.predecessor !== r.predecessor || byId.size !== executions.length ||
-        !unique(executions.map(e => e.call)) || !unique(executions.map(e => e.attempt)))
-      throw new Error("Conflicting Loop attempt ancestry for " + r.id);
-    const ordered: PhaseExecution[] = [];
-    const seen = new Set<string>();
-    for (let cursor: string | null = head.id; cursor !== null;) {
-      const attempt = byId.get(cursor);
-      if (!attempt || seen.has(cursor)) throw new Error("Missing or conflicting predecessor attempt " + cursor);
-      seen.add(cursor);
-      ordered.push(attempt);
-      cursor = attempt.predecessor;
-    }
-    if (ordered.length !== executions.length) throw new Error("Unaccounted Loop attempts for " + r.id);
-    const offset = ordered.findIndex(e => e.id === runId);
-    if (offset < 0) throw new Error("Missing exact Loop attempt " + runId);
-    return ordered.slice(offset);
-  }
-
   async function checkWorker(r: Handoff, e: PhaseExecution): Promise<PermissionWindow | undefined> {
     const workerId = e.attachment?.workerId;
     if (!workerId || workerId !== e.acknowledgedWorker || e.dispatchedAt === undefined || !e.completion)
       throw new Error("Missing exact terminal dispatch or verified attachment");
-    if (await isDeletedWorker(workerId)) {
+    if (await isDeletedWorker(e, workerId)) {
       await checkDeletedWorker(r, e, workerId, true);
       return;
     }
@@ -1191,7 +1157,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           await checkListedWorker(r, attempt, worker);
           await checkTerminals(workerId);
         } else {
-          if (!await isDeletedWorker(workerId)) throw new Error("BB no longer proves worker deletion");
+          if (!await isDeletedWorker(attempt, workerId)) throw new Error("BB no longer proves worker deletion");
           await checkDeletedWorker(r, attempt, workerId, true);
         }
       } catch (error) {
@@ -1305,14 +1271,6 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         "Revise and independently review the plan. Apply must revisit previously completed work against the cleared criteria, including " +
         ([...completed].join(" | ") || "all affected work in tasks.md"),
     };
-  }
-  function pendingRevision(r: Handoff) {
-    const revision = r.decision?.planRevision
-      ? r.decision
-      : ownerAnswers(r)
-          .reverse()
-          .find((a) => a.planRevision);
-    return revision?.id !== r.reviewedDecision ? revision : undefined;
   }
   // Clearance passes the live call. Resume passes none: an owner-answered plan revision continues through Revise and Review.
   function requireScopeAnswer(r: Handoff, current: Evidence, revisionAllowed: boolean) {
@@ -1515,7 +1473,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         v.reservedAt = Date.now();
         v.predecessor = completedRun;
         delete v.boundRunId;
-        delete v.beginRefusal;
+        clearBeginRefusal(v);
         delete v.clearance;
         delete v.ownerStopped;
         v.skills = skills;
@@ -1647,7 +1605,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         includeDecisionAcceptances(link.id, { firstBlock: link.firstBlock });
     }
     return {
-      accepted: Array.from(entries, ([key, { phase, run, attempt, call, child, acceptanceId, fingerprint, meaning,
+      accepted: Array.from(entries, ([key, { phase, run, attempt, call, child, acceptanceId, superseded, fingerprint, meaning,
         result, requested, blocker, revision: link, pendingDecisionId }]) => {
         let context: typeof blocker | { kind: string; [key: string]: unknown } = blocker;
         if (link?.source === "requested" && requested?.kind)
@@ -1660,7 +1618,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           context = { kind: "revision", revisionId: link.id };
         else if (pendingDecisionId)
           context = { ...blocker, kind: "decision", decisionId: pendingDecisionId };
-        return { phase, run, attempt, call, child, ...(acceptanceId && { acceptanceId }), fingerprint, result,
+        return { phase, run, attempt, call, child, ...(acceptanceId && { acceptanceId }), ...(superseded && { superseded }),
+          fingerprint, result,
           match: { meaning: meaning !== undefined && meaning === current.meaning, full: fingerprint === current.full },
           ...(requested && { requested }), ...(context && { blocker: context }) };
       }),
@@ -1845,7 +1804,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
             v.interrupted = { ...interrupted, trusted: interrupted.trusted ?? before,
               ...(interrupted.phase === "Revise" && { before }) };
           }
-          delete v.beginRefusal;
+          clearBeginRefusal(v);
           if (approved) v.approved ??= approved;
         });
       }
@@ -2030,7 +1989,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       records.updatePhase(r, final.proof, v => {
         if (audit && !v.acceptances?.some(entry => entry.superseded && entry.run === direct.id &&
             entry.fingerprint === after.full && matchesResult(entry) && isDeepStrictEqual(entry.blocker, observation))) {
-          keepAcceptance(v, { run: direct.id, attempt: direct.attempt, child: thread, call: call.id, phase: stage,
+          (v.acceptances ??= []).push({ run: direct.id, attempt: direct.attempt, child: thread, call: call.id, phase: stage,
             fingerprint: after.full, meaning: after.meaning, result,
             acceptanceId: randomUUID(), superseded: true, blocker: observation,
             ...(input.decision && { requested: input.decision }) });
@@ -2108,7 +2067,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         v.checks = result.checks;
         v.assessed = assessed;
       }
-      keepAcceptance(v, acceptance);
+      (v.acceptances ??= []).push(acceptance);
     }
     try { records.updatePhase(r, final.proof, saveResult); } catch (error) {
       if (!(error instanceof EvidenceConflict) || input.processes?.length) throw error;
@@ -2124,7 +2083,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   return {
     start,
     observeWorkerPurge,
-    execution: { active: execution.active, details: execution.details, cancelExternal: execution.cancelExternal, settled: execution.settled },
+    execution: { delivery: execution.delivery, active: execution.active, details: execution.details, cancelExternal: execution.cancelExternal, settled: execution.settled },
     prepare,
     preparationStatus,
     release(owner: string, id: string) {

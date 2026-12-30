@@ -427,12 +427,25 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(DeliveryFailure, "timeout"):
             self.driver.completion("apply-completion", self.run_id)
 
+    def test_accepted_input_needs_the_exact_saved_send_and_attempt(self):
+        self.events.append(dict(self.receipt, attempt="first", execution={"callId": "first-call"}))
+        self.rows.extend([notice(self.run_id), event("turn/started", 51),
+                          event("turn/input/accepted", 52, clientRequestId="fixture-notice-" + self.run_id)])
+        for seq, call in ((45, "first-call"), (50, "other-call")):
+            self.attempts[0].update(notice={"state": "sent", "at": 49, "messageSequence": seq}, callId=call)
+            with self.subTest(seq=seq, call=call), patch("bb_scripted_delivery.time.sleep",
+                    side_effect=DeliveryFailure("timeout")), self.assertRaisesRegex(DeliveryFailure, "timeout"):
+                self.driver.completion("apply-completion", self.run_id)
+        self.instance.bb.assert_not_called()
+
     def test_shared_budget_is_armed_before_observations(self):
         with patch("bb_scripted_delivery.time.monotonic") as clock:
             clock.return_value = 10
             self.driver.arm()
             path = self.instance.root / "delivery-deadline"
             original = path.read_text()
+            self.receipt.update(attempt="first", execution={"callId": "first-call"})
+            self.attempts[0]["notice"] = {"state": "sent", "at": 49, "messageSequence": 50}
             self.events.append(self.receipt)
             self.rows.extend([notice(self.run_id), event("turn/started", 51),
                               event("turn/input/accepted", 52, clientRequestId="fixture-notice-" + self.run_id)])

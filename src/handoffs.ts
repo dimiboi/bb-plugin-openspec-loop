@@ -236,7 +236,7 @@ export interface Record {
   latest?: Omit<Acceptance, "run"> & {
     at?: number;
   };
-  // Latest accepted verdicts and earlier verdicts referenced by decisions, newest last.
+  // Exact results and blocked resubmissions in acceptance order, retained with this handoff.
   acceptances?: Acceptance[];
   // Each checker's last findings round. `repaired` is set once a writer accepted a repair after those findings.
   progress?: { [stage in "Review" | "Verify"]?: { rounds: number; fingerprint: string; repaired: boolean } };
@@ -317,9 +317,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   };
   // Rows without closedAt never match, and a hold keeps its handoff.
   const prune = () => {
-    db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
-      AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)`)
-      .run(Date.now() - retention);
+    const removed = db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
+      AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)
+      RETURNING json_extract(body,'$.owner') AS owner`)
+      .all(Date.now() - retention) as { owner: string }[];
+    for (const owner of new Set(removed.map(row => row.owner))) onChange?.(owner);
     db.prepare(`DELETE FROM workflow_preparations WHERE
       (json_extract(body,'$.released')=1 AND json_extract(body,'$.releasedAt')<?)
       OR (json_extract(body,'$.promoted')=1 AND id NOT IN (SELECT id FROM workflow_handoffs))`)
@@ -464,7 +466,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return { record: r, submit: true };
     },
   );
-  // Quarantine has operation-specific guards. Notice and cleanup are independent receipts.
+  // Quarantine has operation-specific guards. Historical updates can merge worker deletion
+  // alongside notice and cleanup. matchesDispatchTarget checks deletion for the exact live action.
   function sameRow(row: Record, expected: Record, options?: {
     allowTeardownWitness?: boolean; allowStop?: boolean;
   }) {
@@ -476,6 +479,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
         if (options?.allowTeardownWitness) delete attempt.deletionProof;
         delete attempt.notice;
         delete attempt.cleanup;
+        delete attempt.workerDeleted;
       }
       return c;
     };

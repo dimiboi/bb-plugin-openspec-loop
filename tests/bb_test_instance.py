@@ -135,6 +135,14 @@ def service(script, args, env, log, runtime=NODE):
                 proc.wait()
 
 
+def rpc(bb, root, method, value=None, context=None):
+    if value is None:
+        return bb("plugin", "rpc", "call", "openspec-loop", method, context=context)
+    path = root / "rpc-input.json"
+    path.write_text(json.dumps(value))
+    return bb("plugin", "rpc", "call", "openspec-loop", method, "--input-file", str(path), context=context)
+
+
 def fixture_events(root):
     path = root / "events.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []

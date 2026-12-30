@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { deliveryView } from "../src/execution-ui.ts";
 import { closeoutRows } from "../src/closeout.ts";
 import { currentExecution } from "../src/execution-record.ts";
 import { openHandoffs, type Record } from "../src/handoffs.ts";
@@ -305,5 +306,27 @@ test("a failing invalidation leaves the saved record intact", async t => {
     f.hooks.invalidate = () => { if (failure === "throw") throw new Error("sync"); return Promise.reject(new Error("async")); };
     const out = await f.api.start("owner-" + failure, request);
     assert.ok(out && f.store.get(out.handoff).owner === "owner-" + failure);
+    assert.equal(f.reload().execution.delivery({ ownerThreadId: "owner-" + failure, handoffId: out.handoff })?.id,
+      out.handoff);
   }
+});
+
+test("late predecessor evidence refreshes its delivery without retargeting the head", async t => {
+  const f = harness(t);
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  await runPhase(f, handoff, { destination: "next", reason: "private result", checks: [], findings: [] });
+  const successor = await advanceTo(f, handoff, "apply");
+  const changes: [string, string | undefined][] = [];
+  const observer = openHandoffs(f.db, (owner, run) => changes.push([owner, run]));
+  observer.updateExecution(runId, (_, e) => {
+    e.latePermission = { kind: "permission", worker: e.attachment!.workerId, call: e.call,
+      interactionId: "private interaction", evidence: "private details" };
+    return true;
+  });
+  assert.deepEqual(changes, [["parent", runId]]);
+  const view = deliveryView(f.store.get(handoff), runId)!;
+  assert.equal(view.current.runId, currentExecution(successor)!.id);
+  assert.equal(view.selected.blocker, "permission");
+  assert.equal(view.selected.outcome, "next");
+  assert.doesNotMatch(JSON.stringify(view), /private/);
 });

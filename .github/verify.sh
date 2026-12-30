@@ -27,17 +27,19 @@ case "$1" in
     case "$1" in
       stock-fresh)
         pinned python3 tests/review-integration.py --case review
+        pinned python3 tests/review-integration.py --case lost-admission
         pinned python3 tests/review-integration.py --case matching
         ;;
       stock-content) pinned python3 tests/review-integration.py --case conflict ;;
       stock-mode) pinned python3 tests/review-integration.py --case stop ;;
     esac
     ;;
-  trial-greeting) trial ;;
-  trial-brief-delivery) trial --brief-delivery ;;
-  trial-brief-guidance)
-    pinned npm run test:trial -- --source . --report "$RUNNER_TEMP/report.json" --brief-guidance-control
+  trial-greeting)
+    trial
+    pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/repair.json" --repair
     ;;
+  trial-brief-delivery) trial --brief-delivery ;;
+  trial-brief-guidance) trial --brief-guidance-control ;;
   trial-revision-*) trial --revision "${1#trial-revision-}" ;;
   trial-stock-correction)
     trial --same-call-validation

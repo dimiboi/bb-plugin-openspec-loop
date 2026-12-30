@@ -22,6 +22,8 @@ With no command or with `--help`, Loop prints usage. Successful commands return 
 
 ## Prepare and start
 
+Only the winning `start` returns `previewDirective` for the handoff, even on a workerless reservation. It appears in both output formats. Use `runId` to inspect the exact attempt. Replays, `status`, `advance` and `resume` omit the instruction. [Follow the delivery](../guides/follow-progress.md#read-the-launch-receipt) in the original preview or above the composer.
+
 | Command | Use and constraints |
 | --- | --- |
 | `prepare` | Reserve the named change and checkout for parent planning. Quote the nonblank agreed brief as one argument. Use `--existing-plan` only after identifying and selecting a partial plan for that brief. Repeat with the same brief and workspace to recover the reservation. After native scaffold creation, repeat before writing artifacts to pin the new directory identity. |

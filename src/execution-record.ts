@@ -88,7 +88,7 @@ export function sameLiveDispatch(before: LiveDispatch, after: LiveDispatch) {
 }
 
 export function matchesDispatchTarget(e: PhaseExecution, { runId, workerId, target }: InspectedDispatch) {
-  if (e.id !== runId || e.attachment?.workerId !== workerId || e.completion || e.workerArchivedAt != null)
+  if (e.id !== runId || e.attachment?.workerId !== workerId || e.completion || e.workerDeleted || e.workerArchivedAt != null)
     return false;
   return target.kind === "queued" ? target.queueId === e.attachment.queueId && !e.dispatchObservation
     : liveObservation(mergeDispatch(e.dispatchObservation, target.observation));
@@ -114,6 +114,8 @@ export interface PhaseExecution {
   dispatch?: OriginalDispatch;
   dispatchObservation?: DispatchObservation;
   workerArchivedAt?: number;
+  // Deletion rules out a live target. Settlement requires independent teardown proof.
+  workerDeleted?: true;
   diagnostic?: string;
   launchHeld?: true;
   completion?: {
@@ -125,6 +127,8 @@ export interface PhaseExecution {
     error?: string;
     providerCause?: string;
   };
+  // Once the live refusal clears, keep it only as a diagnostic on its execution.
+  beginRefusal?: Handoff["beginRefusal"];
   latePermission?: PermissionBlocker;
   cancellation?: { workerId: string; at: number; source: "external" | "owner" | "abandoned";
     state: "requested" | "acknowledged" | "uncertain"; error?: string; claim?: { token: string; until: number } };
@@ -175,14 +179,20 @@ export function executionView(r: Handoff, e: PhaseExecution) {
   const queued = queueUnproven && !e.dispatchObservation;
   const expiredDispatch = current && e.dispatchedAt !== undefined && (r.submission?.leaseUntil ?? Infinity) <= Date.now();
   const held = !workerId && (e.launchHeld || expiredDispatch || (current && (r.closed || r.ownerStopped)));
-  const state: ExecutionState = e.completion?.kind ?? (e.cancellation ? "cancelling" :
+  const state: ExecutionState = e.completion?.kind ?? (e.workerDeleted ? "deleted" : e.cancellation ? "cancelling" :
     e.workerArchivedAt !== undefined ? "archived" : held ? "held" :
     startedAt !== undefined ? "running" : queued ? "queued" : workerId ? "attached" :
     e.dispatchedAt !== undefined ? "dispatching" : "reserved");
-  const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.cancellation;
+  const active = current && !r.closed && !r.ownerStopped && !r.quarantine && !e.completion && !e.workerDeleted && !e.cancellation;
   const evidenceGap = e.cancellation && queueUnproven && !e.completion ? "queue-cancellation-unproven" : undefined;
-  const acceptance = r.acceptances?.filter(a => !a.superseded && a.run === e.id && a.attempt === e.attempt &&
-    a.call === e.call && a.phase === e.phase && a.child === workerId).at(-1);
+  const refusal = current && r.beginRefusal ? r.beginRefusal : e.beginRefusal;
+  const beginRefusal = workerId && refusal?.attempt === e.attempt && refusal.phase === e.phase &&
+    refusal.call === e.call && refusal.worker === workerId ? refusal : undefined;
+  const entries = r.acceptances?.filter(a => workerId && a.run === e.id && a.attempt === e.attempt &&
+    a.call === e.call && a.phase === e.phase && a.child === workerId);
+  const accepted = entries?.filter(a => !a.superseded);
+  const acceptance = accepted?.length === 1 ? accepted[0] : undefined;
+  const superseded = entries?.filter(a => a.superseded);
   const { claim, ...cancellation } = e.cancellation ?? {} as NonNullable<PhaseExecution["cancellation"]>;
   return {
     runId: e.id, handoffId: r.id, phase: e.phase, title: e.title, attempt: e.attempt, callId: e.call, predecessor: e.predecessor,
@@ -191,6 +201,7 @@ export function executionView(r: Handoff, e: PhaseExecution) {
     canStop: active && r.boundRunId === e.id && (state === "queued" ||
       (state === "running" && e.dispatch?.turnId !== undefined && liveObservation(e.dispatchObservation))),
     workerId, attachedAt: attachment?.at, startedAt, workerArchivedAt: e.workerArchivedAt,
+    workerDeleted: e.workerDeleted,
     evidenceGap,
     diagnostic: evidenceGap ? "Awaiting exact BB cancellation or dispatch evidence for the original queued message."
       : e.diagnostic ?? (held && expiredDispatch ? "Exact BB spawn evidence is unavailable. The attempt stays held." : undefined),
@@ -199,6 +210,8 @@ export function executionView(r: Handoff, e: PhaseExecution) {
       { archiveConfirmed: !!r.outcome, checkoutReleased: r.closed === true } : undefined,
     cancellation: e.cancellation && { ...cancellation, ...(claim && { leaseUntil: claim.until }) },
     notice: e.notice, cleanup: e.cleanup, acceptance,
+    ...(superseded?.length && { superseded }),
+    clearanceRefused: !!beginRefusal, beginRefusal,
     blocker: savedLaterPermission(r, e)?.kind ?? acceptance?.blocker?.kind,
     selection: e.selection, permissionMode: e.permissionMode,
   };

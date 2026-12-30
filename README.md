@@ -44,7 +44,7 @@ flowchart LR
 
 Each phase gets a separate Loop run and an independent BB worker. The **handoff ID** stays the same. On each BB completion notice the parent calls `bb openspec-loop advance <completed-run-id> --json` with that notice's run ID. Loop checks the saved outcome and workspace before starting another phase. Leave the checkout to Loop while it holds the claim.
 
-To check progress, ask the parent for `bb openspec-loop status <handoff> --json`. A completed worker can still leave an owner decision pending. **Delivery succeeds when `disposition` is `confirmed-archive` and `checkoutReleased` is `true`.** Publishing the resulting code follows your repository's own process.
+[Follow progress](docs/guides/follow-progress.md) in one chat preview for the delivery. Open the list above the parent composer to find open work even if you missed the launch reply. For details, ask the parent for `bb openspec-loop status <handoff> --json`. A completed worker can still leave an owner decision pending. **Delivery succeeds when `disposition` is `confirmed-archive` and `checkoutReleased` is `true`.** Publishing the resulting code follows your repository's own process.
 
 ## Documentation map
 

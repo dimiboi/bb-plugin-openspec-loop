@@ -7,8 +7,10 @@ import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
 import Database from "better-sqlite3";
 
 import { currentExecution } from "../src/execution-record.ts";
+import { deliveryView } from "../src/execution-ui.ts";
 import { loopCommand } from "../src/cli.ts";
 import { isAbandoned } from "../src/handoffs.ts";
+import { executionTag } from "../src/ui-contract.ts";
 import {
   advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase, target, workspace,
 } from "./fixtures/workflow-harness.ts";
@@ -21,6 +23,36 @@ async function reviewed(t: TestContext) {
   const review = await runPhase(f, id, accepted);
   return { f, id, review };
 }
+
+test("exact evidence expires with its closed handoff after 30 days unless an archive hold protects it", async t => {
+  const { f, id, review } = await reviewed(t);
+  const run = review.h.run.id;
+  const inspect = async () => (await f.reload().status("parent", run))!.execution.acceptance;
+  const result = await inspect();
+  assert.deepEqual(result?.result, accepted);
+  const retention = 30 * 24 * 60 * 60 * 1000;
+  let now = Date.now() + retention + 1;
+  t.mock.method(Date, "now", () => now);
+  assert.deepEqual(await inspect(), result);
+  await f.api.close("parent", id);
+  const closed = current(f, id);
+  now = closed.closedAt! + retention;
+  assert.deepEqual(await inspect(), result);
+  f.db.prepare("INSERT INTO workflow_archive_holds VALUES (?,?,?,?)")
+    .run(closed.hostId, closed.workspace.planningRoot, id, "fixture-intent");
+  now++;
+  assert.deepEqual(await inspect(), result);
+  f.db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=?").run(id);
+  f.invalidated.length = 0;
+  await assert.rejects(inspect(), /Unknown Loop handoff/);
+  assert.ok(f.invalidated.some(tags => tags.includes("loop-executions:parent")));
+  assert.equal(f.api.execution.delivery({ ownerThreadId: "parent", handoffId: id }), null);
+  const later = (await f.api.start("parent", request))!;
+  assert.notEqual(later.handoff, id);
+  assert.equal(f.api.execution.details({ ownerThreadId: "parent", runId: run }), null);
+  assert.equal(f.store.find(id), undefined);
+  assert.equal(f.dispatches.length, 2);
+});
 
 test("a workerless Archive rejection survives reload and requires predecessor settlement for owner close", async t => {
   const { f, id, review } = await reviewed(t);
@@ -1045,15 +1077,27 @@ test("missing command exit holds advance and the claim until the same operation 
   await advanceTo(f, id, "apply");
 });
 
-test("stale release after worker deletion requires covering terminal evidence in both passes", async t => {
-  for (const control of ["settled", "qualified purge", "purged during recheck", "pending teardown", "purged without proof", "unconfirmed terminal exit",
+test("deletion finalization updates closed history without granting teardown proof", async t => {
+  const { f, id, review } = await reviewed(t);
+  await f.api.close("parent", id);
+  const before = current(f, id);
+  assert.equal(before.closed, true);
+  await f.api.observeWorkerPurge({ threadId: review.thread, projectId: target.projectId });
+  currentExecution(before)!.workerDeleted = true;
+  assert.deepEqual(current(f, id), before);
+});
+
+test("advance and stale release after worker deletion require covering terminal evidence in both passes", async t => {
+  for (const control of ["advance after missed deletion", "settled", "qualified purge", "purged during recheck",
+    "pending teardown", "purged without proof", "unconfirmed terminal exit",
     "owner lookup unavailable", "live terminal", "late terminal", "live database thread", "unknown deletion",
     "unavailable registry", "recorded process", "detached process", "other worker"]) await t.test(control, async t => {
     const { f, id, review } = await reviewed(t);
-    if (control === "other worker") {
+    const advance = control === "advance after missed deletion";
+    if (advance || control === "other worker") {
       await advanceTo(f, id, "apply");
       const { thread } = await runPhase(f, id, accepted);
-      f.hooks.queue = worker => worker === thread ? [{ id: "fixture-queue" }] : [];
+      if (!advance) f.hooks.queue = worker => worker === thread ? [{ id: "fixture-queue" }] : [];
     }
     await f.api.status("parent", id);
     const serverData = mkdtempSync(join(tmpdir(), "loop-terminal-proof-"));
@@ -1076,7 +1120,7 @@ test("stale release after worker deletion requires covering terminal evidence in
       status: 404, code, message: "Thread not found", body: null,
     });
     f.hooks.thread = thread => {
-      if (thread === "parent") {
+      if (!advance && thread === "parent") {
         if (control === "owner lookup unavailable") throw new experimental_BbHttpError({
           status: 503, code: "service_unavailable", message: "Thread not found", body: null,
         });
@@ -1090,6 +1134,21 @@ test("stale release after worker deletion requires covering terminal evidence in
       if (thread === review.thread) throw missing("thread_not_found");
       return { sessions: [] };
     };
+    if (advance) {
+      // The Review worker was deleted during downtime. No lifecycle event or exact Review inspection follows.
+      f.api = f.reload();
+      const selected = () => deliveryView(current(f, id), review.h.run.id)!.selected;
+      const before = selected();
+      assert.equal(before.workerDeleted, false);
+      assert.equal(before.state, "completed");
+      f.invalidated.length = 0;
+      await advanceTo(f, id, "verify");
+      assert.deepEqual(selected(), { ...before, workerDeleted: true });
+      assert.equal(f.invalidated.filter(tags => tags.includes(executionTag(review.h.run.id))).length, 1);
+      assert.equal(f.store.execution(review.h.run.id)!.attempt.deletionProof, undefined);
+      assert.equal(f.dispatches.length, 3);
+      return;
+    }
     if (control === "live terminal") terminal.run("fixture-live", review.thread, "running", null);
     if (control === "late terminal") f.hooks.detached = () => {
       terminal.run("fixture-late", review.thread, "running", null);
@@ -1106,6 +1165,9 @@ test("stale release after worker deletion requires covering terminal evidence in
     if (control === "detached process") f.hooks.detached = () => [{ pid: 4321, command: "fixture writer", path: workspace.checkout }];
     const purge = async () => {
       assert.deepEqual(await f.api.observeWorkerPurge({ threadId: review.thread, projectId: target.projectId }), { action: "proceed" });
+      const saved = f.store.execution(review.h.run.id)!.attempt;
+      assert.equal(saved.workerDeleted, true);
+      assert.equal(saved.deletionProof?.workerId, review.thread);
       db.prepare("DELETE FROM threads WHERE id=?").run(review.thread);
       db.prepare("DELETE FROM terminal_sessions WHERE thread_id=?").run(review.thread);
     };
@@ -1133,6 +1195,8 @@ test("stale release after worker deletion requires covering terminal evidence in
       };
       await assert.rejects(f.api.start("sibling", request), diagnostics[control]);
       assert.equal(current(f, id).closed, undefined);
+      if (control === "pending teardown" || control === "unknown deletion")
+        assert.equal(!!f.store.execution(review.h.run.id)!.attempt.workerDeleted, control === "pending teardown");
       assert.equal(f.dispatches.length, control === "other worker" ? 2 : 1);
     }
   });
@@ -1316,6 +1380,7 @@ test("clearance and Archive observation retain independent execution receipts", 
       updated = true;
       f.store.updateExecution(review.h.run.id, (_row, execution) => {
         execution.cleanup = { state: "archived", at: 456 };
+        execution.workerDeleted = true;
         return true;
       });
     }
@@ -1324,6 +1389,7 @@ test("clearance and Archive observation retain independent execution receipts", 
   await runPhase(f, id, accepted);
   assert.equal(current(f, id).clearance?.call, currentExecution(apply)?.call);
   assert.deepEqual(f.store.execution(review.h.run.id)?.attempt.cleanup, { state: "archived", at: 456 });
+  assert.equal(f.store.execution(review.h.run.id)?.attempt.workerDeleted, true);
   delete f.hooks.snapshot;
   await advanceTo(f, id, "verify");
   await runPhase(f, id, accepted);

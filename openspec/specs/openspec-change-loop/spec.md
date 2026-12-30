@@ -16,7 +16,7 @@ An explicit delivery instruction for an agreed brief SHALL authorize the parent 
 #### Scenario: Owner starts a run
 - **WHEN** the owner starts an active change from a parent thread with a usable OpenSpec environment
 - **THEN** the parent skill invokes the BB CLI in its parent context without requesting a second confirmation
-- **AND** once an attempt is reserved, the parent receives its immutable Loop run ID and preview and can inspect progress, failure or its held reason
+- **AND** the first reservation gives the winning parent invocation an immutable Loop run ID and a delivery preview directive, with progress, failures and holds inspectable by exact ID
 - **AND** when Loop verifies the spawn and attaches the independent reviewer, its pinned assignment can proceed through live clearance
 
 #### Scenario: Owner names no change and one is active
@@ -323,7 +323,7 @@ The parent SHALL be able to hand an active plan to Loop for review through archi
 #### Scenario: Owner hands over a ready plan
 - **GIVEN** a supported plan prepared using OpenSpec in the parent's checkout or selected planning store
 - **WHEN** the owner instructs the parent to run that existing plan through archive
-- **THEN** once Loop reserves the attempt, the parent receives its Loop run ID and preview independently of attachment
+- **THEN** the winning start receives the first immutable run ID and delivery preview directive independently of attachment
 - **AND** a rejected or unresolved submission remains inspectable with the same run ID and its saved diagnostic
 - **AND** the first dispatched worker receives the independent Review assignment
 - **AND** that assignment identifies the selected artifacts
@@ -955,7 +955,7 @@ After a Loop run ends, Loop SHALL report a worker whose reporting turn or thread
 - **WHEN** the execution record shows the run terminal while its reporting worker's turn has started without a terminal outcome, or the worker thread is still active with no background task
 - **THEN** status reports `settling` with the run, call and worker, and no settlement blocker
 - **AND** a later status or `advance` rechecks the worker with no owner action while the window remains open
-- **AND** the parent reports settling as progress without asking the owner to act
+- **AND** the parent treats settling as progress, explains it on request and asks for no owner action
 
 #### Scenario: Settling exceeds the window
 - **WHEN** the worker has not settled 10 minutes after the run ended
@@ -1215,7 +1215,7 @@ When a worker submits a phase `result` of any kind while BB reports live backgro
 
 ### Requirement: Closeout card built from saved records only
 
-Loop SHALL build the passive closeout card from saved handoff and preparation records. The card SHALL offer no actions and require no live worker, host or workspace read. The parent CLI SHALL remain authoritative for status, including execution and settlement.
+Loop SHALL build the compact closeout card and delivery views from saved records alone. Opening a view SHALL require no live worker, host or workspace read and SHALL perform no reconciliation, dispatch, cancellation or release. The card SHALL offer navigation only. The parent CLI SHALL remain authoritative for status, including execution and settlement.
 
 #### Scenario: Stock Workflows is unavailable
 
@@ -1226,11 +1226,11 @@ Loop SHALL build the passive closeout card from saved handoff and preparation re
 #### Scenario: The owner acts on a listed handoff
 
 - **WHEN** the owner wants to answer, resume, stop or close a listed handoff
-- **THEN** the card offers no control for it, and the owner uses the existing commands in the thread
+- **THEN** the card offers only navigation and the owner uses the existing controls in the thread
 
 ### Requirement: Closeout card limited to the owning thread
 
-The closeout read SHALL return only handoffs and preparations whose recorded owner is the thread it is asked about. The card SHALL ask about the thread BB renders it for. Because BB does not tell a plugin which thread made a request, a local client that names another thread can read that thread's card content. Loop SHALL state this limit in its operator documentation.
+Loop SHALL scope saved views to records owned by the named thread and use the thread BB renders them for. Delivery and attempt reads SHALL match all supplied selectors together. BB does not identify the calling thread to the plugin, so a local client naming another thread can read its supported view data. Loop SHALL document that limit.
 
 #### Scenario: Two parents own handoffs
 
@@ -1243,9 +1243,15 @@ The closeout read SHALL return only handoffs and preparations whose recorded own
 - **WHEN** the closeout read names a thread that owns no Loop record
 - **THEN** it returns an empty list and changes no record
 
+#### Scenario: Concurrent and repeated deliveries
+- **WHEN** the same change name occurs in independent workspaces or a later delivery
+- **THEN** each view identifies its own handoff and never combines their entries
+- **AND** a run from a sibling handoff cannot satisfy a selection even for the same owner
+- **AND** quarantine of one record grants no access to another
+
 ### Requirement: Closeout card refresh
 
-Loop SHALL refresh an owner's closeout card whenever it saves a handoff or preparation record that the owner holds. The refresh SHALL NOT depend on a timer or on the owner reading status.
+Loop SHALL invalidate the affected composer, delivery and attempt views on saved changes without depending on a timer or status call. It SHALL refresh on remount and keep a late response from replacing a newer view or selection.
 
 #### Scenario: The owner answers a decision
 
@@ -1258,6 +1264,16 @@ Loop SHALL refresh an owner's closeout card whenever it saves a handoff or prepa
 - **WHEN** a lifecycle handler records execution facts for an attempt
 - **THEN** saved execution changes invalidate affected run views and any affected card data
 - **AND** the handler cannot change delivery disposition, decide a next phase or release a claim
+
+#### Scenario: The saved set changes while a view is open
+- **WHEN** a preparation is promoted, ownership changes, a predecessor gains evidence, a checkout is released or retention removes a record
+- **THEN** affected views refresh for both former and current owners where applicable
+- **AND** missing or expired details become unavailable and a closed entry leaves the open list
+
+#### Scenario: A refresh is missed or fails
+- **WHEN** invalidation fails or a read is delayed or fails
+- **THEN** saved facts and permissions are unchanged, read errors are visible and any retained data on error is marked stale
+- **AND** reopening fetches current saved facts even after a missed signal
 
 #### Scenario: A worker or archive settlement changes a record
 
@@ -1515,13 +1531,13 @@ For an open, bound handoff before archive with a failed live Verify and no accep
 
 ### Requirement: Parent completion and advance
 
-The originating parent SHALL report each reserved attempt's run ID, phase, state and preview, even without worker attachment. It SHALL explain the BB wake-up for active attached work and end the turn by default. It SHALL use the exact completed ID with advance and report the successor or recorded outcome. A held launch SHALL receive passive inspection.
+The originating parent SHALL emit the first admission's delivery directive once on receipt, including for a workerless attempt. It SHALL advance by exact completed ID under existing authority and yield quietly on ordinary active work. It SHALL inspect held launches passively and report actionable holds, decisions, requested updates and the final disposition.
 
 #### Scenario: An active run is bound
 - **WHEN** start, advance or owner-authorized resume returns a Loop run that is queued or running with a verified attached worker
-- **THEN** the parent promptly reports the Loop run ID, execution status and observed phase, or says that the phase is pending when no phase is recorded
-- **AND** the parent explains the expected completion notice and how an already authorized delivery can continue from its exact terminal attempt if the notice is unavailable
-- **AND** the parent emits the Loop preview directive for that exact run once as a standalone line
+- **THEN** the delivery view identifies the current run, execution state and observed phase or pending phase
+- **AND** at first active launch the parent makes the expected BB wake-up and exact terminal recovery discoverable in the view or initial acknowledgement
+- **AND** the parent emits a supplied initial directive as a standalone line and sends no routine phase narration or successor directive
 - **AND** by default the parent ends its turn without waiting for a phase or routinely polling while the phase continues independently
 
 #### Scenario: The owner requests monitoring or status
@@ -1533,29 +1549,29 @@ The originating parent SHALL report each reserved attempt's run ID, phase, state
 
 #### Scenario: The owner asks the parent to follow through to the final outcome
 - **WHEN** the owner asks to follow the bound active run through archive confirmation and checkout release or asks to hear the final outcome, and makes no explicit request for live chat updates
-- **THEN** the parent issues the launch receipt and goes idle while the phase continues
+- **THEN** the parent gives the initial delivery receipt once and goes idle while active work continues
 - **AND** the parent starts no polling loop or blocking wait for that run
-- **AND** when BB delivers the matching completion notice, the parent runs `bb openspec-loop advance <completed-run-id> --json`, reports the launched successor or final disposition, and yields again
+- **AND** on the matching BB notice the parent runs `bb openspec-loop advance <completed-run-id> --json`, yields on ordinary active successors and reports any required intervention or final disposition once
 
 #### Scenario: The bound run is already terminal
 - **WHEN** start or owner-authorized resume returns a bound run that has already succeeded, failed or been cancelled
-- **THEN** the parent reports the recorded outcome using Loop status and the existing rules for closeout and inspection
+- **THEN** the parent uses exact status and the existing rules for advance, closeout and inspection, reports actionable or final outcomes and emits only a supplied initial directive
 
 #### Scenario: An operation returns a terminal rejection without a worker
 
 - **WHEN** start, advance or owner-authorized resume returns a reserved attempt with a proved no-worker rejection, including in an error response
-- **THEN** the parent reports its exact run ID, phase, diagnostic and the held checkout, and emits the preview once for that attempt
+- **THEN** the parent reports its exact run ID, phase, diagnostic and the held checkout, and emits only a supplied initial directive
 - **AND** the receipt shows the rejected execution without a worker launch or active-worker wake-up expectation, and the parent uses only authorized controls for any follow-up
 
 #### Scenario: Submission is still unproven
 - **WHEN** start, advance or owner-authorized resume leaves submission pending, including after a lost acknowledgement
-- **THEN** the parent reports the same reserved run's ID, phase, held reason and preview without asserting that a worker started
+- **THEN** the parent reports the reserved run's ID, phase and held reason and emits only a supplied initial directive without asserting that a worker started
 - **AND** if the operation's own response is lost, the parent inspects the handoff or known attempt using status and reports the saved reservation when found
 - **AND** the parent does not resubmit, poll for a phase completion without evidence of active work, or infer rejection from a missing worker
 
 #### Scenario: A completion notice repeats or a successor already exists
 - **WHEN** a completion arrives after Loop has already advanced that run
-- **THEN** the parent reports the saved successor or final disposition, keeps original failures attributable and makes no additional launch
+- **THEN** the parent recognizes the saved successor or final disposition and keeps original failures attributable without another launch, repeated preview or duplicate routine report
 
 #### Scenario: A lifecycle signal arrives early, repeats or is lost
 
@@ -1587,7 +1603,7 @@ The originating parent SHALL report each reserved attempt's run ID, phase, state
 - **AND** Loop does not resend the notice or infer a sequence from nearby events
 
 ### Requirement: Open handoff closeout card
-Loop SHALL show a card above the composer of a parent thread that owns at least one open handoff or active preparation. The card SHALL list each one with its change name and a single reason it is held, using only saved records. Loop SHALL hide the card when the thread owns none.
+Loop SHALL show one compact closeout card above the parent composer listing each open handoff and active preparation by change name, distinct selector and single saved hold reason. Each open delivery SHALL provide a route back to its live view. Loop SHALL hide the card when nothing remains open.
 
 #### Scenario: An owner decision is pending
 - **GIVEN** the parent owns an open handoff with a recorded owner decision that has no answer
@@ -1626,12 +1642,12 @@ Loop SHALL show a card above the composer of a parent thread that owns at least 
 #### Scenario: A saved handoff has a quarantine or escalation
 - **WHEN** a saved record has quarantine or escalation state
 - **THEN** the card shows the applicable single typed hold reason
-- **AND** it reads only saved records and offers no controls
+- **AND** it reads only saved records and offers no mutation controls
 
 #### Scenario: A local client asks for passive closeout data
 - **WHEN** a client names a thread holding an open decision, escalation, inspection or quarantined delivery
 - **THEN** the card RPC includes the supported selectors, change name and typed reason only
-- **AND** it omits questions, result or blocker prose, inspection differences and raw diagnostics
+- **AND** it omits questions, answers, prepared brief, result or blocker prose, permission details, inspection differences and raw diagnostics
 - **AND** the card directs the parent to exact status using the saved selector, and details remain available through the existing CLI context boundary
 
 ### Requirement: Pinned planning and implementation locations
@@ -1692,7 +1708,7 @@ Loop SHALL allow an explicit owner resume, including `--verify-only`, to start a
 - **AND** release still requires settlement of the full ancestry and the applicable closeout proof
 
 ### Requirement: Accepted evidence across phase runs
-Loop SHALL keep the latest accepted outcome of each phase across all phase runs of a handoff and give that record to every later phase worker call. Each entry SHALL identify its phase, run, attempt, call, worker and whether the inputs it was accepted on still match the current inputs.
+Loop SHALL retain accepted results by exact call throughout handoff retention and supply the latest accepted outcome of each phase to later phase workers. Each entry SHALL identify phase, run, attempt, call, worker and whether the accepted inputs still match. Historical inspection SHALL preserve attributable clearance refusals independently of current eligibility.
 
 #### Scenario: Context arrives at begin
 - **WHEN** a worker requests clearance
@@ -1725,6 +1741,12 @@ Loop SHALL keep the latest accepted outcome of each phase across all phase runs 
 - **THEN** Loop adds no brief content from the preparation
 - **AND** saved worker results and authorized owner answers retain their existing transport
 
+#### Scenario: History outlasts the worker context
+- **WHEN** repeated permitted resumptions accumulate more than 48 accepted calls and a successor replaces the current result or clears a live refusal
+- **THEN** exact owner inspection still returns the earlier call's accepted evidence or recorded refusal, even after reload
+- **AND** a later blocker stays distinct from a prior acceptance
+- **AND** workers receive bounded recent context plus required references, and retention alone grants no clearance, continuation or archive authority
+
 ### Requirement: Loop phase execution
 
 Loop SHALL assign each reserved phase attempt an immutable run ID before dispatch and retain its predecessor and execution evidence with the handoff. It SHALL dispatch at most one BB worker in the pinned workspace and attach the exact worker before clearance. Loop SHALL use BB's inherited effective permission policy and SHALL require no Workflows plugin or new operator configuration.
@@ -1735,6 +1757,12 @@ Loop SHALL assign each reserved phase attempt an immutable run ID before dispatc
 - **THEN** the winning reservation permits one independent Review worker, with the frozen phase selection, inherited permissions and the pinned project and environment
 - **AND** the reservation records the immutable run ID, owning parent, handoff, phase, call and direct predecessor when present
 - **AND** the receipt identifies the run even before attachment and shows the exact worker only after attachment is verified
+
+#### Scenario: Only first admission instructs the parent to emit a preview
+- **WHEN** concurrent starts or preparation promotion reserve the first attempt
+- **THEN** only the winning invocation includes `previewDirective` keyed by handoff in its JSON and corresponding formatted receipt, including on rejection or uncertain dispatch
+- **AND** replay, inspection, advance and resume identify their exact attempts without repeating the instruction or adding a preview for a successor
+- **AND** every applicable receipt preserves delivery and run identity, phase, execution state and attributable diagnostic without retransmitting the entire history
 
 #### Scenario: The reservation winner receives a spawn acknowledgement
 
@@ -1913,36 +1941,36 @@ A deleted owning parent confers no authority. Before stale release Loop SHALL ve
 
 ### Requirement: Attempt preview and progress
 
-Loop SHALL show one preview per reserved attempt, live progress above the owning parent's composer and exact execution details in a right-panel tab. Worker navigation SHALL require a verified attachment. These views SHALL use saved Loop facts and refresh on changes. The passive closeout card SHALL continue to show delivery holds and disposition.
+Loop SHALL show one live preview per delivery in ordinary chat, with an expandable ordered history and a single delivery details panel supporting exact attempt selection. The composer SHALL provide access to open deliveries even without the chat message. These views SHALL use saved facts. Worker navigation SHALL require verified attachment.
 
 #### Scenario: The parent receives a launch receipt
 
-- **WHEN** start, advance or explicit resume returns a newly reserved attempt, including a rejected or held launch
-- **THEN** the receipt supplies its immutable run ID and Loop-specific preview directive, and the parent emits it once for that attempt
-- **AND** the preview and details identify the phase, execution state, available diagnostic and any verified worker, separately from acceptance or closeout
+- **WHEN** the winning start returns its first reservation, including a rejected or held launch
+- **THEN** the receipt supplies the immutable run ID and a Loop-specific delivery directive which the parent emits once
+- **AND** the preview follows that handoff and distinguishes execution state, typed failure and verified worker from acceptance and closeout
 - **AND** when a request fails before reservation it produces no new attempt or preview
 
 #### Scenario: A reserved attempt has no verified worker
 
 - **WHEN** the selected attempt is awaiting attachment, has a proved no-worker rejection or remains held because the original dispatch is uncertain
-- **THEN** its preview and tab show the exact saved state and any reason available, with worker navigation and Stop unavailable
-- **AND** exact late attachment refreshes the same preview and tab, with Stop available only if the attached execution is still current and active
+- **THEN** its history entry and details show the exact saved state and available typed reason with worker navigation and Stop unavailable
+- **AND** verified late attachment refreshes the same entry and details, with Stop available only for an eligible current active execution
 
 #### Scenario: A preview survives reload and a later attempt
 
-- **WHEN** a person revisits an earlier preview or reopens its details after reload or after a successor starts
-- **THEN** it opens the earlier attempt, including one without a worker, and can navigate to its recorded worker when that attachment exists and BB still makes the thread available
-- **AND** active progress and any saved acceptance, confirmation or release reflect the current records appropriate to each view
+- **WHEN** a person selects an earlier attempt then a successor starts or the app reloads
+- **THEN** the delivery summary follows current work while the explicit selection stays on that exact run, including a run without a worker
+- **AND** unavailable or deleted workers leave saved evidence inspectable without substituting another worker or run
 
 #### Scenario: Workflows and Loop coexist
 
 - **WHEN** both plugins are active and the owner opens a preview or panel from each
-- **THEN** each opens its own run and worker, with distinct directive and tab identities and no picker
+- **THEN** each opens its own details and verified worker through distinct directives and tab identities without a picker
 - **AND** ordinary Workflows behavior and UI remain available
 
 #### Scenario: An invalid or foreign identifier is supplied
 
-- **WHEN** a read uses malformed parameters, an unknown attempt or an attempt that belongs to a different parent from the one named
+- **WHEN** a read uses malformed parameters, an unknown or expired identifier or a selection outside the named parent and delivery
 - **THEN** it shows unavailable details or a validation error, with no substitution of a current attempt and no mutation
 - **AND** a local client that names a different parent has access to that parent's supported read data under BB's client RPC policy
 
@@ -1958,6 +1986,27 @@ Loop SHALL show one preview per reserved attempt, live progress above the owning
 - **THEN** Stop refuses without targeting another attempt or sending a cancellation
 - **AND** a queued first message is a valid target only if a fresh event read after the queue read still shows no dispatch activity
 - **AND** the view identifies the saved state and directs the parent to exact attempt status for current evidence
+
+#### Scenario: The launch reply is lost
+- **WHEN** a reservation is saved but the parent never receives its directive or the message is out of view
+- **THEN** the owner can reopen the same delivery above the composer after reload or a long conversation without a second dispatch, start or message
+
+#### Scenario: Revisions and repairs remain in one timeline
+- **WHEN** Review leads to Revise and fresh Review, or Verify leads to Repair and fresh Verify
+- **THEN** the summary shows completed phases and outcomes, current work with observed elapsed time and remaining checks conditional on the path taken
+- **AND** expansion reaches every attempt in predecessor order with its exact run, call, phase label, available timing, outcome, refusal or later typed blocker and link to any available verified worker
+- **AND** a missing, conflicting or cyclic predecessor makes the affected history visibly incomplete without inventing order or silently substituting current evidence
+
+#### Scenario: A delivery waits or closes
+- **WHEN** work finishes, awaits a decision, receives an answer, fails, stops or requires inspection
+- **THEN** the view distinguishes those saved facts and applicable holds, and labels pending confirmation separately from proved settlement
+- **AND** it distinguishes confirmed archive with a held checkout from actual release and shows the final disposition including owner closure without claiming unproved delivery
+
+#### Scenario: Full evidence needs parent inspection
+- **WHEN** a user needs the selected attempt's full evidence
+- **THEN** the view offers an exact inspection request through the owning parent without requiring a user command or worker navigation
+- **AND** local view RPC exposes only safe typed facts and identifiers, excluding question and answer content, prepared brief, result prose, raw diagnostics, permission details and workspace differences
+- **AND** preparing a request neither sends it nor authorizes any action
 
 ### Requirement: Panel Stop cancels only the current execution
 
@@ -2111,7 +2160,7 @@ Loop SHALL lead its status and parent closeout report with the durable closeout 
 #### Scenario: Loop completion wakes the origin
 
 - **WHEN** BB delivers an exact completion notice to the idle originating parent
-- **THEN** the parent calls advance for that run ID and reports the resulting launch or recorded status, including disposition, inspection reason and execution status separately
+- **THEN** the parent calls advance for that run ID, leaves ordinary successor progress in the delivery view and reports actionable holds or final disposition with inspection reasons, execution status and checkout release shown separately
 - **AND** a proved rejection has no phase acceptance and cannot advance delivery
 - **AND** existing archive proof, owner decision and inspection rules govern the report
 
@@ -2218,7 +2267,7 @@ Loop status and the originating parent's completion report SHALL identify the ex
 
 - **WHEN** an accepted clean Verify is followed by a definitive failure before an Archive worker starts
 - **THEN** status and the parent report identify the exact Archive run ID and phase without attributing the Verify worker or acceptance to it
-- **AND** the same attempt's preview shows the attributable rejection and no worker or call result
+- **AND** that attempt's delivery history entry shows the attributable rejection and no worker or call result
 - **WHEN** dispatch might have created an Archive worker
 - **THEN** Loop reports the same Archive run and its held reason without inferring that no worker started
 
