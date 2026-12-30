@@ -95,6 +95,8 @@ class DecisionTrial:
         hook = getattr(self.instance, "submit_decision", None)
         for mode in (["cancel", "active"] if self.mode == "cancel" else [self.mode]):
             detail = self.collect(runs)
+            if hasattr(self.instance, "observe_widget"):
+                d.wait_name = "rendered-decision"
             if len(self.ids) == 1:
                 self.summary["pendingPreviews"] = observed_widget(self.instance, "decision", runs)
             observer = getattr(self.instance, "observe_decision_form", None)
@@ -212,6 +214,8 @@ class DecisionTrial:
                 counts["scriptedOwnerInputs"] += self.summary["scriptedResponses"]
                 revision.update(interventionCount=counts["interventionCount"],
                                 scriptedOwnerAnswerInputs=counts["scriptedOwnerInputs"])
+        if hasattr(self.instance, "observe_widget"):
+            self.driver.wait_name = "rendered-release"
         counts["renderedPreviews"] = self.summary["renderedPreviews"] = observed_widget(self.instance, "released", runs)
         if self.manual:
             self.check("observedBothViews", self.summary["pendingPreviews"] == self.summary["renderedPreviews"]

@@ -8,7 +8,7 @@ import time
 from urllib.error import URLError
 
 from bb_live_probe import accepted_notice, completion_notices, original_notice_request, starting_notice
-from bb_test_instance import fixture_event_prefix
+from bb_test_instance import WaitTimeout, fixture_event_prefix
 
 
 class DeliveryFailure(RuntimeError):
@@ -423,7 +423,7 @@ class ScriptedDelivery:
         data = self.report["delivery"] = dict.fromkeys(
             ("phase", "executionState", "notice", "accepted", "fixtureReport", "reply", "successor",
              "injected", "checkoutReleased"), "unavailable")
-        if (isinstance(error, (subprocess.TimeoutExpired, TimeoutError))
+        if (isinstance(error, (subprocess.TimeoutExpired, TimeoutError, WaitTimeout))
                 or isinstance(error, URLError) and isinstance(error.reason, TimeoutError)):
             category = "timeout"
         else:

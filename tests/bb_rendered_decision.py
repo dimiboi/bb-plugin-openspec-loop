@@ -2,6 +2,8 @@
 from http.client import HTTPConnection
 import json
 import os
+from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -26,6 +28,29 @@ const button = (root, label) => [...(root?.querySelectorAll("button") ?? [])]
   .find(b => b.innerText.trim() === label && b.getClientRects().length);
 const submit = button(form, "Submit answer");
 """
+
+
+def stop_session(session, sig):
+    """Signal only live members of the private session, even across process groups."""
+    alive = False
+    for name in os.listdir("/proc"):
+        if not name.isdecimal():
+            continue
+        pid = int(name)
+        try:
+            if os.getsid(pid) != session:
+                continue
+            fd = os.pidfd_open(pid)
+            try:
+                # Check membership after pinning the PID. Exited children awaiting init are already stopped.
+                if os.getsid(pid) == session and not select.select([fd], [], [], 0)[0]:
+                    signal.pidfd_send_signal(fd, sig)
+                    alive = True
+            finally:
+                os.close(fd)
+        except ProcessLookupError:
+            continue
+    return not alive
 
 
 class Chrome:
@@ -79,20 +104,20 @@ class Chrome:
             self.request("POST", path + "/value", {"text": text})
 
     def close(self):
-        if self.process.poll() is not None:
+        if self.process is None:
             return
         try:
-            if self.session:
+            if self.process.poll() is None and self.session:
                 self.request("DELETE", "")
         finally:
-            try:
-                os.killpg(self.process.pid, signal.SIGTERM)
-                self.process.wait(5)
-            except ProcessLookupError:
-                self.process.wait(5)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait(5)
+            # A browser can change process group and outlive ChromeDriver.
+            started = time.monotonic()
+            def stopped():
+                sig = signal.SIGTERM if time.monotonic() - started < 1 else signal.SIGKILL
+                return stop_session(self.process.pid, sig)
+            until(stopped, timeout=5)
+            self.process.wait(1)
+            self.process = None
 
 
 class RenderedDecision(TrialBB):
@@ -171,5 +196,8 @@ class RenderedDecision(TrialBB):
 
 
 if __name__ == "__main__":
+    if (os.environ.get("LOOP_RENDERED_DECISION") != "1" or os.readlink("/proc/self") != str(os.getpid())
+            or Path("/proc/1/comm").read_text().strip() != "docker-init"):
+        raise SystemExit("Run the rendered decision through the isolated verification wrapper.")
     stop_on_signals()
     raise SystemExit(main(rendered_idle=RenderedDecision))
