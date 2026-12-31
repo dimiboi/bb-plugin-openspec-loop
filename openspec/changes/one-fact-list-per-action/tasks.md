@@ -34,16 +34,16 @@ Each numbered group is one commit. Every task runs locally, so the change is arc
 
 ## 3. Dispatch list
 
-- [ ] 3.1 Add harness tests to `tests/transition-policy.test.ts`. Each asserts the saved row, the dispatch count and the returned form:
+- [x] 3.1 Add harness tests to `tests/transition-policy.test.ts`. Each asserts the saved row, the dispatch count and the returned form:
   - A second recoverer, whose fresh read already shows the first recoverer's dispatch, reports before qualification.
   - A parent recoverer whose fresh read at `launch` shows another recoverer's dispatch, which an inspection then quarantined, returns a report with state `held`. The saved quarantine stays, and there is one dispatch. Build it by reserving a parent advance whose launch gate refuses, expiring the lease and, from `hooks.version` during qualification, saving the other recoverer's dispatch and the quarantine. Record that it fails on the current code, which throws "Handoff … is quarantined (ambiguous-dispatch). Nothing is dispatched."
   - Recovery of a delegated reservation whose predecessor was deleted saves the delegation refusal as the attempt's diagnostic.
   - The same recovery keeps today's outcome when the launch gate refuses, and when the permission mode changed (`rejected`).
 
   The last two pin a stage limit and pass before and after. (AC1, AC7; F)
-- [ ] 3.2 Replace the dispatch stage lists with the dispatch list. `unbound`, `launch` and `submit` evaluate the shared entries, with `unbound` evaluating `lease` as recovering. `delegated-launch` evaluates the delegated entries. The dispatch commit evaluates the whole list and adds `dispatch-recorded`. Remove `unexpired`. (AC2; F)
-- [ ] 3.3 Delete the successor-grant and submission-reason checks from `checkDelegatedLaunch` and remove the `not-delegated` fact. Give `completeUnbound`, both `launch` functions, `checkDelegatedLaunch` and `dispatch` the form maps and defaults of the refusal table. (AC3, AC4; F, the dispatch rows of the ignore-list contract)
-- [ ] 3.4 Replace the per-stage dispatch cases with one dispatch table and its stage-limit cases: the delegated entries before `delegated-launch`, the shared entries at `delegated-launch`, and `acceptance-changed`, `decision`, the successor's `no-grant` and the current attempt's `denied` at every dispatch stage. Move the dispatch pairs of the "tolerates" tests as the design lists. (AC6, AC7; `tests/transition-policy.test.ts`)
+- [x] 3.2 Replace the dispatch stage lists with the dispatch list. `unbound`, `launch` and `submit` evaluate the shared entries, with `unbound` evaluating `lease` as recovering. `delegated-launch` evaluates the delegated entries. The dispatch commit evaluates the whole list and adds `dispatch-recorded`. Remove `unexpired`. (AC2; F)
+- [x] 3.3 Delete the successor-grant and submission-reason checks from `checkDelegatedLaunch` and remove the `not-delegated` fact. Give `completeUnbound`, both `launch` functions, `checkDelegatedLaunch` and `dispatch` the form maps and defaults of the refusal table. (AC3, AC4; F, the dispatch rows of the ignore-list contract)
+- [x] 3.4 Replace the per-stage dispatch cases with one dispatch table and its stage-limit cases: the delegated entries before `delegated-launch`, the shared entries at `delegated-launch`, and `acceptance-changed`, `decision`, the successor's `no-grant` and the current attempt's `denied` at every dispatch stage. Move the dispatch pairs of the "tolerates" tests as the design lists. (AC6, AC7; `tests/transition-policy.test.ts`)
 
 ## 4. Clear list
 

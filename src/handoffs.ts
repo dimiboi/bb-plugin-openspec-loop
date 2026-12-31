@@ -68,6 +68,13 @@ export const reserveForms = {
   delegated: { ...reserveMoved, "not-requested": "delegation", revoked: "delegation", "no-grant": "delegation",
     held: "delegation", deleted: "delegation", cancelled: "delegation", "not-completed": "delegation", otherwise: "changed" },
 } satisfies { [path in Path]: Forms<string> };
+// The forms of the dispatch commit. The delegation facts are raised only after the compare passes, and every other fact
+// returns nothing, which is the compare's form.
+export const dispatchCommitForms = {
+  quarantined: "quarantined", "not-requested": "delegation", revoked: "delegation", "predecessor-no-grant": "delegation",
+  "predecessor-held": "delegation", "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation",
+  "predecessor-not-completed": "delegation", otherwise: "skip",
+} satisfies Forms<string>;
 type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
@@ -718,7 +725,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
     dispatch: db.transaction((expected: Record, expired = false, permissionMode?: PermissionMode) => {
       const row = get(expected.id);
-      const refusal = mayDispatch(row, "dispatch", { expired, now: Date.now() });
+      const refusal = mayDispatch(row, "dispatch", dispatchCommitForms, { expired, now: Date.now() });
       if (refusal?.form === "quarantined")
         throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine!.reason + "). Nothing is dispatched.");
       if (refusal?.form === "skip" || !sameRow(row, expected) || !permissionMode) return undefined;

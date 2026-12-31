@@ -57,6 +57,17 @@ export const advanceForms = {
   },
   resume: { intent: "status", quarantined: "quarantined", otherwise: "report" },
 } satisfies { lookup: Forms<string>; progress: { [path in "parent" | "delegated"]: Forms<string> }; resume: Forms<string> };
+// The forms in which the coordinator reports each refusing fact of the dispatch list.
+const delegation = { "not-requested": "delegation", revoked: "delegation", "predecessor-no-grant": "delegation",
+  "predecessor-held": "delegation", "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation",
+  "predecessor-not-completed": "delegation" } as const;
+export const dispatchForms = {
+  // `completeUnbound` returns nothing, so that `resume` reports the fresh row.
+  unbound: { otherwise: "skip" },
+  launch: { otherwise: "report" },
+  "delegated-launch": { "predecessor-missing": "predecessor", "predecessor-unaccepted": "predecessor", ...delegation,
+    otherwise: "delegated" },
+} satisfies { [stage in "unbound" | "launch" | "delegated-launch"]: Forms<string> };
 
 const prose = verdict.shape.reason;
 const decision = z.strictObject({
@@ -308,7 +319,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   }
 
   async function checkDelegatedLaunch(r: Handoff, e: PhaseExecution) {
-    const refusal = mayDispatch(r, "delegated-launch", { attempt: e });
+    const refusal = mayDispatch(r, "delegated-launch", dispatchForms["delegated-launch"], { attempt: e });
     if (refusal?.form === "predecessor") throw new Error("Missing delegated predecessor for " + e.id);
     const previous = r.executions!.find(p => p.id === e.predecessor)!;
     if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + previous.id);
@@ -326,7 +337,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   async function launch(r: Handoff, expired = false, beforeDispatch?: () => Promise<void>,
     early?: (id: string) => void) {
     const saved = records.get(r.id);
-    if (mayDispatch(saved, "launch")) return report(saved);
+    if (mayDispatch(saved, "launch", dispatchForms.launch, { expired, now: Date.now() })) return report(saved);
     const attempt = currentExecution(r);
     if (!attempt) throw new Error("Missing reserved Loop attempt for " + r.id);
     const decisionLaunch = r.submission?.reason === "resume" && r.submission.resumeForm === "decision";
@@ -376,7 +387,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
   }
   async function completeUnbound(r: Handoff, verifyOnly: boolean, id: string, scoped?: DecisionResume) {
-    if (mayDispatch(r, "unbound", { now: Date.now() })) return;
+    if (mayDispatch(r, "unbound", dispatchForms.unbound, { expired: true, now: Date.now() })) return;
     const e = currentExecution(r)!;
     const j = r.submission!;
     const form = j.reason === "resume" ? j.resumeForm : "ordinary";

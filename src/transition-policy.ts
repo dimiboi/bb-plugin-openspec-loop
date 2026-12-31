@@ -139,7 +139,6 @@ const facts = {
   "not-reserved": ({ row }: Facts) => row.submission?.state !== "reserved",
   // A recovering dispatch wins only after the reserver's lease ran out.
   lease: ({ row, expired, now }: Facts) => !!expired && row.submission!.leaseUntil > now!,
-  unexpired: ({ row, now }: Facts) => row.submission!.leaseUntil > now!,
 
   // The subject attempt
   moved: ({ attempt, run }: Facts) => attempt?.id !== run,
@@ -169,7 +168,6 @@ const facts = {
     const accepted = currentAcceptance(row, run!);
     return !accepted || !isDeepStrictEqual(accepted, acceptance);
   },
-  "not-delegated": ({ row }: Facts) => !row.submission || row.submission.reason !== "advance" || !row.submission.delegated,
 
   // The delegated predecessor
   "predecessor-missing": ({ prior }: Facts) => !prior,
@@ -207,6 +205,15 @@ const advance: readonly Item[] = [
   { fact: "acceptance-changed", needs: "acceptance" },
 ];
 
+// Dispatch: the reserved successor is sent to BB. Entries before `predecessor-missing` are the shared entries, the
+// rest the delegated entries.
+const dispatchShared = shared("missing", "quarantined", "closed", "stopped", "intent", "bound", "not-reserved", "dispatched",
+  "finished", "lease");
+const dispatchDelegated = delegatedFacts("predecessor-missing", "predecessor-unaccepted", "not-requested", "revoked",
+  "predecessor-no-grant", "predecessor-held", "predecessor-deleted", "predecessor-cancelled", "predecessor-not-completed",
+  "predecessor-unobserved", "predecessor-no-turn", "predecessor-denied");
+const dispatched = dispatchShared.findIndex(({ fact }) => fact === "dispatched") + 1;
+
 function first<F extends string>(list: readonly Item[], s: Facts, forms: Forms<F>): Refusal<F> | undefined {
   for (const { fact, only, needs } of list) {
     if (only && only !== s.by) continue;
@@ -229,6 +236,24 @@ const advanceStages = {
   reserve: advance,
 };
 export type AdvanceStage = keyof typeof advanceStages;
+// The delegated entries are evaluated only at `delegated-launch`, inside the delegated launch handler. It follows the
+// launch gate and the permission-mode read, which record their own outcomes, and saves its refusal as the reserved
+// attempt's diagnostic with a hold notice.
+const dispatchStages = {
+  // Recovery of an expired, never dispatched reservation in `completeUnbound`, as a recovering dispatch.
+  unbound: dispatchShared,
+  // `launch` in the coordinator, on a fresh read.
+  launch: dispatchShared,
+  // `launch` in the executor, on the reservation it was given.
+  submit: dispatchShared,
+  // The same reservation row after the launch gate, the permission-mode read and qualification. `submit` evaluated the
+  // shared entries on this row object, and nothing in between writes to it.
+  "delegated-launch": dispatchDelegated,
+  // The dispatch commit, on the fresh row.
+  dispatch: [...dispatchShared.slice(0, dispatched), ...shared("dispatch-recorded"), ...dispatchShared.slice(dispatched),
+    ...dispatchDelegated],
+};
+export type DispatchStage = keyof typeof dispatchStages;
 
 interface Entry<F extends string> { fact: Fact; form: F; only?: Path }
 
@@ -255,23 +280,6 @@ const delegatedOnly = <F extends string>(list: Entry<F>[]) => list.map(entry => 
 const boundaries = {
   // The fresh-completion filter in the executor's inspection. It selects a candidate. `progress` decides.
   trigger: entries("skip", ["no-grant", "held", "not-completed", "archive", "unobserved", "deleted", "archived"]),
-  // `launch` in the coordinator, on a fresh read.
-  launch: entries("report", ["closed", "stopped"]),
-  // `launch` in the executor, on the reservation it was given.
-  submit: entries("skip", ["dispatched", "finished", "not-reserved"]),
-  // Recovery of an expired, never dispatched reservation.
-  unbound: entries("skip", ["missing", "not-reserved", "unexpired", "dispatched", "finished", "stopped", "closed", "intent"]),
-  // The delegated successor before dispatch, on the reservation it was given.
-  "delegated-launch": [
-    ...entries("predecessor", ["predecessor-missing", "predecessor-unaccepted", "no-grant", "not-delegated"]),
-    ...delegated,
-  ],
-  // The dispatch commit, on the fresh row. The compare runs between `skip` and `delegation`.
-  dispatch: [
-    ...entries("quarantined", ["quarantined"]),
-    ...entries("skip", ["closed", "stopped", "bound", "not-reserved", "lease", "missing", "dispatch-recorded", "finished"]),
-    ...delegatedOnly(delegationFacts),
-  ],
   // `live` in the coordinator, for every phase call.
   live: [
     ...entries("quarantined", ["quarantined"]),
@@ -299,11 +307,12 @@ export function mayAdvance<F extends string>(row: Handoff, run: string, by: Path
   return first(advanceStages[stage], { row, by, run, acceptance, attempt: currentExecution(row), prior: find(row, run) }, forms);
 }
 
-export function mayDispatch<B extends "launch" | "submit" | "unbound" | "delegated-launch" | "dispatch">(
-  row: Handoff, boundary: B, subject: { attempt?: PhaseExecution; expired?: boolean; now?: number } = {}) {
+// `expired` marks a recovering dispatch, which `lease` refuses before the reserver's lease ends at `now`.
+export function mayDispatch<F extends string>(row: Handoff, stage: DispatchStage, forms: Forms<F>,
+  subject: { attempt?: PhaseExecution; expired?: boolean; now?: number } = {}) {
   const attempt = subject.attempt ?? currentExecution(row);
-  return check(boundary, { ...subject, row, attempt, prior: find(row, attempt?.predecessor),
-    by: attempt?.trigger === "delegated" ? "delegated" : "parent" });
+  return first(dispatchStages[stage], { ...subject, row, attempt, prior: find(row, attempt?.predecessor),
+    by: attempt?.trigger === "delegated" ? "delegated" : "parent" }, forms);
 }
 
 export function mayClear<B extends "live" | "attached" | "clear-ready" | "clear">(

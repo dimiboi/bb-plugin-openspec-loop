@@ -8,7 +8,10 @@ import { confirmsOriginal, currentExecution, executionPrompt, executionView, mat
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
-import { mayClear, mayDispatch, mayTrigger } from "./transition-policy.ts";
+import { mayClear, mayDispatch, mayTrigger, type Forms } from "./transition-policy.ts";
+
+// The executor returns without writing for every refusing fact of the dispatch list at `submit`.
+export const submitForms = { otherwise: "skip" } satisfies Forms<string>;
 
 type Event = Parameters<Parameters<BbPluginApi["events"]["on"]>[1]>[0];
 type Settled = Extract<Event, { outcome: "completed" | "failed" | "cancelled" | "archived" | "deleted"; thread: unknown }>;
@@ -233,7 +236,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
 
   async function launch(r: Handoff, e: PhaseExecution, expired: boolean, beforeDispatch?: () => Promise<void>,
     early?: (id: string) => void) {
-    if (mayDispatch(r, "submit", { attempt: e })) return;
+    if (mayDispatch(r, "submit", submitForms, { attempt: e, expired, now: Date.now() })) return;
     const prompt = executionPrompt(r, e);
     if (promptDigest(prompt) !== e.promptDigest) throw new Error("The reserved Loop phase assignment changed.");
     const blocked = await checks.launchGate(r);

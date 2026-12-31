@@ -3,9 +3,10 @@ import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import type { Record as Handoff } from "../src/handoffs.ts";
 import { continuation, currentAcceptance, mayAdvance, mayClear, mayDispatch, mayTrigger, soleDispatch, successor,
-  type AdvanceStage, type Forms } from "../src/transition-policy.ts";
-import { reserveForms } from "../src/handoffs.ts";
-import { advanceForms } from "../src/loop.ts";
+  type AdvanceStage, type DispatchStage, type Forms } from "../src/transition-policy.ts";
+import { dispatchCommitForms, EvidenceConflict, reserveForms } from "../src/handoffs.ts";
+import { advanceForms, dispatchForms } from "../src/loop.ts";
+import { submitForms } from "../src/phase-execution.ts";
 import type { PhaseExecution } from "../src/execution-record.ts";
 import { current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
 
@@ -237,12 +238,6 @@ const delegatedList = (only = false) => [
     "predecessor-denied"].map(fact => fact + ":delegated" + (only ? "@D" : ""))),
 ];
 
-const dispatch = (boundary: string, entries: Entry[], base: Base = "reserved", prepare?: Spec["prepare"]): Spec => ({
-  boundary, base, entries, prepare,
-  call: w => mayDispatch(w.row, boundary as "launch", {
-    ...(boundary === "submit" || boundary === "delegated-launch") && { attempt: w.attempt },
-    expired: w.expired, now: w.now }),
-});
 const clear = (boundary: string, entries: Entry[]): Spec => ({
   boundary, base: "dispatched", entries,
   call: w => mayClear(w.row, boundary as "live", {
@@ -255,14 +250,6 @@ const specs: Spec[] = [
   { boundary: "trigger", base: "completed", paths: ["delegated"],
     entries: list("no-grant:skip", "held:skip", "not-completed:skip", "archive:skip", "unobserved:skip", "deleted:skip", "archived:skip"),
     call: w => mayTrigger(w.row, w.attempt, w.archivedAt) ? undefined : { fact: w.broken!, form: "skip" } },
-  dispatch("launch", list("closed:report", "stopped:report")),
-  dispatch("submit", list("dispatched:skip", "finished:skip", "not-reserved:skip")),
-  dispatch("unbound", list("missing:skip", "not-reserved:skip", "unexpired:skip", "dispatched:skip", "finished:skip",
-    "stopped:skip", "closed:skip", "intent:skip"), "reserved", w => { w.row.submission.leaseUntil = 0; }),
-  { ...dispatch("delegated-launch", [...list("predecessor-missing:predecessor", "predecessor-unaccepted:predecessor",
-    "no-grant:predecessor", "not-delegated:predecessor"), ...delegatedList()]), paths: ["delegated"] },
-  dispatch("dispatch", [...list("quarantined:quarantined", "closed:skip", "stopped:skip", "bound:skip", "not-reserved:skip",
-    "lease:skip", "missing:skip", "dispatch-recorded:skip", "finished:skip"), ...delegationList(true)]),
   clear("live", list("quarantined:quarantined", "missing:unbound", "other-attempt:unbound", "closed:unbound", "stopped:unbound",
     "outcome:unbound", "unbound:unbound", "other-phase:phase")),
   clear("attached", list("closed:detached", "stopped:detached", "quarantined:detached", "detached:detached",
@@ -287,7 +274,6 @@ const violate: { [fact: string]: (w: World) => void } = {
   unbound: w => { delete w.row.boundRunId; },
   "not-reserved": w => { w.row.submission.state = "dispatching"; },
   lease: w => { w.expired = true; w.row.submission.leaseUntil = w.now + 1000; },
-  unexpired: w => { w.row.submission.leaseUntil = w.now + 1000; },
   moved: w => { w.run = "another-run"; },
   missing: w => { w.row.executions = []; },
   "other-attempt": w => { w.input = { ...w.input!, attempt: "another-attempt" }; },
@@ -318,7 +304,6 @@ const violate: { [fact: string]: (w: World) => void } = {
   dispatched: w => { w.attempt.dispatchedAt = 1; },
   "dispatch-recorded": w => { w.attempt.dispatchedAt = 0; },
   "acceptance-changed": w => { w.acceptance = { ...w.acceptance, fingerprint: "changed" }; },
-  "not-delegated": w => { delete w.row.submission.delegated; },
   "predecessor-missing": w => { w.attempt.predecessor = "gone"; },
   "predecessor-unaccepted": w => { w.row.acceptances = []; },
   "predecessor-no-grant": w => { w.prior.continuePhases = false; },
@@ -403,6 +388,8 @@ interface Action {
   stages: ActionStage[];
   // Breaking a fact can break an earlier one too. The key is "<path> <fact>", the value the fact that refuses first.
   shadowed?: { [key: string]: string };
+  // Facts left out of the list for a reason in the design. Every stage must let them pass.
+  outside?: string[];
 }
 
 const formOf = (forms: ActionStage["forms"], path: Path, fact: string) => {
@@ -467,10 +454,48 @@ function actionTable(action: Action) {
           assert.deepEqual(stage.call(w), expected);
         });
       }
+      for (const fact of action.outside ?? []) test(label + " " + fact + " is outside the list", async t => {
+        const w = await fresh(t);
+        (fact === "acceptance-replaced" ? replaceAcceptance : violate[fact])(w);
+        assert.equal(stage.call(w), undefined);
+      });
     }
   }
 }
 actionTable(advanceAction);
+
+const delegationForms = "not-requested:delegation revoked:delegation predecessor-no-grant:delegation predecessor-held:delegation " +
+  "predecessor-deleted:delegation predecessor-cancelled:delegation predecessor-not-completed:delegation";
+const dispatchShared = facts("missing quarantined closed stopped intent bound not-reserved dispatched finished lease");
+const dispatchDelegated = facts("predecessor-missing predecessor-unaccepted not-requested revoked predecessor-no-grant " +
+  "predecessor-held predecessor-deleted predecessor-cancelled predecessor-not-completed predecessor-unobserved " +
+  "predecessor-no-turn predecessor-denied");
+// No dispatch stage has the acceptance `progress` read, the decision check stays in `phaseStep`, the reservation proves
+// the successor's grant, and a denial needs a completion that `finished` refuses first.
+const dispatchAction: Action = {
+  name: "dispatch",
+  list: [...dispatchShared.slice(0, 8), "dispatch-recorded", ...dispatchShared.slice(8), ...dispatchDelegated.map(f => f + "@D")],
+  outside: ["acceptance-replaced", "decision", "no-grant", "denied"],
+  stages: (["unbound", "launch", "submit", "delegated-launch", "dispatch"] as DispatchStage[]).map((name): ActionStage => ({
+    name, base: "reserved",
+    // `completeUnbound` recovers an expired reservation.
+    prepare: name === "unbound" ? w => { w.row.submission.leaseUntil = 0; } : undefined,
+    call: w => mayDispatch(w.row, name, (name === "dispatch" ? dispatchCommitForms : name === "submit" ? submitForms
+      : dispatchForms[name]) as Forms<string>, { expired: name === "unbound" || w.expired, now: w.now }),
+    evaluates: name === "delegated-launch" ? fact => dispatchDelegated.includes(fact)
+      : name === "dispatch" ? undefined : fact => dispatchShared.includes(fact),
+    forms: {
+      unbound: "*:skip",
+      launch: "*:report",
+      submit: "*:skip",
+      "delegated-launch": "predecessor-missing:predecessor predecessor-unaccepted:predecessor " + delegationForms + " *:delegated",
+      dispatch: "quarantined:quarantined " + delegationForms + " *:skip",
+    }[name],
+    // Only a delegated reservation reaches the delegated launch handler.
+    paths: name === "delegated-launch" ? ["delegated"] : undefined,
+  })),
+};
+actionTable(dispatchAction);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The reservation callback lets a restored quarantine resume, so only the policy refuses one that lands in the commit.
@@ -510,16 +535,11 @@ for (const archived of [true, false]) test("a completion from a worker that is "
 // facts only where its entries list them, and a parent transition does not check delegated facts at all.
 const unchecked: [boundary: string, fact: string][] = [
   // Archive intent is checked before the commits, not in them.
-  ["dispatch", "intent"], ["clear", "intent"],
-  // Quarantine has no explicit pre-dispatch check for a parent transition, and none before the executor's submission.
-  ["launch", "quarantined"], ["submit", "quarantined"], ["unbound", "quarantined"],
+  ["clear", "intent"],
   // Saved denial and pending decisions are checked before the commits, never in them.
-  ["dispatch", "denied"], ["clear", "denied"],
-  ["dispatch", "decision"], ["clear", "decision"],
-  // Pre-dispatch checks that an accepted outcome exists, not that it is the exact one the advance read.
-  ["delegated-launch", "acceptance-replaced"], ["dispatch", "acceptance-replaced"],
-  // The successor's grant and the submission's delegated reason are checked only before dispatch.
-  ["dispatch", "no-grant"], ["clear", "no-grant"], ["dispatch", "not-delegated"],
+  ["clear", "denied"], ["clear", "decision"],
+  // The successor's grant is checked only before dispatch.
+  ["clear", "no-grant"],
 ];
 const replaceAcceptance = (w: World) => { w.row.acceptances = w.row.acceptances.map((a: Loose) => ({ ...a, fingerprint: "replaced" })); };
 for (const path of ["parent", "delegated"] as const) {
@@ -740,5 +760,98 @@ test("advance: an acceptance superseded during settlement returns a report and r
   assert.equal(reported.state, "completed");
   assert.equal(reported.submissionDiagnostic, undefined);
   assert.equal(saved.executions!.length, 1);
+  assert.equal(f.dispatches.length, 1);
+});
+
+// A parent advance whose launch gate refuses leaves a reserved successor. A recovering resume then meets another
+// recoverer's dispatch, written after its own `unbound` check and before its fresh read at `launch`.
+async function recoveredAdvance(t: TestContext, quarantined: boolean) {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  await f.api.execution.settled(await acceptedRun(f, handoff));
+  f.hooks.environment = () => ({ status: "provisioning" });
+  assert.equal((await f.api.advance("parent", runId)).state, "reserved");
+  delete f.hooks.environment;
+  f.expireLease(handoff);
+  let written = false;
+  let permissionReads = 0;
+  f.hooks.execution = (input: { threadId: string }) => { if (written && input.threadId === "parent") permissionReads++; };
+  f.hooks.version = async () => {
+    if (!written) {
+      written = true;
+      f.store.update(current(f, handoff), row => {
+        const e = row.executions!.at(-1)!;
+        e.dispatchedAt = Date.now();
+        e.permissionMode = "auto";
+        row.submission!.state = "dispatching";
+      });
+      if (quarantined) {
+        const row = current(f, handoff);
+        row.quarantine = quarantine;
+        f.db.prepare("UPDATE workflow_handoffs SET body=? WHERE id=?").run(JSON.stringify(row), handoff);
+      }
+    }
+    return "0.52.0";
+  };
+  const reported = await f.reload().resume("parent", handoff);
+  assert.ok(written);
+  return { f, handoff, reported, permissionReads, saved: current(f, handoff) };
+}
+
+test("dispatch: a recoverer whose fresh read shows another recoverer's dispatch reports before qualification", async t => {
+  const { f, reported, permissionReads, saved } = await recoveredAdvance(t, false);
+  assert.equal(reported.state, "held");
+  assert.equal(permissionReads, 0);
+  assert.equal(saved.submission?.state, "dispatching");
+  assert.equal(saved.executions!.length, 2);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("dispatch: a recoverer whose fresh read shows another recoverer's quarantined dispatch reports it held", async t => {
+  const { f, reported, saved } = await recoveredAdvance(t, true);
+  assert.equal(reported.state, "held");
+  assert.equal(saved.quarantine?.reason, "ambiguous-dispatch");
+  assert.equal(saved.executions!.length, 2);
+  assert.equal(f.dispatches.length, 1);
+});
+
+// A delegated successor stays reserved while the launch gate refuses. Its predecessor's worker is then deleted, and a
+// parent resume recovers the reservation after the lease. The delegated launch handler decides, after the launch gate
+// and the permission-mode read, and saves its refusal as the attempt's diagnostic.
+for (const variant of ["delegation", "gate", "permission"] as const)
+test("dispatch: recovery of a delegated reservation with a deleted predecessor and " +
+    { delegation: "a passing gate", gate: "a refusing gate", permission: "a changed permission mode" }[variant] +
+    " saves " + { delegation: "the delegation refusal", gate: "the gate refusal", permission: "a rejected completion" }[variant], async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  f.hooks.snapshot = async () => {
+    f.hooks.environment = () => ({ status: "provisioning" });
+    delete f.hooks.snapshot;
+    return f.snapshots.value;
+  };
+  await f.api.execution.settled(event);
+  assert.equal(current(f, handoff).submission?.state, "reserved");
+  await f.reload().execution.settled({ ...event, outcome: "deleted" });
+  f.expireLease(handoff);
+  if (variant !== "gate") delete f.hooks.environment;
+  if (variant === "permission")
+    f.hooks.execution = () => ({ model: "gpt-6.2-sol", reasoningLevel: "medium", permissionMode: "full" });
+  const recovered = f.reload().resume("parent", handoff);
+  const gate = "The pinned environment is not ready. Nothing is dispatched.";
+  const changed = "The requested spawn permission mode differs from the delegated predecessor.";
+  if (variant === "delegation")
+    await assert.rejects(recovered, error => error instanceof EvidenceConflict && /^No current delegation from loop_/.test(error.message));
+  else assert.deepEqual((({ state, submissionDiagnostic }) => ({ state, submissionDiagnostic }))(await recovered),
+    { state: variant === "gate" ? "reserved" : "rejected", submissionDiagnostic: variant === "gate" ? gate : changed });
+  const saved = current(f, handoff);
+  const successor = saved.executions![1];
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.submission?.state, "reserved");
+  assert.equal(successor.completion?.kind, variant === "permission" ? "rejected" : undefined);
+  if (variant === "delegation") assert.match(successor.diagnostic ?? "", /^Error: No current delegation from loop_/);
+  else assert.equal(successor.diagnostic, variant === "gate" ? gate : changed);
   assert.equal(f.dispatches.length, 1);
 });
