@@ -44,8 +44,8 @@ Each task is one commit and one call-site move. If an existing test must change,
 
 ## 4. Pin every fact
 
-- [ ] 4.1 For each fact in each boundary list, remove it from the policy and run F. Record the test that fails. For a fact that no test pins, add a test in `tests/transition-policy.test.ts`: as a policy table case where the row alone decides, and as a store or harness case where a commit decides. Put the fact-to-test table in the pull request description. (AC4; F)
-- [ ] 4.2 Add policy table cases for each asymmetry the design marks unexplained, so that the current choice is visible and an accidental change fails. (AC1, AC4; `tests/transition-policy.test.ts`)
+- [x] 4.1 For each fact in each boundary list, remove it from the policy and run F. Record the test that fails. For a fact that no test pins, add a test in `tests/transition-policy.test.ts`: as a policy table case where the row alone decides, and as a store or harness case where a commit decides. Put the fact-to-test table in the pull request description. (AC4; F)
+- [x] 4.2 Add policy table cases for each asymmetry the design marks unexplained, so that the current choice is visible and an accidental change fails. (AC1, AC4; `tests/transition-policy.test.ts`)
 
 ## 5. Maps and verification
 
