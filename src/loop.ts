@@ -5,7 +5,7 @@ import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, maxProcessProbe, sameAssessment, sameWorkspace, workspace, type Evidence } from "./host-contract.ts";
 import {
-  openHandoffs, requireDelegation,
+  openHandoffs,
   type Record as Handoff,
   type DecisionSource,
   type DecisionResume,
@@ -40,16 +40,12 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
+import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayClear, mayDispatch, soleDispatch, successor, verdict }
+  from "./transition-policy.ts";
 
-const prose = z.string().regex(/\S/);
-const finding = z.strictObject({ location: prose, evidence: prose, expected: prose });
-export const destination = z.enum(["next", "iterate", "escalate"]);
-export const verdict = z.strictObject({
-  destination,
-  reason: prose,
-  findings: z.array(finding).default([]),
-  checks: z.array(z.string()).default([]),
-});
+export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
+
+const prose = verdict.shape.reason;
 const decision = z.strictObject({
   kind: z.enum(["routine", "scope", "permission"]),
   question: prose,
@@ -75,8 +71,6 @@ export const phaseInput = z.strictObject({
   .refine(value => !(value.decision || value.processes) || value.result?.destination === "escalate",
     "Submit decisions and pending processes only with an escalate result.");
 type Input = z.infer<typeof phaseInput>;
-type Verdict = z.infer<typeof verdict>;
-type Destination = z.infer<typeof destination>;
 type ProcessEntry = z.infer<typeof processEntry>;
 type BackgroundActivity = { label: string; count: number; matches: (taskType: string) => boolean };
 const isBackgroundAgentTaskType = (type: string) => type === "local_agent" || type === "local_subagent";
@@ -96,26 +90,6 @@ type VerdictLike = {
 function asVerdict(value: unknown): VerdictLike | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as VerdictLike : undefined;
 }
-const allowedDestinations: Record<Input["phase"], readonly Destination[]> = {
-  Review: ["next", "iterate", "escalate"],
-  Revise: ["next", "escalate"],
-  Apply: ["next", "escalate"],
-  Verify: ["next", "iterate", "escalate"],
-  Archive: ["escalate"],
-};
-export function transition(phase: Input["phase"], to: Destination): Input["phase"] | "escalate" {
-  if (to === "escalate") return "escalate";
-  const table: Record<Input["phase"], Partial<Record<Destination, Input["phase"]>>> = {
-    Review: { next: "Apply", iterate: "Revise" },
-    Revise: { next: "Review" },
-    Apply: { next: "Verify" },
-    Verify: { next: "Archive", iterate: "Apply" },
-    Archive: {},
-  };
-  const target = table[phase][to];
-  if (!target) throw new Error("The " + phase + " phase does not allow destination " + to + ".");
-  return target;
-}
 // The entry checkpoint binds until Loop grants the first clearance of this bound attempt, however many failed calls came before.
 function initialVerifyGrant(r: Handoff, call: string) {
   const first = r.writerEvidence.grants.find(w => w.run === r.boundRunId && w.attempt === r.args.attempt);
@@ -130,19 +104,6 @@ function archiveNextAction(r: Handoff) {
     handoff: r.id,
     attempt: r.args.attempt,
   };
-}
-export function checkVerdict(phase: Input["phase"], result: Verdict) {
-  if (!allowedDestinations[phase].includes(result.destination))
-    throw new Error("Invalid " + phase + " outcome: destination " + result.destination + " is not allowed for this phase.");
-  if (result.destination === "iterate") {
-    if (phase !== "Review" && phase !== "Verify")
-      throw new Error("Invalid " + phase + " outcome: only a checker may iterate.");
-    if (!result.findings.length)
-      throw new Error("Invalid " + phase + " outcome: iterate requires one or more findings.");
-    return;
-  }
-  if (result.destination === "next" && result.findings.length)
-    throw new Error("Invalid " + phase + " outcome: next requires zero findings.");
 }
 function outstandingRechecks(r: Handoff): Rechecks {
   const open = structuredClone(r.args.rechecks ?? {});
@@ -165,22 +126,8 @@ function outstandingRechecks(r: Handoff): Rechecks {
   return open;
 }
 
-const awaitingOwner = (decision: Handoff["decision"]) => !!decision && !decision.answer;
-
-function decisionBlockingAttempt(r: Handoff, clearingBaseline?: string) {
-  const hold = r.interrupted?.hold;
-  if (hold && hold.id !== clearingBaseline) return hold;
-  const pending = governing(r).find(d => !d.reserved);
-  if (pending) return pending;
-  if (awaitingOwner(r.decision)) return r.decision;
-}
-
 function permitsCheckerFinding(blocker: Acceptance["blocker"]) {
   return !blocker || blocker.kind === "native-review" || blocker.kind === "checker-progress";
-}
-
-function acceptanceKey(entry: Pick<Acceptance, "call" | "acceptanceId">) {
-  return entry.acceptanceId ?? entry.call;
 }
 
 function clearBeginRefusal(r: Handoff) {
@@ -215,16 +162,6 @@ function settledWorker(status: string, display: string | undefined, archivedAt: 
 
 const activeWorker = (status: string, display: string | undefined) =>
   status === "running" || status === "active" || display === "running" || display === "active";
-
-function currentAcceptance(r: Handoff, runId: string) {
-  const latest = r.latest;
-  const e = r.executions?.find(attempt => attempt.id === runId);
-  if (!latest || !e?.attachment || latest.attempt !== e.attempt || latest.call !== e.call ||
-      latest.phase !== e.phase || latest.child !== e.attachment.workerId) return;
-  const candidates = r.acceptances?.filter(entry => !entry.superseded && entry.run === runId &&
-    entry.attempt === e.attempt && entry.call === e.call && entry.phase === e.phase && entry.child === e.attachment!.workerId);
-  if (candidates?.length === 1 && acceptanceKey(candidates[0]) === acceptanceKey(latest)) return candidates[0];
-}
 
 type SettledAttempt = { attempt: PhaseExecution; permissionWindow?: PermissionWindow };
 
@@ -343,11 +280,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new Error("Loop submission refused. " + versionMismatch(detected) +
         (r ? heldClaims(r) : " This request acquired no reservation."));
   }
+  // The external half of a delegated launch. Each caller first evaluates the policy's delegated row checks.
   async function checkDelegation(r: Handoff, previous: PhaseExecution, phase: Phase) {
-    requireDelegation(r, previous.id);
-    if (previous.dispatchObservation?.kind !== "observed" || !previous.dispatch?.turnId ||
-        r.closed || r.ownerStopped || r.intent || r.quarantine || savedDenial(r, previous))
-      throw new Error("Missing current delegation for " + previous.id);
     const gate = await launchGate(r);
     if (gate) throw new Error(gate);
     if (await resumeIdentity(r) !== r.admitted.identity)
@@ -361,11 +295,12 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   }
 
   async function checkDelegatedLaunch(r: Handoff, e: PhaseExecution) {
-    const previous = r.executions?.find(p => p.id === e.predecessor);
-    const accepted = previous && currentAcceptance(r, previous.id);
-    if (!previous || !accepted || !e.continuePhases || !r.submission ||
-        r.submission.reason !== "advance" || !r.submission.delegated)
-      throw new Error("Missing delegated predecessor for " + e.id);
+    const refusal = mayDispatch(r, "delegated-launch", { attempt: e });
+    if (refusal?.form === "predecessor") throw new Error("Missing delegated predecessor for " + e.id);
+    const previous = r.executions!.find(p => p.id === e.predecessor)!;
+    if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + previous.id);
+    if (refusal) throw new Error("Missing current delegation for " + previous.id);
+    const accepted = currentAcceptance(r, previous.id)!;
     await checkDelegation(r, previous, e.phase);
     const [prior] = await releaseProof(r, previous.id, "delegated");
     if (!prior.permissionWindow || prior.permissionWindow.id !== accepted.call ||
@@ -378,7 +313,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   async function launch(r: Handoff, expired = false, beforeDispatch?: () => Promise<void>,
     early?: (id: string) => void) {
     const saved = records.get(r.id);
-    if (saved.closed || saved.ownerStopped) return report(saved);
+    if (mayDispatch(saved, "launch")) return report(saved);
     const attempt = currentExecution(r);
     if (!attempt) throw new Error("Missing reserved Loop attempt for " + r.id);
     const decisionLaunch = r.submission?.reason === "resume" && r.submission.resumeForm === "decision";
@@ -428,10 +363,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     }
   }
   async function completeUnbound(r: Handoff, verifyOnly: boolean, id: string, scoped?: DecisionResume) {
-    const e = currentExecution(r);
-    const j = r.submission;
-    if (!e || !j || j.state !== "reserved" || j.leaseUntil > Date.now() || e.dispatchedAt || e.completion ||
-        r.ownerStopped || r.closed || r.intent) return;
+    if (mayDispatch(r, "unbound", { now: Date.now() })) return;
+    const e = currentExecution(r)!;
+    const j = r.submission!;
     const form = j.reason === "resume" ? j.resumeForm : "ordinary";
     matchDecisionResume(r, id, scoped);
     if (form !== (scoped ? "decision" : verifyOnly ? "verify-only" : "ordinary"))
@@ -1140,7 +1074,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (dispatch.problem) throw new Error(dispatch.problem);
     // Retirement can settle later activity, but it cannot attribute that activity
     // to the single dispatch that authorized a delegated transition.
-    if (delegated && mergeDispatch(e.dispatchObservation, dispatch.observation)?.kind === "conflict")
+    if (delegated && !soleDispatch({ observation: mergeDispatch(e.dispatchObservation, dispatch.observation) }))
       throw new Error("Competing activity on delegated predecessor " + e.id);
     if (!confirmsOriginal(e.dispatch, dispatch.original))
       throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
@@ -1478,9 +1412,15 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   async function resume(owner: string, id: string, verifyOnly = false, scoped?: DecisionResume,
     advancing?: { runId: string; entry: Submission["entry"]; acceptance: Acceptance; early?: (id: string) => void }) {
     const nextPhase = advancing?.entry;
+    const by = advancing?.early ? "delegated" : "parent";
     let r = records.owner(owner, id);
     let e = currentExecution(r);
-    if (advancing && (e?.id !== advancing.runId || r.ownerStopped || savedDenial(r, e))) return report(r);
+    if (advancing) {
+      const refusal = mayAdvance(r, advancing.runId, by, "resume");
+      if (refusal?.form === "status") return (await status(owner, id))!;
+      if (refusal?.form === "quarantined") throw new Error("The Loop attempt is quarantined." + heldClaims(r));
+      if (refusal) return report(r);
+    }
     if (scoped && (scoped.attempt !== e?.attempt || id !== e.id || verifyOnly || r.closed || r.intent))
       throw new Error("Decision resume requires the exact current run and attempt before Archive intent.");
     if (id.startsWith("loop_") && id !== e?.id) return report(r);
@@ -1501,9 +1441,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         return report(r);
       }
     }
-    if (r.quarantine && (!r.quarantine.restored || advancing || scoped))
+    if (r.quarantine && (!r.quarantine.restored || scoped))
       throw new Error("The Loop attempt is quarantined." + heldClaims(r));
-    if (advancing && decisionBlockingAttempt(r)) return report(r);
     await host.call("openspec", {}, options(r));
     await qualifySubmission(r);
     const chain = await releaseProof(r, e.id, advancing?.early ? "delegated" : undefined).catch(error => {
@@ -1629,9 +1568,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     let next: Handoff;
     if (advancing) {
       // The update below also compares this row transactionally, including changes during qualification.
-      const accepted = currentAcceptance(r, advancing.runId);
-      if (!accepted || !isDeepStrictEqual(accepted, advancing.acceptance))
-        throw new Error("Saved phase acceptance is not current for " + advancing.runId + ".");
+      const accepted = advancing.acceptance;
+      const refusal = mayAdvance(r, advancing.runId, by, "reserve-ready", accepted);
+      if (refusal?.form === "acceptance") throw new Error("Saved phase acceptance is not current for " + advancing.runId + ".");
+      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + e.id);
+      if (refusal) throw new Error("Missing current delegation for " + e.id);
       if (advancing.early) await checkDelegation(r, e, phaseByEntry[entry]);
       const call = chain[0].permissionWindow;
       if (call?.id !== accepted.call) throw new Error("Saved phase acceptance conflicts with the completed Loop attempt.");
@@ -1656,13 +1597,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new EvidenceConflict("Interrupted inputs changed before resume. Inspect the current fingerprint first.");
     const attempt = randomUUID(), completedRun = e.id;
     try {
-      next = records.update(r, (v) => {
-        // An advance acts only on the completed run it was authorized for: a stop or successor that landed meanwhile wins.
-        if (advancing && (v.ownerStopped || v.closed || currentExecution(v)?.id !== completedRun))
-          throw new Error("Cannot advance handoff " + v.id + ": it was stopped or already moved past run " + completedRun + ".");
+      const reserve = (v: Handoff) => {
         // The quarantine leaves only in the transaction that reserves the new attempt.
         if (v.quarantine) {
-          if (!v.quarantine.restored || advancing || scoped) throw new Error("The Loop attempt is quarantined.");
+          if (!v.quarantine.restored || scoped) throw new Error("The Loop attempt is quarantined.");
           const held = records.held(owner);
           if (held.preparations.length || held.handoffs.some(other => other.id !== v.id))
             throw new Error("Close the owner's other handoff or preparation before resuming the quarantine.");
@@ -1720,7 +1658,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
           v.args.binding = decisionBinding(v, resumeInputs!.full);
         }
         return v;
-      });
+      };
+      next = advancing ? records.reserveAdvance(r, completedRun, by, reserve) : records.update(r, reserve);
     } catch (error) {
       // Another trigger already reserved this transition's successor: report it, never reserve a second.
       const latest = records.get(r.id);
@@ -1737,44 +1676,35 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (!exact) throw new Error("Unknown Loop completion " + runId);
     const owner = exact.handoff.owner;
     if ("owner" in source && source.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
-    if (exact.handoff.closed || currentExecution(exact.handoff)?.id !== runId) return report(exact.handoff);
+    const by = "owner" in source ? "parent" : "delegated";
+    if (mayAdvance(exact.handoff, runId, by, "lookup")) return report(exact.handoff);
     if ("owner" in source) await execution.inspect(runId);
     const r = records.owner(owner, runId);
-    const e = currentExecution(r);
-    if (e?.id !== runId || r.closed || !e.completion || r.quarantine) return report(r);
-    if ("early" in source && (r.intent || e.phase === "Archive" || e.completion.kind !== "completed" ||
-        !e.continuePhases || r.delegationRevoked || r.boundRunId !== e.id)) return report(r);
-    if (r.intent) return reconcileIntent(r);
-    if (r.ownerStopped || e.cancellation || !["completed", "failed"].includes(e.completion.kind) || decisionBlockingAttempt(r))
-      return report(r, undefined, true);
-    const acceptance = currentAcceptance(r, runId);
-    if (!acceptance) return { ...await report(r, undefined, true), submissionDiagnostic: "No saved phase outcome for Loop run " + runId + "." };
-    const parsed = verdict.parse(acceptance.result);
-    checkVerdict(e.phase, parsed);
-    const target = transition(e.phase, parsed.destination);
-    if (acceptance.stop || savedDenial(r, e) || target === "escalate")
-      return report(r, undefined, true);
-    if (acceptance.blocker && !(target === "Revise" && acceptance.blocker.kind === "native-review")) return report(r, undefined, true);
-    const revision = pendingRevision(r);
-    if (revision && !(revision.answer && r.args.revisionId === revision.id && r.revisedDecision === revision.id &&
-        (target === "Review" || target === "Revise"))) return report(r, undefined, true);
+    const refusal = mayAdvance(r, runId, by, "progress");
+    if (refusal?.form === "reconcile") return reconcileIntent(r);
+    if (refusal?.form === "settle") return report(r, undefined, true);
+    if (refusal) return report(r);
+    const next = successor(r, runId);
+    if (next.refusal === "unaccepted")
+      return { ...await report(r, undefined, true), submissionDiagnostic: "No saved phase outcome for Loop run " + runId + "." };
+    if (next.refusal) return report(r, undefined, true);
+    const { acceptance, target } = next;
     let settled: SettledAttempt;
     try { [settled] = await releaseProof(r); } catch (error) { return report(records.get(r.id), error); }
     const denied = reportSettledDenial(r, settled);
     if (denied) return denied;
     const current = records.get(r.id);
-    if (current.ownerStopped || current.closed || currentExecution(current)?.id !== runId || decisionBlockingAttempt(current))
-      return report(current);
+    if (mayAdvance(current, runId, by, "settled")) return report(current);
     return resume(owner, r.id, false, undefined, { runId, entry: target.toLowerCase() as Submission["entry"], acceptance,
       ...("early" in source && { early: source.early }) });
   }
 
   async function live(r: Handoff, thread: string, input: Input, bound: { call?: string } = {}) {
-    if (r.quarantine) throw new Error("Clearance refused. The Loop attempt is quarantined.");
-    const attempt = currentExecution(r);
-    if (!attempt || attempt.attempt !== input.attempt || r.closed || r.ownerStopped || r.outcome || !r.boundRunId)
-      throw new Error("Wait read-only for a current, bound Loop submission.");
-    if (attempt.phase !== input.phase) throw new Error("Phase differs from the current Loop assignment.");
+    const refusal = mayClear(r, "live", { input });
+    if (refusal?.form === "quarantined") throw new Error("Clearance refused. The Loop attempt is quarantined.");
+    if (refusal?.form === "unbound") throw new Error("Wait read-only for a current, bound Loop submission.");
+    if (refusal) throw new Error("Phase differs from the current Loop assignment.");
+    const attempt = currentExecution(r)!;
     if (attempt.attachment?.workerId === thread) bound.call = attempt.call;
     const proof = await execution.live(r, attempt, thread);
     const { startedAt, turnId } = proof.target.identity;
@@ -1946,6 +1876,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         const chain = await releaseProof(r, direct.predecessor, direct.trigger === "delegated" ? "delegated" : undefined);
         const [prior] = chain;
         if (firstDecision) decisionChain = chain;
+        const refusal = mayClear(r, "clear-ready", { attempt: direct });
+        if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + prior.attempt.id);
+        if (refusal) throw new Error("Missing current delegation for " + prior.attempt.id);
         if (direct.trigger === "delegated") await checkDelegation(r, prior.attempt, stage);
         if (r.submission?.reason === "advance") {
           predecessor = currentAcceptance(r, direct.predecessor);
@@ -2059,8 +1992,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         if (before.full !== r.clearance.before.full && !r.intent)
           throw new Error("Inputs changed after clearance. Inspect this call before retrying.");
       } else {
-        records.updatePhase(r, final.proof, (v) => {
-          if (direct.trigger === "delegated") requireDelegation(v, direct.predecessor);
+        records.grantClearance(r, final.proof, (v) => {
           if (firstDecision) {
             checkBoundDecisions(v, before);
             for (const d of governing(v)) d.delivered = { run: direct.id, attempt: direct.attempt, call: call.id, at: Date.now() };

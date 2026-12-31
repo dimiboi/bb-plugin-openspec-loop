@@ -119,7 +119,7 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 ## Safety and concurrency code
 
-- **Give each state transition one owner.** Route every caller through its decision point. Name the facts the decision depends on and check them against the latest durable state where the change commits. Keep error handling specific to the expected conflict.
+- **Give each state transition one owner.** Route every caller through its decision point. Name the facts the decision depends on and check them against the latest durable state where the change commits. Keep error handling specific to the expected conflict. The [transition policy](../src/transition-policy.ts) holds the facts that let a completed phase start its successor, and its [test](../tests/transition-policy.test.ts) pins each one.
 - **Preserve observed facts.** Merge compatible progress and retain contradictions when an older read arrives. Observations establish facts and projections display them. Permission comes from the action's own proof and current prerequisites. Isolate notice, cleanup and other bookkeeping from decisions that do not depend on them.
 - **Keep live eligibility and historical settlement distinct.** Live action needs fresh, sufficient proof of the exact target. Settlement accounts for all work that ran, including later turns and retries. An action refusal leaves that historical proof available.
 - **Respect external boundaries.** Local transactions order local decisions. BB Stop acts on a thread, and activity can change after dispatch. Record the reply against its exact request and prove settlement independently.

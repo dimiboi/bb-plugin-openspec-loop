@@ -9,10 +9,13 @@ import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimK
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
 import {
-  completedWithoutDispatch, currentExecution, matchesDispatchTarget, neverDispatched, reserveExecution,
+  completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
   type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
+import { matchesPhaseDispatch, mayAdvance, mayClear, mayDispatch, type Path } from "./transition-policy.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
+
+export { matchesPhaseDispatch };
 
 export interface Request {
   continuePhases?: boolean;
@@ -189,17 +192,7 @@ type SubmissionJournal = Reservation & {
 // How long the reserving invocation alone may dispatch.
 const reservationLease = 60_000;
 
-// Historical deletion can merge with bookkeeping. A delegated transition
-// depends on its direct predecessor, so inspect it on the committing row.
-export function requireDelegation(r: Record, predecessor: string | null) {
-  const prior = r.executions?.find(e => e.id === predecessor);
-  if (!r.request.continuePhases || r.delegationRevoked || !prior?.continuePhases ||
-      prior.launchHeld || prior.workerDeleted || prior.cancellation || prior.completion?.kind !== "completed")
-    throw new EvidenceConflict("No current delegation from " + predecessor);
-}
-
 export function reserveAttempt(r: Record, phase: Phase, reservation: Reservation) {
-  if (reservation.reason === "advance" && reservation.delegated) requireDelegation(r, r.predecessor);
   const attempt = reserveExecution(r, phase, reservation.reason === "advance" && reservation.delegated ? "delegated" : reservation.reason);
   (r.executions ??= []).push(attempt);
   r.submission = { ...reservation, version: 1, state: "reserved", leaseUntil: Date.now() + reservationLease };
@@ -329,12 +322,6 @@ export interface Record {
 // Closed handoffs are deleted this long after they close.
 const retention = 30 * 24 * 60 * 60 * 1000;
 const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
-export function matchesPhaseDispatch(r: Record, proof: LiveDispatch) {
-  const attempt = currentExecution(r);
-  return !!attempt && !r.closed && !r.ownerStopped && !r.quarantine && !r.outcome &&
-    r.boundRunId === proof.runId && !attempt.cancellation && matchesDispatchTarget(attempt, proof);
-}
-
 export function isAbandoned(r: Record) {
   return r.closed === true && r.ownerClosure?.kind === "abandoned-unbound" &&
     r.ownerClosure.phase === null && r.ownerClosure.child === null;
@@ -590,6 +577,26 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   function updatePhase<T>(expected: Record, proof: LiveDispatch, fn: (r: Record) => T) {
     return writeChecked(() => currentPhase(expected, proof), fn);
   }
+  // A new clearance. `currentPhase` holds the live dispatch on the read and fresh rows, then the policy decides on the
+  // fresh row before `change` records the grant.
+  function grantClearance<T>(expected: Record, proof: LiveDispatch, change: (r: Record) => T) {
+    return updatePhase(expected, proof, r => {
+      if (mayClear(r, "clear")) throw new EvidenceConflict("No current delegation from " + currentExecution(r)!.predecessor);
+      return change(r);
+    });
+  }
+  // The advance reservation. An advance acts only on the completed run it was authorized for: a stop or successor
+  // that landed meanwhile wins. The policy decides on the fresh row before `change` reserves the successor.
+  function reserveAdvance<T>(expected: Record, run: string, by: Path, change: (r: Record) => T) {
+    return update(expected, r => {
+      const refusal = mayAdvance(r, run, by, "reserve");
+      if (refusal?.form === "moved")
+        throw new Error("Cannot advance handoff " + r.id + ": it was stopped or already moved past run " + run + ".");
+      if (refusal?.form === "quarantined") throw new Error("The Loop attempt is quarantined.");
+      if (refusal) throw new EvidenceConflict("No current delegation from " + run);
+      return change(r);
+    });
+  }
 
   // Release and resolve advance a counter that deleting handoffs never lowers.
   // A completed peer therefore invalidates a concurrent gate even after its
@@ -701,13 +708,12 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
     dispatch: db.transaction((expected: Record, expired = false, permissionMode?: PermissionMode) => {
       const row = get(expected.id);
-      if (row.quarantine) throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine.reason + "). Nothing is dispatched.");
-      if (row.closed || row.ownerStopped || row.boundRunId || row.submission?.state !== "reserved" ||
-          !sameRow(row, expected) ||
-          (expired && row.submission.leaseUntil > Date.now())) return undefined;
-      const attempt = currentExecution(row);
-      if (!attempt || !permissionMode || attempt.dispatchedAt !== undefined || attempt.completion) return undefined;
-      if (attempt.trigger === "delegated") requireDelegation(row, attempt.predecessor);
+      const refusal = mayDispatch(row, "dispatch", { expired, now: Date.now() });
+      if (refusal?.form === "quarantined")
+        throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine!.reason + "). Nothing is dispatched.");
+      if (refusal?.form === "skip" || !sameRow(row, expected) || !permissionMode) return undefined;
+      const attempt = currentExecution(row)!;
+      if (refusal) throw new EvidenceConflict("No current delegation from " + attempt.predecessor);
       // A peer can acquire the root between reservation and dispatch without
       // changing this handoff. Preserve the unsent reservation for the owner.
       try { peer(row.hostId, row.workspace.planningRoot, row.id); }
@@ -719,7 +725,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       }
       attempt.permissionMode = permissionMode;
       attempt.dispatchedAt = Date.now();
-      row.submission.state = "dispatching";
+      row.submission!.state = "dispatching";
       save(row);
       return row;
     }).immediate,
@@ -777,9 +783,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     archiveHold,
     create: create.immediate,
     update,
+    reserveAdvance,
     current,
     currentPhase,
     updatePhase,
+    grantClearance,
     retainDrift: db.transaction((expected: Record, applyResult: LiveDispatch | undefined, append: (row: Record) => boolean) => {
       const row = get(expected.id);
       const source = currentExecution(expected), latest = currentExecution(row);

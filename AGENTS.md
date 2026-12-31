@@ -23,6 +23,7 @@ Read and apply the [design principles](docs/design-principles.md) across deliver
 | --- | --- | --- |
 | Commands, reports and documentation | [CLI](src/cli.ts), [coordinator](src/loop.ts), [status fields](docs/reference/status.md) | [Documentation](tests/docs.test.ts) |
 | Handoffs, recovery and release | [Coordinator](src/loop.ts), [claims](src/handoffs.ts), [worker settlement](src/worker-settlement.ts) | [Workflow](tests/workflow.test.ts), [lifecycle](tests/lifecycle.test.ts) and their [shared harness](tests/fixtures/workflow-harness.ts) |
+| Which row facts let a completed phase reserve, dispatch or clear its successor | [Transition policy](src/transition-policy.ts) | [Policy table and compare-ignore contract](tests/transition-policy.test.ts) |
 | Phase assignments and execution | [Assignments](src/assignment.ts), [executor](src/phase-execution.ts), [execution record](src/execution-record.ts) | [Assignment tests](tests/assignments.test.ts), [execution tests](tests/phase-execution.test.ts) and [disposable package controls](tests/review-integration.py) |
 | Workspace evidence and archive | [Host RPC](host.ts), [evidence](src/host-evidence.ts), [native closeout](src/native-closeout.ts) | [Evidence](tests/evidence.test.ts), [native closeout](tests/native-closeout.test.ts) |
 

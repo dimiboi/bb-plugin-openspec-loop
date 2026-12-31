@@ -8,6 +8,7 @@ import { confirmsOriginal, currentExecution, executionPrompt, executionView, mat
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
+import { mayClear, mayDispatch, mayTrigger } from "./transition-policy.ts";
 
 type Event = Parameters<Parameters<BbPluginApi["events"]["on"]>[1]>[0];
 type Settled = Extract<Event, { outcome: "completed" | "failed" | "cancelled" | "archived" | "deleted"; thread: unknown }>;
@@ -232,7 +233,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
 
   async function launch(r: Handoff, e: PhaseExecution, expired: boolean, beforeDispatch?: () => Promise<void>,
     early?: (id: string) => void) {
-    if (e.dispatchedAt || e.completion || r.submission?.state !== "reserved") return;
+    if (mayDispatch(r, "submit", { attempt: e })) return;
     const prompt = executionPrompt(r, e);
     if (promptDigest(prompt) !== e.promptDigest) throw new Error("The reserved Loop phase assignment changed.");
     const blocked = await checks.launchGate(r);
@@ -310,8 +311,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   }
 
   async function live(r: Handoff, e: PhaseExecution, threadId: string): Promise<LiveDispatch> {
-    if (r.closed || r.ownerStopped || r.quarantine || e.attachment?.workerId !== threadId ||
-        r.boundRunId !== e.id || e.completion || e.cancellation)
+    if (mayClear(r, "attached", { attempt: e, worker: threadId }))
       throw new Error("Wait read-only for a current, verified Loop attachment.");
     const [thread, actual] = await Promise.all([
       verifyWorker(r, e, threadId), threads.defaultExecutionOptions({ threadId, signal: signal() }),
@@ -539,9 +539,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     });
     const fresh = records.execution(runId);
     if (!fresh?.attempt.completion) return;
-    if (first && freshTrigger && fresh.attempt.continuePhases && !fresh.attempt.launchHeld &&
-        fresh.attempt.completion.kind === "completed" && fresh.attempt.phase !== "Archive" &&
-        fresh.attempt.dispatchObservation?.kind === "observed" && !fresh.attempt.workerDeleted && archivedAt == null) {
+    if (first && freshTrigger && mayTrigger(fresh.handoff, fresh.attempt, archivedAt)) {
       await freshTrigger(runId);
     } else if (first || !fresh.attempt.continuePhases) await notify(runId);
     if (thread) await cleanup(fresh.handoff, fresh.attempt, thread);
