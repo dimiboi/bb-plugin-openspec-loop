@@ -5,7 +5,7 @@ import type { Record as Handoff } from "../src/handoffs.ts";
 import { continuation, currentAcceptance, mayAdvance, mayClear, mayDispatch, mayTrigger, soleDispatch, successor }
   from "../src/transition-policy.ts";
 import type { PhaseExecution } from "../src/execution-record.ts";
-import { current, harness, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
+import { current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
 
 // Contract for the compare-and-swap ignore list in `sameRow` and `samePhase`. Each launching commit reads the row its
 // caller saw and compares it with the fresh row inside an immediate transaction. Some fields are left out of that
@@ -565,4 +565,50 @@ test("the accepted outcome names its successor or the first refusal", async t =>
   assert.throws(() => run(w => verdict(w, { destination: "next", reason: "fixture", findings: finding })), /next requires zero findings/);
   assert.throws(() => run(w => decide(w, "Review", "iterate")), /iterate requires one or more findings/);
   assert.throws(() => run(w => decide(w, "Apply", "iterate", finding)), /not allowed for this phase/);
+});
+
+// Settlement refuses a delegated predecessor with competing activity at its own point, so the saved diagnostic names
+// that refusal even when a later settlement check would also fail on the same read.
+async function completed(f: ReturnType<typeof harness>, worker: string) {
+  const thread = await f.bb.sdk.threads.get({ threadId: worker });
+  return { thread, outcome: "completed" as const, lastAssistantText: null };
+}
+
+test("a late competing turn on a delegated predecessor is the successor's saved diagnostic", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff, runId } = (await f.api.start("parent", grant))!;
+  const { h, thread, r, stage } = await runPhase(f, handoff);
+  await phaseCall(f, thread, { action: "result", handoff, attempt: r.args.attempt, phase: stage, result: next });
+  h.calls[0].status = "succeeded";
+  f.hooks.providers = () => {
+    if (current(f, handoff).predecessor !== runId) return;
+    f.hooks.events = worker => lifecycleEvents(worker, "another");
+  };
+  const event = await completed(f, thread);
+  await f.api.execution.settled(event);
+  await f.reload().execution.settled(event);
+  const saved = current(f, handoff);
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(saved.submission?.state, "reserved");
+  assert.equal(saved.executions!.length, 2);
+  assert.match(saved.executions![1].diagnostic ?? "", /Competing activity on delegated predecessor/);
+});
+
+// The delegated successor's first call refuses at the same point and saves the refusal.
+test("a competing turn on a delegated predecessor is the successor's saved begin refusal", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const { h, thread, r, stage } = await runPhase(f, handoff);
+  await phaseCall(f, thread, { action: "result", handoff, attempt: r.args.attempt, phase: stage, result: next });
+  h.calls[0].status = "succeeded";
+  f.hooks.beforeSpawn = () => { f.hooks.events = worker => worker === thread ? lifecycleEvents(worker, "another") : []; };
+  await f.api.execution.settled(await completed(f, thread));
+  assert.equal(f.dispatches.length, 2);
+  await assert.rejects(runPhase(f, handoff));
+  const saved = current(f, handoff);
+  assert.equal(saved.executions!.length, 2);
+  assert.equal(saved.writerEvidence.grants.length, 1);
+  assert.match(saved.beginRefusal?.error ?? "", /Competing activity on delegated predecessor/);
 });

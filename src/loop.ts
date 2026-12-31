@@ -34,7 +34,7 @@ import { phaseByEntry, phases, type Phase } from "./phases.ts";
 import { closeoutRows } from "./closeout.ts";
 import { resolveWorkerPreferences } from "./worker-preferences.ts";
 import { completedWithoutDispatch, confirmsOriginal, currentExecution, executionView, mergeDispatch, sameLiveDispatch,
-  workerMetadata, type DispatchObservation, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
+  workerMetadata, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { savedDenial } from "./execution-projection.ts";
 import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
@@ -163,7 +163,7 @@ function settledWorker(status: string, display: string | undefined, archivedAt: 
 const activeWorker = (status: string, display: string | undefined) =>
   status === "running" || status === "active" || display === "running" || display === "active";
 
-type SettledAttempt = { attempt: PhaseExecution; permissionWindow?: PermissionWindow; observation?: DispatchObservation };
+type SettledAttempt = { attempt: PhaseExecution; permissionWindow?: PermissionWindow };
 
 function verifyRetryCheckpoint(r: Handoff, chain: SettledAttempt[]): VerifyCheckpoint {
   const latest = r.latest;
@@ -302,8 +302,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (refusal) throw new Error("Missing current delegation for " + previous.id);
     const accepted = currentAcceptance(r, previous.id)!;
     await checkDelegation(r, previous, e.phase);
-    const [prior] = await releaseProof(r, previous.id);
-    requireSoleDispatch(prior);
+    const [prior] = await releaseProof(r, previous.id, "delegated");
     if (!prior.permissionWindow || prior.permissionWindow.id !== accepted.call ||
         await nativePermission(prior.permissionWindow, accepted.child))
       throw new Error("Delegated predecessor permission is not clear.");
@@ -1053,13 +1052,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (hasPendingInteraction !== false) throw new Error("Worker inventory has pending or unproven interaction status");
     if (queuedWork !== "none") throw new Error("Worker inventory has queued or unproven work");
   }
-  async function checkWorker(r: Handoff, e: PhaseExecution): Promise<Omit<SettledAttempt, "attempt">> {
+  async function checkWorker(r: Handoff, e: PhaseExecution, delegated: boolean): Promise<PermissionWindow | undefined> {
     const workerId = e.attachment?.workerId;
     if (!workerId || workerId !== e.acknowledgedWorker || e.dispatchedAt === undefined || !e.completion)
       throw new Error("Missing exact terminal dispatch or verified attachment");
     if (await isDeletedWorker(e, workerId)) {
       await checkDeletedWorker(r, e, workerId, true);
-      return {};
+      return;
     }
     const child = await execution.verifyWorker(r, e, workerId);
     const failed = e.completion.kind === "failed";
@@ -1073,8 +1072,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     await checkBackgroundTasks(workerId);
     const { events, dispatch } = await checkCommands(r, e, workerId);
     if (dispatch.problem) throw new Error(dispatch.problem);
-    // The policy decides whether this observation attributes the work to one dispatch.
-    const observation = mergeDispatch(e.dispatchObservation, dispatch.observation);
+    // Retirement can settle later activity, but it cannot attribute that activity
+    // to the single dispatch that authorized a delegated transition.
+    if (delegated && !soleDispatch({ observation: mergeDispatch(e.dispatchObservation, dispatch.observation) }))
+      throw new Error("Competing activity on delegated predecessor " + e.id);
     if (!confirmsOriginal(e.dispatch, dispatch.original))
       throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
     const queuedCancellation = e.completion.kind === "cancelled" && e.completion.queueId && !e.dispatch &&
@@ -1099,23 +1100,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (dispatch.completion && dispatch.original?.turnId !== undefined) {
       const { turnId, startedAt } = dispatch.original;
       const call = { id: e.call, turnId, startedAt, finishedAt: dispatch.completion.at };
-      return { permissionWindow: { ...call, permission: dispatch.permission }, observation };
+      return { ...call, permission: dispatch.permission };
     }
-    return { observation };
-  }
-  function unverified(attempt: PhaseExecution, error: unknown) {
-    const detail = { call: attempt.call, worker: attempt.attachment?.workerId };
-    return new Error("Cannot verify Loop run " + attempt.id + " call " + attempt.call +
-      (detail.worker ? " worker " + detail.worker : "") + ": " + error,
-    { cause: error instanceof Settling ? new Settling(error.message, detail) : error });
-  }
-  // A delegated transition requires its settled predecessor's work to be the single dispatch that authorized it.
-  function requireSoleDispatch(settled: SettledAttempt) {
-    if (!soleDispatch(settled))
-      throw unverified(settled.attempt, new Error("Competing activity on delegated predecessor " + settled.attempt.id));
   }
 
-  async function releaseProof(r: Handoff, runId = currentExecution(r)?.id, purpose?: "deleted-owner"): Promise<SettledAttempt[]> {
+  async function releaseProof(r: Handoff, runId = currentExecution(r)?.id, purpose?: "deleted-owner" | "delegated"): Promise<SettledAttempt[]> {
     const head = currentExecution(r);
     if (!head || !runId || (r.quarantine && !r.quarantine.restored))
       throw new Error("Missing exact Loop attempt or unproven quarantine for handoff " + r.id);
@@ -1132,7 +1121,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (r.clearance && (head.call !== r.clearance.call || head.phase !== r.clearance.phase ||
         head.attachment?.workerId !== r.clearance.child)) throw new Error("Saved clearance conflicts with the exact Loop attempt");
     for (const attempt of chain) {
-      let settled: Omit<SettledAttempt, "attempt"> = {};
+      let permissionWindow: PermissionWindow | undefined;
       if (completedWithoutDispatch(attempt)) {
         // The reservation transaction recorded a terminal outcome before entering BB spawn.
       } else if (purpose === "deleted-owner" && attempt === chain[0] && attempt.dispatchedAt === undefined && !attempt.completion &&
@@ -1142,13 +1131,16 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         try {
           const worker = listed.get(attempt.attachment?.workerId ?? "");
           if (worker) await checkListedWorker(r, attempt, worker);
-          settled = await checkWorker(r, attempt);
+          permissionWindow = await checkWorker(r, attempt, purpose === "delegated" && attempt === chain[0]);
         }
         catch (error) {
-          throw unverified(attempt, error);
+          const detail = { call: attempt.call, worker: attempt.attachment?.workerId };
+          throw new Error("Cannot verify Loop run " + attempt.id + " call " + attempt.call +
+            (detail.worker ? " worker " + detail.worker : "") + ": " + error,
+          { cause: error instanceof Settling ? new Settling(error.message, detail) : error });
         }
       }
-      result.push({ attempt, ...settled });
+      result.push({ attempt, permissionWindow });
     }
     await checkProcesses(r);
     const fresh = await directInventory(r, head);
@@ -1453,10 +1445,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       throw new Error("The Loop attempt is quarantined." + heldClaims(r));
     await host.call("openspec", {}, options(r));
     await qualifySubmission(r);
-    const chain = await releaseProof(r, e.id).then(settled => {
-      if (by === "delegated") requireSoleDispatch(settled[0]);
-      return settled;
-    }).catch(error => {
+    const chain = await releaseProof(r, e.id, advancing?.early ? "delegated" : undefined).catch(error => {
       throw new Error("Cannot resume handoff " + r.id + ": " + error +
         (e.completion?.providerCause ? "\nProvider cause: " + e.completion.providerCause : "") + heldClaims(r), { cause: error });
     });
@@ -1884,9 +1873,8 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         if (pendingRevision(r) || r.args.rechecks?.Review || !r.admitted.identity)
           throw new Error("Verify-only clearance requires the pinned change directory and an independently cleared Review.");
       } else if (!r.clearance && direct.predecessor) {
-        const chain = await releaseProof(r, direct.predecessor);
+        const chain = await releaseProof(r, direct.predecessor, direct.trigger === "delegated" ? "delegated" : undefined);
         const [prior] = chain;
-        if (direct.trigger === "delegated") requireSoleDispatch(prior);
         if (firstDecision) decisionChain = chain;
         const refusal = mayClear(r, "clear-ready", { attempt: direct });
         if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + prior.attempt.id);

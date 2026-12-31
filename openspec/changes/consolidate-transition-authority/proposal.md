@@ -12,7 +12,7 @@ The canonical requirements already ask Loop to "check the latest durable facts t
 - Add a pure module, `src/transition-policy.ts`. It holds the existing row-only predicates for successor choice, advance, dispatch and clearance, and the status projection. The predicates move unchanged.
 - Evaluate the policy on the fresh row inside the reservation, dispatch and clearance commits in `src/handoffs.ts`. Callers stop repeating these checks.
 - Pin every policy fact with a test, and pin the compare-and-swap ignore list with a contract test covering each field and each launching commit.
-- Remove the `"delegated"` purpose from `releaseProof` and `checkWorker`. Settlement reports the observed dispatch for each attempt, and the policy checks sole-dispatch attribution.
+- Move the sole-dispatch predicate into the policy as `soleDispatch`. Settlement evaluates it at the same point in `checkWorker`, with the same error and wrapping.
 - Add the policy module to the contributor maps.
 
 Behaviour stays the same. Every asymmetry the inventory marks as unexplained is kept exactly as it is.
