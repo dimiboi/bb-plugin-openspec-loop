@@ -70,4 +70,4 @@ Each numbered group is one commit. Every task runs locally, so the change is arc
 - [x] 6.3 Run `bash .github/verify.sh checklist` and `openspec validate one-fact-list-per-action --strict`. Compare the failing tests with the base from 1.1, and confirm that the only edited existing assertions are those in the design's list. (AC1, AC6; checklist)
 
   Result on Linux with the pinned Node: F passed 1156 of 1156. `npm test` passed 1356 of 1376, and its 20 failures are the same tests that fail on the starting revision. Typecheck, the plugin types check, the archived-docs test, the plugin build and `openspec validate --all --strict` passed. The maps in `CONTRIBUTING.md`, `AGENTS.md` and `docs/design-principles.md` needed no change.
-- [ ] 6.4 Archive the change with `openspec archive one-fact-list-per-action`, keeping `skip_specs`, and rerun `openspec validate --all --strict`. (`openspec validate --all --strict`)
+- [x] 6.4 Archive the change with `openspec archive one-fact-list-per-action`, keeping `skip_specs`, and rerun `openspec validate --all --strict`. (`openspec validate --all --strict`)
