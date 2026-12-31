@@ -75,6 +75,13 @@ export const dispatchCommitForms = {
   "predecessor-held": "delegation", "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation",
   "predecessor-not-completed": "delegation", otherwise: "skip",
 } satisfies Forms<string>;
+// The forms of the clearance commit: the delegation facts it checked before the lists were shared, and the compare's
+// conflict (`changed`) for every other fact.
+export const clearCommitForms = {
+  "not-requested": "delegation", revoked: "delegation", "predecessor-no-grant": "delegation", "predecessor-held": "delegation",
+  "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation", "predecessor-not-completed": "delegation",
+  otherwise: "changed",
+} satisfies Forms<string>;
 type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
@@ -593,10 +600,13 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     return writeChecked(() => currentPhase(expected, proof), fn);
   }
   // A new clearance. `currentPhase` holds the live dispatch on the read and fresh rows, then the policy decides on the
-  // fresh row before `change` records the grant.
-  function grantClearance<T>(expected: Record, proof: LiveDispatch, change: (r: Record) => T) {
+  // fresh row, for the call's attempt and phase and the proof's worker, before `change` records the grant.
+  function grantClearance<T>(expected: Record, proof: LiveDispatch, input: { attempt: string; phase: string },
+    change: (r: Record) => T) {
     return updatePhase(expected, proof, r => {
-      if (mayClear(r, "clear")) throw new EvidenceConflict("No current delegation from " + currentExecution(r)!.predecessor);
+      const refusal = mayClear(r, "clear", clearCommitForms, { input, worker: proof.workerId });
+      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + currentExecution(r)!.predecessor);
+      if (refusal) throw evidenceChanged(expected);
       return change(r);
     });
   }

@@ -47,14 +47,14 @@ Each numbered group is one commit. Every task runs locally, so the change is arc
 
 ## 4. Clear list
 
-- [ ] 4.1 Add harness tests to `tests/transition-policy.test.ts`:
+- [x] 4.1 Add harness tests to `tests/transition-policy.test.ts`:
   - The first begin of a delegated successor whose predecessor was deleted saves the same begin refusal, makes no grant, and reads no BB worker metadata for that begin.
   - After a delegated successor's clearance, deleting its predecessor's worker does not refuse the successor's `result`.
 
   Record that the first fails on the current code only in its read count. (AC1, AC7; F)
-- [ ] 4.2 Replace the clearance stage lists with the clear list. `live` evaluates the live-call entries for every phase call, and the clearance entries for a `begin` while the row records no clearance. It reports the former `attached` and clearance entries only after recording the worker's bound call. Remove the `attached` evaluation from the executor's `live` and the `clear-ready` evaluation from `phaseStep`, and keep their reads. `grantClearance` passes the call's attempt and phase and the proof's worker to the commit. (AC2; F)
-- [ ] 4.3 Give `live` and `grantClearance` the form maps and defaults of the refusal table. (AC3, AC4; F, the clearance rows of the ignore-list contract)
-- [ ] 4.4 Replace the per-stage clearance cases with one clear table and its stage-limit cases: the clearance entries outside a new clearance, and `decision`, the successor's `no-grant` and the current attempt's `denied` at `live` and the commit. Move the clearance pairs of the "tolerates" tests as the design lists, then delete both tests. Each pair that is still not evaluated is now pinned by its stage-limit case: `decision` for dispatch and clear, `acceptance-changed` for `delegated-launch` and dispatch, the successor's grant for dispatch and clear, and the current attempt's denial for dispatch and clear. (AC6, AC7; `tests/transition-policy.test.ts`)
+- [x] 4.2 Replace the clearance stage lists with the clear list. `live` evaluates the live-call entries for every phase call, and the clearance entries for a `begin` while the row records no clearance. It reports the former `attached` and clearance entries only after recording the worker's bound call. Remove the `attached` evaluation from the executor's `live` and the `clear-ready` evaluation from `phaseStep`, and keep their reads. `grantClearance` passes the call's attempt and phase and the proof's worker to the commit. (AC2; F)
+- [x] 4.3 Give `live` and `grantClearance` the form maps and defaults of the refusal table. (AC3, AC4; F, the clearance rows of the ignore-list contract)
+- [x] 4.4 Replace the per-stage clearance cases with one clear table and its stage-limit cases: the clearance entries outside a new clearance, and `decision`, the successor's `no-grant` and the current attempt's `denied` at `live` and the commit. Move the clearance pairs of the "tolerates" tests as the design lists, then delete both tests. Each pair that is still not evaluated is now pinned by its stage-limit case: `decision` for dispatch and clear, `acceptance-changed` for `delegated-launch` and dispatch, the successor's grant for dispatch and clear, and the current attempt's denial for dispatch and clear. (AC6, AC7; `tests/transition-policy.test.ts`)
 
 ## 5. Status projection
 

@@ -8,7 +8,7 @@ import { confirmsOriginal, currentExecution, executionPrompt, executionView, mat
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
-import { mayClear, mayDispatch, mayTrigger, type Forms } from "./transition-policy.ts";
+import { mayDispatch, mayTrigger, type Forms } from "./transition-policy.ts";
 
 // The executor returns without writing for every refusing fact of the dispatch list at `submit`.
 export const submitForms = { otherwise: "skip" } satisfies Forms<string>;
@@ -314,8 +314,6 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   }
 
   async function live(r: Handoff, e: PhaseExecution, threadId: string): Promise<LiveDispatch> {
-    if (mayClear(r, "attached", { attempt: e, worker: threadId }))
-      throw new Error("Wait read-only for a current, verified Loop attachment.");
     const [thread, actual] = await Promise.all([
       verifyWorker(r, e, threadId), threads.defaultExecutionOptions({ threadId, signal: signal() }),
     ]);

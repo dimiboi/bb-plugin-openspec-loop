@@ -74,7 +74,7 @@ export function currentAcceptance(r: Handoff, runId: string) {
   if (candidates?.length === 1 && acceptanceKey(candidates[0]) === acceptanceKey(latest)) return candidates[0];
 }
 
-// What a fact can read. `attempt` is the boundary's subject attempt and `prior` the delegated predecessor.
+// What a fact can read. `attempt` is the action's subject attempt and `prior` the delegated predecessor.
 interface Facts {
   row: Handoff;
   by: Path;
@@ -86,6 +86,8 @@ interface Facts {
   input?: { attempt: string; phase: string };
   worker?: string;
   archivedAt?: number | null;
+  // A new clearance: a begin while the row records no clearance.
+  clearing?: boolean;
   expired?: boolean;
   now?: number;
 }
@@ -185,11 +187,12 @@ export type Fact = keyof typeof facts;
 
 export interface Refusal<F extends string = string> { fact: Fact; form: F }
 // A caller's map from the refusing fact to the form it reports, with a default for every fact it leaves out.
-export type Forms<F extends string> = { readonly [fact in Fact]?: F } & { readonly otherwise: F };
+// `delegatedOtherwise`, when given, is the default for an entry limited to delegated transitions.
+export type Forms<F extends string> = { readonly [fact in Fact]?: F } & { readonly otherwise: F; readonly delegatedOtherwise?: F };
 
 // One entry of an action list. `only` limits it to one kind of transition. `needs` names an input without which a stage
-// skips it.
-interface Item { fact: Fact; only?: Path; needs?: "acceptance" | "input" | "worker" }
+// skips it. A `clearing` entry applies only to a new clearance.
+interface Item { fact: Fact; only?: Path; needs?: "acceptance" | "input" | "worker"; clearing?: true }
 const shared = (...facts: Fact[]): Item[] => facts.map(fact => ({ fact }));
 const delegatedFacts = (...facts: Fact[]): Item[] => facts.map(fact => ({ fact, only: "delegated" as const }));
 
@@ -214,11 +217,25 @@ const dispatchDelegated = delegatedFacts("predecessor-missing", "predecessor-una
   "predecessor-unobserved", "predecessor-no-turn", "predecessor-denied");
 const dispatched = dispatchShared.findIndex(({ fact }) => fact === "dispatched") + 1;
 
+// Clear: the dispatched successor's worker receives its first clearance for the call's attempt and phase. The live-call
+// entries apply to every phase call. The clearance entries apply only to a new clearance, so predecessor cleanup or
+// deletion never refuses a successor's later calls. An Archive worker keeps calling after its own intent.
+const clear: readonly Item[] = [
+  ...shared("quarantined", "missing"), { fact: "other-attempt", needs: "input" },
+  ...shared("closed", "stopped", "outcome", "unbound"), { fact: "other-phase", needs: "input" },
+  { fact: "detached", needs: "worker" }, ...shared("bound-elsewhere", "finished", "cancelled"),
+  ...delegatedFacts("not-requested", "revoked", "predecessor-no-grant", "predecessor-held", "predecessor-deleted",
+    "predecessor-cancelled", "predecessor-not-completed", "predecessor-unobserved", "predecessor-no-turn", "intent",
+    "predecessor-denied").map(item => ({ ...item, clearing: true as const })),
+];
+
 function first<F extends string>(list: readonly Item[], s: Facts, forms: Forms<F>): Refusal<F> | undefined {
-  for (const { fact, only, needs } of list) {
+  for (const { fact, only, needs, clearing } of list) {
     if (only && only !== s.by) continue;
     if (needs && s[needs] === undefined) continue;
-    if (facts[fact](s)) return { fact, form: forms[fact] ?? forms.otherwise };
+    if (clearing && !s.clearing) continue;
+    if (facts[fact](s))
+      return { fact, form: forms[fact] ?? (only === "delegated" && forms.delegatedOtherwise || forms.otherwise) };
   }
 }
 
@@ -254,51 +271,16 @@ const dispatchStages = {
     ...dispatchDelegated],
 };
 export type DispatchStage = keyof typeof dispatchStages;
+const clearStages = {
+  // `live` in the coordinator, on the row the phase call read. The clearance entries apply to a new clearance.
+  live: clear,
+  // The clearance commit, on the fresh row after `samePhase`. It is reached only for a new clearance.
+  clear,
+};
+export type ClearStage = keyof typeof clearStages;
 
-interface Entry<F extends string> { fact: Fact; form: F; only?: Path }
-
-function evaluate<F extends string>(list: readonly Entry<F>[], s: Facts): Refusal<F> | undefined {
-  for (const { fact, form, only } of list)
-    if ((!only || only === s.by) && facts[fact](s)) return { fact, form };
-}
-const entries = <F extends string>(form: F, list: Fact[], only?: Path): Entry<F>[] =>
-  list.map(fact => ({ fact, form, ...(only && { only }) }));
-
-// The delegated fact group. Historical deletion can merge with bookkeeping, so a delegated transition inspects its
-// direct predecessor on the committing row.
-const delegationFacts = entries("delegation", ["not-requested", "revoked", "predecessor-no-grant", "predecessor-held",
-  "predecessor-deleted", "predecessor-cancelled", "predecessor-not-completed"]);
-// The row half of the delegated launch checks, which run with the parent's launch gate and workspace reads.
-const delegated = [
-  ...delegationFacts,
-  ...entries("delegated", ["predecessor-unobserved", "predecessor-no-turn", "closed", "stopped", "intent", "quarantined",
-    "predecessor-denied"]),
-];
-const delegatedOnly = <F extends string>(list: Entry<F>[]) => list.map(entry => ({ ...entry, only: "delegated" as const }));
-
-// The design inventory as data. Keys are stages in the order a launch reaches them.
-const boundaries = {
-  // The fresh-completion filter in the executor's inspection. It selects a candidate. `progress` decides.
-  trigger: entries("skip", ["no-grant", "held", "not-completed", "archive", "unobserved", "deleted", "archived"]),
-  // `live` in the coordinator, for every phase call.
-  live: [
-    ...entries("quarantined", ["quarantined"]),
-    ...entries("unbound", ["missing", "other-attempt", "closed", "stopped", "outcome", "unbound"]),
-    ...entries("phase", ["other-phase"]),
-  ],
-  // `live` in the executor, before its BB reads.
-  attached: entries("detached", ["closed", "stopped", "quarantined", "detached", "bound-elsewhere", "finished", "cancelled"]),
-  // A new clearance, where the delegated launch checks run.
-  "clear-ready": delegatedOnly(delegated),
-  // The clearance commit, on the fresh row, after `matchesPhaseDispatch` held for the read and fresh rows.
-  clear: delegatedOnly(delegationFacts),
-} satisfies { [stage: string]: Entry<string>[] };
-export type Boundary = keyof typeof boundaries;
-type Form<B extends Boundary> = (typeof boundaries)[B][number]["form"];
-
-function check<B extends Boundary>(boundary: B, s: Facts) {
-  return evaluate(boundaries[boundary] as Entry<Form<B>>[], s);
-}
+// The completion trigger keeps its own list. It reads only the attempt and selects a candidate for `progress`.
+const trigger = shared("no-grant", "held", "not-completed", "archive", "unobserved", "deleted", "archived");
 const find = (r: Handoff, id: string | null | undefined) => r.executions?.find(e => e.id === id);
 
 // The current run of an advance is the completed attempt it names.
@@ -315,15 +297,16 @@ export function mayDispatch<F extends string>(row: Handoff, stage: DispatchStage
     by: attempt?.trigger === "delegated" ? "delegated" : "parent" }, forms);
 }
 
-export function mayClear<B extends "live" | "attached" | "clear-ready" | "clear">(
-  row: Handoff, boundary: B, subject: { attempt?: PhaseExecution; input?: Facts["input"]; worker?: string } = {}) {
-  const attempt = subject.attempt ?? currentExecution(row);
-  return check(boundary, { ...subject, row, attempt, prior: find(row, attempt?.predecessor),
-    by: attempt?.trigger === "delegated" ? "delegated" : "parent" });
+// `clearing` marks a new clearance at `live`. The commit always evaluates the clearance entries.
+export function mayClear<F extends string>(row: Handoff, stage: ClearStage, forms: Forms<F>,
+  subject: { input?: Facts["input"]; worker?: string; clearing?: boolean } = {}) {
+  const attempt = currentExecution(row);
+  return first(clearStages[stage], { ...subject, clearing: stage === "clear" || subject.clearing, row, attempt,
+    prior: find(row, attempt?.predecessor), by: attempt?.trigger === "delegated" ? "delegated" : "parent" }, forms);
 }
 
 export function mayTrigger(row: Handoff, attempt: PhaseExecution, archivedAt: number | null | undefined) {
-  return !check("trigger", { row, by: "delegated", attempt, archivedAt });
+  return !first(trigger, { row, by: "delegated", attempt, archivedAt }, { otherwise: "skip" });
 }
 
 // Settlement accounts for all work that ran on an attempt. Retirement can settle later activity, but it cannot
