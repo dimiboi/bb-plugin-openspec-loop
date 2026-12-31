@@ -74,9 +74,7 @@ export const liveForms = {
   quarantined: "quarantined", missing: "unbound", "other-attempt": "unbound", closed: "unbound", stopped: "unbound",
   outcome: "unbound", unbound: "unbound", "other-phase": "phase",
   detached: "detached", "bound-elsewhere": "detached", finished: "detached", cancelled: "detached",
-  ...delegation, "predecessor-unobserved": "delegated", "predecessor-no-turn": "delegated", intent: "delegated",
-  "predecessor-denied": "delegated",
-  otherwise: "detached", delegatedOtherwise: "delegated",
+  ...delegation, otherwise: "detached", delegatedOtherwise: "delegated",
 } satisfies Forms<string>;
 
 const prose = verdict.shape.reason;

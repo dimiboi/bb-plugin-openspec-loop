@@ -454,11 +454,13 @@ const clearAction: Action = {
     call: w => name === "clear" ? mayClear(w.row, "clear", clearCommitForms, { input: w.input, worker: w.worker })
       : mayClear(w.row, "live", liveForms, { input: w.input, worker: w.worker, clearing }),
     evaluates: clearing === false ? fact => !clearanceFacts.includes(fact) : undefined,
-    forms: name === "clear" ? delegationForms + " *:changed"
-      : "quarantined:quarantined missing:unbound other-attempt:unbound closed:unbound stopped:unbound outcome:unbound " +
-        "unbound:unbound other-phase:phase detached:detached bound-elsewhere:detached finished:detached cancelled:detached " +
-        delegationForms + " predecessor-unobserved:delegated predecessor-no-turn:delegated intent:delegated " +
-        "predecessor-denied:delegated *:detached",
+    // Every other fact of the clearance is limited to delegated transitions and takes the delegated default.
+    forms: name === "clear" ? delegationForms + " *:changed" : (() => {
+      const mapped = "quarantined:quarantined missing:unbound other-attempt:unbound closed:unbound stopped:unbound " +
+        "outcome:unbound unbound:unbound other-phase:phase detached:detached bound-elsewhere:detached finished:detached " +
+        "cancelled:detached " + delegationForms;
+      return { parent: mapped + " *:detached", delegated: mapped + " *:delegated" };
+    })(),
   })),
 };
 actionTable(clearAction);
