@@ -58,8 +58,8 @@ Each numbered group is one commit. Every task runs locally, so the change is arc
 
 ## 5. Status projection
 
-- [ ] 5.1 Failing test first. In "the status projection reports the grant from its own terms", change "decision awaiting the owner" and "decision hold" to expect `suspended`, and add "hold the current attempt clears" expecting `granted`. Add a harness test: after a resume that adopts an interrupted baseline, status reports `granted` until the first clearance, and `granted` after it. Run F, and record that the two changed rows fail and the rest pass. (AC5, AC6; F)
-- [ ] 5.2 Build `continuation` from the advance list's categories, as in the design. Pass `args.interrupted.hold` as the clearing hold to the `decision` fact. (AC5; F)
+- [x] 5.1 Failing test first. In "the status projection reports the grant from its own terms", change "decision awaiting the owner" and "decision hold" to expect `suspended`, and add "hold the current attempt clears" expecting `granted`. Add a harness test: after a resume that adopts an interrupted baseline, status reports `granted` until the first clearance, and `granted` after it. Run F, and record that the two changed rows fail and the rest pass. (AC5, AC6; F)
+- [x] 5.2 Build `continuation` from the advance list's categories, as in the design. Pass `args.interrupted.hold` as the clearing hold to the `decision` fact. (AC5; F)
 
 ## 6. Pin and verify
 

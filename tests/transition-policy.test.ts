@@ -491,9 +491,9 @@ for (const archived of [true, false]) test("a completion from a worker that is "
   assert.equal(f.dispatches.length, archived ? 1 : 2);
 });
 
-// The status projection of a full delivery's grant. It shares predicates with the boundaries where they are identical
-// and keeps its own for any completion, launch hold or diagnostic on the current attempt and any decision without
-// `reserved`. It ignores worker deletion, binding and the decisions that block a launching boundary.
+// The status projection of a full delivery's grant. Its terms are named parts of the advance list, and it keeps its own
+// for any completion or diagnostic on the current attempt. Its decision term exempts the hold that the current attempt
+// was reserved to clear. It ignores worker deletion and binding.
 const projection: [label: string, expected: ReturnType<typeof continuation>, change: (w: World) => void][] = [
   ["unbroken", "granted", () => {}],
   ["no request grant", "explicit", w => violate["not-requested"](w)],
@@ -510,11 +510,15 @@ const projection: [label: string, expected: ReturnType<typeof continuation>, cha
   ["diagnostic", "suspended", w => { w.attempt.diagnostic = "refused"; }],
   ["saved denial", "suspended", w => violate.denied(w)],
   ["decision without reservation", "suspended", w => { w.row.decisions = [{ id: "decision", answer: "yes" }]; }],
-  // Projection-only choices: these refuse a launching boundary but not the reported value.
+  ["decision awaiting the owner", "suspended", w => violate.decision(w)],
+  ["decision hold", "suspended", w => { w.row.interrupted = { hold: { id: "hold" } }; }],
+  ["hold the current attempt clears", "granted", w => {
+    w.row.interrupted = { hold: { id: "hold" } };
+    w.row.args.interrupted = { hold: { id: "hold" } };
+  }],
+  // Projection-only choices: these refuse a launching stage but not the reported value.
   ["worker deleted", "granted", w => violate.deleted(w)],
   ["unbound", "granted", w => violate.unbound(w)],
-  ["decision awaiting the owner", "granted", w => violate.decision(w)],
-  ["decision hold", "granted", w => { w.row.interrupted = { hold: { id: "hold" } }; }],
   ["reserved decision", "granted", w => { w.row.decisions = [{ id: "decision", answer: "yes", reserved: { run: "run" } }]; }],
   // Earlier terms win: a closed handoff that was also stopped and cancelled is ended, not revoked or suspended.
   ["closed beats revoked and suspended", "ended", w => { violate.closed(w); violate.stopped(w); violate["no-grant"](w); }],
@@ -529,6 +533,34 @@ test("the status projection reports the grant from its own terms", async t => {
     return label + ": " + continuation(w.row);
   });
   assert.deepEqual(reported, projection.map(([label, expected]) => label + ": " + expected));
+});
+
+// A resume that adopts an interrupted baseline carries the hold it clears until its first clearance resolves it. The
+// projection exempts that hold, as `phaseStep` does, so the grant reads `granted` while no parent action is pending.
+test("the status projection reports the grant across a resume that adopts an interrupted baseline", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  await runPhase(f, handoff, { destination: "iterate", reason: "Accepted", checks: [],
+    findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] });
+  assert.equal(current(f, handoff).args.entry, "revise");
+  const revise = await runPhase(f, handoff);
+  const adopted = { ...f.snapshots.value, implementation: "partial implementation", full: "fixture-adopted" };
+  f.snapshots.value = adopted;
+  revise.h.calls[0].status = "failed";
+  await assert.rejects(f.api.resume("parent", handoff), /pending baseline/i);
+  const held = (await f.api.status("parent", handoff))!;
+  await f.api.adopt("parent", handoff, held.attempt, held.interruptedBaseline!.decisionId, adopted.full);
+  const resumed = await f.reload().resume("parent", handoff);
+  const window = current(f, handoff);
+  assert.ok(window.interrupted?.hold);
+  assert.equal(window.args.interrupted?.hold?.id, window.interrupted.hold.id);
+  assert.equal(window.executions!.at(-1)!.completion, undefined);
+  assert.equal((await f.api.status("parent", handoff))!.execution.continuation, "granted");
+  const review = f.publish(handoff, "Review");
+  await phaseCall(f, review.calls[0].childThreadId!, { action: "begin", handoff, attempt: resumed.attempt, phase: "Review" });
+  assert.equal(current(f, handoff).interrupted?.hold, undefined);
+  assert.equal((await f.api.status("parent", handoff))!.execution.continuation, "granted");
 });
 
 // Sole-dispatch attribution refuses only a conflicting observation. A missing one adds nothing.

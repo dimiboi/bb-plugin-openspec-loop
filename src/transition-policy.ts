@@ -88,6 +88,8 @@ interface Facts {
   archivedAt?: number | null;
   // A new clearance: a begin while the row records no clearance.
   clearing?: boolean;
+  // The interrupted hold that the current attempt was reserved to clear, which `decision` exempts.
+  clearingHold?: string;
   expired?: boolean;
   now?: number;
 }
@@ -135,7 +137,7 @@ const facts = {
   quarantined: ({ row }: Facts) => !!row.quarantine,
   intent: ({ row }: Facts) => !!row.intent,
   outcome: ({ row }: Facts) => !!row.outcome,
-  decision: ({ row }: Facts) => !!decisionBlockingAttempt(row),
+  decision: ({ row, clearingHold }: Facts) => !!decisionBlockingAttempt(row, clearingHold),
   bound: ({ row }: Facts) => !!row.boundRunId,
   unbound: ({ row }: Facts) => !row.boundRunId,
   "not-reserved": ({ row }: Facts) => row.submission?.state !== "reserved",
@@ -316,17 +318,23 @@ export function soleDispatch(settled: { observation?: DispatchObservation }) {
   return settled.observation?.kind !== "conflict";
 }
 
-// The status projection of a full delivery's grant. Its terms share the launching fact predicates where they are
-// identical. Any completion, launch hold or diagnostic on the current attempt and any unreserved decision are
-// projection-only terms, so the reported value can differ from what a launching boundary would decide.
-export function continuation(r: Handoff): "explicit" | "ended" | "revoked" | "suspended" | "granted" {
-  const s: Facts = { row: r, by: "delegated", attempt: currentExecution(r) };
-  const active = s.attempt;
-  if (facts["not-requested"](s)) return "explicit";
-  if (facts.closed(s) || facts.intent(s) || facts.archive(s)) return "ended";
-  if (facts.revoked(s) || facts.stopped(s) || facts.cancelled(s)) return "revoked";
-  if (facts["no-grant"](s) || facts.quarantined(s) || active?.completion || active?.launchHeld || active?.diagnostic ||
-      facts.denied(s) || r.decisions?.some(d => !d.reserved)) return "suspended";
+// The status projection of a full delivery's grant, in precedence order. Each value is a named part of the advance
+// list, evaluated on the current attempt as for a delegated transition. Like `phaseStep`, `decision` exempts the hold
+// that the current attempt was reserved to clear. Any completion or diagnostic on the current attempt also suspends, as
+// projection-only terms.
+type Continuation = "explicit" | "ended" | "revoked" | "suspended" | "granted";
+const projection = ([
+  ["explicit", ["not-requested"]],
+  ["ended", ["closed", "intent", "archive"]],
+  ["revoked", ["revoked", "stopped", "cancelled"]],
+  ["suspended", ["no-grant", "quarantined", "held", "denied", "decision"]],
+] as const).map(([value, part]) => [value, advance.filter(({ fact }) => (part as readonly Fact[]).includes(fact))] as const);
+export function continuation(r: Handoff): Continuation {
+  const s: Facts = { row: r, by: "delegated", attempt: currentExecution(r), clearingHold: r.args.interrupted?.hold?.id };
+  for (const [value, part] of projection) {
+    if (first(part, s, { otherwise: value })) return value;
+    if (value === "suspended" && (s.attempt?.completion || s.attempt?.diagnostic)) return value;
+  }
   return "granted";
 }
 
