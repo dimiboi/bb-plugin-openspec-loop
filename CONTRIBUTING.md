@@ -19,6 +19,7 @@ For plugin usage, start with the [README](README.md). To change Loop, review the
 | [`server.ts`](server.ts) | Registers the CLI and the worker-only phase tool with BB, and connects server-side coordinator dependencies. |
 | [`host.ts`](host.ts) | Handles workspace-host RPC for intake, snapshots, skill and path identity, native review and closeout, permissions and process checks. |
 | [`src/loop.ts`](src/loop.ts), [`src/decisions.ts`](src/decisions.ts) and [`src/handoffs.ts`](src/handoffs.ts) | Coordinate handoffs, decision authority and resume, phase clearance, evidence, settlement and durable claims. |
+| [`src/transition-policy.ts`](src/transition-policy.ts) | Holds the pure row facts that let a completed phase reserve, dispatch or clear its successor, and the status projection of a delivery's grant. [`tests/transition-policy.test.ts`](tests/transition-policy.test.ts) pins each fact and the compare-and-swap ignore list. |
 | [`src/assignment.ts`](src/assignment.ts), [`src/phase-execution.ts`](src/phase-execution.ts) and [`src/execution-record.ts`](src/execution-record.ts) | Define one assignment per attempt, dispatch and attach BB workers, and retain exact execution evidence. |
 | [`src/cli.ts`](src/cli.ts) | Parse parent commands and render CLI errors. |
 | [`src/worker-settlement.ts`](src/worker-settlement.ts) and [`src/host-detached.ts`](src/host-detached.ts) | Check worker activity, retries and detached processes before releasing claims. |

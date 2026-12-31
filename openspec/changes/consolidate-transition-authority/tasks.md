@@ -49,5 +49,5 @@ Each task is one commit and one call-site move. If an existing test must change,
 
 ## 5. Maps and verification
 
-- [ ] 5.1 Add the policy module and its test to the task table in `AGENTS.md`, the source map in `CONTRIBUTING.md` and the "Safety and concurrency code" section of `docs/design-principles.md`. (AC7; `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`)
+- [x] 5.1 Add the policy module and its test to the task table in `AGENTS.md`, the source map in `CONTRIBUTING.md` and the "Safety and concurrency code" section of `docs/design-principles.md`. (AC7; `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`)
 - [ ] 5.2 Run `bash .github/verify.sh checklist` and the packaged controls `sh tests/pinned-node.sh python3 tests/review-integration.py --case review` and `--case matching`. Confirm that the existing test files are unchanged against the base and record the results in the pull request. (AC1; checklist, packaged controls)
