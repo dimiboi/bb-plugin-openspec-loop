@@ -17,7 +17,9 @@ Each numbered group is one commit. Every task runs locally, so the change is arc
 
 ## 1. Base
 
-- [ ] 1.1 Run F and `npm test` on the starting revision and record the pass counts. (AC6; F)
+- [x] 1.1 Run F and `npm test` on the starting revision and record the pass counts. (AC6; F)
+
+  Base on Linux with the pinned Node: F passed 836 of 836. `npm test` passed 1036 of 1056. The 20 failures are all in host, preflight, Git and process tests that the local sandbox limits.
 
 ## 2. Advance list
 
