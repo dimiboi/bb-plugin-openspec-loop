@@ -40,10 +40,23 @@ import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-con
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
-import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayClear, mayDispatch, soleDispatch, successor, verdict }
-  from "./transition-policy.ts";
+import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayClear, mayDispatch, soleDispatch, successor, verdict,
+  type Forms } from "./transition-policy.ts";
 
 export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
+
+// The forms in which the coordinator reports each refusing fact of the advance list.
+const settle = { stopped: "settle", cancelled: "settle", "not-settled": "settle", decision: "settle" } as const;
+export const advanceForms = {
+  // A plain report of the row `progress` looked up.
+  lookup: { otherwise: "report" },
+  // The parent reconciles intent at `progress`, while a delegated transition reports it.
+  progress: {
+    parent: { intent: "reconcile", ...settle, otherwise: "report" },
+    delegated: { ...settle, otherwise: "report" },
+  },
+  resume: { intent: "status", quarantined: "quarantined", otherwise: "report" },
+} satisfies { lookup: Forms<string>; progress: { [path in "parent" | "delegated"]: Forms<string> }; resume: Forms<string> };
 
 const prose = verdict.shape.reason;
 const decision = z.strictObject({
@@ -1416,7 +1429,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     let r = records.owner(owner, id);
     let e = currentExecution(r);
     if (advancing) {
-      const refusal = mayAdvance(r, advancing.runId, by, "resume");
+      const refusal = mayAdvance(r, advancing.runId, by, "resume", advanceForms.resume, advancing.acceptance);
       if (refusal?.form === "status") return (await status(owner, id))!;
       if (refusal?.form === "quarantined") throw new Error("The Loop attempt is quarantined." + heldClaims(r));
       if (refusal) return report(r);
@@ -1569,10 +1582,6 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (advancing) {
       // The update below also compares this row transactionally, including changes during qualification.
       const accepted = advancing.acceptance;
-      const refusal = mayAdvance(r, advancing.runId, by, "reserve-ready", accepted);
-      if (refusal?.form === "acceptance") throw new Error("Saved phase acceptance is not current for " + advancing.runId + ".");
-      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + e.id);
-      if (refusal) throw new Error("Missing current delegation for " + e.id);
       if (advancing.early) await checkDelegation(r, e, phaseByEntry[entry]);
       const call = chain[0].permissionWindow;
       if (call?.id !== accepted.call) throw new Error("Saved phase acceptance conflicts with the completed Loop attempt.");
@@ -1659,7 +1668,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
         }
         return v;
       };
-      next = advancing ? records.reserveAdvance(r, completedRun, by, reserve) : records.update(r, reserve);
+      next = advancing ? records.reserveAdvance(r, completedRun, by, advancing.acceptance, reserve) : records.update(r, reserve);
     } catch (error) {
       // Another trigger already reserved this transition's successor: report it, never reserve a second.
       const latest = records.get(r.id);
@@ -1677,10 +1686,10 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const owner = exact.handoff.owner;
     if ("owner" in source && source.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
     const by = "owner" in source ? "parent" : "delegated";
-    if (mayAdvance(exact.handoff, runId, by, "lookup")) return report(exact.handoff);
+    if (mayAdvance(exact.handoff, runId, by, "lookup", advanceForms.lookup)) return report(exact.handoff);
     if ("owner" in source) await execution.inspect(runId);
     const r = records.owner(owner, runId);
-    const refusal = mayAdvance(r, runId, by, "progress");
+    const refusal = mayAdvance(r, runId, by, "progress", advanceForms.progress[by]);
     if (refusal?.form === "reconcile") return reconcileIntent(r);
     if (refusal?.form === "settle") return report(r, undefined, true);
     if (refusal) return report(r);
@@ -1693,8 +1702,6 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     try { [settled] = await releaseProof(r); } catch (error) { return report(records.get(r.id), error); }
     const denied = reportSettledDenial(r, settled);
     if (denied) return denied;
-    const current = records.get(r.id);
-    if (mayAdvance(current, runId, by, "settled")) return report(current);
     return resume(owner, r.id, false, undefined, { runId, entry: target.toLowerCase() as Submission["entry"], acceptance,
       ...("early" in source && { early: source.early }) });
   }

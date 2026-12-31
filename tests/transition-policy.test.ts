@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import type { Record as Handoff } from "../src/handoffs.ts";
-import { continuation, currentAcceptance, mayAdvance, mayClear, mayDispatch, mayTrigger, soleDispatch, successor }
-  from "../src/transition-policy.ts";
+import { continuation, currentAcceptance, mayAdvance, mayClear, mayDispatch, mayTrigger, soleDispatch, successor,
+  type AdvanceStage, type Forms } from "../src/transition-policy.ts";
+import { reserveForms } from "../src/handoffs.ts";
+import { advanceForms } from "../src/loop.ts";
 import type { PhaseExecution } from "../src/execution-record.ts";
 import { current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
 
@@ -235,10 +237,6 @@ const delegatedList = (only = false) => [
     "predecessor-denied"].map(fact => fact + ":delegated" + (only ? "@D" : ""))),
 ];
 
-const advance = (boundary: string, entries: Entry[]): Spec => ({
-  boundary, base: "completed", entries,
-  call: w => mayAdvance(w.row, w.run, w.by, boundary as "lookup", w.acceptance),
-});
 const dispatch = (boundary: string, entries: Entry[], base: Base = "reserved", prepare?: Spec["prepare"]): Spec => ({
   boundary, base, entries, prepare,
   call: w => mayDispatch(w.row, boundary as "launch", {
@@ -257,16 +255,6 @@ const specs: Spec[] = [
   { boundary: "trigger", base: "completed", paths: ["delegated"],
     entries: list("no-grant:skip", "held:skip", "not-completed:skip", "archive:skip", "unobserved:skip", "deleted:skip", "archived:skip"),
     call: w => mayTrigger(w.row, w.attempt, w.archivedAt) ? undefined : { fact: w.broken!, form: "skip" } },
-  advance("lookup", list("closed:report", "moved:report")),
-  advance("progress", list("moved:report", "closed:report", "unfinished:report", "quarantined:report",
-    "intent:report@D", "archive:report@D", "not-completed:report@D", "no-grant:report@D", "revoked:report@D",
-    "bound-elsewhere:report@D", "intent:reconcile", "stopped:settle", "cancelled:settle", "not-settled:settle",
-    "decision:settle")),
-  advance("settled", list("stopped:report", "closed:report", "moved:report", "decision:report")),
-  advance("resume", list("moved:report", "stopped:report", "denied:report", "closed:report", "intent:status",
-    "quarantined:quarantined", "decision:report")),
-  advance("reserve-ready", [...list("acceptance-changed:acceptance"), ...delegatedList(true)]),
-  advance("reserve", [...list("stopped:moved", "closed:moved", "moved:moved", "quarantined:quarantined"), ...delegationList(true)]),
   dispatch("launch", list("closed:report", "stopped:report")),
   dispatch("submit", list("dispatched:skip", "finished:skip", "not-reserved:skip")),
   dispatch("unbound", list("missing:skip", "not-reserved:skip", "unexpired:skip", "dispatched:skip", "finished:skip",
@@ -282,11 +270,6 @@ const specs: Spec[] = [
   clear("clear-ready", delegatedList(true)),
   clear("clear", delegationList(true)),
 ];
-
-// A completion that is neither completed nor failed is also not completed, so a delegated transition reports it first.
-const shadowed: { [key: string]: { fact: string; form: string } } = {
-  "progress delegated not-settled": { fact: "not-completed", form: "report" },
-};
 
 const sentinel = { kind: "conflict" } as const;
 const marker = { at: 1, evidence: "denied", call: "call", worker: "worker" };
@@ -315,7 +298,13 @@ const violate: { [fact: string]: (w: World) => void } = {
   finished: w => { w.attempt.completion = { kind: "completed", at: 1 }; },
   "not-completed": w => { w.attempt.completion = { kind: "failed", at: 1 }; },
   "not-settled": w => { w.attempt.completion = { kind: "cancelled", at: 1 }; },
-  archive: w => { w.attempt.phase = "Archive"; },
+  // The run's own acceptance follows its phase, so that the acceptance stays current.
+  archive: w => {
+    w.attempt.phase = "Archive";
+    if (w.acceptance?.run !== w.attempt.id) return;
+    w.acceptance.phase = "Archive";
+    w.row.latest.phase = "Archive";
+  },
   "no-grant": w => { w.attempt.continuePhases = false; },
   held: w => { w.attempt.launchHeld = true; },
   deleted: w => { w.attempt.workerDeleted = true; },
@@ -383,12 +372,105 @@ for (const path of ["parent", "delegated"] as const) {
         const w = await fresh(t);
         violate[fact](w);
         w.broken = fact;
-        const wanted = shadowed[spec.boundary + " " + path + " " + fact] ?? (expected && { fact, form: expected[1] });
+        const wanted = expected && { fact, form: expected[1] };
         assert.deepEqual(spec.call(w), wanted);
       });
     }
   }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Action tables. Each launching action has one ordered list. Every stage of the action evaluates it within the stage's
+// limits, and each caller maps the refusing fact to its own form. For every stage and both kinds of transition, a case
+// breaks one fact of the list on a captured row and expects that fact in the caller's form, or no refusal where the
+// entry does not apply to the path or lies beyond the stage's limits. Removing an entry, a limit or a form fails a case.
+
+interface ActionStage {
+  name: string;
+  base: Base;
+  call: (w: World) => { fact: string; form: string } | undefined;
+  // The facts the stage evaluates. Omitted: the whole list.
+  evaluates?: (fact: string) => boolean;
+  // The caller's forms, written out: "fact:form" words and "*:form" for the default. One string per path, or one for both.
+  forms: string | { [path in Path]: string };
+  prepare?: (w: World) => void;
+  paths?: Path[];
+}
+interface Action {
+  name: string;
+  // The list in order. A trailing "@D" limits the fact to delegated transitions.
+  list: string[];
+  stages: ActionStage[];
+  // Breaking a fact can break an earlier one too. The key is "<path> <fact>", the value the fact that refuses first.
+  shadowed?: { [key: string]: string };
+}
+
+const formOf = (forms: ActionStage["forms"], path: Path, fact: string) => {
+  const words = Object.fromEntries((typeof forms === "string" ? forms : forms[path]).split(" ").map(word => word.split(":")));
+  return words[fact] ?? words["*"];
+};
+const facts = (words: string) => words.split(" ");
+
+// A completion that is neither completed nor failed is also not completed, so a delegated transition refuses on that.
+const advanceAction: Action = {
+  name: "advance",
+  list: [...facts("moved closed unfinished quarantined intent"),
+    ...facts("archive not-completed no-grant revoked not-requested held deleted unobserved predecessor-no-turn").map(f => f + "@D"),
+    ...facts("stopped cancelled not-settled bound-elsewhere decision denied acceptance-changed")],
+  shadowed: { "delegated not-settled": "not-completed" },
+  stages: (["lookup", "progress", "resume", "reserve"] as AdvanceStage[]).map((name): ActionStage => ({
+    name, base: "completed",
+    // `lookup` and `progress` run before `progress` reads the acceptance.
+    call: w => mayAdvance(w.row, w.run, w.by, name, (name === "reserve" ? reserveForms[w.by] : name === "progress"
+      ? advanceForms.progress[w.by] : advanceForms[name]) as Forms<string>, name === "resume" || name === "reserve" ? w.acceptance : undefined),
+    evaluates: name === "lookup" ? fact => fact === "moved" || fact === "closed"
+      : name === "progress" ? fact => fact !== "denied" && fact !== "acceptance-changed" : undefined,
+    forms: {
+      lookup: "*:report",
+      progress: {
+        parent: "intent:reconcile stopped:settle cancelled:settle not-settled:settle decision:settle *:report",
+        delegated: "stopped:settle cancelled:settle not-settled:settle decision:settle *:report",
+      },
+      resume: "intent:status quarantined:quarantined *:report",
+      reserve: {
+        parent: "stopped:moved closed:moved moved:moved quarantined:quarantined *:changed",
+        delegated: "stopped:moved closed:moved moved:moved quarantined:quarantined not-requested:delegation revoked:delegation " +
+          "no-grant:delegation held:delegation deleted:delegation cancelled:delegation not-completed:delegation *:changed",
+      },
+    }[name],
+  })),
+};
+
+function actionTable(action: Action) {
+  const entries = action.list.map(word => word.split("@"));
+  for (const path of ["parent", "delegated"] as const) {
+    const applies = (fact: string) => entries.some(([name, only]) => name === fact && (!only || path === "delegated"));
+    for (const stage of action.stages.filter(stage => !stage.paths || stage.paths.includes(path))) {
+      const label = action.name + " " + path + " " + stage.name;
+      const fresh = async (t: TestContext) => {
+        const w = world((await baseRows(t, path))[stage.base], stage.base, path);
+        stage.prepare?.(w);
+        return w;
+      };
+      const evaluated = (fact: string) => applies(fact) && (!stage.evaluates || stage.evaluates(fact));
+      test(label + " passes the captured row", async t => {
+        assert.equal(stage.call(await fresh(t)), undefined);
+      });
+      for (const [fact] of entries) {
+        const refusing = action.shadowed?.[path + " " + fact] ?? fact;
+        const expected = evaluated(fact) && evaluated(refusing) ? { fact: refusing, form: formOf(stage.forms, path, refusing) } : undefined;
+        const outcome = expected ? "refuses as " + expected.form : !applies(fact) ? "does not apply" : "is beyond the stage";
+        test(label + " " + fact + " " + outcome, async t => {
+          const w = await fresh(t);
+          violate[fact](w);
+          w.broken = fact;
+          assert.deepEqual(stage.call(w), expected);
+        });
+      }
+    }
+  }
+}
+actionTable(advanceAction);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The reservation callback lets a restored quarantine resume, so only the policy refuses one that lands in the commit.
@@ -427,15 +509,13 @@ for (const archived of [true, false]) test("a completion from a worker that is "
 // earlier boundary covers, a delegated transition checks its predecessor's cancellation, bound call and attempt-level
 // facts only where its entries list them, and a parent transition does not check delegated facts at all.
 const unchecked: [boundary: string, fact: string][] = [
-  // `progress` runs for a delegated transition without the checks that `reserve-ready` makes on the predecessor.
-  ["progress", "predecessor-held"], ["progress", "predecessor-deleted"],
   // Archive intent is checked before the commits, not in them.
-  ["reserve", "intent"], ["dispatch", "intent"], ["clear", "intent"],
+  ["dispatch", "intent"], ["clear", "intent"],
   // Quarantine has no explicit pre-dispatch check for a parent transition, and none before the executor's submission.
   ["launch", "quarantined"], ["submit", "quarantined"], ["unbound", "quarantined"],
   // Saved denial and pending decisions are checked before the commits, never in them.
-  ["reserve", "denied"], ["dispatch", "denied"], ["clear", "denied"],
-  ["reserve", "decision"], ["dispatch", "decision"], ["clear", "decision"],
+  ["dispatch", "denied"], ["clear", "denied"],
+  ["dispatch", "decision"], ["clear", "decision"],
   // Pre-dispatch checks that an accepted outcome exists, not that it is the exact one the advance read.
   ["delegated-launch", "acceptance-replaced"], ["dispatch", "acceptance-replaced"],
   // The successor's grant and the submission's delegated reason are checked only before dispatch.
@@ -611,4 +691,54 @@ test("a competing turn on a delegated predecessor is the successor's saved begin
   assert.equal(saved.executions!.length, 2);
   assert.equal(saved.writerEvidence.grants.length, 1);
   assert.match(saved.beginRefusal?.error ?? "", /Competing activity on delegated predecessor/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Orderings in which an action's list refuses at an earlier stage than before. Each case asserts the saved row and the
+// dispatch count, which stay as they were, and the parent cases also assert what the caller returns.
+async function acceptedRun(f: ReturnType<typeof harness>, handoff: string) {
+  const { h, thread, r, stage } = await runPhase(f, handoff);
+  await phaseCall(f, thread, { action: "result", handoff, attempt: r.args.attempt, phase: stage, result: next });
+  h.calls[0].status = "succeeded";
+  return completed(f, thread);
+}
+
+test("advance: a delegated predecessor whose worker is deleted during settlement reserves nothing", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  const peer = f.reload();
+  let deleted = false;
+  f.hooks.workerMetadata = async () => {
+    if (deleted) return;
+    deleted = true;
+    await peer.execution.settled({ ...event, outcome: "deleted" });
+  };
+  await f.api.execution.settled(event);
+  const saved = current(f, handoff);
+  assert.ok(deleted);
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.executions!.length, 1);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("advance: an acceptance superseded during settlement returns a report and reserves nothing", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  await f.api.execution.settled(await acceptedRun(f, handoff));
+  let superseded = false;
+  f.hooks.workerMetadata = () => {
+    if (superseded) return;
+    superseded = true;
+    f.store.update(current(f, handoff), row => { row.acceptances = row.acceptances!.map(a => ({ ...a, superseded: true })); });
+  };
+  const reported = await f.api.advance("parent", runId);
+  const saved = current(f, handoff);
+  assert.ok(superseded);
+  assert.equal(reported.state, "completed");
+  assert.equal(reported.submissionDiagnostic, undefined);
+  assert.equal(saved.executions!.length, 1);
+  assert.equal(f.dispatches.length, 1);
 });

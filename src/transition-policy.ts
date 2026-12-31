@@ -1,11 +1,11 @@
 // The row facts that let a completed phase start its successor: reserve it, dispatch it and grant its worker the
 // first clearance. Pure: no I/O, and no clock unless the caller passes `now`.
 //
-// Each boundary is an ordered list of named facts, evaluated in the order the launching code checks them today.
-// A boundary returns the first fact that refuses and the form its caller maps that refusal to, or nothing.
-// Where a caller interleaves row checks with external reads, its boundary is split into named stages at the same
-// points, so that no refusal moves across an external read. Facts marked P or D in the design apply only to parent or
-// delegated transitions (`only`). Asymmetries between boundaries are kept exactly as the code had them.
+// Each launching action has one ordered list of named facts: advance (reserve the successor), dispatch (send it to BB)
+// and clear (grant its worker the first clearance). Every stage of the action evaluates that list as an early refusal,
+// within the limits named at `stages`, and the commit evaluates it again on the fresh row. The first fact that refuses
+// wins. Entries marked `only` apply to one kind of transition, and entries that `need` an input are skipped at a stage
+// that lacks it. Each caller maps the refusing fact to the form it reports (`Forms`).
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Acceptance, Record as Handoff } from "./handoffs.ts";
@@ -185,8 +185,52 @@ const facts = {
 };
 export type Fact = keyof typeof facts;
 
-interface Entry<F extends string> { fact: Fact; form: F; only?: Path }
 export interface Refusal<F extends string = string> { fact: Fact; form: F }
+// A caller's map from the refusing fact to the form it reports, with a default for every fact it leaves out.
+export type Forms<F extends string> = { readonly [fact in Fact]?: F } & { readonly otherwise: F };
+
+// One entry of an action list. `only` limits it to one kind of transition. `needs` names an input without which a stage
+// skips it.
+interface Item { fact: Fact; only?: Path; needs?: "acceptance" | "input" | "worker" }
+const shared = (...facts: Fact[]): Item[] => facts.map(fact => ({ fact }));
+const delegatedFacts = (...facts: Fact[]): Item[] => facts.map(fact => ({ fact, only: "delegated" as const }));
+
+// Advance: the completed run (`run`) reserves its successor. Once `moved` passes, the current attempt is that run.
+const advance: readonly Item[] = [
+  ...shared("moved", "closed", "unfinished", "quarantined", "intent"),
+  // The parent reaches Archive through `transition`, which only escalates, and may advance a failed run with a saved
+  // acceptance. For advance the predecessor of `predecessor-no-turn` is the run itself.
+  ...delegatedFacts("archive", "not-completed", "no-grant", "revoked", "not-requested", "held", "deleted", "unobserved",
+    "predecessor-no-turn"),
+  // `not-settled` decides only for a parent, because a delegated transition refuses on `not-completed` first.
+  ...shared("stopped", "cancelled", "not-settled", "bound-elsewhere", "decision", "denied"),
+  { fact: "acceptance-changed", needs: "acceptance" },
+];
+
+function first<F extends string>(list: readonly Item[], s: Facts, forms: Forms<F>): Refusal<F> | undefined {
+  for (const { fact, only, needs } of list) {
+    if (only && only !== s.by) continue;
+    if (needs && s[needs] === undefined) continue;
+    if (facts[fact](s)) return { fact, form: forms[fact] ?? forms.otherwise };
+  }
+}
+
+// The stages of each action, in the order a launch reaches them, and what each evaluates.
+const advanceStages = {
+  // `progress` before the parent's inspection, which records completion, attachment, dispatch evidence, denial and
+  // deletion. Refusing anything else here would skip that inspection.
+  lookup: advance.filter(({ fact }) => fact === "moved" || fact === "closed"),
+  // `progress` after inspection. `successor` reads the acceptance after this stage, and a saved denial is left to
+  // `successor` and settlement, which report it in their own forms.
+  progress: advance.filter(({ fact }) => fact !== "denied" && fact !== "acceptance-changed"),
+  // The entry of `resume`, after settlement, with the acceptance `progress` read.
+  resume: advance,
+  // The reservation commit, on the fresh row.
+  reserve: advance,
+};
+export type AdvanceStage = keyof typeof advanceStages;
+
+interface Entry<F extends string> { fact: Fact; form: F; only?: Path }
 
 function evaluate<F extends string>(list: readonly Entry<F>[], s: Facts): Refusal<F> | undefined {
   for (const { fact, form, only } of list)
@@ -211,35 +255,6 @@ const delegatedOnly = <F extends string>(list: Entry<F>[]) => list.map(entry => 
 const boundaries = {
   // The fresh-completion filter in the executor's inspection. It selects a candidate. `progress` decides.
   trigger: entries("skip", ["no-grant", "held", "not-completed", "archive", "unobserved", "deleted", "archived"]),
-  // `progress` before the parent's inspection.
-  lookup: entries("report", ["closed", "moved"]),
-  // `progress` after inspection, before the acceptance checks and settlement.
-  progress: [
-    ...entries("report", ["moved", "closed", "unfinished", "quarantined"]),
-    ...entries("report", ["intent", "archive", "not-completed", "no-grant", "revoked", "bound-elsewhere"], "delegated"),
-    ...entries("reconcile", ["intent"]),
-    ...entries("settle", ["stopped", "cancelled", "not-settled", "decision"]),
-  ],
-  // `progress` after settlement.
-  settled: entries("report", ["stopped", "closed", "moved", "decision"]),
-  // The advance form of `resume` on entry.
-  resume: [
-    ...entries("report", ["moved", "stopped", "denied", "closed"]),
-    ...entries("status", ["intent"]),
-    ...entries("quarantined", ["quarantined"]),
-    ...entries("report", ["decision"]),
-  ],
-  // The advance form of `resume` after settlement, where the delegated launch checks run.
-  "reserve-ready": [
-    ...entries("acceptance", ["acceptance-changed"]),
-    ...delegatedOnly(delegated),
-  ],
-  // The reservation commit, on the fresh row.
-  reserve: [
-    ...entries("moved", ["stopped", "closed", "moved"]),
-    ...entries("quarantined", ["quarantined"]),
-    ...delegatedOnly(delegationFacts),
-  ],
   // `launch` in the coordinator, on a fresh read.
   launch: entries("report", ["closed", "stopped"]),
   // `launch` in the executor, on the reservation it was given.
@@ -279,9 +294,9 @@ function check<B extends Boundary>(boundary: B, s: Facts) {
 const find = (r: Handoff, id: string | null | undefined) => r.executions?.find(e => e.id === id);
 
 // The current run of an advance is the completed attempt it names.
-export function mayAdvance<B extends "lookup" | "progress" | "settled" | "resume" | "reserve-ready" | "reserve">(
-  row: Handoff, run: string, by: Path, boundary: B, acceptance?: Acceptance) {
-  return check(boundary, { row, by, run, acceptance, attempt: currentExecution(row), prior: find(row, run) });
+export function mayAdvance<F extends string>(row: Handoff, run: string, by: Path, stage: AdvanceStage, forms: Forms<F>,
+  acceptance?: Acceptance) {
+  return first(advanceStages[stage], { row, by, run, acceptance, attempt: currentExecution(row), prior: find(row, run) }, forms);
 }
 
 export function mayDispatch<B extends "launch" | "submit" | "unbound" | "delegated-launch" | "dispatch">(

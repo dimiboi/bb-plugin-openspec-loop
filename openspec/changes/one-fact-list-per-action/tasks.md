@@ -23,14 +23,14 @@ Each numbered group is one commit. Every task runs locally, so the change is arc
 
 ## 2. Advance list
 
-- [ ] 2.1 Add harness tests to `tests/transition-policy.test.ts` for the advance orderings in the design's behaviour differences. Each asserts the saved row and the dispatch count. The parent cases also assert the returned form:
+- [x] 2.1 Add harness tests to `tests/transition-policy.test.ts` for the advance orderings in the design's behaviour differences. Each asserts the saved row and the dispatch count. The parent cases also assert the returned form:
   - A delegated predecessor's worker is deleted during `progress`'s settlement.
   - The acceptance is superseded during `progress`'s settlement, and the parent's `advance` returns a report.
 
   Record that the second fails on the current code. (AC1; F)
-- [ ] 2.2 Replace the advance stage lists with the advance list and the stage limits of the design: `lookup` evaluates only `moved` and `closed`, and `progress` skips `denied` and `acceptance-changed`. `not-settled` applies on both paths. Remove the `settled` evaluation from `progress`, and pass the acceptance to the entry of `resume` and to `reserveAdvance`. Remove the `reserve-ready` evaluation from `resume`, and keep its settlement, `checkDelegation`, input and permission reads. (AC2; F)
-- [ ] 2.3 Give `progress`, `resume` and `reserveAdvance` the form maps and defaults of the refusal table. The reservation commit keeps today's form for the facts it reported before and uses the compare's conflict for the rest. (AC3, AC4; F, the reservation rows of the ignore-list contract)
-- [ ] 2.4 Replace the per-stage advance cases ("policy … lookup/progress/settled/resume/reserve-ready/reserve …") with one advance table and its stage-limit cases (`lookup`, and `progress` without `denied` or `acceptance-changed`). Break each fact on the captured row for both paths and expect the fact, or no refusal where the entry does not apply. Move the advance pairs of the two "tolerates" tests to the advance table, as the design lists. (AC6, AC7; `tests/transition-policy.test.ts`)
+- [x] 2.2 Replace the advance stage lists with the advance list and the stage limits of the design: `lookup` evaluates only `moved` and `closed`, and `progress` skips `denied` and `acceptance-changed`. `not-settled` applies on both paths. Remove the `settled` evaluation from `progress`, and pass the acceptance to the entry of `resume` and to `reserveAdvance`. Remove the `reserve-ready` evaluation from `resume`, and keep its settlement, `checkDelegation`, input and permission reads. (AC2; F)
+- [x] 2.3 Give `progress`, `resume` and `reserveAdvance` the form maps and defaults of the refusal table. The reservation commit keeps today's form for the facts it reported before and uses the compare's conflict for the rest. (AC3, AC4; F, the reservation rows of the ignore-list contract)
+- [x] 2.4 Replace the per-stage advance cases ("policy … lookup/progress/settled/resume/reserve-ready/reserve …") with one advance table and its stage-limit cases (`lookup`, and `progress` without `denied` or `acceptance-changed`). Break each fact on the captured row for both paths and expect the fact, or no refusal where the entry does not apply. Move the advance pairs of the two "tolerates" tests to the advance table, as the design lists. (AC6, AC7; `tests/transition-policy.test.ts`)
 
 ## 3. Dispatch list
 
