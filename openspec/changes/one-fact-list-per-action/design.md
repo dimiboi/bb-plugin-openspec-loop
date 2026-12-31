@@ -36,10 +36,10 @@ The subject is the completed run being advanced (`run`). The current attempt and
 | 14 | `predecessor-no-turn` | D | Intended asymmetry 5. For advance the predecessor is the run itself |
 | 15 | `stopped` | both | |
 | 16 | `cancelled` | both | |
-| 17 | `not-settled` | P | A delegated transition always refuses earlier on `not-completed` |
+| 17 | `not-settled` | both | A delegated transition always refuses earlier on `not-completed`, so this entry decides only for a parent. It stays on both paths, because no test can tell a parent-only marker from a shared one |
 | 18 | `bound-elsewhere` | both | Placed after `stopped` and `not-settled`, so it decides nothing today. See asymmetry 11 |
 | 19 | `decision` | both | `decisionBlockingAttempt` with no clearing hold |
-| 20 | `denied` | both | |
+| 20 | `denied` | both | `progress` skips it (see the stage limits) |
 | 21 | `acceptance-changed` | both, needs the acceptance | |
 
 ### Dispatch
@@ -114,20 +114,20 @@ The trigger keeps its own list unchanged (`no-grant`, `held`, `not-completed`, `
 | Action | Stage | Row | Evaluates | Limit and reason |
 | --- | --- | --- | --- | --- |
 | Advance | `lookup` | The run's row before the parent's inspection | `moved`, `closed` | `lookup` comes before the parent's inspection, which records completion, attachment, dispatch evidence, denial and deletion. Refusing anything else here would skip that inspection and replace the settled report with a plain one. For a delegated transition `progress` follows with no external read between, so nothing is lost. |
-| Advance | `progress` | Fresh, after the parent's inspection | All except `acceptance-changed` | The acceptance is read by `successor` after this stage. |
-| Advance | `settled` | Fresh, after settlement | All | Receives the acceptance `progress` read. |
-| Advance | `resume` | Fresh, read right after `settled` with no await between | All | Kept as the entry guard of `resume`. |
+| Advance | `progress` | Fresh, after the parent's inspection | All except `denied` and `acceptance-changed` | `successor` reads the acceptance after this stage. `denied` is left to `successor` and settlement, see below. |
+| Advance | `resume` | Fresh, at the entry of `resume`, after settlement | All | Receives the acceptance `progress` read. It is the only advance stage between settlement and the reservation. |
 | Advance | `reserve` (commit) | Fresh, in the transaction | All | Receives the acceptance. |
 | Dispatch | `unbound` | Recovery row in `completeUnbound` | Shared entries, as recovering | Delegated entries excluded, see below. |
 | Dispatch | `launch` | Fresh read in the coordinator | Shared entries | Delegated entries excluded, see below. |
 | Dispatch | `submit` | The reservation row in the executor | Shared entries | Delegated entries excluded, see below. |
-| Dispatch | `delegated-launch` | The same reservation row, after the launch gate, the permission-mode read and qualification | All | Only delegated entries can decide here, because `submit` checked the shared ones on the same row. |
+| Dispatch | `delegated-launch` | The same reservation row, after the launch gate, the permission-mode read and qualification | Delegated entries | `submit` evaluated the shared entries on the same row object, and nothing in between writes to it. A later clock can only let `lease` pass. |
 | Dispatch | `dispatch` (commit) | Fresh, in the transaction | All, plus `dispatch-recorded` | |
 | Clear | `live` | The row the phase call read | Live-call entries, plus clearance entries for a new clearance | |
 | Clear | `clear` (commit) | Fresh, after `samePhase` | All | Receives the call's input and the proof's worker. |
 
 Removed stages:
 
+- `settled` evaluated the fresh row after settlement. `progress` then called `resume`, whose entry read the same row again with no await between. Of the two, the `resume` entry stays, because it keeps the forms that `main` gives there: `status` for `intent` and a thrown error for `quarantined`. With the acceptance it now receives, it refuses every fact `settled` refused, in the same plain report.
 - `reserve-ready` evaluated the same row object as `resume`. Nothing in between writes to it.
 - `attached` evaluated the same row as `live`, and only recording the worker's bound call happens between them. `live` keeps that ordering by reporting the entries that used to be `attached` only after it records the bound call (see Refusal forms).
 - `clear-ready` evaluated the same row object as `live`.
@@ -141,10 +141,14 @@ The delegated dispatch entries are excluded from the stages before `delegated-la
 
 Both were shown in a scratch run, so these entries stay where they are evaluated today.
 
-Facts no stage of an action can evaluate:
+`progress` does not evaluate `denied`. On the parent path, `successor` runs after `progress` and refuses a run with no current acceptance. Its report adds `submissionDiagnostic` "No saved phase outcome for Loop run …", which `docs/reference/status.md` documents. For a run with an acceptance, settlement reports a saved denial in its own form (`reportSettledDenial`). Refusing `denied` at `progress` would drop that diagnostic for a denied run with no acceptance. A scratch run with this limit gave the same report as `main`. `resume` and the reservation commit still evaluate `denied`.
+
+Facts that are not in a list:
 
 - `acceptance-changed` is not in the dispatch or clear lists. No dispatch or clearance stage has the acceptance `progress` read. Acceptance existence stays as `predecessor-unaccepted` for delegated dispatch and as the inline predecessor-acceptance check in `phaseStep`.
-- `decision` is not in the dispatch or clear lists. Without the clearing hold, it would refuse the dispatch of a resume that adopts an interrupted baseline. The decision check in `phaseStep` stays as it is, with its baseline.
+- `decision` is not added to the dispatch or clear lists, for two reasons. The decision check in `phaseStep` is narrower: it exempts a begin whose submission carries a resume fingerprint, and it stays as it is. And adding `decision` to dispatch, even with the clearing hold, has not been shown safe. For example, `observeScope` can open drift decisions while a reserved attempt waits to launch. Without the clearing hold, it would also refuse the dispatch of a resume that adopts an interrupted baseline.
+- `no-grant` for the successor is not in the dispatch or clear lists. The reservation transaction derives the successor's grant from the request grant and revocation, which it checks, so the dispatch and clearance of a delegated successor never meet a successor without a grant.
+- `denied` for the current attempt is not in the dispatch or clear lists. A denial is saved only on an attempt that already has a completion (`recordDenial`), and both actions refuse a finished attempt first (`finished`, and `outcome` for clear).
 
 ## Refusal forms
 
@@ -153,22 +157,23 @@ Each caller maps the refusing fact to the form it reports today. A fact a caller
 | Caller | Forms | Default |
 | --- | --- | --- |
 | `progress` at `lookup` | Plain report of the row it read | Plain report |
-| `progress` at `progress` | `reconcileIntent` for `intent` on the parent path. Report with settlement inspection for `stopped`, `cancelled`, `not-settled`, `decision` and `denied`. Plain report for the rest | Plain report |
-| `progress` at `settled` | Plain report of the fresh row | Plain report |
+| `progress` at `progress` | `reconcileIntent` for `intent` on the parent path. Report with settlement inspection for `stopped`, `cancelled`, `not-settled` and `decision`. Plain report for the rest | Plain report |
 | `resume` at entry | `status` for `intent`. A thrown `Error` "The Loop attempt is quarantined." with the held claims for `quarantined`. Plain report for the rest | Plain report |
-| `reserveAdvance` (commit) | `Error` "Cannot advance handoff … it was stopped or already moved past run …" for `stopped`, `closed` and `moved`. `Error` "The Loop attempt is quarantined." for `quarantined`. `EvidenceConflict` "No current delegation from <run>" for delegated-only facts | The compare's `EvidenceConflict` ("Loop evidence changed concurrently …") |
+| `reserveAdvance` (commit) | `Error` "Cannot advance handoff … it was stopped or already moved past run …" for `stopped`, `closed` and `moved`. `Error` "The Loop attempt is quarantined." for `quarantined`. On the delegated path, `EvidenceConflict` "No current delegation from <run>" for `not-requested`, `revoked`, `no-grant`, `held`, `deleted`, `cancelled` and `not-completed`, the facts the commit reported that way on `main`. The compare's form for every other fact, including `cancelled` on the parent path | The compare's `EvidenceConflict` ("Loop evidence changed concurrently …") |
 | `completeUnbound` at `unbound` | Return nothing, so `resume` reports the fresh row | Return nothing |
 | `launch` (coordinator) | Plain report of the fresh row | Plain report |
 | executor `launch` at `submit` | Return without writing | Return without writing |
 | `checkDelegatedLaunch` | `Error` "Missing delegated predecessor for <successor>" for `predecessor-missing` and `predecessor-unaccepted`. `EvidenceConflict` "No current delegation from <predecessor>" for `not-requested`, `revoked`, `predecessor-no-grant`, `-held`, `-deleted`, `-cancelled` and `-not-completed`. `Error` "Missing current delegation for <predecessor>" for the rest. The delegated launch handler saves the error as the reserved attempt's diagnostic, sends the hold notice and rethrows | `Error` "Missing current delegation for <predecessor>" |
-| `dispatch` (commit) | A thrown `Error` "Handoff … is quarantined (…). Nothing is dispatched." for `quarantined`. `EvidenceConflict` "No current delegation from <predecessor>" for delegated entries, raised only after the compare passes, as today. Return nothing for the rest | Return nothing, which is the compare's form |
+| `dispatch` (commit) | A thrown `Error` "Handoff … is quarantined (…). Nothing is dispatched." for `quarantined`. `EvidenceConflict` "No current delegation from <predecessor>" for `not-requested`, `revoked`, `predecessor-no-grant`, `-held`, `-deleted`, `-cancelled` and `-not-completed`, raised only after the compare passes, as today. Return nothing for the rest, including the other delegated entries | Return nothing, which is the compare's form |
 | `live` (coordinator) | Before recording the bound call: `Error` "Clearance refused. The Loop attempt is quarantined." for `quarantined`, `Error` "Wait read-only for a current, bound Loop submission." for `missing`, `other-attempt`, `closed`, `stopped`, `outcome` and `unbound`, and `Error` "Phase differs from the current Loop assignment." for `other-phase`. After recording it: `Error` "Wait read-only for a current, verified Loop attachment." for `detached`, `bound-elsewhere`, `finished` and `cancelled`, `EvidenceConflict` "No current delegation from <predecessor>" for the grant facts 13 to 19, and `Error` "Missing current delegation for <predecessor>" for the rest of the clearance entries. A begin refusal is saved when the bound call was recorded, as today | After recording the bound call: the clearance-entry `Error` for a delegated-only fact, otherwise the attachment `Error` |
-| `grantClearance` (commit) | `EvidenceConflict` "No current delegation from <predecessor>" for clearance entries | The compare's `EvidenceConflict` |
+| `grantClearance` (commit) | `EvidenceConflict` "No current delegation from <predecessor>" for `not-requested`, `revoked`, `predecessor-no-grant`, `-held`, `-deleted`, `-cancelled` and `-not-completed`, the facts the commit checked on `main`. The compare's form for every other fact | The compare's `EvidenceConflict` |
 | `inspect` (trigger) | Skip the trigger and notify | Skip |
 
 ## Commit checks
 
-Each commit evaluates its whole action list on the fresh row, after its compare and the peer archive check, as it does today. This keeps all 29 entries that the compare shadows. It adds the rest of the list, which the compare or `matchesPhaseDispatch` also shadows today. Together they refuse if a field joins the ignore list. The dispatch commit still reports delegated entries only after its compare. Each commit now receives every input its list needs: the reservation gets the acceptance `progress` read, and the clearance gets the call's attempt and phase and the proof's worker. A fact that only the compare refused before is refused in the compare's own form, so a field added to the ignore list keeps today's refusal.
+Each commit evaluates its whole action list on the fresh row, at the point where it evaluates its list today. The reservation and clearance commits evaluate it after their compare and the peer archive check. The dispatch commit evaluates it before its compare: it throws for `quarantined`, returns nothing for most facts, and raises the delegation conflict only after the compare passes. This keeps all 29 entries that the compare shadows. It adds the rest of the list, which the compare or `matchesPhaseDispatch` also shadows today. Together they refuse if a field joins the ignore list. Each commit now receives every input its list needs: the reservation gets the acceptance `progress` read, and the clearance gets the call's attempt and phase and the proof's worker.
+
+One rule sets the commit forms. A fact the commit reported on `main` keeps that form. A fact that only the compare refused before is refused in the compare's own form, so a field added to the ignore list keeps today's refusal. The refusal table applies this rule to each commit.
 
 The ignore-list contract cases are not changed.
 
@@ -202,9 +207,8 @@ Two rows of the pure projection table change from `granted` to `suspended`: "dec
 ## What is deleted
 
 - The successor-grant check (`no-grant`) and the submission-reason check (`not-delegated`) in `checkDelegatedLaunch`. The reservation transaction derives the successor's grant from the request grant and revocation, which it checks, and writes the `delegated` trigger together with the submission reason. The fact `not-delegated` is removed from the policy.
-- The `not-settled` position for delegated transitions. The entry becomes parent-only.
 - The `unexpired` fact. `lease` evaluated as recovering is the same check.
-- The `reserve-ready`, `attached` and `clear-ready` evaluation points.
+- The `settled`, `reserve-ready`, `attached` and `clear-ready` evaluation points.
 
 ## What is left alone
 
@@ -220,10 +224,10 @@ Two rows of the pure projection table change from `granted` to `suspended`: "dec
 | --- | --- | --- |
 | 1, 2 | Intended | Unchanged: the trigger keeps its own list |
 | 3, 4, 5 | Intended | Unchanged: delegated-only entries in all three lists |
-| 6 | `progress` skips deletion and launch hold for D | Resolved: `progress` and `settled` evaluate them |
+| 6 | `progress` skips deletion and launch hold for D | Resolved: `progress` and `resume` evaluate them |
 | 7 | Intent is not checked at the commits | Resolved: the commits evaluate it, shadowed by the compare |
-| 8 | No pre-dispatch quarantine check for P | Resolved: `unbound`, `launch` and `submit` evaluate it. A reserved attempt cannot be quarantined, because quarantine requires a dispatch |
-| 9 | Denial, decision and acceptance are never checked at commits | Resolved for advance: the reservation commit evaluates them, shadowed. Dispatch and clear cannot evaluate `decision` or `acceptance-changed` (see stage limits). Revision stays in `successor` and `phaseStep` |
+| 8 | No pre-dispatch quarantine check for P | Resolved: `unbound`, `launch` and `submit` evaluate it. The reservation row that `submit` reads cannot be quarantined, because quarantine requires a dispatch. The fresh read at `launch` can show a quarantined dispatch made by another recoverer (difference 4) |
+| 9 | Denial, decision and acceptance are never checked at commits | Resolved for advance: the reservation commit evaluates them, shadowed. Dispatch and clear do not evaluate `decision`, `acceptance-changed` or the current attempt's `denied`, for the reasons under "Facts that are not in a list". Revision stays in `successor` and `phaseStep` |
 | 10 | Predecessor cancellation is checked for P only in `progress` | Resolved within advance: `cancelled` applies on both paths at every stage. Dispatch and clear keep it delegated-only, because a parent resume after Stop has a cancelled predecessor |
 | 11 | Binding is checked only for D | Resolved: `bound-elsewhere` applies on both paths. An attached but unbound current attempt implies an owner stop, which refuses first. A never-attached attempt cannot have a completed or failed completion, so `not-completed` or `not-settled` refuses first |
 | 12, 13 | Redundant checks | Deleted |
@@ -235,17 +239,51 @@ Two rows of the pure projection table change from `granted` to `suspended`: "dec
 
 What is reserved, dispatched and cleared is unchanged in every case below. The pull request description carries the full change list, with the ordering, old and new forms and the test for each.
 
-1. **A delegated predecessor becomes ineligible during `progress`'s settlement** (asymmetry 6 and the removed `reserve-ready`). This covers worker deletion and a conflicting dispatch observation. Before: `resume` ran its host and settlement reads, then threw `EvidenceConflict` or a settlement error, which the delegated callback logs. After: `settled` returns a plain report.
-2. **The acceptance is superseded during `progress`'s settlement.** Before: the parent's `advance` threw "Saved phase acceptance is not current for …" after `resume`'s reads. After: `settled` returns a plain report.
-3. **A saved denial on a run with no current acceptance.** Before: the parent's `advance` returned the report with settlement inspection and `submissionDiagnostic` "No saved phase outcome for Loop run …". After: `progress` refuses on `denied` with the same report form, without `submissionDiagnostic`.
-4. **A delegated successor's first begin while the predecessor already fails a clearance entry.** Before: `live` and the executor read BB, `phaseStep` read the inventory and the predecessor's settlement, then `clear-ready` threw. After: `live` throws the same class and message before those reads, and the same begin refusal is saved. The saved message differs only when one of the skipped reads would have refused first. The successor's dispatch observation is then saved by the next inspection rather than by this begin.
-5. **A recoverer whose fresh read at `launch` already shows another recoverer's dispatch.** Before: it read the launch gate, permission mode, frozen selection and qualification evidence. Then the dispatch commit returned nothing, or a qualification error was thrown. After: `launch` returns a plain report of the fresh row. The losing recoverer's writes were already fenced by `records.submission`.
+1. **A delegated predecessor becomes ineligible during `progress`'s settlement** (asymmetry 6 and the removed `reserve-ready`). This covers worker deletion and a conflicting dispatch observation. A launch hold cannot land here, because it is written only on an attempt without a completion. Before: `resume` ran its host and settlement reads, then threw `EvidenceConflict` or a settlement error, which the delegated callback logs. After: the entry of `resume` returns a plain report, which the delegated callback discards. The same facts cannot land between the completion trigger and `progress`. The trigger calls `progress` through `continueFrom` and `checks.delegate` with no await in between, and the delegated path makes no external read before the `progress` stage. `predecessor-no-turn` is not in the trigger list, and it does not need to be. A `completed` completion is saved only from the identified original turn's `turn/completed` event, in the same write that confirms the original dispatch with its turn ID (`dispatchEvidence`, `recordDispatch`). A saved turn ID is never replaced by a dispatch without one (`confirmsOriginal`). So a completed run always has `dispatch.turnId`.
+2. **The acceptance is superseded during `progress`'s settlement.** Before: the parent's `advance` threw "Saved phase acceptance is not current for …" after `resume`'s reads. After: the entry of `resume`, which now receives the acceptance, returns a plain report.
+3. **A delegated successor's first begin while the predecessor already fails a clearance entry.** This case is deterministic, not a race. The facts are on the row the call read, and `clear-ready` evaluated that same row object. Before: `live` and the executor read BB, `phaseStep` read the inventory and settled the predecessor, then `clear-ready` threw. After: `live` throws the same class and message before those steps, and saves the same begin refusal. Two things differ. The successor's dispatch observation, which the executor's read recorded during this begin, is saved by the next inspection instead. And the message differs when a skipped step would have refused first: the executor's worker and execution-option reads, the inventory read, the predecessor's settlement, or `phaseStep`'s pending-decision and accepted-escalation row checks.
+4. **A recoverer whose fresh read at `launch` already shows another recoverer's dispatch.** Before: it read the launch gate, permission mode, frozen selection and qualification evidence, and then one of these happened:
+   - The dispatch commit returned nothing.
+   - A qualification error was thrown.
+   - If an inspection had quarantined that dispatch (`quarantineLaunch` needs only `dispatchedAt`, no attachment and an expired lease, and a recovered reservation's lease has expired), the dispatch commit threw `Error` "Handoff … is quarantined (ambiguous-dispatch). Nothing is dispatched."
 
-Orderings examined with no difference: intent with quarantine (unreachable, because a quarantine needs an unattached dispatched attempt and intent needs a live Archive clearance), owner stop with binding for D (a stop revokes a requested grant, so `revoked` refuses first), the reordered shared entries at every stage, every entry newly evaluated at a commit (shadowed by the compare) and the merged `attached` entries (same row, same position relative to the bound call).
+   The same held when the other dispatch had already finished, for example with a `rejected` completion. For a delegated reservation, the losing recoverer also ran the delegated launch handler, whose `finally` calls `notifyHold` and can send a "no verified worker" hold notice. After: `launch` returns a plain report of the fresh row, which reports the quarantined case as `held`. The losing recoverer sends no hold notice. There is one dispatch in both. The losing recoverer's writes were already fenced by `records.submission`.
+
+Orderings examined with no difference:
+
+- Intent with quarantine. This is unreachable: a quarantine needs an unattached dispatched attempt, and intent needs a live Archive clearance.
+- Owner stop with binding for D. A stop revokes a requested grant, so `revoked` refuses first.
+- The reordered shared entries at every stage.
+- Every entry newly evaluated at a commit, which the compare shadows.
+- The merged `attached` entries: same row, same position relative to the bound call.
+- The shared entries no longer evaluated at `delegated-launch`, because `submit` refused them on the same row object.
+- The merged `settled` and `resume` evaluations, which read the same state with no await between.
+- A parent run's `cancelled` newly evaluated at `resume`. A Stop records a cancellation only while the attempt has no completion (`matchesDispatchTarget`), so it cannot land during an advance.
+
+## Existing test assertions that change
+
+These are the only edits to existing assertions in `tests/transition-policy.test.ts`. No assertion in another test file changes. A scratch prototype of this design fails exactly these tests in F, and passes every other test there:
+
+- **The per-stage cases** ("policy parent …" and "policy delegated …"). The whole family is replaced by one table per action and a stage-limit table (tasks 2.4, 3.4 and 4.4). The prototype run against the old cases fails these 31, which shows where a stage's entries change:
+  - Parent, now refused: `progress` `bound-elsewhere`; `reserve` `predecessor-cancelled`.
+  - Parent, removed stages: `reserve-ready` `closed`, `stopped`, `intent`, `quarantined`, `predecessor-cancelled` and `predecessor-denied`; `clear-ready` `closed`, `stopped` and `quarantined`.
+  - Both paths: `unbound` `unexpired`, which is replaced by `lease`.
+  - Delegated, removed stage: `reserve-ready` `predecessor-no-grant`, `-held`, `-deleted`, `-cancelled`, `-not-completed`, `-unobserved` and `-denied`.
+  - Delegated, reserve: `predecessor-no-grant`, `-held`, `-deleted`, `-cancelled` and `-not-completed`. The advance list names these facts as `no-grant`, `held`, `deleted`, `cancelled` and `not-completed` on the run itself.
+  - Delegated, `delegated-launch`: `no-grant` and `not-delegated` (deleted); `closed`, `stopped`, `intent` and `quarantined` (now refused at `submit`).
+- **"a parent transition tolerates the facts its boundaries leave unchecked"** and **"a delegated transition tolerates the facts its boundaries leave unchecked"** are deleted. Each pair that is now evaluated moves to its action's table. Each pair that is still not evaluated moves to a named case in the stage-limit table:
+  - `progress` `predecessor-held` and `predecessor-deleted`: the advance table (`held` and `deleted` at `progress`).
+  - `reserve`, `dispatch` and `clear` `intent`; `launch`, `submit` and `unbound` `quarantined`; `reserve` `denied` and `decision`: the action tables.
+  - `dispatch` and `clear` `decision`: the stage-limit case for `decision`.
+  - `delegated-launch` and `dispatch` `acceptance-replaced`: the stage-limit case for `acceptance-changed`.
+  - `dispatch` and `clear` `no-grant`: the stage-limit case for the successor's grant.
+  - `dispatch` and `clear` `denied`: the stage-limit case for the current attempt's denial.
+  - `dispatch` `not-delegated`: deleted with the fact.
+- **"the status projection reports the grant from its own terms"**: the rows "decision awaiting the owner" and "decision hold" change from `granted` to `suspended`, and a row "hold the current attempt clears" expecting `granted` is added (task 5.1).
 
 ## Size
 
-Before: 144 entries in 16 stages. After: 21 advance, 22 dispatch plus `dispatch-recorded`, 23 clear and 7 trigger entries, 74 in total, evaluated at 12 stages and the trigger.
+Before: 144 entries in 16 stages. After: 21 advance, 22 dispatch plus `dispatch-recorded`, 23 clear and 7 trigger entries, 74 in total, evaluated at 11 stages and the trigger.
 
 ## Risks / Trade-offs
 

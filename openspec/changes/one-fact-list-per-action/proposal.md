@@ -6,12 +6,12 @@
 
 ## What Changes
 
-- Each launching action gets one ordered fact list: advance (reserve the successor), dispatch (send it to BB) and clear (grant its worker the first clearance). Every stage of the action evaluates that list as an early refusal, and the commit evaluates it again on the fresh row. Where a stage cannot evaluate a fact, the design says why.
+- Each launching action gets one ordered fact list: advance (reserve the successor), dispatch (send it to BB) and clear (grant its worker the first clearance). Every stage of the action evaluates that list as an early refusal, and the commit evaluates it again on the fresh row. Where a stage does not evaluate a fact, the design says why.
 - The six intended differences stay, as delegated-only entries or as stage-specific entries beside the shared list. The completion trigger keeps its own list.
 - Each caller keeps a small map from fact to the form it reports today. The facts and their order are shared. The forms stay with the caller.
 - The commits keep every entry the compare shadows and gain the rest of their action's list. A fact that only the compare refused before is refused in the compare's own form.
-- Three stages that evaluated the same row as an earlier stage of the same call are removed: `reserve-ready`, `attached` and `clear-ready`. Their external reads stay where they are.
-- `checkDelegatedLaunch` loses its checks of the successor's grant and the submission reason, which the reservation already proves. The `not-settled` entry becomes parent-only, because a delegated transition always refuses earlier on `not-completed`.
+- Four stages that evaluated the same row as an adjacent stage of the same call are removed: `settled`, `reserve-ready`, `attached` and `clear-ready`. Their external reads stay where they are.
+- `checkDelegatedLaunch` loses its checks of the successor's grant and the submission reason, which the reservation already proves.
 - The status projection `continuation` takes its decision term from the advance list's `decision` fact. Like `phaseStep`, it exempts the hold that the current attempt was reserved to clear.
 - The per-stage pinning cases give way to one table per action, plus a table for the stage limits.
 
