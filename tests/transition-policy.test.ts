@@ -393,6 +393,17 @@ function actionTable(action: Action) {
 }
 actionTable(advanceAction);
 
+// `successor` reads the acceptance after `progress`, so `progress` leaves `acceptance-changed` to the stages that
+// receive it, even when a caller passes the acceptance. `resume` refuses the same replaced acceptance.
+for (const path of ["parent", "delegated"] as const) {
+  test("advance " + path + " progress leaves acceptance-changed to the stages that receive the acceptance", async t => {
+    const w = world((await baseRows(t, path)).completed, "completed", path);
+    w.acceptance = { ...w.acceptance, fingerprint: "changed" };
+    assert.equal(mayAdvance(w.row, w.run, w.by, "progress", advanceForms.progress[path] as Forms<string>, w.acceptance), undefined);
+    assert.equal(mayAdvance(w.row, w.run, w.by, "resume", advanceForms.resume as Forms<string>, w.acceptance)?.fact, "acceptance-changed");
+  });
+}
+
 const delegationForms = "not-requested:delegation revoked:delegation predecessor-no-grant:delegation predecessor-held:delegation " +
   "predecessor-deleted:delegation predecessor-cancelled:delegation predecessor-not-completed:delegation";
 const dispatchShared = facts("missing quarantined closed stopped intent bound not-reserved dispatched finished lease");
@@ -862,5 +873,69 @@ test("clear: deleting a delegated predecessor's worker after the successor's cle
   const saved = current(f, handoff);
   assert.equal(saved.executions![0].workerDeleted, true);
   assert.equal(saved.acceptances!.length, 2);
+  assert.equal(f.dispatches.length, 2);
+});
+
+// `live` evaluates the live-call entries for the call's attempt, phase and thread. A call that names another attempt or
+// phase, or comes from a thread that is not the attached worker, is refused with the form that entry maps to.
+test("clear: a phase call for another attempt, another phase or from another thread is refused", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", request))!;
+  const r = current(f, handoff);
+  const stage = r.executions![0].phase;
+  const thread = f.publish(handoff, stage).calls[0].childThreadId!;
+  const begin = { action: "begin", handoff, attempt: r.args.attempt, phase: stage };
+  await assert.rejects(phaseCall(f, thread, { ...begin, attempt: "another-attempt" }),
+    /^Error: Wait read-only for a current, bound Loop submission\.$/);
+  await assert.rejects(phaseCall(f, thread, { ...begin, phase: stage === "Archive" ? "Apply" : "Archive" }),
+    /^Error: Phase differs from the current Loop assignment\.$/);
+  await assert.rejects(phaseCall(f, "child-another-worker", begin),
+    /^Error: Wait read-only for a current, verified Loop attachment\.$/);
+  const granted = current(f, handoff).writerEvidence.grants.length;
+  await phaseCall(f, thread, begin);
+  assert.equal(current(f, handoff).writerEvidence.grants.length, granted + 1);
+});
+
+// A repeated begin on a recorded clearance grants nothing new, so it skips the clearance entries and a deleted
+// predecessor does not refuse it.
+test("clear: a repeated begin of a delegated successor after its clearance is not refused for a deleted predecessor", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  await f.api.execution.settled(event);
+  const r = current(f, handoff);
+  const thread = f.publish(handoff, "Apply").calls[0].childThreadId!;
+  const begin = { action: "begin", handoff, attempt: r.args.attempt, phase: "Apply" };
+  await phaseCall(f, thread, begin);
+  assert.equal(current(f, handoff).writerEvidence.grants.length, 2);
+  await f.reload().execution.settled({ ...event, outcome: "deleted" });
+  await phaseCall(f, thread, begin);
+  const saved = current(f, handoff);
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.beginRefusal, undefined);
+  assert.equal(saved.writerEvidence.grants.length, 2);
+});
+
+// A recoverer wins a reserved, never dispatched attempt only after the reserver's lease ends. `unbound` refuses before
+// the recoverer qualifies anything, so an unexpired lease costs no BB read and dispatches nothing.
+test("dispatch: a recoverer does not qualify or dispatch a reservation before its lease ends", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  await f.api.execution.settled(await acceptedRun(f, handoff));
+  f.hooks.environment = () => ({ status: "provisioning" });
+  assert.equal((await f.api.advance("parent", runId)).state, "reserved");
+  delete f.hooks.environment;
+  let versionReads = 0;
+  f.hooks.version = async () => { versionReads++; return "0.52.0"; };
+  const waiting = await f.reload().resume("parent", handoff);
+  assert.equal(waiting.state, "reserved");
+  assert.equal(versionReads, 0);
+  assert.equal(f.dispatches.length, 1);
+  f.expireLease(handoff);
+  await f.reload().resume("parent", handoff);
+  assert.ok(versionReads > 0);
   assert.equal(f.dispatches.length, 2);
 });
