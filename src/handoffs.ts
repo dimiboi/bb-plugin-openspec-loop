@@ -356,7 +356,7 @@ function hasExecutionEvidence(r: Record) {
     r.outcome || r.inspection || r.ownerClosure || r.writerEvidence.grants.length);
 }
 export type Store = ReturnType<typeof openHandoffs>;
-export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>, onChange?: (owner: string, runId?: string) => void) {
+export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>, onChange?: (owner: string) => void) {
   db.exec(`CREATE TABLE IF NOT EXISTS workflow_handoffs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workflow_preparations (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workflow_archive_holds (host TEXT, root TEXT, handoff TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(host,root));
@@ -375,12 +375,12 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     return row ? JSON.parse(row.body) as Preparation : undefined;
   };
   // Every write of a row goes through here, so the owner's card refreshes whichever path saved it.
-  const write = (table: "workflow_handoffs" | "workflow_preparations", id: string, owner: string, body: string, runId?: string) => {
+  const write = (table: "workflow_handoffs" | "workflow_preparations", id: string, owner: string, body: string) => {
     const before = db.prepare(`SELECT json_extract(body,'$.owner') AS owner FROM ${table} WHERE id=?`).get(id) as
       { owner: string } | undefined;
     const result = db.prepare(`INSERT INTO ${table} VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(id, body);
     if (before && before.owner !== owner) onChange?.(before.owner);
-    onChange?.(owner, runId);
+    onChange?.(owner);
     return result;
   };
   const savePreparation = (p: Preparation) => write("workflow_preparations", p.id, p.owner, JSON.stringify(p));
@@ -417,8 +417,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     if (!record) throw new Error("Unknown Loop handoff " + id);
     return record;
   };
-  const save = (record: Record, runId = currentExecution(record)?.id) =>
-    write("workflow_handoffs", record.id, record.owner, JSON.stringify(record), runId);
+  const save = (record: Record) =>
+    write("workflow_handoffs", record.id, record.owner, JSON.stringify(record));
   const execution = (id: string) => {
     const handoff = find(id);
     const attempt = handoff?.executions?.find(e => e.id === id);
@@ -647,7 +647,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     updateExecution: db.transaction((runId: string, change: (r: Record, e: PhaseExecution) => boolean) => {
       const row = execution(runId);
       if (!row || !change(row.handoff, row.attempt)) return undefined;
-      save(row.handoff, runId);
+      save(row.handoff);
       return row;
     }).immediate,
     preparation,

@@ -131,14 +131,9 @@ export function deliveryView(r: Handoff, runId?: string, cursor?: string): LoopD
 }
 
 export function registerExecutionUi(rpc: Pick<BbPluginApi["rpc"], "register">,
-    execution: Pick<ReturnType<typeof phaseExecution>, "delivery" | "active" | "details" | "cancelExternal">) {
+    execution: Pick<ReturnType<typeof phaseExecution>, "delivery" | "cancelExternal">) {
   // Client IDs select a record. The only write here is exact, external worker cancellation.
   rpc.register(loopUiRpcContract, {
-    loopActiveRuns: ({ ownerThreadId }) => ({ runs: execution.active(ownerThreadId).map(runView) }),
-    loopRunView: input => {
-      const run = execution.details(input);
-      return { run: run && runView(run) };
-    },
     loopDeliveryView: input => {
       const r = execution.delivery(input);
       return { delivery: r && deliveryView(r, input.runId, input.cursor) };

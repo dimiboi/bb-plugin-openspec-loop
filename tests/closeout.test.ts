@@ -268,13 +268,13 @@ test("the store notifies once per handoff and preparation save, including the pr
   assert.deepEqual(seen.splice(0), ["o4"]);
 });
 
-test("owner and phase writes invalidate the exact owner and attempt surfaces", async t => {
+test("owner and phase writes invalidate the exact owner surfaces", async t => {
   const f = harness(t);
   const out = await f.api.start("parent", request);
   const r = f.store.get(out!.handoff);
   const h = f.publish(r.id, "Review");
   const thread = h.calls[0].childThreadId!;
-  const expected = ["loop-closeout:parent", "loop-executions:parent", "loop-execution:" + out!.runId];
+  const expected = ["loop-closeout:parent", "loop-executions:parent"];
   const assertScope = () => {
     assert.ok(f.invalidated.length > 0);
     for (const tags of f.invalidated) assert.deepEqual(tags, expected);
@@ -316,14 +316,14 @@ test("late predecessor evidence refreshes its delivery without retargeting the h
   const { handoff, runId } = (await f.api.start("parent", request))!;
   await runPhase(f, handoff, { destination: "next", reason: "private result", checks: [], findings: [] });
   const successor = await advanceTo(f, handoff, "apply");
-  const changes: [string, string | undefined][] = [];
-  const observer = openHandoffs(f.db, (owner, run) => changes.push([owner, run]));
+  const changes: [string][] = [];
+  const observer = openHandoffs(f.db, owner => changes.push([owner]));
   observer.updateExecution(runId, (_, e) => {
     e.latePermission = { kind: "permission", worker: e.attachment!.workerId, call: e.call,
       interactionId: "private interaction", evidence: "private details" };
     return true;
   });
-  assert.deepEqual(changes, [["parent", runId]]);
+  assert.deepEqual(changes, [["parent"]]);
   const view = deliveryView(f.store.get(handoff), runId)!;
   assert.equal(view.current.runId, currentExecution(successor)!.id);
   assert.equal(view.selected.blocker, "permission");

@@ -10,7 +10,7 @@ import { currentExecution } from "../src/execution-record.ts";
 import { deliveryView } from "../src/execution-ui.ts";
 import { loopCommand } from "../src/cli.ts";
 import { isAbandoned } from "../src/handoffs.ts";
-import { executionTag } from "../src/ui-contract.ts";
+import { ownerExecutionsTag } from "../src/ui-contract.ts";
 import {
   advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase, target, workspace,
 } from "./fixtures/workflow-harness.ts";
@@ -49,7 +49,7 @@ test("exact evidence expires with its closed handoff after 30 days unless an arc
   assert.equal(f.api.execution.delivery({ ownerThreadId: "parent", handoffId: id }), null);
   const later = (await f.api.start("parent", request))!;
   assert.notEqual(later.handoff, id);
-  assert.equal(f.api.execution.details({ ownerThreadId: "parent", runId: run }), null);
+  assert.equal(f.store.execution(run), undefined);
   assert.equal(f.store.find(id), undefined);
   assert.equal(f.dispatches.length, 2);
 });
@@ -1142,10 +1142,20 @@ test("advance and stale release after worker deletion require covering terminal 
       const before = selected();
       assert.equal(before.workerDeleted, false);
       assert.equal(before.state, "completed");
-      f.invalidated.length = 0;
+      // Snapshot the whole delivery at every owner refresh. Exactly one refresh shows the deletion, and that write changed nothing else.
+      const delivery = () => deliveryView(current(f, id))!;
+      const snapshots = [delivery()];
+      f.hooks.invalidate = tags => { if (tags.includes(ownerExecutionsTag("parent"))) snapshots.push(delivery()); };
       await advanceTo(f, id, "verify");
+      delete f.hooks.invalidate;
       assert.deepEqual(selected(), { ...before, workerDeleted: true });
-      assert.equal(f.invalidated.filter(tags => tags.includes(executionTag(review.h.run.id))).length, 1);
+      const views = (d: ReturnType<typeof delivery>) => [d.current, d.selected, ...d.history].filter(e => e.runId === review.h.run.id);
+      const deleted = (d: ReturnType<typeof delivery>) => views(d).some(e => e.workerDeleted);
+      const flips = snapshots.flatMap((d, i) => i && deleted(d) && !deleted(snapshots[i - 1]) ? [i] : []);
+      assert.equal(flips.length, 1);
+      const previous = structuredClone(snapshots[flips[0] - 1]);
+      for (const e of views(previous)) e.workerDeleted = true;
+      assert.deepEqual(snapshots[flips[0]], previous);
       assert.equal(f.store.execution(review.h.run.id)!.attempt.deletionProof, undefined);
       assert.equal(f.dispatches.length, 3);
       return;
