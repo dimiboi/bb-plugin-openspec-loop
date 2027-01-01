@@ -36,7 +36,7 @@ import { resolveWorkerPreferences } from "./worker-preferences.ts";
 import { completedWithoutDispatch, confirmsOriginal, currentExecution, executionView, mergeDispatch, sameLiveDispatch,
   workerMetadata, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { savedDenial } from "./execution-projection.ts";
-import { executionTag, loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
+import { loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
@@ -229,9 +229,8 @@ const acceptanceWindow = 24;
 const autoRounds = 8;
 export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sdk)) {
   // A failed refresh must never fail the write that caused it.
-  const records = openHandoffs(bb.storage.database(), (owner, runId) => {
+  const records = openHandoffs(bb.storage.database(), owner => {
     const tags = ["loop-closeout:" + owner, ownerExecutionsTag(owner)];
-    if (runId) tags.push(executionTag(runId));
     try { void Promise.resolve(bb.rpc.experimental_invalidate(tags)).catch(() => {}); } catch { /* ignored */ }
   });
   const execution = phaseExecution(bb, records, {

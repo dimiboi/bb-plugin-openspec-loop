@@ -76,7 +76,6 @@ const runParams = z.object({ runId: runIdSchema }).strict();
 const runLookup = ownerLookup.extend(runParams.shape);
 
 export const ownerExecutionsTag = (ownerThreadId: string) => "loop-executions:" + ownerThreadId;
-export const executionTag = (runId: string) => "loop-execution:" + runId;
 
 export const loopUiRpcContract = defineRpcContract({
   loopDeliveryView: {
