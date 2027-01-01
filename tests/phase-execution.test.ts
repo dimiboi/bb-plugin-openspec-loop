@@ -6,7 +6,7 @@ import { loopCommand } from "../src/cli.ts";
 import { closeoutContract } from "../src/closeout.ts";
 import { registerExecutionUi } from "../src/execution-ui.ts";
 import { directiveHandoffId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelHandoffId } from "../src/ui-contract.ts";
-import { currentExecution, mergeDispatch, reserveExecution, type DispatchObservation } from "../src/execution-record.ts";
+import { currentExecution, executionView, mergeDispatch, reserveExecution, type DispatchObservation } from "../src/execution-record.ts";
 import { phaseInput } from "../src/loop.ts";
 import { checkDispatches } from "../src/worker-settlement.ts";
 import { advanceTo, harness, lifecycleEvents, phaseCall, request, runPhase, target } from "./fixtures/workflow-harness.ts";
@@ -193,6 +193,12 @@ function fixture(t: TestContext) {
   const result = () => f.api.phase(workerId, phaseInput.parse({ action: "result", phase: "Review",
     handoff: saved().id, attempt: saved().args.attempt, result: { destination: "next", reason: "Agreed plan meets its brief." } }));
   return { ...f, controls, spawned, children, events, queue, notices, stopped, archived, finish, settle, saved, begin, result };
+}
+
+// The saved attempt as the executor projects it, for facts the delivery view does not carry.
+function savedView(f: { store: ReturnType<typeof harness>["store"] }, runId: string) {
+  const row = f.store.execution(runId);
+  return row && executionView(row.handoff, row.attempt);
 }
 
 function uiClient(api: ReturnType<typeof fixture>["api"], store: ReturnType<typeof harness>["store"]) {
@@ -823,14 +829,15 @@ test("launch snapshots the inherited selection and reuses an exact environment b
   assert.equal((await f.result()).accepted, true);
   f.finish(workerId);
   await f.settle(workerId);
-  const completed = f.api.execution.details({ ownerThreadId: parentId, runId: e.id })!;
+  const completed = savedView(f, e.id)!;
   assert.equal(completed.state, "completed");
   assert.equal(completed.acceptance?.call, e.call);
   assert.equal(completed.completion?.requestId, "spawn");
   assert.equal(completed.completion?.turnId, "spawn-turn");
   assert.deepEqual(f.archived, [workerId]);
-  assert.equal(f.reload().execution.details({ ownerThreadId: parentId, runId: e.id })?.workerId, workerId);
-  assert.equal(f.api.execution.details({ ownerThreadId: "foreign", runId: e.id }), null);
+  f.reload();
+  assert.equal(savedView(f, e.id)?.workerId, workerId);
+  assert.equal(await uiClient(f.api, f.store).delivery(f.store.execution(e.id)!.handoff.id, e.id, undefined, "foreign"), null);
   const cli = loopCommand(f.reload());
   const advance = ["advance", e.id, "--json"];
   assert.equal((await cli(advance, {} as PluginCliContext)).exitCode, 1);
@@ -1056,7 +1063,7 @@ test("completion before attachment or missed during restart emits one exact noti
     ]);
     await f.settle(workerId);
     assert.equal(result?.execution?.completion?.kind, "completed");
-    const settled = reloaded.execution.details({ ownerThreadId: parentId, runId: started.runId! })!;
+    const settled = savedView(f, started.runId!)!;
     assert.equal(settled.notice?.state, control === "notice-loss" ? "uncertain" : "sent");
     const status = await reloaded.status(parentId, started.runId);
     assert.equal(status?.execution?.notice?.messageSequence, ["early", "missed"].includes(control) ? 42 : undefined);
@@ -1090,7 +1097,7 @@ test("a structured terminal provider error only supplies a cause for the exact f
       rows[3] = { ...rows[3], scope: { kind: "turn", turnId: "unrelated" } };
     }
     await f.settle(workerId, "failed");
-    const view = f.api.execution.details({ ownerThreadId: parentId, runId: started.runId! })!;
+    const view = savedView(f, started.runId!)!;
     assert.equal(view.state, "failed");
     assert.equal(view.completion?.requestId, "spawn");
     assert.equal(view.completion?.turnId, "spawn-turn");
@@ -1254,7 +1261,8 @@ test("an older status read preserves a competing dispatch and later exact comple
       f.events.set(workerId, [...original, ...competing, { ...completed.at(-1)!, seq, createdAt: seq }]);
     }
     await f.settle(workerId);
-    const terminal = f.reload().execution.details({ ownerThreadId: parentId, runId: runId! });
+    f.reload();
+    const terminal = savedView(f, runId!);
     assert.equal(terminal?.completion?.kind, "completed");
     assert.equal(terminal?.completion?.turnId, "spawn-turn");
     assert.equal(terminal?.acceptance, undefined);
@@ -1466,12 +1474,12 @@ test("external cancellation is exact, leaves owner stop unset, and fences a stal
   } finally { release.done(); await stop; }
   assert.equal(await stop, true);
   assert.deepEqual(f.stopped, [workerId]);
-  assert.equal(f.api.execution.details(input)?.cancellation?.state, "uncertain");
-  assert.equal(f.api.execution.details(input)?.completion, undefined);
+  assert.equal(savedView(f, input.runId)?.cancellation?.state, "uncertain");
+  assert.equal(savedView(f, input.runId)?.completion, undefined);
   assert.deepEqual(currentExecution(f.saved()), successor);
   f.finish(workerId, "interrupted");
   await f.settle(workerId);
-  assert.equal(f.api.execution.details(input)?.state, "interrupted");
+  assert.equal(savedView(f, input.runId)?.state, "interrupted");
   assert.equal(f.notices.length, 0);
   assert.equal(f.saved().args.attempt, "fixture-successor");
 });
@@ -1512,7 +1520,7 @@ test("queued cancellation requires the exact attached first message", async t =>
   assert.equal(projection?.state, "queued");
   assert.equal(projection?.startedAt, null);
   assert.equal(projection?.canStop, true);
-  assert.equal(f.api.execution.details(run)?.workerId, workerId);
+  assert.equal(savedView(f, run.runId)?.workerId, workerId);
   assert.equal(currentExecution(f.saved())?.attachment?.queueId, queued.id);
   f.queue.set(workerId, [{ ...queued, id: "another-queue-row" }]);
   assert.deepEqual(await uiClient(f.api, f.store).stop(started.runId), { cancellationRecorded: false });
@@ -1522,15 +1530,15 @@ test("queued cancellation requires the exact attached first message", async t =>
   assert.deepEqual(f.stopped, [workerId]);
   f.queue.delete(workerId);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: { ...queued, id: "another-queue-row" } } as never);
-  assert.equal(f.api.execution.details(run)?.completion, undefined);
+  assert.equal(savedView(f, run.runId)?.completion, undefined);
   const foreignAcceptance = lifecycleEvents(workerId, "another-turn")[2];
   f.events.set(workerId, [{ ...foreignAcceptance, seq: 1 }]);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: queued } as never);
-  assert.equal(f.api.execution.details(run)?.completion, undefined);
+  assert.equal(savedView(f, run.runId)?.completion, undefined);
   f.events.delete(workerId);
   await f.api.execution.settled({ thread, outcome: "cancelled", entry: queued } as never);
-  assert.equal(f.api.execution.details(run)?.completion?.queueId, queued.id);
-  assert.equal(f.api.execution.details(run)?.state, "cancelled");
+  assert.equal(savedView(f, run.runId)?.completion?.queueId, queued.id);
+  assert.equal(savedView(f, run.runId)?.state, "cancelled");
   assert.equal(f.notices.length, 1);
   assert.equal(f.saved().closed, undefined);
   assert.equal(f.saved().writerEvidence.grants.length, 0);
@@ -1724,7 +1732,7 @@ test("clearance rechecks hidden worker inventory and retains native permission d
   rows.push({ ...rows.at(-1)!, seq: 4, createdAt: 4, type: "system/permissionGrant/lifecycle",
     data: { interactionId: "fixture-denial", status: "resolved", resolution: { decision: "deny" } } as never });
   await f.result();
-  const acceptance = f.api.execution.details({ ownerThreadId: parentId, runId: started.runId! })?.acceptance;
+  const acceptance = savedView(f, started.runId!)?.acceptance;
   assert.equal(acceptance?.blocker?.kind, "permission");
   assert.match(acceptance!.blocker!.evidence, /BB permission denied.*fixture-denial/);
   assert.equal(acceptance?.stop, true);

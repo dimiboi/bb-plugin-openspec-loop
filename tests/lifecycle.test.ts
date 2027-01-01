@@ -49,7 +49,7 @@ test("exact evidence expires with its closed handoff after 30 days unless an arc
   assert.equal(f.api.execution.delivery({ ownerThreadId: "parent", handoffId: id }), null);
   const later = (await f.api.start("parent", request))!;
   assert.notEqual(later.handoff, id);
-  assert.equal(f.api.execution.details({ ownerThreadId: "parent", runId: run }), null);
+  assert.equal(f.store.execution(run), undefined);
   assert.equal(f.store.find(id), undefined);
   assert.equal(f.dispatches.length, 2);
 });
