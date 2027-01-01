@@ -31,4 +31,11 @@
 
 ## 5. Verify the integrated candidate
 
-- [ ] 5.1 Run the hosted verification checklist in `CONTRIBUTING.md` on the final candidate and `openspec validate recover-loop-after-bb-restart --strict`. Record the BB versions and results, distinguishing the hosted baseline from the version used to reproduce the failures.
+- [x] 5.1 Run the hosted verification checklist in `CONTRIBUTING.md` on the final candidate and `openspec validate recover-loop-after-bb-restart --strict`. Record the BB versions and results, distinguishing the hosted baseline from the version used to reproduce the failures.
+
+### Verification results
+
+The original failures were reproduced with BB 0.52.1. All 25 workflow jobs passed in Linux containers using the hosted pins of BB 0.52.0, Node 26.15.1 and OpenSpec 2.3.0.
+
+- On x86_64, the checklist and harness passed, including 1,429 unit tests and 196 harness tests. Strict change validation and all seven packaged restart cases also passed. The delayed parent exposed a race in the trial driver. Waiting for the parent to record the notice fixed the deterministic reproduction. The original intermittent failure lacked enough evidence to identify its cause.
+- On ARM64, all 15 stock jobs and eight trial jobs passed. The three browser jobs used Chromium with a matching driver. The full matrix on hosted x86_64 runners remains unverified.
