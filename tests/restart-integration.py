@@ -319,7 +319,10 @@ def main(argv=None):
         category = "blocked" if isinstance(error, Blocked) else "timeout" if isinstance(
             error, (WaitTimeout, TimeoutError, subprocess.TimeoutExpired)) else (
             "assertion" if isinstance(error, AssertionError) else "command")
-        detail = str(error)[:900] if isinstance(error, (Blocked, AssertionError)) else (
+        where = error.__traceback__
+        while where and where.tb_next:
+            where = where.tb_next
+        detail = (str(error) or f"assertion at line {where.tb_lineno}")[:900] if isinstance(error, (Blocked, AssertionError)) else (
             str(error)[-900:] if os.environ.get("LOOP_TRIAL_DEBUG") else getattr(error, "operation", None))
         cleanup["temporaryRootRemoved"] = root is None or not root.exists()
         print(json.dumps(dict(case=args.case, status="failed", category=category, detail=detail,
