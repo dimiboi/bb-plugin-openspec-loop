@@ -43,7 +43,7 @@ type WorkerMetadataRow = { threadId: string; metadata: Record<string, unknown> }
 export function harness(t: Pick<TestContext, "after">, db = new Database(":memory:")) {
   const hooks: {
     [method: string]: ((input: any) => unknown) | undefined;
-    workerMetadata?: (threadIds: string[]) => string[] | void;
+    workerMetadata?: (threadIds: string[]) => string[] | void | Promise<string[] | void>;
     metadataRows?: (rows: WorkerMetadataRow[]) => WorkerMetadataRow[];
     rewriteEvents?: (input: { threadId: string; rows: ReturnType<typeof lifecycleEvents> }) => ReturnType<typeof lifecycleEvents>;
   } = {};

@@ -12,7 +12,7 @@ import {
   completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
   type LiveDispatch, type PhaseExecution,
 } from "./execution-record.ts";
-import { matchesPhaseDispatch, mayAdvance, mayClear, mayDispatch, type Path } from "./transition-policy.ts";
+import { matchesPhaseDispatch, mayAdvance, mayClear, mayDispatch, type Forms, type Path } from "./transition-policy.ts";
 import type { PermissionMode } from "./workflow-selection.ts";
 
 export { matchesPhaseDispatch };
@@ -60,6 +60,28 @@ export class ClaimConflict extends Error {
   }
 }
 export class EvidenceConflict extends Error {}
+// The forms in which the reservation commit reports each refusing fact of the advance list. A fact the commit reported
+// before the lists were shared keeps that form, and every other fact gets the compare's conflict (`changed`).
+const reserveMoved = { stopped: "moved", closed: "moved", moved: "moved", quarantined: "quarantined" } as const;
+export const reserveForms = {
+  parent: { ...reserveMoved, otherwise: "changed" },
+  delegated: { ...reserveMoved, "not-requested": "delegation", revoked: "delegation", "no-grant": "delegation",
+    held: "delegation", deleted: "delegation", cancelled: "delegation", "not-completed": "delegation", otherwise: "changed" },
+} satisfies { [path in Path]: Forms<string> };
+// The forms of the dispatch commit. The delegation facts are raised only after the compare passes, and every other fact
+// returns nothing, which is the compare's form.
+export const dispatchCommitForms = {
+  quarantined: "quarantined", "not-requested": "delegation", revoked: "delegation", "predecessor-no-grant": "delegation",
+  "predecessor-held": "delegation", "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation",
+  "predecessor-not-completed": "delegation", otherwise: "skip",
+} satisfies Forms<string>;
+// The forms of the clearance commit: the delegation facts it checked before the lists were shared, and the compare's
+// conflict (`changed`) for every other fact.
+export const clearCommitForms = {
+  "not-requested": "delegation", revoked: "delegation", "predecessor-no-grant": "delegation", "predecessor-held": "delegation",
+  "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation", "predecessor-not-completed": "delegation",
+  otherwise: "changed",
+} satisfies Forms<string>;
 type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
@@ -578,22 +600,27 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     return writeChecked(() => currentPhase(expected, proof), fn);
   }
   // A new clearance. `currentPhase` holds the live dispatch on the read and fresh rows, then the policy decides on the
-  // fresh row before `change` records the grant.
-  function grantClearance<T>(expected: Record, proof: LiveDispatch, change: (r: Record) => T) {
+  // fresh row, for the call's attempt and phase and the proof's worker, before `change` records the grant.
+  function grantClearance<T>(expected: Record, proof: LiveDispatch, input: { attempt: string; phase: string },
+    change: (r: Record) => T) {
     return updatePhase(expected, proof, r => {
-      if (mayClear(r, "clear")) throw new EvidenceConflict("No current delegation from " + currentExecution(r)!.predecessor);
+      const refusal = mayClear(r, "clear", clearCommitForms, { input, worker: proof.workerId });
+      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + currentExecution(r)!.predecessor);
+      if (refusal) throw evidenceChanged(expected);
       return change(r);
     });
   }
   // The advance reservation. An advance acts only on the completed run it was authorized for: a stop or successor
-  // that landed meanwhile wins. The policy decides on the fresh row before `change` reserves the successor.
-  function reserveAdvance<T>(expected: Record, run: string, by: Path, change: (r: Record) => T) {
+  // that landed meanwhile wins. The policy decides on the fresh row, after the compare, before `change` reserves the
+  // successor.
+  function reserveAdvance<T>(expected: Record, run: string, by: Path, acceptance: Acceptance, change: (r: Record) => T) {
     return update(expected, r => {
-      const refusal = mayAdvance(r, run, by, "reserve");
+      const refusal = mayAdvance(r, run, by, "reserve", reserveForms[by], acceptance);
       if (refusal?.form === "moved")
         throw new Error("Cannot advance handoff " + r.id + ": it was stopped or already moved past run " + run + ".");
       if (refusal?.form === "quarantined") throw new Error("The Loop attempt is quarantined.");
-      if (refusal) throw new EvidenceConflict("No current delegation from " + run);
+      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + run);
+      if (refusal) throw evidenceChanged(expected);
       return change(r);
     });
   }
@@ -708,7 +735,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
     dispatch: db.transaction((expected: Record, expired = false, permissionMode?: PermissionMode) => {
       const row = get(expected.id);
-      const refusal = mayDispatch(row, "dispatch", { expired, now: Date.now() });
+      const refusal = mayDispatch(row, "dispatch", dispatchCommitForms, { expired, now: Date.now() });
       if (refusal?.form === "quarantined")
         throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine!.reason + "). Nothing is dispatched.");
       if (refusal?.form === "skip" || !sameRow(row, expected) || !permissionMode) return undefined;

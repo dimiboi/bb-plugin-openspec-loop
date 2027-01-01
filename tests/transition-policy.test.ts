@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import type { Record as Handoff } from "../src/handoffs.ts";
-import { continuation, currentAcceptance, mayAdvance, mayClear, mayDispatch, mayTrigger, soleDispatch, successor }
-  from "../src/transition-policy.ts";
+import { continuation, currentAcceptance, mayAdvance, mayClear, mayDispatch, mayTrigger, soleDispatch, successor,
+  type AdvanceStage, type DispatchStage, type Forms } from "../src/transition-policy.ts";
+import { clearCommitForms, dispatchCommitForms, EvidenceConflict, reserveForms } from "../src/handoffs.ts";
+import { advanceForms, dispatchForms, liveForms } from "../src/loop.ts";
+import { submitForms } from "../src/phase-execution.ts";
 import type { PhaseExecution } from "../src/execution-record.ts";
 import { current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
 
@@ -185,10 +188,9 @@ for (const commit of ["reservation", "dispatch", "clearance"] as const) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Policy table. Each boundary lists the facts that refuse a launching action and the form each refusal takes. A row
-// captured from a real delivery passes its boundary. The case then breaks one fact and expects exactly that refusal, so
-// that removing the entry, changing its form or moving it behind another fact fails a case. The compare and the callers'
-// earlier checks can refuse the same state first, so these cases call the policy directly.
+// Policy cases. A row captured from a real delivery passes each stage. A case then breaks one fact and expects exactly
+// the refusal the policy gives. The compare and the callers' earlier checks can refuse the same state first, so these
+// cases call the policy directly.
 
 type Loose = any;
 type Base = "completed" | "reserved" | "dispatched";
@@ -208,89 +210,9 @@ interface World {
   // The broken fact. `mayTrigger` answers yes or no, so the case supplies the name for its refusal.
   broken?: string;
 }
-type Entry = readonly [fact: string, form: string, only?: "D"];
-interface Spec {
-  boundary: string;
-  base: Base;
-  entries: Entry[];
-  call: (w: World) => { fact: string; form: string } | undefined;
-  // Moves the captured row to the state in which the boundary passes.
-  prepare?: (w: World) => void;
-  // The transition that exercises the boundary. The completion trigger only ever selects a delegated transition.
-  paths?: Path[];
-}
-
-const D = "D" as const;
-// Expands "fact:form" words. A trailing "@D" limits the fact to delegated transitions.
-const list = (...words: string[]): Entry[] => words.map(word => {
-  const [fact, form, only] = word.split(/[:@]/);
-  return only ? [fact, form, D] as const : [fact, form] as const;
-});
-const delegationFacts = ["not-requested", "revoked", "predecessor-no-grant", "predecessor-held", "predecessor-deleted",
-  "predecessor-cancelled", "predecessor-not-completed"];
-const delegationList = (only = false) => list(...delegationFacts.map(fact => fact + ":delegation" + (only ? "@D" : "")));
-const delegatedList = (only = false) => [
-  ...delegationList(only),
-  ...list(...["predecessor-unobserved", "predecessor-no-turn", "closed", "stopped", "intent", "quarantined",
-    "predecessor-denied"].map(fact => fact + ":delegated" + (only ? "@D" : ""))),
-];
-
-const advance = (boundary: string, entries: Entry[]): Spec => ({
-  boundary, base: "completed", entries,
-  call: w => mayAdvance(w.row, w.run, w.by, boundary as "lookup", w.acceptance),
-});
-const dispatch = (boundary: string, entries: Entry[], base: Base = "reserved", prepare?: Spec["prepare"]): Spec => ({
-  boundary, base, entries, prepare,
-  call: w => mayDispatch(w.row, boundary as "launch", {
-    ...(boundary === "submit" || boundary === "delegated-launch") && { attempt: w.attempt },
-    expired: w.expired, now: w.now }),
-});
-const clear = (boundary: string, entries: Entry[]): Spec => ({
-  boundary, base: "dispatched", entries,
-  call: w => mayClear(w.row, boundary as "live", {
-    ...boundary === "live" && { input: w.input },
-    ...(boundary === "attached" || boundary === "clear-ready") && { attempt: w.attempt },
-    ...boundary === "attached" && { worker: w.worker } }),
-});
-
-const specs: Spec[] = [
-  { boundary: "trigger", base: "completed", paths: ["delegated"],
-    entries: list("no-grant:skip", "held:skip", "not-completed:skip", "archive:skip", "unobserved:skip", "deleted:skip", "archived:skip"),
-    call: w => mayTrigger(w.row, w.attempt, w.archivedAt) ? undefined : { fact: w.broken!, form: "skip" } },
-  advance("lookup", list("closed:report", "moved:report")),
-  advance("progress", list("moved:report", "closed:report", "unfinished:report", "quarantined:report",
-    "intent:report@D", "archive:report@D", "not-completed:report@D", "no-grant:report@D", "revoked:report@D",
-    "bound-elsewhere:report@D", "intent:reconcile", "stopped:settle", "cancelled:settle", "not-settled:settle",
-    "decision:settle")),
-  advance("settled", list("stopped:report", "closed:report", "moved:report", "decision:report")),
-  advance("resume", list("moved:report", "stopped:report", "denied:report", "closed:report", "intent:status",
-    "quarantined:quarantined", "decision:report")),
-  advance("reserve-ready", [...list("acceptance-changed:acceptance"), ...delegatedList(true)]),
-  advance("reserve", [...list("stopped:moved", "closed:moved", "moved:moved", "quarantined:quarantined"), ...delegationList(true)]),
-  dispatch("launch", list("closed:report", "stopped:report")),
-  dispatch("submit", list("dispatched:skip", "finished:skip", "not-reserved:skip")),
-  dispatch("unbound", list("missing:skip", "not-reserved:skip", "unexpired:skip", "dispatched:skip", "finished:skip",
-    "stopped:skip", "closed:skip", "intent:skip"), "reserved", w => { w.row.submission.leaseUntil = 0; }),
-  { ...dispatch("delegated-launch", [...list("predecessor-missing:predecessor", "predecessor-unaccepted:predecessor",
-    "no-grant:predecessor", "not-delegated:predecessor"), ...delegatedList()]), paths: ["delegated"] },
-  dispatch("dispatch", [...list("quarantined:quarantined", "closed:skip", "stopped:skip", "bound:skip", "not-reserved:skip",
-    "lease:skip", "missing:skip", "dispatch-recorded:skip", "finished:skip"), ...delegationList(true)]),
-  clear("live", list("quarantined:quarantined", "missing:unbound", "other-attempt:unbound", "closed:unbound", "stopped:unbound",
-    "outcome:unbound", "unbound:unbound", "other-phase:phase")),
-  clear("attached", list("closed:detached", "stopped:detached", "quarantined:detached", "detached:detached",
-    "bound-elsewhere:detached", "finished:detached", "cancelled:detached")),
-  clear("clear-ready", delegatedList(true)),
-  clear("clear", delegationList(true)),
-];
-
-// A completion that is neither completed nor failed is also not completed, so a delegated transition reports it first.
-const shadowed: { [key: string]: { fact: string; form: string } } = {
-  "progress delegated not-settled": { fact: "not-completed", form: "report" },
-};
-
 const sentinel = { kind: "conflict" } as const;
 const marker = { at: 1, evidence: "denied", call: "call", worker: "worker" };
-// Breaks the one fact. A violation must not break any other fact of the same boundary.
+// Breaks the one fact. A violation must not break any other fact of the same action.
 const violate: { [fact: string]: (w: World) => void } = {
   "not-requested": w => { w.row.request.continuePhases = false; },
   revoked: w => { w.row.delegationRevoked = true; },
@@ -304,7 +226,6 @@ const violate: { [fact: string]: (w: World) => void } = {
   unbound: w => { delete w.row.boundRunId; },
   "not-reserved": w => { w.row.submission.state = "dispatching"; },
   lease: w => { w.expired = true; w.row.submission.leaseUntil = w.now + 1000; },
-  unexpired: w => { w.row.submission.leaseUntil = w.now + 1000; },
   moved: w => { w.run = "another-run"; },
   missing: w => { w.row.executions = []; },
   "other-attempt": w => { w.input = { ...w.input!, attempt: "another-attempt" }; },
@@ -315,7 +236,13 @@ const violate: { [fact: string]: (w: World) => void } = {
   finished: w => { w.attempt.completion = { kind: "completed", at: 1 }; },
   "not-completed": w => { w.attempt.completion = { kind: "failed", at: 1 }; },
   "not-settled": w => { w.attempt.completion = { kind: "cancelled", at: 1 }; },
-  archive: w => { w.attempt.phase = "Archive"; },
+  // The run's own acceptance follows its phase, so that the acceptance stays current.
+  archive: w => {
+    w.attempt.phase = "Archive";
+    if (w.acceptance?.run !== w.attempt.id) return;
+    w.acceptance.phase = "Archive";
+    w.row.latest.phase = "Archive";
+  },
   "no-grant": w => { w.attempt.continuePhases = false; },
   held: w => { w.attempt.launchHeld = true; },
   deleted: w => { w.attempt.workerDeleted = true; },
@@ -329,7 +256,6 @@ const violate: { [fact: string]: (w: World) => void } = {
   dispatched: w => { w.attempt.dispatchedAt = 1; },
   "dispatch-recorded": w => { w.attempt.dispatchedAt = 0; },
   "acceptance-changed": w => { w.acceptance = { ...w.acceptance, fingerprint: "changed" }; },
-  "not-delegated": w => { delete w.row.submission.delegated; },
   "predecessor-missing": w => { w.attempt.predecessor = "gone"; },
   "predecessor-unaccepted": w => { w.row.acceptances = []; },
   "predecessor-no-grant": w => { w.prior.continuePhases = false; },
@@ -342,7 +268,7 @@ const violate: { [fact: string]: (w: World) => void } = {
   "predecessor-denied": w => { w.prior.latePermission = { ...marker, worker: w.prior.attachment.workerId, call: w.prior.call }; },
 };
 
-// The real rows each boundary starts from, as the commits read them: the completed run before its successor is
+// The real rows each stage starts from, as the commits read them: the completed run before its successor is
 // reserved, the reserved successor before dispatch, and the dispatched successor before its first clearance.
 const rows: { [key: string]: Promise<{ [base in Base]: Handoff }> } = {};
 function baseRows(t: TestContext, path: Path) {
@@ -366,29 +292,187 @@ function world(row: Handoff, base: Base, by: Path): World {
     input: { attempt: attempt.attempt, phase: attempt.phase }, worker: attempt.attachment?.workerId, archivedAt: null };
 }
 
-for (const path of ["parent", "delegated"] as const) {
-  for (const spec of specs.filter(spec => !spec.paths || spec.paths.includes(path))) {
-    const fresh = async (t: TestContext) => {
-      const w = world((await baseRows(t, path))[spec.base], spec.base, path);
-      spec.prepare?.(w);
-      return w;
-    };
-    test("policy " + path + " " + spec.boundary + " passes the captured row", async t => {
-      assert.equal(spec.call(await fresh(t)), undefined);
-    });
-    const applies = spec.entries.filter(([, , only]) => !only || path === "delegated");
-    for (const fact of new Set(spec.entries.map(([name]) => name))) {
-      const expected = applies.find(([name]) => name === fact);
-      test("policy " + path + " " + spec.boundary + " " + fact + (expected ? " refuses" : " is not checked"), async t => {
+// ---------------------------------------------------------------------------------------------------------------------
+// Action tables. Each launching action has one ordered list. Every stage of the action evaluates it within the stage's
+// limits, and each caller maps the refusing fact to its own form. For every stage and both kinds of transition, a case
+// breaks one fact of the list on a captured row and expects that fact in the caller's form, or no refusal where the
+// entry does not apply to the path or lies beyond the stage's limits. Removing an entry, a limit or a form fails a case.
+
+interface ActionStage {
+  name: string;
+  base: Base;
+  call: (w: World) => { fact: string; form: string } | undefined;
+  // The facts the stage evaluates. Omitted: the whole list.
+  evaluates?: (fact: string) => boolean;
+  // The caller's forms, written out: "fact:form" words and "*:form" for the default. One string per path, or one for both.
+  forms: string | { [path in Path]: string };
+  prepare?: (w: World) => void;
+  paths?: Path[];
+}
+interface Action {
+  name: string;
+  // The list in order. A trailing "@D" limits the fact to delegated transitions.
+  list: string[];
+  stages: ActionStage[];
+  // Breaking a fact can break an earlier one too. The key is "<path> <fact>", the value the fact that refuses first.
+  shadowed?: { [key: string]: string };
+  // Facts left out of the list for a reason in the design. Every stage must let them pass.
+  outside?: string[];
+}
+
+const replaceAcceptance = (w: World) => { w.row.acceptances = w.row.acceptances.map((a: Loose) => ({ ...a, fingerprint: "replaced" })); };
+const formOf = (forms: ActionStage["forms"], path: Path, fact: string) => {
+  const words = Object.fromEntries((typeof forms === "string" ? forms : forms[path]).split(" ").map(word => word.split(":")));
+  return words[fact] ?? words["*"];
+};
+const facts = (words: string) => words.split(" ");
+
+// A completion that is neither completed nor failed is also not completed, so a delegated transition refuses on that.
+const advanceAction: Action = {
+  name: "advance",
+  list: [...facts("moved closed unfinished quarantined intent"),
+    ...facts("archive not-completed no-grant revoked not-requested held deleted unobserved predecessor-no-turn").map(f => f + "@D"),
+    ...facts("stopped cancelled not-settled bound-elsewhere decision denied acceptance-changed")],
+  shadowed: { "delegated not-settled": "not-completed" },
+  stages: (["lookup", "progress", "resume", "reserve"] as AdvanceStage[]).map((name): ActionStage => ({
+    name, base: "completed",
+    // `lookup` and `progress` run before `progress` reads the acceptance.
+    call: w => mayAdvance(w.row, w.run, w.by, name, (name === "reserve" ? reserveForms[w.by] : name === "progress"
+      ? advanceForms.progress[w.by] : advanceForms[name]) as Forms<string>, name === "resume" || name === "reserve" ? w.acceptance : undefined),
+    evaluates: name === "lookup" ? fact => fact === "moved" || fact === "closed"
+      : name === "progress" ? fact => fact !== "denied" && fact !== "acceptance-changed" : undefined,
+    forms: {
+      lookup: "*:report",
+      progress: {
+        parent: "intent:reconcile stopped:settle cancelled:settle not-settled:settle decision:settle *:report",
+        delegated: "stopped:settle cancelled:settle not-settled:settle decision:settle *:report",
+      },
+      resume: "intent:status quarantined:quarantined *:report",
+      reserve: {
+        parent: "stopped:moved closed:moved moved:moved quarantined:quarantined *:changed",
+        delegated: "stopped:moved closed:moved moved:moved quarantined:quarantined not-requested:delegation revoked:delegation " +
+          "no-grant:delegation held:delegation deleted:delegation cancelled:delegation not-completed:delegation *:changed",
+      },
+    }[name],
+  })),
+};
+
+function actionTable(action: Action) {
+  const entries = action.list.map(word => word.split("@"));
+  for (const path of ["parent", "delegated"] as const) {
+    const applies = (fact: string) => entries.some(([name, only]) => name === fact && (!only || path === "delegated"));
+    for (const stage of action.stages.filter(stage => !stage.paths || stage.paths.includes(path))) {
+      const label = action.name + " " + path + " " + stage.name;
+      const fresh = async (t: TestContext) => {
+        const w = world((await baseRows(t, path))[stage.base], stage.base, path);
+        stage.prepare?.(w);
+        return w;
+      };
+      const evaluated = (fact: string) => applies(fact) && (!stage.evaluates || stage.evaluates(fact));
+      test(label + " passes the captured row", async t => {
+        assert.equal(stage.call(await fresh(t)), undefined);
+      });
+      for (const [fact] of entries) {
+        const refusing = action.shadowed?.[path + " " + fact] ?? fact;
+        const expected = evaluated(fact) && evaluated(refusing) ? { fact: refusing, form: formOf(stage.forms, path, refusing) } : undefined;
+        const outcome = expected ? "refuses as " + expected.form : !applies(fact) ? "does not apply" : "is beyond the stage";
+        test(label + " " + fact + " " + outcome, async t => {
+          const w = await fresh(t);
+          violate[fact](w);
+          w.broken = fact;
+          assert.deepEqual(stage.call(w), expected);
+        });
+      }
+      for (const fact of action.outside ?? []) test(label + " " + fact + " is outside the list", async t => {
         const w = await fresh(t);
-        violate[fact](w);
-        w.broken = fact;
-        const wanted = shadowed[spec.boundary + " " + path + " " + fact] ?? (expected && { fact, form: expected[1] });
-        assert.deepEqual(spec.call(w), wanted);
+        (fact === "acceptance-replaced" ? replaceAcceptance : violate[fact])(w);
+        assert.equal(stage.call(w), undefined);
       });
     }
   }
 }
+actionTable(advanceAction);
+
+// `successor` reads the acceptance after `progress`, so `progress` leaves `acceptance-changed` to the stages that
+// receive it, even when a caller passes the acceptance. `resume` refuses the same replaced acceptance.
+for (const path of ["parent", "delegated"] as const) {
+  test("advance " + path + " progress leaves acceptance-changed to the stages that receive the acceptance", async t => {
+    const w = world((await baseRows(t, path)).completed, "completed", path);
+    w.acceptance = { ...w.acceptance, fingerprint: "changed" };
+    assert.equal(mayAdvance(w.row, w.run, w.by, "progress", advanceForms.progress[path] as Forms<string>, w.acceptance), undefined);
+    assert.equal(mayAdvance(w.row, w.run, w.by, "resume", advanceForms.resume as Forms<string>, w.acceptance)?.fact, "acceptance-changed");
+  });
+}
+
+const delegationForms = "not-requested:delegation revoked:delegation predecessor-no-grant:delegation predecessor-held:delegation " +
+  "predecessor-deleted:delegation predecessor-cancelled:delegation predecessor-not-completed:delegation";
+const dispatchShared = facts("missing quarantined closed stopped intent bound not-reserved dispatched finished lease");
+const dispatchDelegated = facts("predecessor-missing predecessor-unaccepted not-requested revoked predecessor-no-grant " +
+  "predecessor-held predecessor-deleted predecessor-cancelled predecessor-not-completed predecessor-unobserved " +
+  "predecessor-no-turn predecessor-denied");
+// No dispatch stage has the acceptance `progress` read, the decision check stays in `phaseStep`, the reservation proves
+// the successor's grant, and a denial needs a completion that `finished` refuses first.
+const dispatchAction: Action = {
+  name: "dispatch",
+  list: [...dispatchShared.slice(0, 8), "dispatch-recorded", ...dispatchShared.slice(8), ...dispatchDelegated.map(f => f + "@D")],
+  outside: ["acceptance-replaced", "decision", "no-grant", "denied"],
+  stages: (["unbound", "launch", "submit", "delegated-launch", "dispatch"] as DispatchStage[]).map((name): ActionStage => ({
+    name, base: "reserved",
+    // `completeUnbound` recovers an expired reservation.
+    prepare: name === "unbound" ? w => { w.row.submission.leaseUntil = 0; } : undefined,
+    call: w => mayDispatch(w.row, name, (name === "dispatch" ? dispatchCommitForms : name === "submit" ? submitForms
+      : dispatchForms[name]) as Forms<string>, { expired: name === "unbound" || w.expired, now: w.now }),
+    evaluates: name === "delegated-launch" ? fact => dispatchDelegated.includes(fact)
+      : name === "dispatch" ? undefined : fact => dispatchShared.includes(fact),
+    forms: {
+      unbound: "*:skip",
+      launch: "*:report",
+      submit: "*:skip",
+      "delegated-launch": "predecessor-missing:predecessor predecessor-unaccepted:predecessor " + delegationForms + " *:delegated",
+      dispatch: "quarantined:quarantined " + delegationForms + " *:skip",
+    }[name],
+    // Only a delegated reservation reaches the delegated launch handler.
+    paths: name === "delegated-launch" ? ["delegated"] : undefined,
+  })),
+};
+actionTable(dispatchAction);
+
+const clearanceFacts = facts("not-requested revoked predecessor-no-grant predecessor-held predecessor-deleted predecessor-cancelled " +
+  "predecessor-not-completed predecessor-unobserved predecessor-no-turn intent predecessor-denied");
+// The decision check stays in `phaseStep`, the reservation proves the successor's grant, and the current attempt has no
+// denial before its first clearance.
+const clearAction: Action = {
+  name: "clear",
+  list: [...facts("quarantined missing other-attempt closed stopped outcome unbound other-phase detached bound-elsewhere " +
+    "finished cancelled"), ...clearanceFacts.map(f => f + "@D")],
+  outside: ["decision", "no-grant", "denied"],
+  stages: [
+    // A repeated begin, `opened`, `result` and the Archive actions: the clearance entries do not apply.
+    { name: "live", clearing: false }, { name: "live new-clearance", clearing: true }, { name: "clear" },
+  ].map(({ name, clearing }): ActionStage => ({
+    name, base: "dispatched",
+    call: w => name === "clear" ? mayClear(w.row, "clear", clearCommitForms, { input: w.input, worker: w.worker })
+      : mayClear(w.row, "live", liveForms, { input: w.input, worker: w.worker, clearing }),
+    evaluates: clearing === false ? fact => !clearanceFacts.includes(fact) : undefined,
+    // Every other fact of the clearance is limited to delegated transitions and takes the delegated default.
+    forms: name === "clear" ? delegationForms + " *:changed" : (() => {
+      const mapped = "quarantined:quarantined missing:unbound other-attempt:unbound closed:unbound stopped:unbound " +
+        "outcome:unbound unbound:unbound other-phase:phase detached:detached bound-elsewhere:detached finished:detached " +
+        "cancelled:detached " + delegationForms;
+      return { parent: mapped + " *:detached", delegated: mapped + " *:delegated" };
+    })(),
+  })),
+};
+actionTable(clearAction);
+
+// The completion trigger's own list. It selects only a delegated transition and answers yes or no, so the case supplies
+// the broken fact's name for its refusal.
+actionTable({
+  name: "trigger",
+  list: facts("no-grant held not-completed archive unobserved deleted archived"),
+  stages: [{ name: "completion", base: "completed", paths: ["delegated"], forms: "*:skip",
+    call: w => mayTrigger(w.row, w.attempt, w.archivedAt) ? undefined : { fact: w.broken!, form: "skip" } }],
+});
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The reservation callback lets a restored quarantine resume, so only the policy refuses one that lands in the commit.
@@ -405,7 +489,7 @@ test("reservation commit refuses a quarantine that was restored concurrently", a
   }
 });
 
-// Worker archival is read once, from the fresh thread at the completion trigger. Later boundaries accept a retired worker.
+// Worker archival is read once, from the fresh thread at the completion trigger. Later stages accept a retired worker.
 for (const archived of [true, false]) test("a completion from a worker that is " + (archived ? "archived" : "not archived") + " " +
     (archived ? "does not start" : "starts") + " its delegated successor", async t => {
   const f = harness(t);
@@ -420,48 +504,9 @@ for (const archived of [true, false]) test("a completion from a worker that is "
   assert.equal(f.dispatches.length, archived ? 1 : 2);
 });
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Asymmetries kept as they are: facts that a boundary does not check, though a neighbouring boundary does. Each case
-// breaks the fact on a row that passes the boundary, on both kinds of transition, and expects no refusal. A fact that
-// starts to refuse here changes what a launching action tolerates. The commits do not check what the compare or an
-// earlier boundary covers, a delegated transition checks its predecessor's cancellation, bound call and attempt-level
-// facts only where its entries list them, and a parent transition does not check delegated facts at all.
-const unchecked: [boundary: string, fact: string][] = [
-  // `progress` runs for a delegated transition without the checks that `reserve-ready` makes on the predecessor.
-  ["progress", "predecessor-held"], ["progress", "predecessor-deleted"],
-  // Archive intent is checked before the commits, not in them.
-  ["reserve", "intent"], ["dispatch", "intent"], ["clear", "intent"],
-  // Quarantine has no explicit pre-dispatch check for a parent transition, and none before the executor's submission.
-  ["launch", "quarantined"], ["submit", "quarantined"], ["unbound", "quarantined"],
-  // Saved denial and pending decisions are checked before the commits, never in them.
-  ["reserve", "denied"], ["dispatch", "denied"], ["clear", "denied"],
-  ["reserve", "decision"], ["dispatch", "decision"], ["clear", "decision"],
-  // Pre-dispatch checks that an accepted outcome exists, not that it is the exact one the advance read.
-  ["delegated-launch", "acceptance-replaced"], ["dispatch", "acceptance-replaced"],
-  // The successor's grant and the submission's delegated reason are checked only before dispatch.
-  ["dispatch", "no-grant"], ["clear", "no-grant"], ["dispatch", "not-delegated"],
-];
-const replaceAcceptance = (w: World) => { w.row.acceptances = w.row.acceptances.map((a: Loose) => ({ ...a, fingerprint: "replaced" })); };
-for (const path of ["parent", "delegated"] as const) {
-  test("a " + path + " transition tolerates the facts its boundaries leave unchecked", async t => {
-    const captured = await baseRows(t, path);
-    const refused: string[] = [];
-    for (const [boundary, fact] of unchecked) {
-      const spec = specs.find(spec => spec.boundary === boundary)!;
-      assert.ok(!spec.entries.some(([name]) => name === fact), boundary + " lists " + fact);
-      if (spec.paths && !spec.paths.includes(path)) continue;
-      const w = world(captured[spec.base], spec.base, path);
-      spec.prepare?.(w);
-      (fact === "acceptance-replaced" ? replaceAcceptance : violate[fact])(w);
-      if (spec.call(w)) refused.push(boundary + " " + fact);
-    }
-    assert.deepEqual(refused, []);
-  });
-}
-
-// The status projection of a full delivery's grant. It shares predicates with the boundaries where they are identical
-// and keeps its own for any completion, launch hold or diagnostic on the current attempt and any decision without
-// `reserved`. It ignores worker deletion, binding and the decisions that block a launching boundary.
+// The status projection of a full delivery's grant. Its terms are named parts of the advance list, and it keeps its own
+// for any completion or diagnostic on the current attempt. Its decision term exempts the hold that the current attempt
+// was reserved to clear. It ignores worker deletion and binding.
 const projection: [label: string, expected: ReturnType<typeof continuation>, change: (w: World) => void][] = [
   ["unbroken", "granted", () => {}],
   ["no request grant", "explicit", w => violate["not-requested"](w)],
@@ -478,11 +523,15 @@ const projection: [label: string, expected: ReturnType<typeof continuation>, cha
   ["diagnostic", "suspended", w => { w.attempt.diagnostic = "refused"; }],
   ["saved denial", "suspended", w => violate.denied(w)],
   ["decision without reservation", "suspended", w => { w.row.decisions = [{ id: "decision", answer: "yes" }]; }],
-  // Projection-only choices: these refuse a launching boundary but not the reported value.
+  ["decision awaiting the owner", "suspended", w => violate.decision(w)],
+  ["decision hold", "suspended", w => { w.row.interrupted = { hold: { id: "hold" } }; }],
+  ["hold the current attempt clears", "granted", w => {
+    w.row.interrupted = { hold: { id: "hold" } };
+    w.row.args.interrupted = { hold: { id: "hold" } };
+  }],
+  // Projection-only choices: these refuse a launching stage but not the reported value.
   ["worker deleted", "granted", w => violate.deleted(w)],
   ["unbound", "granted", w => violate.unbound(w)],
-  ["decision awaiting the owner", "granted", w => violate.decision(w)],
-  ["decision hold", "granted", w => { w.row.interrupted = { hold: { id: "hold" } }; }],
   ["reserved decision", "granted", w => { w.row.decisions = [{ id: "decision", answer: "yes", reserved: { run: "run" } }]; }],
   // Earlier terms win: a closed handoff that was also stopped and cancelled is ended, not revoked or suspended.
   ["closed beats revoked and suspended", "ended", w => { violate.closed(w); violate.stopped(w); violate["no-grant"](w); }],
@@ -497,6 +546,34 @@ test("the status projection reports the grant from its own terms", async t => {
     return label + ": " + continuation(w.row);
   });
   assert.deepEqual(reported, projection.map(([label, expected]) => label + ": " + expected));
+});
+
+// A resume that adopts an interrupted baseline carries the hold it clears until its first clearance resolves it. The
+// projection exempts that hold, as `phaseStep` does, so the grant reads `granted` while no parent action is pending.
+test("the status projection reports the grant across a resume that adopts an interrupted baseline", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  await runPhase(f, handoff, { destination: "iterate", reason: "Accepted", checks: [],
+    findings: [{ location: "proposal.md", evidence: "Missing input", expected: "Record the input" }] });
+  assert.equal(current(f, handoff).args.entry, "revise");
+  const revise = await runPhase(f, handoff);
+  const adopted = { ...f.snapshots.value, implementation: "partial implementation", full: "fixture-adopted" };
+  f.snapshots.value = adopted;
+  revise.h.calls[0].status = "failed";
+  await assert.rejects(f.api.resume("parent", handoff), /pending baseline/i);
+  const held = (await f.api.status("parent", handoff))!;
+  await f.api.adopt("parent", handoff, held.attempt, held.interruptedBaseline!.decisionId, adopted.full);
+  const resumed = await f.reload().resume("parent", handoff);
+  const window = current(f, handoff);
+  assert.ok(window.interrupted?.hold);
+  assert.equal(window.args.interrupted?.hold?.id, window.interrupted.hold.id);
+  assert.equal(window.executions!.at(-1)!.completion, undefined);
+  assert.equal((await f.api.status("parent", handoff))!.execution.continuation, "granted");
+  const review = f.publish(handoff, "Review");
+  await phaseCall(f, review.calls[0].childThreadId!, { action: "begin", handoff, attempt: resumed.attempt, phase: "Review" });
+  assert.equal(current(f, handoff).interrupted?.hold, undefined);
+  assert.equal((await f.api.status("parent", handoff))!.execution.continuation, "granted");
 });
 
 // Sole-dispatch attribution refuses only a conflicting observation. A missing one adds nothing.
@@ -611,4 +688,256 @@ test("a competing turn on a delegated predecessor is the successor's saved begin
   assert.equal(saved.executions!.length, 2);
   assert.equal(saved.writerEvidence.grants.length, 1);
   assert.match(saved.beginRefusal?.error ?? "", /Competing activity on delegated predecessor/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Orderings in which an action's list refuses at an earlier stage than before. Each case asserts the saved row and the
+// dispatch count, which stay as they were, and the parent cases also assert what the caller returns.
+async function acceptedRun(f: ReturnType<typeof harness>, handoff: string) {
+  const { h, thread, r, stage } = await runPhase(f, handoff);
+  await phaseCall(f, thread, { action: "result", handoff, attempt: r.args.attempt, phase: stage, result: next });
+  h.calls[0].status = "succeeded";
+  return completed(f, thread);
+}
+
+test("advance: a delegated predecessor whose worker is deleted during settlement reserves nothing", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  const peer = f.reload();
+  let deleted = false;
+  f.hooks.workerMetadata = async () => {
+    if (deleted) return;
+    deleted = true;
+    await peer.execution.settled({ ...event, outcome: "deleted" });
+  };
+  await f.api.execution.settled(event);
+  const saved = current(f, handoff);
+  assert.ok(deleted);
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.executions!.length, 1);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("advance: an acceptance superseded during settlement returns a report and reserves nothing", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  await f.api.execution.settled(await acceptedRun(f, handoff));
+  let superseded = false;
+  f.hooks.workerMetadata = () => {
+    if (superseded) return;
+    superseded = true;
+    f.store.update(current(f, handoff), row => { row.acceptances = row.acceptances!.map(a => ({ ...a, superseded: true })); });
+  };
+  const reported = await f.api.advance("parent", runId);
+  const saved = current(f, handoff);
+  assert.ok(superseded);
+  assert.equal(reported.state, "completed");
+  assert.equal(reported.submissionDiagnostic, undefined);
+  assert.equal(saved.executions!.length, 1);
+  assert.equal(f.dispatches.length, 1);
+});
+
+// A parent advance whose launch gate refuses leaves a reserved successor. A recovering resume then meets another
+// recoverer's dispatch, written after its own `unbound` check and before its fresh read at `launch`.
+async function recoveredAdvance(t: TestContext, quarantined: boolean) {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  await f.api.execution.settled(await acceptedRun(f, handoff));
+  f.hooks.environment = () => ({ status: "provisioning" });
+  assert.equal((await f.api.advance("parent", runId)).state, "reserved");
+  delete f.hooks.environment;
+  f.expireLease(handoff);
+  let written = false;
+  let permissionReads = 0;
+  f.hooks.execution = (input: { threadId: string }) => { if (written && input.threadId === "parent") permissionReads++; };
+  f.hooks.version = async () => {
+    if (!written) {
+      written = true;
+      f.store.update(current(f, handoff), row => {
+        const e = row.executions!.at(-1)!;
+        e.dispatchedAt = Date.now();
+        e.permissionMode = "auto";
+        row.submission!.state = "dispatching";
+      });
+      if (quarantined) {
+        const row = current(f, handoff);
+        row.quarantine = quarantine;
+        f.db.prepare("UPDATE workflow_handoffs SET body=? WHERE id=?").run(JSON.stringify(row), handoff);
+      }
+    }
+    return "0.52.0";
+  };
+  const reported = await f.reload().resume("parent", handoff);
+  assert.ok(written);
+  return { f, handoff, reported, permissionReads, saved: current(f, handoff) };
+}
+
+test("dispatch: a recoverer whose fresh read shows another recoverer's dispatch reports before qualification", async t => {
+  const { f, reported, permissionReads, saved } = await recoveredAdvance(t, false);
+  assert.equal(reported.state, "held");
+  assert.equal(permissionReads, 0);
+  assert.equal(saved.submission?.state, "dispatching");
+  assert.equal(saved.executions!.length, 2);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("dispatch: a recoverer whose fresh read shows another recoverer's quarantined dispatch reports it held", async t => {
+  const { f, reported, saved } = await recoveredAdvance(t, true);
+  assert.equal(reported.state, "held");
+  assert.equal(saved.quarantine?.reason, "ambiguous-dispatch");
+  assert.equal(saved.executions!.length, 2);
+  assert.equal(f.dispatches.length, 1);
+});
+
+// A delegated successor stays reserved while the launch gate refuses. Its predecessor's worker is then deleted, and a
+// parent resume recovers the reservation after the lease. The delegated launch handler decides, after the launch gate
+// and the permission-mode read, and saves its refusal as the attempt's diagnostic.
+for (const variant of ["delegation", "gate", "permission"] as const)
+test("dispatch: recovery of a delegated reservation with a deleted predecessor and " +
+    { delegation: "a passing gate", gate: "a refusing gate", permission: "a changed permission mode" }[variant] +
+    " saves " + { delegation: "the delegation refusal", gate: "the gate refusal", permission: "a rejected completion" }[variant], async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  f.hooks.snapshot = async () => {
+    f.hooks.environment = () => ({ status: "provisioning" });
+    delete f.hooks.snapshot;
+    return f.snapshots.value;
+  };
+  await f.api.execution.settled(event);
+  assert.equal(current(f, handoff).submission?.state, "reserved");
+  await f.reload().execution.settled({ ...event, outcome: "deleted" });
+  f.expireLease(handoff);
+  if (variant !== "gate") delete f.hooks.environment;
+  if (variant === "permission")
+    f.hooks.execution = () => ({ model: "gpt-6.2-sol", reasoningLevel: "medium", permissionMode: "full" });
+  const recovered = f.reload().resume("parent", handoff);
+  const gate = "The pinned environment is not ready. Nothing is dispatched.";
+  const changed = "The requested spawn permission mode differs from the delegated predecessor.";
+  if (variant === "delegation")
+    await assert.rejects(recovered, error => error instanceof EvidenceConflict && /^No current delegation from loop_/.test(error.message));
+  else assert.deepEqual((({ state, submissionDiagnostic }) => ({ state, submissionDiagnostic }))(await recovered),
+    { state: variant === "gate" ? "reserved" : "rejected", submissionDiagnostic: variant === "gate" ? gate : changed });
+  const saved = current(f, handoff);
+  const successor = saved.executions![1];
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.submission?.state, "reserved");
+  assert.equal(successor.completion?.kind, variant === "permission" ? "rejected" : undefined);
+  if (variant === "delegation") assert.match(successor.diagnostic ?? "", /^Error: No current delegation from loop_/);
+  else assert.equal(successor.diagnostic, variant === "gate" ? gate : changed);
+  assert.equal(f.dispatches.length, 1);
+});
+
+// A delegated successor whose predecessor's worker was deleted after dispatch. Its first begin is a new clearance, which
+// the clearance entries refuse on the row the call read, before any BB read of that begin.
+test("clear: the first begin of a delegated successor whose predecessor was deleted is refused before its BB reads", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  await f.api.execution.settled(event);
+  assert.equal(f.dispatches.length, 2);
+  await f.reload().execution.settled({ ...event, outcome: "deleted" });
+  let reads = 0;
+  f.hooks.workerMetadata = () => { reads++; };
+  const predecessor = current(f, handoff).executions![0].id;
+  await assert.rejects(runPhase(f, handoff),
+    error => error instanceof EvidenceConflict && error.message === "No current delegation from " + predecessor);
+  const saved = current(f, handoff);
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.beginRefusal?.error, "No current delegation from " + predecessor);
+  assert.equal(saved.clearance, undefined);
+  assert.equal(saved.writerEvidence.grants.length, 1);
+  assert.equal(saved.executions!.length, 2);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(reads, 0);
+});
+
+// The clearance entries apply only to a new clearance, so predecessor cleanup never refuses a successor's later calls.
+test("clear: deleting a delegated predecessor's worker after the successor's clearance does not refuse its result", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  await f.api.execution.settled(event);
+  const r = current(f, handoff);
+  const thread = f.publish(handoff, "Apply").calls[0].childThreadId!;
+  await phaseCall(f, thread, { action: "begin", handoff, attempt: r.args.attempt, phase: "Apply" });
+  if (r.skills.Apply) await phaseCall(f, thread, { action: "opened", handoff, attempt: r.args.attempt, phase: "Apply" });
+  assert.equal(current(f, handoff).writerEvidence.grants.length, 2);
+  await f.reload().execution.settled({ ...event, outcome: "deleted" });
+  await phaseCall(f, thread, { action: "result", handoff, attempt: r.args.attempt, phase: "Apply", result: next });
+  const saved = current(f, handoff);
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.acceptances!.length, 2);
+  assert.equal(f.dispatches.length, 2);
+});
+
+// `live` evaluates the live-call entries for the call's attempt, phase and thread. A call that names another attempt or
+// phase, or comes from a thread that is not the attached worker, is refused with the form that entry maps to.
+test("clear: a phase call for another attempt, another phase or from another thread is refused", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", request))!;
+  const r = current(f, handoff);
+  const stage = r.executions![0].phase;
+  const thread = f.publish(handoff, stage).calls[0].childThreadId!;
+  const begin = { action: "begin", handoff, attempt: r.args.attempt, phase: stage };
+  await assert.rejects(phaseCall(f, thread, { ...begin, attempt: "another-attempt" }),
+    /^Error: Wait read-only for a current, bound Loop submission\.$/);
+  await assert.rejects(phaseCall(f, thread, { ...begin, phase: stage === "Archive" ? "Apply" : "Archive" }),
+    /^Error: Phase differs from the current Loop assignment\.$/);
+  await assert.rejects(phaseCall(f, "child-another-worker", begin),
+    /^Error: Wait read-only for a current, verified Loop attachment\.$/);
+  const granted = current(f, handoff).writerEvidence.grants.length;
+  await phaseCall(f, thread, begin);
+  assert.equal(current(f, handoff).writerEvidence.grants.length, granted + 1);
+});
+
+// A repeated begin on a recorded clearance grants nothing new, so it skips the clearance entries and a deleted
+// predecessor does not refuse it.
+test("clear: a repeated begin of a delegated successor after its clearance is not refused for a deleted predecessor", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff } = (await f.api.start("parent", grant))!;
+  const event = await acceptedRun(f, handoff);
+  await f.api.execution.settled(event);
+  const r = current(f, handoff);
+  const thread = f.publish(handoff, "Apply").calls[0].childThreadId!;
+  const begin = { action: "begin", handoff, attempt: r.args.attempt, phase: "Apply" };
+  await phaseCall(f, thread, begin);
+  assert.equal(current(f, handoff).writerEvidence.grants.length, 2);
+  await f.reload().execution.settled({ ...event, outcome: "deleted" });
+  await phaseCall(f, thread, begin);
+  const saved = current(f, handoff);
+  assert.equal(saved.executions![0].workerDeleted, true);
+  assert.equal(saved.beginRefusal, undefined);
+  assert.equal(saved.writerEvidence.grants.length, 2);
+});
+
+// A recoverer wins a reserved, never dispatched attempt only after the reserver's lease ends. `unbound` refuses before
+// the recoverer qualifies anything, so an unexpired lease costs no BB read and dispatches nothing.
+test("dispatch: a recoverer does not qualify or dispatch a reservation before its lease ends", async t => {
+  const f = harness(t);
+  f.hooks.send = () => {};
+  const { handoff, runId } = (await f.api.start("parent", request))!;
+  await f.api.execution.settled(await acceptedRun(f, handoff));
+  f.hooks.environment = () => ({ status: "provisioning" });
+  assert.equal((await f.api.advance("parent", runId)).state, "reserved");
+  delete f.hooks.environment;
+  let versionReads = 0;
+  f.hooks.version = async () => { versionReads++; return "0.52.0"; };
+  const waiting = await f.reload().resume("parent", handoff);
+  assert.equal(waiting.state, "reserved");
+  assert.equal(versionReads, 0);
+  assert.equal(f.dispatches.length, 1);
+  f.expireLease(handoff);
+  await f.reload().resume("parent", handoff);
+  assert.ok(versionReads > 0);
+  assert.equal(f.dispatches.length, 2);
 });
