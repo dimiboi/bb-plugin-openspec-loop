@@ -187,9 +187,11 @@ function verifyRetryInputs(r: Handoff, current: Evidence, fingerprint: string | 
     throw new Error("Verify-only resume requires an independently reviewed plan on the current main specs.");
 }
 
+// BB leaves a worker in `error/error` after a failed turn or a proven restart interruption. Neither proves settlement.
 function settledWorker(status: string, display: string | undefined, archivedAt: number | null | undefined,
-  failed = false) {
-  return (status === "idle" && display === "idle") || (failed && status === "error" && display === "error");
+  completion?: PhaseExecution["completion"]) {
+  const errored = completion?.kind === "failed" || (completion?.kind === "interrupted" && !!completion.restart);
+  return (status === "idle" && display === "idle") || (errored && status === "error" && display === "error");
 }
 
 const activeWorker = (status: string, display: string | undefined) =>
@@ -967,14 +969,16 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     return { action: "proceed" } as const;
   }
   async function checkCleanup(r: Handoff, e: PhaseExecution, thread: Awaited<ReturnType<typeof bb.sdk.threads.get>>) {
-    if (!settledWorker(thread.status, thread.runtime?.displayStatus, thread.archivedAt, e.completion?.kind === "failed") ||
+    if (!settledWorker(thread.status, thread.runtime?.displayStatus, thread.archivedAt, e.completion) ||
         thread.activeBackgroundAgentCount !== 0)
       throw new Error("BB worker is still active");
     await checkQueuedWork(thread);
     if ((await bb.sdk.threads.interactions.list({ threadId: thread.id })).length)
       throw new Error("BB worker still has an interaction");
     await checkBackgroundTasks(thread.id);
-    await checkCommands(r, e, thread.id);
+    const { dispatch } = await checkCommands(r, e, thread.id);
+    if (e.completion?.restart && !isDeepStrictEqual(dispatch.completion?.restart, e.completion.restart))
+      throw new Error("BB restart evidence changed for the interrupted Loop worker " + thread.id);
     await checkProcesses(r);
     const current = await execution.verifyWorker(r, e, thread.id);
     if (current.updatedAt !== thread.updatedAt || current.status !== thread.status || current.archivedAt !== thread.archivedAt ||
@@ -1077,7 +1081,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if (observed.length) await checkBackgroundTasks(id, observed);
     const unproven = counts.find(({ count }) => count !== 0);
     if (unproven) throw new Error("Background task coverage unavailable: " + unproven.label + unproven.count);
-    if (!settledWorker(status, runtime?.displayStatus, archivedAt, e.completion?.kind === "failed")) {
+    if (!settledWorker(status, runtime?.displayStatus, archivedAt, e.completion)) {
       const message = "worker is not settled (" + status + "/" + runtime?.displayStatus + ")";
       throw activeWorker(status, runtime?.displayStatus) ? new Settling(message) : new Error(message);
     }
@@ -1093,8 +1097,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       return;
     }
     const child = await execution.verifyWorker(r, e, workerId);
-    const failed = e.completion.kind === "failed";
-    if (!settledWorker(child.status, child.runtime?.displayStatus, child.archivedAt, failed)) {
+    if (!settledWorker(child.status, child.runtime?.displayStatus, child.archivedAt, e.completion)) {
       const message = "worker is not settled (" + child.status + "/" + child.runtime?.displayStatus + ")";
       throw activeWorker(child.status, child.runtime?.displayStatus) ? new Settling(message) : new Error(message);
     }
@@ -1114,11 +1117,13 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       e.completion.queueId === e.attachment?.queueId && !dispatch.observation;
     if (!queuedCancellation && (!dispatch.completion || dispatch.completion.requestId !== e.completion.requestId ||
         dispatch.completion.turnId !== e.completion.turnId || dispatch.completion.kind !== e.completion.kind ||
-        dispatch.completion.at !== e.completion.at))
+        dispatch.completion.at !== e.completion.at ||
+        // A saved restart must still be proved by the retained history. Late restart evidence cannot add one.
+        (e.completion.restart && !isDeepStrictEqual(dispatch.completion.restart, e.completion.restart))))
       throw new Error("Missing or conflicting terminal outcome for the original BB request");
     const checked = queuedCancellation ? undefined : await checkDispatches(bb.sdk, workerId, events, bb.pluginId);
     const fresh = await execution.verifyWorker(r, e, workerId);
-    if (!settledWorker(fresh.status, fresh.runtime?.displayStatus, fresh.archivedAt, failed) || fresh.activeBackgroundAgentCount !== 0)
+    if (!settledWorker(fresh.status, fresh.runtime?.displayStatus, fresh.archivedAt, e.completion) || fresh.activeBackgroundAgentCount !== 0)
       throw new Error("BB worker state changed during dispatch verification");
     if (checked?.possibleContinuation && fresh.archivedAt == null)
       throw new Error("Unresolved host-daemon restart continuation");
@@ -2319,7 +2324,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   return {
     start,
     observeWorkerPurge,
-    execution: { delivery: execution.delivery, active: execution.active, details: execution.details, cancelExternal: execution.cancelExternal, settled: execution.settled },
+    execution: { delivery: execution.delivery, active: execution.active, details: execution.details, cancelExternal: execution.cancelExternal, settled: execution.settled, recover: execution.recover },
     prepare,
     preparationStatus,
     release(owner: string, id: string) {

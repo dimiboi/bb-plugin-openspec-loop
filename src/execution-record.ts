@@ -134,6 +134,8 @@ export interface PhaseExecution {
     queueId?: string;
     error?: string;
     providerCause?: string;
+    // An `interrupted` turn that BB history ties to a server or host-daemon restart, read with the completion.
+    restart?: { reason: "server-restarted" | "host-daemon-restarted"; seq: number };
   };
   // Once the live refusal clears, keep it only as a diagnostic on its execution.
   beginRefusal?: Handoff["beginRefusal"];

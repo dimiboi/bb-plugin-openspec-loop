@@ -54,4 +54,8 @@ export default function plugin(bb: BbPluginApi) {
   bb.agents.configure(ctx => agentConfiguration(ctx, bb.pluginId));
   bb.events.on("experimental_thread.settled", api.execution.settled);
   bb.experimental_hooks.on("thread.delete_finalize", api.observeWorkerPurge);
+  // Register the live listener first, then inspect once for completions that a restart may have lost.
+  const unloaded = new AbortController();
+  bb.onDispose(() => unloaded.abort());
+  void api.execution.recover(unloaded.signal).catch(error => bb.log.warn("Loop load recovery failed: " + error));
 }
