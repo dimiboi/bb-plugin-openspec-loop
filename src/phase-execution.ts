@@ -199,23 +199,23 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       if (v.attachment) {
         // Status may have bound this worker and seen more of the same turn.
         // Check the launch read against the merged proof without downgrading it.
-        const confirmed = dispatch.original ? confirmsOriginal(dispatch.original, v.dispatch)
+        const matches = dispatch.original ? confirmsOriginal(dispatch.original, v.dispatch)
           : attributed && queueId === v.attachment.queueId;
-        if (originalAcknowledgement && v.launchHeld === "inspection" && confirmed &&
+        if (originalAcknowledgement && v.continuePhases && !v.launchHeld && !v.attachment.confirmed && matches &&
             v.dispatchObservation?.kind !== "conflict" &&
             !row.closed && !row.ownerStopped && !row.quarantine && !v.cancellation && !v.workerDeleted &&
             currentExecution(row)?.id === v.id) {
-          delete v.launchHeld;
+          v.attachment.confirmed = true;
           return true;
         }
         return observed;
       }
       if (!attributed ||
           (cancellationOnly && (!row.ownerStopped || row.closed || currentExecution(row)?.id !== v.id))) return observed;
-      v.attachment = { workerId, at: Date.now(), ...(queueId && { queueId }) };
       // Recovery can bind the original worker, but cannot renew permission
       // for that worker's completion to launch a successor.
-      if (v.continuePhases && !originalAcknowledgement) v.launchHeld ??= "inspection";
+      v.attachment = { workerId, at: Date.now(), ...(queueId && { queueId }),
+        ...(v.continuePhases && originalAcknowledgement && { confirmed: true as const }) };
       delete v.diagnostic;
       if (!row.closed && currentExecution(row)?.id === v.id) {
         if (row.quarantine) row.quarantine.restored = { at: Date.now(), evidence: "Verified exact BB worker " + workerId };

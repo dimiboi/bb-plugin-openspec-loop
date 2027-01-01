@@ -115,7 +115,8 @@ export interface PhaseExecution {
   dispatchedAt?: number;
   // The direct SDK reply and verified attachment are separate facts.
   acknowledgedWorker?: string;
-  attachment?: { workerId: string; at: number; queueId?: string };
+  // `confirmed`: on an attempt carrying a grant, the original launch's own read matched this binding.
+  attachment?: { workerId: string; at: number; queueId?: string; confirmed?: true };
   // The original attribution anchors historical settlement and progress reporting.
   dispatch?: OriginalDispatch;
   dispatchObservation?: DispatchObservation;
@@ -123,8 +124,8 @@ export interface PhaseExecution {
   // Deletion rules out a live target. Settlement requires independent teardown proof.
   workerDeleted?: true;
   diagnostic?: string;
-  // Only the original acknowledgement can confirm a concurrent inspection's binding.
-  launchHeld?: true | "inspection";
+  // The launch is unproven: its acknowledgement or verification failed.
+  launchHeld?: true;
   completion?: {
     kind: "completed" | "failed" | "interrupted" | "cancelled" | "deleted" | "rejected";
     at: number;

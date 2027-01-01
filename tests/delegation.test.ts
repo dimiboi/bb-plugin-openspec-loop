@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import { loopCommand } from "../src/cli.ts";
 import { EvidenceConflict } from "../src/handoffs.ts";
+import { launchUnconfirmed } from "../src/transition-policy.ts";
 import { current, harness, lifecycleEvents, phaseCall, request, runPhase, target } from "./fixtures/workflow-harness.ts";
 
 const grant = { ...request, continuePhases: true };
@@ -184,7 +185,8 @@ for (const timing of ["during", "after", "earlier request", "conflicting request
     assert.equal(saved.dispatch?.turnId, "spawn-turn");
     if (timing === "conflicting request") {
       assert.equal(saved.dispatchObservation?.kind, "conflict");
-      assert.ok(saved.launchHeld);
+      assert.ok(launchUnconfirmed(saved));
+      assert.equal(saved.launchHeld, undefined);
       await assert.rejects(runPhase(f, handoff), /conflict|dispatch|evidence/i);
       assert.equal(f.dispatches.length, 1);
       return;
@@ -195,7 +197,7 @@ for (const timing of ["during", "after", "earlier request", "conflicting request
     await peer.execution.settled(event);
     await f.api.execution.settled(event);
     const attempts = current(f, handoff).executions!;
-    assert.equal(!!attempts[0].launchHeld, held);
+    assert.equal(launchUnconfirmed(attempts[0]), held);
     assert.equal(attempts[0].notice?.state, held ? "sent" : "delegated");
     assert.deepEqual(attempts.map(e => e.trigger), held ? ["start"] : ["start", "delegated"]);
     assert.equal(f.dispatches.length, held ? 1 : 2);

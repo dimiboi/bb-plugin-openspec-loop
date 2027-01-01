@@ -474,6 +474,37 @@ actionTable({
     call: w => mayTrigger(w.row, w.attempt, w.archivedAt) ? undefined : { fact: w.broken!, form: "skip" } }],
 });
 
+// A delegated transition is held while the original launch has not confirmed the attempt's attachment, as it is while a
+// failed launch holds the attempt. The captured rows carry the original launch's own confirmation, so the case removes it.
+test("an attached attempt with a grant and no confirmation refuses as held at advance, dispatch and clearance", async t => {
+  const { completed, reserved, dispatched } = await baseRows(t, "delegated");
+  const unconfirmed = (row: Handoff) => {
+    const w = world(row, row === completed ? "completed" : row === reserved ? "reserved" : "dispatched", "delegated");
+    assert.equal(w.prior.continuePhases, true);
+    assert.equal(w.prior.attachment.confirmed, true);
+    return w;
+  };
+  const advance = (w: World) => mayAdvance(w.row, w.run, w.by, "reserve", reserveForms.delegated as Forms<string>, w.acceptance);
+  const dispatch = (w: World) => mayDispatch(w.row, "delegated-launch", dispatchForms["delegated-launch"] as Forms<string>,
+    { expired: false, now: w.now });
+  const clear = (w: World) => mayClear(w.row, "clear", clearCommitForms, { input: w.input, worker: w.worker });
+  const cases: [string, Handoff, (w: World) => { fact: string; form: string } | undefined, string][] = [
+    ["advance", completed, advance, "held"], ["dispatch", reserved, dispatch, "predecessor-held"],
+    ["clearance", dispatched, clear, "predecessor-held"],
+  ];
+  for (const [name, row, call, fact] of cases) {
+    const w = unconfirmed(row);
+    assert.equal(call(w), undefined, name + " passes the confirmed row");
+    delete w.prior.attachment.confirmed;
+    assert.deepEqual(call(w), { fact, form: "delegation" }, name);
+  }
+  // A parent advance has no grant to prove.
+  const parent = unconfirmed(completed);
+  delete parent.prior.attachment.confirmed;
+  parent.by = "parent";
+  assert.equal(mayAdvance(parent.row, parent.run, parent.by, "reserve", reserveForms.parent as Forms<string>, parent.acceptance), undefined);
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The reservation callback lets a restored quarantine resume, so only the policy refuses one that lands in the commit.
 test("reservation commit refuses a quarantine that was restored concurrently", async t => {
