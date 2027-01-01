@@ -34,7 +34,7 @@ Each numbered task is one commit. Every task runs locally, so the change is arch
 
 ## 4. Removal pass
 
-- [ ] 4.1 Remove each term of `launchUnconfirmed` and each condition under which `attach` writes `confirmed`, one at a time, and run F with its per-test timeout. Record the test that fails. Compare the outcome with the design's table: a removal the design expects to be pinned that fails no test gets a test in the same commit, and the others are listed in the pull request with the design's reason. (AC4; F)
+- [x] 4.1 Remove each term of `launchUnconfirmed` and each condition under which `attach` writes `confirmed`, one at a time, and run F with its per-test timeout. Record the test that fails. Compare the outcome with the design's table: a removal the design expects to be pinned that fails no test gets a test in the same commit, and the others are listed in the pull request with the design's reason. (AC4; F)
 
 ## 5. Verification
 
