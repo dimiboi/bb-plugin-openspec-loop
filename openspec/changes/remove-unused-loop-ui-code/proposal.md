@@ -11,7 +11,7 @@ Loop's delivery widget was adapted from the BB 0.52.0 Workflows app. Comparing t
 - **Per-run refresh tag.** `executionTag` is removed from the contract and from the invalidation in `src/loop.ts`, along with the run ID that the store's change callback in `src/handoffs.ts` passes only for this tag. Every save still invalidates the closeout and owner tags, and `loopDeliveryView` subscribes only to the owner tag.
 - **Unreachable copied components.** `components/ui/prompt-stack-disclosure.tsx` and `components/ui/chrome-style-tokens.ts` are deleted.
 - **Status pill.** `components/ui/workflow-progress.tsx` is trimmed to `WorkflowStatusPill`, its state type and label table. The file keeps its provenance header and notes the trim.
-- **Tests.** Every existing assertion that used a removed method, lookup or tag is ported to `loopDeliveryView`, the owner tag or the saved attempt. No assertion is dropped without an equivalent one. This includes the packaged harness `tests/stock-integration.py`.
+- **Tests.** Every existing assertion that used a removed method, lookup or tag is ported to `loopDeliveryView`, the owner tag or the saved attempt. No assertion is dropped without an equivalent one. The import lines and test-client call sites that the ports need change with them. This includes the packaged harness `tests/stock-integration.py`.
 
 No setting, CLI command, status field, saved record field, operator document or canonical requirement changes. `NOTICE` and `LICENSES/BB-WORKFLOWS.txt` stay accurate as written.
 
