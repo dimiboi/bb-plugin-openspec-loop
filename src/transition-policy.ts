@@ -127,6 +127,12 @@ export function decisionBlockingAttempt(r: Handoff, clearingBaseline?: string) {
   if (awaitingOwner(r.decision)) return r.decision;
 }
 
+// A grant's launch authority is unproven while the launch is held, or while an inspection's binding of an attempt that
+// carries a grant has not been confirmed by the original launch's own read.
+export function launchUnconfirmed(e: PhaseExecution) {
+  return !!e.launchHeld || (e.continuePhases && !!e.attachment && !e.attachment.confirmed);
+}
+
 // Each predicate returns true when its fact refuses the action.
 const facts = {
   // The handoff
@@ -157,7 +163,7 @@ const facts = {
   "not-settled": ({ attempt }: Facts) => !["completed", "failed"].includes(attempt?.completion?.kind as string),
   archive: ({ attempt }: Facts) => attempt?.phase === "Archive",
   "no-grant": ({ attempt }: Facts) => !attempt?.continuePhases,
-  held: ({ attempt }: Facts) => !!attempt?.launchHeld,
+  held: ({ attempt }: Facts) => !!attempt && launchUnconfirmed(attempt),
   deleted: ({ attempt }: Facts) => !!attempt?.workerDeleted,
   // The fresh thread read at the completion trigger, not a saved field.
   archived: ({ archivedAt }: Facts) => archivedAt != null,
@@ -177,7 +183,7 @@ const facts = {
   "predecessor-missing": ({ prior }: Facts) => !prior,
   "predecessor-unaccepted": ({ row, prior }: Facts) => !prior || !currentAcceptance(row, prior.id),
   "predecessor-no-grant": ({ prior }: Facts) => !prior?.continuePhases,
-  "predecessor-held": ({ prior }: Facts) => !!prior?.launchHeld,
+  "predecessor-held": ({ prior }: Facts) => !!prior && launchUnconfirmed(prior),
   "predecessor-deleted": ({ prior }: Facts) => !!prior?.workerDeleted,
   "predecessor-cancelled": ({ prior }: Facts) => !!prior?.cancellation,
   "predecessor-not-completed": ({ prior }: Facts) => prior?.completion?.kind !== "completed",

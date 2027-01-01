@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import { loopCommand } from "../src/cli.ts";
-import { current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
+import { EvidenceConflict } from "../src/handoffs.ts";
+import { launchUnconfirmed } from "../src/transition-policy.ts";
+import { current, harness, lifecycleEvents, phaseCall, request, runPhase, target } from "./fixtures/workflow-harness.ts";
 
 const grant = { ...request, continuePhases: true };
 const next = { destination: "next", reason: "clean", checks: ["suite"] };
@@ -183,7 +185,8 @@ for (const timing of ["during", "after", "earlier request", "conflicting request
     assert.equal(saved.dispatch?.turnId, "spawn-turn");
     if (timing === "conflicting request") {
       assert.equal(saved.dispatchObservation?.kind, "conflict");
-      assert.ok(saved.launchHeld);
+      assert.ok(launchUnconfirmed(saved));
+      assert.equal(saved.launchHeld, undefined);
       await assert.rejects(runPhase(f, handoff), /conflict|dispatch|evidence/i);
       assert.equal(f.dispatches.length, 1);
       return;
@@ -194,13 +197,167 @@ for (const timing of ["during", "after", "earlier request", "conflicting request
     await peer.execution.settled(event);
     await f.api.execution.settled(event);
     const attempts = current(f, handoff).executions!;
-    assert.equal(!!attempts[0].launchHeld, held);
+    assert.equal(launchUnconfirmed(attempts[0]), held);
     assert.equal(attempts[0].notice?.state, held ? "sent" : "delegated");
     assert.deepEqual(attempts.map(e => e.trigger), held ? ["start"] : ["start", "delegated"]);
     assert.equal(f.dispatches.length, held ? 1 : 2);
     assert.equal(f.notices.length, held ? 1 : 0);
   });
 }
+
+// An inspection binds the worker while the original launch reads its dispatch. The worker's first begin reads that row,
+// and the original launch then confirms the binding before the begin commits. The confirmation changes the compared
+// row, so the begin is refused and grants nothing. A repeated begin is the passing control and is granted once.
+test("the original launch's confirmation of an inspection's binding refuses a begin that read the row before it", async t => {
+  const f = fixture(t);
+  const peer = f.reload();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let begin: Promise<unknown> | undefined;
+  f.hooks.lifecycle = async worker => {
+    delete f.hooks.lifecycle;
+    const id = f.workers.get(worker)!.runId;
+    await peer.status("parent", id);
+    const row = f.store.execution(id)!;
+    const h = f.publish(row.handoff.id, row.attempt.phase);
+    let waited = false;
+    f.hooks.snapshot = async () => {
+      if (!waited) { waited = true; await gate; }
+      return f.snapshots.value;
+    };
+    begin = phaseCall(f, h.calls[0].childThreadId!, { action: "begin", handoff: row.handoff.id,
+      attempt: row.attempt.attempt, phase: row.attempt.phase }).then(() => "granted", (error: unknown) => error);
+    return undefined;
+  };
+  const { handoff } = (await f.api.start("parent", grant))!;
+  release();
+  const outcome = await begin;
+  delete f.hooks.snapshot;
+  const refused = current(f, handoff);
+  assert.ok(outcome instanceof EvidenceConflict);
+  assert.equal(refused.clearance, undefined);
+  assert.equal(refused.writerEvidence.grants.length, 0);
+  assert.equal(f.dispatches.length, 1);
+  const { attempt, phase } = { attempt: refused.args.attempt, phase: refused.executions![0].phase };
+  await phaseCall(f, f.publish(handoff, phase).calls[0].childThreadId!, { action: "begin", handoff, attempt, phase });
+  assert.equal(current(f, handoff).writerEvidence.grants.length, 1);
+  assert.equal(f.dispatches.length, 1);
+});
+
+// The original launch confirms a binding that an inspection made while the launch was reading, but only under its
+// conditions. An inspection reaches the binding only while the row is unattached, so each case starts a read before
+// another read binds the worker. A confirmed attempt lets its completion launch a successor, and an unconfirmed one
+// stays held with the transition left to the parent.
+async function successorCounts(f: Fixture, handoff: string) {
+  const event = await accepted(f, handoff);
+  await f.reload().execution.settled(event);
+  await f.api.execution.settled(event);
+  return { executions: current(f, handoff).executions!.length, dispatches: f.dispatches.length };
+}
+
+const continuation = async (f: Fixture, runId: string) => (await f.reload().status("parent", runId))!.execution.continuation;
+
+test("the original launch's own read that binds and matches lets the completion launch a successor", async t => {
+  const f = fixture(t);
+  const { handoff, runId } = (await f.api.start("parent", grant))!;
+  assert.equal(await continuation(f, runId), "granted");
+  assert.deepEqual(await successorCounts(f, handoff), { executions: 2, dispatches: 2 });
+});
+
+test("an inspection's binding is not confirmed by the original launch's failed read, nor by another inspection", async t => {
+  const f = fixture(t);
+  const [peerA, peerB] = [f.reload(), f.reload()];
+  // During the original launch's read, inspection A starts reading the unattached row and inspection B binds the worker.
+  f.hooks.lifecycle = async worker => {
+    const id = f.workers.get(worker)!.runId;
+    f.hooks.lifecycle = async () => {
+      delete f.hooks.lifecycle;
+      await peerB.status("parent", id);
+      return undefined;
+    };
+    await peerA.status("parent", id);
+    delete f.hooks.lifecycle;
+    throw Error("Original worker history unavailable");
+  };
+  const { handoff, runId } = (await f.api.start("parent", grant))!;
+  assert.equal(current(f, handoff).executions![0].attachment?.workerId, "child-" + current(f, handoff).args.attempt);
+  assert.equal(await continuation(f, runId), "suspended");
+  assert.deepEqual(await successorCounts(f, handoff), { executions: 1, dispatches: 1 });
+});
+
+test("an inspection's binding is not confirmed by an original read that cannot attribute the worker", async t => {
+  const f = fixture(t);
+  const peer = f.reload();
+  // The original read sees only the worker's queued message. During it an inspection binds from the observed dispatch.
+  f.hooks.lifecycle = () => [];
+  f.hooks.queue = async worker => {
+    delete f.hooks.queue;
+    delete f.hooks.lifecycle;
+    const spawned = f.workers.get(worker)!;
+    await peer.status("parent", spawned.runId);
+    return [{ id: "fixture-queue", threadId: worker, originPluginId: f.bb.pluginId, payload: { kind: "inline" },
+      ...spawned.execution, content: [{ type: "text", text: spawned.prompt, mentions: [] }] }];
+  };
+  const { handoff, runId } = (await f.api.start("parent", grant))!;
+  assert.ok(current(f, handoff).executions![0].attachment);
+  assert.equal(await continuation(f, runId), "suspended");
+  assert.deepEqual(await successorCounts(f, handoff), { executions: 1, dispatches: 1 });
+});
+
+test("an inspection's binding is not confirmed while the merged dispatch observation conflicts", async t => {
+  const f = fixture(t);
+  const peer = f.reload();
+  // The original read matches the request and turn but sees the accepted-input event at a later position.
+  f.hooks.lifecycle = async worker => {
+    delete f.hooks.lifecycle;
+    await peer.status("parent", f.workers.get(worker)!.runId);
+    f.hooks.rewriteEvents = ({ rows }) => {
+      delete f.hooks.rewriteEvents;
+      return rows.map(row => row.type === "turn/input/accepted" ? { ...row, seq: row.seq + 10 } : row);
+    };
+    return undefined;
+  };
+  const { handoff, runId } = (await f.api.start("parent", grant))!;
+  assert.equal(current(f, handoff).executions![0].dispatchObservation?.kind, "conflict");
+  assert.equal(await continuation(f, runId), "suspended");
+  await assert.rejects(runPhase(f, handoff), /Missing or conflicting BB dispatch evidence/);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("an inspection's binding is not confirmed after the worker's deletion is recorded without a completion", async t => {
+  const f = fixture(t);
+  const peer = f.reload();
+  // The purge is recorded while the original read is in flight, and later thread lookups fail with another error than
+  // "not found", so no deleted completion is written and the original read still matches.
+  f.hooks.lifecycle = async worker => {
+    delete f.hooks.lifecycle;
+    await peer.status("parent", f.workers.get(worker)!.runId);
+    await peer.observeWorkerPurge({ threadId: worker, projectId: target.projectId });
+    f.hooks.thread = threadId => {
+      if (threadId === worker) throw Error("Lookup unavailable");
+      return undefined;
+    };
+    return undefined;
+  };
+  const { handoff, runId } = (await f.api.start("parent", grant))!;
+  const saved = current(f, handoff).executions![0];
+  assert.equal(saved.workerDeleted, true);
+  assert.equal(saved.completion, undefined);
+  assert.equal(await continuation(f, runId), "suspended");
+});
+
+test("status read during the spawn of a granted attempt reports the grant before any worker is attached", async t => {
+  const f = fixture(t);
+  const seen: { state: string; continuation: string }[] = [];
+  f.hooks.beforeSpawn = async (input: { pluginMetadata: { runId: string } }) => {
+    delete f.hooks.beforeSpawn;
+    const { execution } = (await f.reload().status("parent", input.pluginMetadata.runId))!;
+    seen.push({ state: execution.state, continuation: execution.continuation });
+  };
+  const { handoff } = (await f.api.start("parent", grant))!;
+  assert.deepEqual(seen, [{ state: "dispatching", continuation: "granted" }]);
+  assert.equal(current(f, handoff).executions![0].attachment?.workerId, "child-" + current(f, handoff).args.attempt);
+});
 
 test("passive recovery and late events leave the transition to the parent after a missed callback", async t => {
   const f = fixture(t);
