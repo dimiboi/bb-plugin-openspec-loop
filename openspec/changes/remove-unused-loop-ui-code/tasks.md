@@ -15,7 +15,7 @@ Each numbered task is one commit. Test ports that also pass on the old code come
 
 ## 1. Base
 
-- [ ] 1.1 On the starting revision, run F, `npm test`, `npm run typecheck` and `bb plugin build`, and copy `dist/` to `$TMPDIR` for comparison. Record the counts for the pull request. Expected on Linux with the pinned Node: F passes 408 of 408. `npm test` passes 1364 of 1384, with 20 failures in host, preflight, Git and process tests that the local sandbox limits. (AC1; F, `npm test`)
+- [x] 1.1 On the starting revision, run F, `npm test`, `npm run typecheck` and `bb plugin build`, and copy `dist/` to `$TMPDIR` for comparison. Record the counts for the pull request. Expected on Linux with the pinned Node: F passes 408 of 408. `npm test` passes 1364 of 1384, with 20 failures in host, preflight, Git and process tests that the local sandbox limits. (AC1; F, `npm test`)
 
 ## 2. Remove the unused RPC methods and their lookups
 
@@ -32,7 +32,7 @@ Each numbered task is one commit. Test ports that also pass on the old code come
 
 ## 4. Trim the copied components
 
-- [ ] 4.1 Delete `components/ui/prompt-stack-disclosure.tsx` and `components/ui/chrome-style-tokens.ts`. Trim `components/ui/workflow-progress.tsx` to `WorkflowStatusPillState`, `STATUS_PILL` and `WorkflowStatusPill` with their imports, and add a line under the vendored header saying the file is trimmed to the status pill. Run the reachability check from the design: parse imports from `app.tsx`, `server.ts` and `host.ts`, following `.js`, `.ts`, `.tsx` and extensionless relative specifiers. It should report every `.ts` and `.tsx` file outside `tests/`, `openspec/` and `node_modules/` as reachable. Keep the script out of the repository. (AC3; `npm run typecheck`, `bb plugin types --check`, F)
+- [x] 4.1 Delete `components/ui/prompt-stack-disclosure.tsx` and `components/ui/chrome-style-tokens.ts`. Trim `components/ui/workflow-progress.tsx` to `WorkflowStatusPillState`, `STATUS_PILL` and `WorkflowStatusPill` with their imports, and add a line under the vendored header saying the file is trimmed to the status pill. Run the reachability check from the design: parse imports from `app.tsx`, `server.ts` and `host.ts`, following `.js`, `.ts`, `.tsx` and extensionless relative specifiers. It should report every `.ts` and `.tsx` file outside `tests/`, `openspec/` and `node_modules/` as reachable. Keep the script out of the repository. (AC3; `npm run typecheck`, `bb plugin types --check`, F)
 - [ ] 4.2 Run `bb plugin build` and compare with the base copy. After replacing identifiers of up to three characters, `app.js` differs only by the two removed contract entries. For every class rule missing from `app.css`, confirm that its class name appears in no remaining file under `app.tsx`, `src/`, `components/` or `lib/`, and that no rule is added. Record the byte sizes for the pull request. `dist/` is ignored by Git. (AC1; `bb plugin build`, the comparison)
 
 ## 5. Verification
