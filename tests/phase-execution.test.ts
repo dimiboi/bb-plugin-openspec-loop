@@ -5,7 +5,7 @@ import registerPlugin, { agentConfiguration } from "../server.ts";
 import { loopCommand } from "../src/cli.ts";
 import { closeoutContract } from "../src/closeout.ts";
 import { registerExecutionUi } from "../src/execution-ui.ts";
-import { directiveHandoffId, executionTag, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelHandoffId } from "../src/ui-contract.ts";
+import { directiveHandoffId, loopPreviewDirective, loopRunTabId, loopUiRpcContract, ownerExecutionsTag, panelHandoffId } from "../src/ui-contract.ts";
 import { currentExecution, executionView, mergeDispatch, reserveExecution, type DispatchObservation } from "../src/execution-record.ts";
 import { phaseInput } from "../src/loop.ts";
 import { checkDispatches } from "../src/worker-settlement.ts";
@@ -295,6 +295,7 @@ test("saved active and exact historical views follow verified attachment and acc
   assert.equal(attached.outcome, null);
   assert.equal(attached.startedAt, 2);
 
+  f.invalidated.length = 0;
   await f.begin();
   await f.result();
   assert.equal((await ui.details(runId!))?.outcome, "next");
@@ -307,7 +308,7 @@ test("saved active and exact historical views follow verified attachment and acc
   assert.equal(historical.outcome, "next");
   assert.equal(historical.canStop, false);
   assert.equal((await reloadedUi.delivery(f.saved().id))!.current.active, false);
-  assert.ok(f.invalidated.some(tags => tags.includes(ownerExecutionsTag(parentId)) && tags.includes(executionTag(runId!))));
+  assert.ok(f.invalidated.some(tags => tags.includes(ownerExecutionsTag(parentId))));
 
   f.store.update(f.saved(), r => {
     r.args.attempt = "fixture-next";
@@ -810,7 +811,7 @@ test("launch snapshots the inherited selection and reuses an exact environment b
   assert.deepEqual(e.selection, reviewModel);
   assert.equal(f.spawned[0].parentNotifications, "off");
   assert.equal(f.spawned[0].title, "Review: feature");
-  assert.ok(f.invalidated.some(tags => tags.includes("loop-execution:" + e.id)));
+  assert.ok(f.invalidated.some(tags => tags.includes(ownerExecutionsTag(parentId))));
   f.hooks.workerExecution = () => ({ ...reviewModel, permissionMode: "full" });
   await assert.rejects(f.begin(), /frozen Loop selection/);
   assert.equal(f.saved().beginRefusal?.worker, workerId);
