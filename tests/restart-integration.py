@@ -121,9 +121,9 @@ def gap_facts(instance, owner, run, worker):
     return ended[0]
 
 
-def callback_loss(instance, context, owner, forced):
+def callback_loss(instance, context, owner, forced, delay_notice=False):
     root = instance.root
-    arm(instance, "hold-callback", "hold-notice")
+    arm(instance, "hold-callback", "hold-notice", *(["delay-notice"] if delay_notice else []))
     handoff, run = start_delivery(instance, context)
     first = until(lambda: next((a for a in attempts(instance, owner) if a["runId"] == run and a["workerId"]), None), timeout=30)
     worker = first["workerId"]
@@ -144,6 +144,11 @@ def callback_loss(instance, context, owner, forced):
     assert recovered["completion"]["turnId"] == ended["scope"]["turnId"]
     sent = until(lambda: next((a for a in attempts(instance, owner) if a["runId"] == run
                                and a.get("notice", {}).get("state") == "sent"), None), timeout=30)
+    # BB acknowledges the tell before the passive parent runs its turn, so wait for the parent to observe the notice.
+    if delay_notice:
+        assert not fixture(instance, "notice-held", runId=run), "the parent handled the notice before the barrier"
+        (root / "delay-notice").unlink()
+    until(lambda: fixture(instance, "notice-held", runId=run), timeout=30)
     # Before any command: one notice, held checkout, no successor, and the grant neither used nor revoked.
     assert len(notices(instance, owner, run)) == 1 and len(notices(instance, owner)) == 1
     assert fixture(instance, "notice-held", runId=run) and not fixture(instance, "loop-review-notice")
@@ -273,8 +278,11 @@ def owner_stop(instance, context, owner):
     return dict(revoked=True, parentDriven=True, launches=3)
 
 
-def run(root, case, option, source=REPO):
+def run(root, case, option, source=REPO, delay_notice=False, cleanup=None):
     instance = DisposableBB(root, source, enable_workflows=False, extra_env=packaged_observer(root))
+    if cleanup is not None:  # Keep the teardown evidence when a case fails inside the instance.
+        cleanup.update(instance.cleanup)
+        instance.cleanup = cleanup
     seed(instance.checkout)
     with instance:
         configure_greeting_fixture(instance)
@@ -283,7 +291,7 @@ def run(root, case, option, source=REPO):
         owner, context = start_parent(instance)
         try:
             if case == "callback-loss":
-                evidence = callback_loss(instance, context, owner, forced=option == "forced")
+                evidence = callback_loss(instance, context, owner, forced=option == "forced", delay_notice=delay_notice)
             elif case in ("callback-control", "review-control"):
                 evidence = control(instance, context, owner, "callback" if case == "callback-control" else "review")
             elif case == "interrupted-review":
@@ -291,7 +299,7 @@ def run(root, case, option, source=REPO):
             else:
                 evidence = owner_stop(instance, context, owner)
         finally:
-            for marker in ("pause-first", "hold-notice", "hold-callback", "sdk-read-paused", "pause-sdk-read"):
+            for marker in ("pause-first", "hold-notice", "hold-callback", "delay-notice", "sdk-read-paused", "pause-sdk-read"):
                 (root / marker).unlink(missing_ok=True)
     instance.cleanup["workersStopped"] = disposable_workers_stopped(root)
     assert instance.cleanup == {"portsClosed": True, "servicesStopped": True, "workersStopped": True}, instance.cleanup
@@ -304,13 +312,15 @@ def main(argv=None):
     parser.add_argument("--case", choices=CASES, required=True)
     parser.add_argument("--restart", choices=("orderly", "forced", "reproduce"), default="orderly",
                         help="How callback-loss stops the server. For interrupted-review, reproduce only observes")
+    parser.add_argument("--delay-notice", action="store_true",
+                        help="callback-loss: hold the parent's handling of the notice until the driver has seen it unhandled")
     parser.add_argument("--source", type=Path, default=REPO, help="Loop package source to install")
     args = parser.parse_args(argv)
     cleanup, root = {}, None
     try:
         with tempfile.TemporaryDirectory(prefix="loop-restart-") as temporary:
             root = Path(temporary)
-            result = run(root, args.case, args.restart, args.source)
+            result = run(root, args.case, args.restart, args.source, args.delay_notice, cleanup)
     except Exception as error:
         if root is not None:
             cleanup.setdefault("workersStopped", None)

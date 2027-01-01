@@ -66,7 +66,7 @@ sh tests/pinned-node.sh python3 tests/restart-integration.py --case callback-con
 | `owner-stop` | Owner Stop on the same Review revokes the grant. Nothing launches by itself, and progress after explicit resume needs another parent advance. |
 | `review-control`, `callback-control` | The same pauses end without a restart. Each control shows four launches, three delegated transitions and only the Archive notice. |
 
-Every case asserts closed ports, stopped services and workers, and removal of the scratch directory on success and on failure. Use `--source <directory>` to install another copy of the package, for example an earlier revision for a baseline.
+Every case asserts closed ports, stopped services and workers, and removal of the scratch directory on success and on failure. Add `--delay-notice` to `callback-loss` to hold the passive parent's handling of the notice until the driver has seen BB accept it unhandled. That proves the driver waits for the parent instead of reading its log early. Use `--source <directory>` to install another copy of the package, for example an earlier revision for a baseline.
 
 ## Deterministic trials
 

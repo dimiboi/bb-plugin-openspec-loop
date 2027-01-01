@@ -203,6 +203,7 @@ async function turn(prompt, update, sessionId) {
       }
       // A passive parent observes the notice and issues no Loop command until the driver releases it.
       if (existsSync(join(root, "hold-notice"))) {
+        await hold("delay-notice"); // Optional barrier: BB acknowledges the tell before this turn runs.
         log("notice-held", { runId });
         await hold("hold-notice");
       }
