@@ -77,21 +77,23 @@ No migration is added. Rows saved by the old code carry no `confirmed`, so every
 
 ## Which conditions the tests pin
 
-A removal pass on a scratch prototype removed each term of `launchUnconfirmed` and each condition under which `attach` writes `confirmed`, one at a time, and ran the focused check and the race probe of task 2.1.
+A removal pass on a scratch prototype removed each term of `launchUnconfirmed` and each condition under which `attach` writes `confirmed`, one at a time, and ran the focused check and the race probe of task 2.1. The cases of tasks 2.2 and 2.3 were then run on `main`, on the prototype and on copies with one condition removed.
 
 | Removed | Outcome | Reason when no test fails |
 | --- | --- | --- |
 | `launchHeld` term | 9 policy cases fail | |
 | Unconfirmed-attachment term | "status racing original attachment: conflicting request" and "failed launch check" fail | |
 | `continuePhases` in that term | No test fails | No decision changes: every list that reads `held` or `predecessor-held` refuses an attempt without a grant first (`no-grant`, `predecessor-no-grant`) |
-| `attachment` in that term | No test fails | No decision changes: a completed attempt with a grant is attached |
+| `attachment` in that term | No test fails | None: the status `continuation` of an unattached attempt with a grant, while it is reserved or dispatching, changes from `granted` to `suspended`. Task 2.3 adds the test |
 | Binding branch writes `confirmed` | 391 tests fail | |
 | `originalAcknowledgement` in the binding branch | The race probe and two timings of "status racing original attachment" fail | |
 | `continuePhases` in the binding branch | No test fails | Saved shape only: `confirmed` is not read for an attempt without a grant |
 | Already-attached branch sets `confirmed` | The race probe and two timings of "status racing original attachment" fail | |
 | `continuePhases`, no `launchHeld` or no `confirmed` in the already-attached branch | No test fails | Saved shape only: without a grant `confirmed` is not read, with `launchHeld` the attempt stays held, and a confirmed attachment stays confirmed |
-| `originalAcknowledgement`, the matching read or the conflict observation in the already-attached branch | No test fails | None: each lets an unproven launch confirm. Task 2.2 adds the tests |
-| Open, not stopped, not quarantined, not cancelled, not deleted, current, in the already-attached branch | No test fails | Other facts refuse the same delegated transitions while each condition holds (`closed`, `stopped`, `quarantined`, `predecessor-cancelled`, `deleted`, `moved`). Whether a later state can undo that refusal after a confirmation is not shown |
+| `originalAcknowledgement` or the matching read in the already-attached branch | No test fails | None: each lets an unproven launch confirm, and a completion then launches a successor. Task 2.2 adds the tests |
+| The conflict observation in the already-attached branch | No test fails | None: it changes the status `continuation` from `suspended` to `granted`. A conflict observation already refuses the worker's begin and every delegated transition (`unobserved`, `predecessor-unobserved`). Task 2.2 adds the test |
+| Open, not stopped, not quarantined, not cancelled, current, in the already-attached branch | No test fails | No decision or status value changes. Other facts refuse the same delegated transitions while each condition holds (`closed`, `stopped`, `quarantined`, `cancelled` and `predecessor-cancelled`, `moved`), and the status projection reports `ended`, `revoked` or `suspended` from them. No later state reopens a delegated transition from the confirmed attempt: `closed` and `cancellation` are never cleared; `ownerStopped` and `quarantine` are cleared only by `resume`'s reservation, which makes a new attempt with the `resume` trigger current, and the parent path skips the delegated `predecessor-*` entries; a non-current attempt never becomes current again, and its successor was reserved while it was held, so only by a parent path. The projection reads only the current attempt |
+| Not deleted, in the already-attached branch | No test fails | No decision changes: `workerDeleted` is never cleared, and `deleted` and `predecessor-deleted` refuse the same transitions. The status projection does not read `deleted`, so an attempt whose worker deletion is recorded before its completion could show `granted` instead of `suspended`. Whether the original launch's read can still match after the deletion is not shown. Task 4.1 either tests it or records why the ordering cannot occur |
 
 The conditions of the already-attached branch are the ones that clear `"inspection"` on `main`. Removing each of them from `main` also fails no test, so the gap predates this change.
 
