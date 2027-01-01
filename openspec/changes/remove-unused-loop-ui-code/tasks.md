@@ -37,8 +37,8 @@ Each numbered task is one commit. Test ports that also pass on the old code come
 
 ## 5. Verification
 
-- [ ] 5.1 Run `npm run typecheck`, `bb plugin types --check`, F, `npm test`, `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`, `npm run test:docs:archived`, `bb plugin build` and `openspec validate --all --strict`. Confirm that `npm test` runs 1384 tests and fails only the 20 sandbox-limited tests recorded in 1.1. Confirm that existing test files differ from the base only in the assertions the design lists. Record the results for the pull request. (AC1 to AC4)
-- [ ] 5.2 Run the privacy scan from `AGENTS.md` on each staged diff before committing. (Repository rules)
+- [x] 5.1 Run `npm run typecheck`, `bb plugin types --check`, F, `npm test`, `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`, `npm run test:docs:archived`, `bb plugin build` and `openspec validate --all --strict`. Confirm that `npm test` runs 1384 tests and fails only the 20 sandbox-limited tests recorded in 1.1. Confirm that existing test files differ from the base only in the assertions the design lists. Record the results for the pull request. (AC1 to AC4)
+- [x] 5.2 Run the privacy scan from `AGENTS.md` on each staged diff before committing. (Repository rules)
 
 ## Workflow follow-up
 
