@@ -46,6 +46,8 @@ For a focused check use `sh tests/pinned-node.sh npm run test:stock -- --case de
 
 These focused controls stop at the specified evidence boundary. They make no native Archive invocation. If re-entry fails, preserve the first failure and the held state. Never substitute a generic resume or discard partial work to obtain a pass.
 
+The proposed [BB restart trials](../openspec/specs/bb-test-trials/spec.md#requirement-packaged-recovery-across-bb-restarts) distinguish an interrupted Review from a completed Review whose callback was lost. Record BB events, Loop records, parent notices and worker launches before issuing any parent command. Even a `status` call can recover a missed completion and mask a failed recovery on plugin load.
+
 ## Deterministic trials
 
 The delivery trials install the selected Loop package with Workflows disabled and fail if it attempts to use a Workflows route. A separate [browser control](#rendered-deliveries) enables Workflows to check coexistence. Use the pinned Node version and a full BB app package as described in the [test environment](../CONTRIBUTING.md#test-environment).

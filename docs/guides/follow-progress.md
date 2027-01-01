@@ -37,6 +37,8 @@ bb openspec-loop status <handoff> --json
 bb openspec-loop status <run-id> --json
 ```
 
+If a delivery goes quiet after BB restarts, check the exact run in the owning parent. This can recover a completion that BB saved before Loop received it. For a successful run that still needs a successor, [advance the completed run](#read-completion-and-failure-evidence) during an authorized delivery. A status request alone grants no permission to advance.
+
 For “how's it going?”, give one current progress report and end the turn. For explicit ongoing updates in chat, post the current progress before the first wait. Use a short wait followed by a separate status read. As soon as status shows a requested phase, post it before waiting again, even if `disposition` is still `pending`. After the requested updates, yield to BB's completion notice.
 
 Live [worker](../concepts.md#terms) titles and attempt labels use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair. The owning parent handles archive reconciliation.
@@ -90,6 +92,7 @@ See [Status JSON](../reference/status.md) for field presence and [Close out a ha
 - [Panel Stop](../../openspec/specs/openspec-change-loop/spec.md#requirement-panel-stop-cancels-only-the-current-execution)
 - [Parent-authorized phase transitions](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-authorized-phase-transitions)
 - [Parent completion and advance](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-completion-and-advance)
+- [Recover missed completions on plugin load](../../openspec/specs/openspec-change-loop/spec.md#requirement-recover-missed-completions-on-plugin-load) (proposed)
 - [Exact execution failure attribution](../../openspec/specs/openspec-change-loop/spec.md#requirement-exact-execution-failure-attribution)
 - [Owner-visible closeout and execution status](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-visible-closeout-and-execution-status)
 - [Open handoff closeout card](../../openspec/specs/openspec-change-loop/spec.md#requirement-open-handoff-closeout-card)
