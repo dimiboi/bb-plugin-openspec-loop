@@ -38,7 +38,7 @@ Each numbered task is one commit. Every task runs locally, so the change is arch
 
 ## 5. Verification
 
-- [ ] 5.1 Run the type check, F, `npm test`, the docs test and `openspec validate record-launch-confirmation --strict`. Confirm that `npm test` fails only the 20 sandbox-limited tests of the base, and that the existing test files differ from the base only by additions and the two named assertions. Record the results for the pull request. (AC1; `npm run typecheck`, F, `npm test`, `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`)
+- [x] 5.1 Run the type check, F, `npm test`, the docs test and `openspec validate record-launch-confirmation --strict`. Confirm that `npm test` fails only the 20 sandbox-limited tests of the base, and that the existing test files differ from the base only by additions and the two named assertions. Record the results for the pull request. (AC1; `npm run typecheck`, F, `npm test`, `node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts`)
 
 ## Workflow follow-up
 
