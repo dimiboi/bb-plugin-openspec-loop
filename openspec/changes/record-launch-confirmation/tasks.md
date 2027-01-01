@@ -14,7 +14,7 @@ Each numbered task is one commit. Every task runs locally, so the change is arch
 
 ## 1. Base
 
-- [ ] 1.1 Run F and `npm test` on the starting revision and record the counts for the pull request. Expected on Linux with the pinned Node: F passes 1156 of 1156, and `npm test` passes 1356 of 1376 with 20 failures in host, preflight, Git and process tests that the local sandbox limits. (AC1; F, `npm test`)
+- [x] 1.1 Run F and `npm test` on the starting revision and record the counts for the pull request. Expected on Linux with the pinned Node: F passes 1156 of 1156, and `npm test` passes 1356 of 1376 with 20 failures in host, preflight, Git and process tests that the local sandbox limits. (AC1; F, `npm test`)
 
 ## 2. Pin the race on the current code
 
