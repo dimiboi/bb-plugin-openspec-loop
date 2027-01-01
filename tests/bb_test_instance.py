@@ -317,7 +317,26 @@ class DisposableBB:
         proc = self.server_services.enter_context(service("../server/dist/index.js", [],
             self.server_env, self.root / log, self.server_runtime))
         self.processes.append(proc)
+        self.server_process = proc
         until(self.listening)
+
+    def stop_server(self, forced=False):
+        """Stop only the server, by orderly shutdown or forced termination. The host daemon keeps running."""
+        if forced:
+            os.killpg(self.server_process.pid, signal.SIGKILL)
+            self.server_process.wait(8)
+        self.server_services.close()
+        until(lambda: not self.port_open(self.server), timeout=15)
+
+    def start_server(self):
+        self.launch_server("server-restarted.log")
+        assert until(self.connected_machine)["id"] == self.machine["id"]
+
+    @staticmethod
+    def port_open(number):
+        with socket.socket() as sock:
+            sock.settimeout(.25)
+            return sock.connect_ex(("127.0.0.1", number)) == 0
 
     def restart(self):
         """Restart both services over their existing disposable data."""
