@@ -26,7 +26,7 @@ Each numbered task is one commit. Every task runs locally, so the change is arch
   - **Worker deletion.** During the original launch's read of the worker's events, an inspection binds the worker. Then the worker's purge is recorded through `observeWorkerPurge`, and later thread lookups fail with an error other than "not found", so no `deleted` completion is written. The original read then returns its matching evidence. On the starting revision the saved attempt has `workerDeleted` and no completion, and `continuation` is `suspended`. With the not-deleted condition removed, `continuation` is `granted`. The lookup must fail with another error, because a lookup that reports the thread deleted writes the `deleted` completion and both read `suspended`.
   - **Passing control.** The original launch's own read binds and matches: `continuation` is `granted`, and the completion launches one successor (two executions, two dispatches).
   (AC4; F)
-- [ ] 2.3 In `tests/delegation.test.ts`, read `status` from inside the spawn of a delivery started with the grant, before any worker is attached. The attempt is `dispatching` and `continuation` is `granted`. This passes on the starting revision. After task 3.1, with the `attachment` term removed from `launchUnconfirmed`, it reads `suspended`. (AC1, AC4; F)
+- [x] 2.3 In `tests/delegation.test.ts`, read `status` from inside the spawn of a delivery started with the grant, before any worker is attached. The attempt is `dispatching` and `continuation` is `granted`. This passes on the starting revision. After task 3.1, with the `attachment` term removed from `launchUnconfirmed`, it reads `suspended`. (AC1, AC4; F)
 
 ## 3. Launch confirmation as a fact
 

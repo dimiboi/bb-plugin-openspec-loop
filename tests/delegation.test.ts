@@ -344,6 +344,19 @@ test("an inspection's binding is not confirmed after the worker's deletion is re
   assert.equal(await continuation(f, runId), "suspended");
 });
 
+test("status read during the spawn of a granted attempt reports the grant before any worker is attached", async t => {
+  const f = fixture(t);
+  const seen: { state: string; continuation: string }[] = [];
+  f.hooks.beforeSpawn = async (input: { pluginMetadata: { runId: string } }) => {
+    delete f.hooks.beforeSpawn;
+    const { execution } = (await f.reload().status("parent", input.pluginMetadata.runId))!;
+    seen.push({ state: execution.state, continuation: execution.continuation });
+  };
+  const { handoff } = (await f.api.start("parent", grant))!;
+  assert.deepEqual(seen, [{ state: "dispatching", continuation: "granted" }]);
+  assert.equal(current(f, handoff).executions![0].attachment?.workerId, "child-" + current(f, handoff).args.attempt);
+});
+
 test("passive recovery and late events leave the transition to the parent after a missed callback", async t => {
   const f = fixture(t);
   const { handoff, runId } = (await f.api.start("parent", grant))!;
