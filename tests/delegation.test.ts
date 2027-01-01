@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import { loopCommand } from "../src/cli.ts";
+import { EvidenceConflict } from "../src/handoffs.ts";
 import { current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
 
 const grant = { ...request, continuePhases: true };
@@ -201,6 +202,45 @@ for (const timing of ["during", "after", "earlier request", "conflicting request
     assert.equal(f.notices.length, held ? 1 : 0);
   });
 }
+
+// An inspection binds the worker while the original launch reads its dispatch. The worker's first begin reads that row,
+// and the original launch then confirms the binding before the begin commits. The confirmation changes the compared
+// row, so the begin is refused and grants nothing. A repeated begin is the passing control and is granted once.
+test("the original launch's confirmation of an inspection's binding refuses a begin that read the row before it", async t => {
+  const f = fixture(t);
+  const peer = f.reload();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let begin: Promise<unknown> | undefined;
+  f.hooks.lifecycle = async worker => {
+    delete f.hooks.lifecycle;
+    const id = f.workers.get(worker)!.runId;
+    await peer.status("parent", id);
+    const row = f.store.execution(id)!;
+    const h = f.publish(row.handoff.id, row.attempt.phase);
+    let waited = false;
+    f.hooks.snapshot = async () => {
+      if (!waited) { waited = true; await gate; }
+      return f.snapshots.value;
+    };
+    begin = phaseCall(f, h.calls[0].childThreadId!, { action: "begin", handoff: row.handoff.id,
+      attempt: row.attempt.attempt, phase: row.attempt.phase }).then(() => "granted", (error: unknown) => error);
+    return undefined;
+  };
+  const { handoff } = (await f.api.start("parent", grant))!;
+  release();
+  const outcome = await begin;
+  delete f.hooks.snapshot;
+  const refused = current(f, handoff);
+  assert.ok(outcome instanceof EvidenceConflict);
+  assert.equal(refused.clearance, undefined);
+  assert.equal(refused.writerEvidence.grants.length, 0);
+  assert.equal(f.dispatches.length, 1);
+  const { attempt, phase } = { attempt: refused.args.attempt, phase: refused.executions![0].phase };
+  await phaseCall(f, f.publish(handoff, phase).calls[0].childThreadId!, { action: "begin", handoff, attempt, phase });
+  assert.equal(current(f, handoff).writerEvidence.grants.length, 1);
+  assert.equal(f.dispatches.length, 1);
+});
 
 test("passive recovery and late events leave the transition to the parent after a missed callback", async t => {
   const f = fixture(t);
