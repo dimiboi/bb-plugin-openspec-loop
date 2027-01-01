@@ -81,14 +81,14 @@ A removal pass on a scratch prototype removed each term of `launchUnconfirmed` a
 
 | Removed | Outcome | Reason when no test fails |
 | --- | --- | --- |
-| `launchHeld` term | 9 policy cases fail | |
-| Unconfirmed-attachment term | "status racing original attachment: conflicting request" and "failed launch check" fail | |
+| `launchHeld` term | The policy cases for the term fail | |
+| Unconfirmed-attachment term | "status racing original attachment: conflicting request" and "failed launch check" fail, among other tests | |
 | `continuePhases` in that term | No test fails | No decision changes: every list that reads `held` or `predecessor-held` refuses an attempt without a grant first (`no-grant`, `predecessor-no-grant`) |
 | `attachment` in that term | No test fails | None: the status `continuation` of an unattached attempt with a grant, while it is reserved or dispatching, changes from `granted` to `suspended`. Task 2.3 adds the test |
-| Binding branch writes `confirmed` | 391 tests fail | |
-| `originalAcknowledgement` in the binding branch | The race probe and two timings of "status racing original attachment" fail | |
+| Binding branch writes `confirmed` | Many tests fail | |
+| `originalAcknowledgement` in the binding branch | The race probe and the timings of "status racing original attachment" fail | |
 | `continuePhases` in the binding branch | No test fails | Saved shape only: `confirmed` is not read for an attempt without a grant |
-| Already-attached branch sets `confirmed` | The race probe and two timings of "status racing original attachment" fail | |
+| Already-attached branch sets `confirmed` | The race probe and the timings of "status racing original attachment" fail | |
 | `continuePhases`, no `launchHeld` or no `confirmed` in the already-attached branch | No test fails | Saved shape only: without a grant `confirmed` is not read, with `launchHeld` the attempt stays held, and a confirmed attachment stays confirmed |
 | `originalAcknowledgement` or the matching read in the already-attached branch | No test fails | None: each lets an unproven launch confirm, and a completion then launches a successor. Task 2.2 adds the tests |
 | The conflict observation in the already-attached branch | No test fails | None: it changes the status `continuation` from `suspended` to `granted`. A conflict observation already refuses the worker's begin and every delegated transition (`unobserved`, `predecessor-unobserved`). Task 2.2 adds the test |
