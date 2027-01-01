@@ -2319,7 +2319,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
   return {
     start,
     observeWorkerPurge,
-    execution: { delivery: execution.delivery, active: execution.active, details: execution.details, cancelExternal: execution.cancelExternal, settled: execution.settled },
+    execution: { delivery: execution.delivery, cancelExternal: execution.cancelExternal, settled: execution.settled },
     prepare,
     preparationStatus,
     release(owner: string, id: string) {
