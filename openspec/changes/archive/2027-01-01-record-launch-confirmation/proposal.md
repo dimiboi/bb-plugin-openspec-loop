@@ -29,6 +29,6 @@ None. No requirement or scenario names `launchHeld`, its values or the attachmen
 
 Code changes in `src/execution-record.ts` (`PhaseExecution.launchHeld` and `attachment`), `src/transition-policy.ts` (`launchUnconfirmed`, `held`, `predecessor-held`) and `src/phase-execution.ts` (`attach`). New tests go in `tests/delegation.test.ts` and `tests/transition-policy.test.ts`. Two assertions in `tests/delegation.test.ts` change. No setting, CLI command, status field, operator document or contributor map changes.
 
-A granted delivery saved by the old code suspends at its next completion and needs an explicit parent `advance`, because its attachments carry no `confirmed`. Old loops are abandoned, so no migration is added.
+A granted delivery saved by the old code has attachments that carry no `confirmed`. With no successor in flight, it suspends at its next completion and needs an explicit parent `advance`. With a delegated successor already reserved or dispatched, that successor is refused at its dispatch or its worker's first begin ("No current delegation from …"), including a worker that is already running, and the parent has to recover the delivery. Old loops are abandoned, so no migration is added.
 
 Out of scope: every external read at the reservation, dispatch and clearance boundaries, `resume` and `progress`, settlement, the compare ignore list and its contract cases, archive closeout, decisions, result acceptance, Stop, the UI and any change to delivery authority.

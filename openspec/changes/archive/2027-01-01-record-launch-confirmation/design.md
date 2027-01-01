@@ -73,7 +73,7 @@ Each reachable state maps to one state with the same authority. For an attempt w
 
 ## Saved rows
 
-No migration is added. Rows saved by the old code carry no `confirmed`, so every attached attempt with a grant saved before the upgrade is held, including one the original launch bound. A granted delivery in flight across the upgrade suspends at its next completion and needs an explicit parent `advance`. AGENTS.md treats old loops as abandoned, so this is accepted.
+No migration is added. Rows saved by the old code carry no `confirmed`, so every attached attempt with a grant saved before the upgrade is held, including one the original launch bound. A granted delivery in flight across the upgrade is affected in one of two ways. With no successor in flight, the completed run's transition refuses as `held`: nothing is reserved, `continuation` is `suspended`, and a parent `advance` is needed. With a delegated successor already reserved or dispatched by the old code, the successor is refused as `predecessor-held` at its dispatch or at its worker's first begin with "No current delegation from …". Nothing is granted and `continuation` is `suspended`. The old code granted the same begin, so a worker that is already running is refused mid-phase. No run has completed, so a parent `advance` does not apply, and the parent has to recover the delivery. AGENTS.md treats old loops as abandoned, so this is accepted.
 
 ## Which conditions the tests pin
 
@@ -114,5 +114,5 @@ Only these two, both in `tests/delegation.test.ts`, test "status racing original
 
 - [A new read of `attachment` misses `confirmed`] → `launchUnconfirmed` is the only reader, and the two policy facts call it.
 - [A new writer forgets `confirmed`] → The attempt is held, so the mistake refuses a delegated transition instead of allowing one.
-- [A granted delivery in flight across the upgrade suspends] → It needs one explicit parent `advance`. Old loops are abandoned.
+- [A granted delivery in flight across the upgrade suspends] → With no successor in flight, it needs one explicit parent `advance`. With a delegated successor already reserved or dispatched, the successor is refused at dispatch or first begin and the parent has to recover the delivery. Old loops are abandoned.
 - [Saved shape] → `confirmed` appears only on attachments of attempts that carry a grant. The status output does not expose `attachment` or `launchHeld`.
