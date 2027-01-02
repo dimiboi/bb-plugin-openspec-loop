@@ -67,11 +67,12 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 - **AND** when a request fails before reservation it produces no new attempt or preview
 
 #### Scenario: A reserved attempt has no verified worker
-- **WHEN** an attempt is awaiting attachment, has a proved no-worker rejection or remains held because the original dispatch is uncertain
-- **THEN** its phase shows the saved launch state and available typed reason without presenting an agent, worker link or Stop for that attempt
+- **WHEN** a reserved attempt has no verified worker
+- **THEN** its phase distinguishes ordinary reservation or waiting for attachment, a blocked pre-dispatch check, a proved rejection and an uncertain dispatch with unverified attachment, using saved facts
+- **AND** it shows no agent, worker link or Stop for that attempt
 - **AND** verified late attachment refreshes the same entry, with Stop available only for an eligible current active execution
-- **WHEN** Review requested changes and the Revise launch is rejected
-- **THEN** Review stays open with the reviewer's changes-requested outcome and a separate “Revision couldn’t start” state that calls for parent action
+- **WHEN** Review requested changes and a pre-dispatch launch check blocks the reserved Revise attempt
+- **THEN** Review stays open with “Changes requested” on the reviewer and “Revision blocked before launch” with parent action for the workerless attempt
 
 #### Scenario: A preview survives reload and a later attempt
 - **WHEN** a successor starts or the app reloads
@@ -109,7 +110,7 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 
 #### Scenario: Revisions and repairs remain in one timeline
 - **WHEN** Review leads to Revise and fresh Review, or Verify leads to Repair and fresh Verify
-- **THEN** Review contains the reviewer, reviser and fresh reviewer, and Verify contains the verifier, repair agent and fresh verifier, as each attempt is recorded
+- **THEN** Review contains the reviewer, reviser and fresh reviewer, and Verify contains the verifier, repair agent and fresh verifier, as each attempt is recorded, including an Apply repair that follows another repair
 - **AND** expansion reaches every saved attempt in predecessor order within its heading, with the assigned task, observed timing when known, typed outcome, refusal or later typed blocker, and navigation to any available verified worker
 - **AND** a missing, conflicting or cyclic predecessor makes the affected history visibly incomplete without inventing order or silently substituting current evidence
 
@@ -126,10 +127,11 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 
 #### Scenario: A decision can be answered from the delivery
 - **WHEN** the current delivery needs a human response
-- **THEN** the same widget points the person to the original interaction in the owning parent composer, making its location clear even when direct focus is unavailable
-- **AND** the Answer action provides navigation or guidance only and cannot create, submit or resolve an interaction
+- **THEN** the existing composer form shows the change, phase and question without a visible internal identifier block
+- **AND** targeted Answer guidance or navigation requires the exact current opening in the owning composer. The same decision ID after replacement is insufficient
+- **AND** when the widget cannot verify an exact match it gives neutral composer location guidance without directing the person to a particular form
+- **AND** guidance cannot create, submit or resolve an interaction and adds no live lookup or RPC or exposure of opening or receipt identifiers
 - **AND** the widget distinguishes awaiting input, response received, resolution recorded, resuming, blocked work and completed delivery across reload, preserving the decision history on the original attempt
-- **AND** a stale selection or missing interaction cannot direct the person to answer a different decision
 
 #### Scenario: Follow delegated phases and recovery in one view
 - **WHEN** a delivery progresses by delegation, pauses for a decision, resumes or encounters a launch hold
@@ -140,7 +142,7 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 #### Scenario: The initial Review shows the whole delivery
 - **WHEN** a delivery starts in Review
 - **THEN** chat and the right panel show a segmented progress strip and four collapsible headings in Review, Apply, Verify, Archive order
-- **AND** the active or blocked section opens by default and completed sections can collapse to a short outcome
+- **AND** the active or blocked section opens by default, completed sections collapse by default to a short outcome, and a live refresh preserves manual expansion
 - **AND** later planned work is visible in muted role or task labels, conditional on earlier outcomes, without worker links, timers or speculative revisions, repairs or repeated checks
 - **AND** a bare BB turn completion, failed or blocked launch, or successful result awaiting a gate cannot make the delivery appear successful
 

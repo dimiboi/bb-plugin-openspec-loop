@@ -51,7 +51,7 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 
 #### Scenario: A scripted custom response changes a criterion during Verify
 - **GIVEN** a scripted parent waiting idle on a material Verify choice in disposable packaged BB
-- **WHEN** the browser reloads the owning conversation, follows Answer from the single delivery widget and submits a custom response through the matching composer form
+- **WHEN** the browser reloads the owning conversation and submits a custom response through the matching composer form, using targeted Answer guidance only if the widget verifies the exact current opening, or neutral composer guidance otherwise
 - **THEN** evidence links one scripted submission to the current decision, exact saved response, parent interpretation and scoped resume without a user command, nudge, delivery restart or second widget
 - **AND** the rendered phase rows at the hold and at release match the saved attempts in predecessor order within each heading and navigate to the corresponding verified workers
 - **AND** the trial verifies amended artifacts, fresh independent Review after Revise, Apply revisiting work, fresh independent Verify, one confirmed native archive and checkout release
