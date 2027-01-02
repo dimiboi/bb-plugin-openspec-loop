@@ -16,6 +16,6 @@
 
 ### Progress view acceptance
 
-Review rendered examples of initial Review, blocked revision, active repair and confirmed archive with checkout released. Compare the same blocked state at normal and narrow widths. Check the card, single overall badge, thin unlabelled strip, compact unboxed headings, chevrons, current-row emphasis, short task labels, muted future roles and separate planned recheck row against the representative views in the design. Check that task and status text stay legible at both widths. Judge the visible hierarchy and spacing using the same saved state.
+Compare browser renders of initial Review, blocked revision, active repair and confirmed archive with checkout released side by side with the approved prototype, using matching data, widths and expansion states. Include a narrow view. Check copy, icons, hierarchy, spacing and default disclosures, and record any differences and comparison limits before the PR is ready.
 
 Use focused behavior checks where they cover gaps, including the collapsed parent-wait status, replacement of the planned recheck row by its recorded attempt, and Complete only after both archive confirmation and release. Keep the existing rendered and exact-evidence checks for worker navigation, timing, Stop, decision guidance and closeout.

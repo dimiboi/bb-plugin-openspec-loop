@@ -261,6 +261,7 @@ test("Loop preview and panel parsers bind only exact handoff IDs", () => {
 
 test("saved active and exact historical views follow verified attachment and acceptance", async t => {
   const f = fixture(t);
+  f.hooks.execution = () => ({ model: "claude-opus-5-5", reasoningLevel: reviewModel.reasoningLevel, permissionMode });
   const reached = deferred(), release = deferred();
   f.controls.reply = async () => { reached.done(); await release.promise; };
   const launch = f.api.start(parentId, request);
@@ -272,6 +273,7 @@ test("saved active and exact historical views follow verified attachment and acc
     const pending = (await ui.details(runId))!;
     assert.equal(pending.state, "dispatching");
     assert.equal(pending.workerId, null);
+    assert.equal(pending.modelLabel, undefined);
     assert.equal(pending.canStop, false);
     assert.equal(pending.active, true);
     assert.deepEqual((await ui.delivery(f.saved().id))!.current, pending);
@@ -290,6 +292,7 @@ test("saved active and exact historical views follow verified attachment and acc
   assert.equal("previewDirective" in receipt && receipt.previewDirective, loopPreviewDirective(receipt.handoff));
   const attached = (await ui.details(runId!))!;
   assert.equal(attached.state, "running");
+  assert.equal(attached.modelLabel, "Opus 5.5");
   assert.equal(attached.workerId, workerId);
   assert.equal(attached.canStop, true);
   assert.equal(attached.outcome, null);
@@ -304,6 +307,7 @@ test("saved active and exact historical views follow verified attachment and acc
   const reloadedUi = uiClient(f.reload(), f.store);
   const historical = (await reloadedUi.details(runId!))!;
   assert.equal(historical.state, "completed");
+  assert.equal(historical.modelLabel, undefined);
   assert.equal(historical.workerId, workerId);
   assert.equal(historical.outcome, "next");
   assert.equal(historical.canStop, false);

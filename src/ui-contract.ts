@@ -49,6 +49,7 @@ const runView = z.object({
   title: z.string(),
   state: runState,
   active: z.boolean(),
+  modelLabel: z.string().optional(),
   canStop: z.boolean(),
   workerId: threadIdSchema.nullable(),
   workerDeleted: z.boolean(),

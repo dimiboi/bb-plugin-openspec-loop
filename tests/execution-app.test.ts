@@ -101,6 +101,8 @@ test("Loop delivery preview, composer and action tab", async t => {
       return next(specifier, context);
     },
     load(url, context, next) {
+      if (url === new URL("../src/execution-app.css", import.meta.url).href)
+        return { format: "module", source: "", shortCircuit: true };
       if (!url.startsWith(sourceRoot) || url.includes("/node_modules/") || !url.endsWith(".tsx"))
         return next(url, context);
       const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
@@ -313,9 +315,17 @@ test("Loop delivery preview, composer and action tab", async t => {
     }]);
     // The composer route used no chat message or delivery read.
     assert.ok(reads.every(read => read.method === "closeout"));
-    assert.match(panel(), /Implement change.*Running/s);
-    preview();
-    click("Open in right panel");
+    assert.match(panel(), /Running.*Implement change/s);
+    const opener = (markup: string) => {
+      const dom = createWindow(markup).document;
+      const button = dom.querySelector<HTMLButtonElement>("header button[data-loop-open-panel]")!;
+      return { label: button.getAttribute("aria-label"), text: button.textContent };
+    };
+    value = delivery({ ...running, change: "second-feature" });
+    assert.deepEqual(opener(preview()), { label: "second-feature · Open in right panel", text: "second-feature" });
+    value = delivery(running, [completed, running]);
+    assert.deepEqual(opener(preview()), { label: "feature · Open in right panel", text: "feature" });
+    click("feature · Open in right panel");
     assert.deepEqual(opens[1], opens[0]);
     assert.equal(panel("wfr_other"), '<p role="alert">Open a Loop delivery from its preview or progress card.</p>');
     rows = [];
@@ -323,8 +333,8 @@ test("Loop delivery preview, composer and action tab", async t => {
   });
 
   await t.test("the initial Review shows the whole delivery in four headings with muted plans", () => {
-    const reviewing: LoopRunView = { ...completed, state: "running", active: true, canStop: true, finishedAt: null, outcome: null,
-      startedAt: Date.now() };
+    const reviewing: LoopRunView = { ...completed, state: "running", active: true, canStop: true, finishedAt: null,
+      outcome: null, startedAt: Date.now(), modelLabel: "Opus 5.5" };
     value = delivery(reviewing);
     for (const markup of [preview(), panel()]) {
       assert.match(markup, /aria-label="Delivery progress".*Review · In progress.*Apply · Planned.*Verify · Planned.*Archive · Planned/s);
@@ -339,7 +349,8 @@ test("Loop delivery preview, composer and action tab", async t => {
         // A plan is only a label: no worker, link, timer or speculative repair.
         assert.doesNotMatch(text, /Open worker|Stop worker|Elapsed time|Repair|Revise/);
       }
-      assert.match(section(markup, "Review").text, /Review plan.*Running/s);
+      assert.match(section(markup, "Review").text, /Running.*Review plan.*<small data-loop-outcome="true"[^>]*>Opus 5\.5<\/small>/s);
+      assert.doesNotMatch(section(markup, "Review").text.split("</summary>")[1], />Running</);
       assert.doesNotMatch(markup, /Repair|Revise|Review: feature/);
       noIdentifiers(markup);
     }
@@ -348,12 +359,12 @@ test("Loop delivery preview, composer and action tab", async t => {
     value = delivery({ ...reviewing, outcome: "next" });
     const accepted = section(panel(), "Review");
     assert.equal(accepted.open, true);
-    assert.match(accepted.text, /Running.*Review plan.*Running.*Plan accepted/s);
+    assert.match(accepted.text, /Running.*Review plan.*Opus 5\.5.*Passed/s);
     assert.doesNotMatch(accepted.text, /Done/);
     // A bare BB completion, or a successful result waiting for the next step, never reads as a finished delivery.
     value = delivery({ ...reviewing, state: "completed", active: false, canStop: false, outcome: null, finishedAt: 1002 });
     assert.match(panel(), /Finished · result not accepted yet/);
-    assert.doesNotMatch(panel(), /text-success-foreground|Done|Waiting for parent/);
+    assert.doesNotMatch(panel(), /agent done|Done|Waiting for parent/);
     value = delivery(completed, [completed], strip("Review", { Review: { status: "done", outcome: "next" } }));
     assert.equal(section(panel(), "Review").open, false);
     assert.match(section(panel(), "Review").text.split("</summary>")[0], /Waiting for parent/);
@@ -372,7 +383,7 @@ test("Loop delivery preview, composer and action tab", async t => {
     view("active");
     const collapsed = panel();
     assert.equal(section(collapsed, "Review").open, false);
-    assert.match(section(collapsed, "Review").text, /1 run.*Plan accepted/s);
+    assert.match(section(collapsed, "Review").text, /1 run.*Passed/s);
     assert.equal(section(collapsed, "Apply").open, true);
     const Panel = tabs[0].component as ComponentType<ExperimentalThreadActionTabProps>;
     const container = createWindow().document.body;
@@ -412,8 +423,8 @@ test("Loop delivery preview, composer and action tab", async t => {
       mark(1, "Revise", "Revise", "Review", { outcome: "next" }),
       mark(2, "Review", "Review", "Review", { outcome: "next", afterCorrection: true }),
       mark(3, "Apply", "Apply", "Apply", { outcome: "next" }),
-      mark(4, "Verify", "Verify", "Verify", { outcome: "iterate" }),
-      mark(5, "Repair", "Apply", "Verify", { outcome: "next", blocker: "permission" }),
+      mark(4, "Verify", "Verify", "Verify", { outcome: "iterate", finishedAt: completed.startedAt! + 124_000 }),
+      mark(5, "Repair", "Apply", "Verify", { outcome: "next", blocker: "permission", finishedAt: completed.startedAt! + 70_000 }),
       mark(6, "Verify", "Verify", "Verify", { outcome: "next", workerDeleted: true, afterCorrection: true }),
     ];
     value = delivery(history.at(-1)!, history, strip("Verify", {
@@ -428,11 +439,12 @@ test("Loop delivery preview, composer and action tab", async t => {
           at = next + entry.length;
         }
       };
-      order(section(markup, "Review").text, ["Review plan", "Changes requested", "Revise plan", "Plan revised", "Review revision", "Plan accepted"]);
-      order(section(markup, "Verify").text, ["Check implementation", "Fix needed", "Fix findings", "Implementation ready",
-        "BB permission blocked", "Verify fix", "Checks passed", "Worker deleted"]);
-      assert.match(section(markup, "Apply").text, /Implement change.*Implementation ready/s);
-      assert.match(markup, /Elapsed time since the BB turn started">1s/);
+      order(section(markup, "Review").text, ["Review plan", "Changes requested", "Revise plan", "Updated", "Review revision", "Passed"]);
+      order(section(markup, "Verify").text, ["Check implementation", "Fix needed", "Fix findings", "Updated",
+        "BB permission blocked", "Verify fix", "Passed", "Worker deleted"]);
+      assert.match(section(markup, "Apply").text, /Implement change.*Completed/s);
+      assert.match(markup, /Elapsed time since the BB turn started"[^>]*>1s/);
+      assert.match(section(markup, "Verify").text, /Fix needed.*>2m 04s<.*Updated.*>1m 10s</s);
       for (const run of history) for (const id of [run.runId, run.callId, run.attempt, run.workerId!]) assert.ok(!markup.includes(id), id);
       noIdentifiers(markup);
     }
@@ -447,12 +459,14 @@ test("Loop delivery preview, composer and action tab", async t => {
     click("Open worker for Fix findings");
     assert.deepEqual(navigated.splice(0), ["thr_fixture_5"]);
     assert.ok(buttons.filter(b => b.label === "Open worker for Check implementation").length === 1, "the deleted worker has no link");
-    assert.match(markup, /Checks passed/);
-    const fixing = { ...history[5], blocker: null, active: true, state: "running" as const, outcome: null, finishedAt: null };
+    assert.match(markup, /Passed/);
+    const fixing = { ...history[5], blocker: null, active: true, state: "running" as const, outcome: null,
+      modelLabel: "Opus 5.5", startedAt: Date.now() - 46_000, finishedAt: null };
     value = delivery(fixing, [...history.slice(0, 5), fixing], strip("Verify", { Verify: { planned: ["Verify"] } }));
     const repair = section(panel(), "Verify").text;
-    assert.match(repair, /Fix findings.*data-loop-planned="true"[^>]*><span[^>]*>Verify fix<\/span>/s);
-    assert.doesNotMatch(repair, /Open worker for Verify fix/);
+    assert.match(repair, /Fix findings.*data-loop-planned="true"[^>]*>.*?<span[^>]*>Verify fix<\/span>/s);
+    assert.match(repair, /Fix findings.*<small data-loop-outcome="true"[^>]*><\/small><time[^>]*>\d+s<\/time>/s);
+    assert.doesNotMatch(repair, /Open worker for Verify fix|Opus 5\.5/);
   });
 
   await t.test("settled corrections waiting for the parent collapse by default with the fresh check available", async t => {
@@ -518,25 +532,25 @@ test("Loop delivery preview, composer and action tab", async t => {
       Archive: { planned: ["Archive"] }, Review: { planned: [] },
     }));
     const markup = panel();
-    assert.match(section(markup, "Review").text, /Revise plan.*Returned from Verify.*Review revision.*Running/s);
+    assert.match(section(markup, "Review").text, /Revise plan.*Returned from Verify.*Review revision/s);
     assert.match(markup, /Apply · Needs a fresh check.*Verify · Needs a fresh check/s);
     // The original typed outcome stays visible on the historical row, but it is not current proof.
-    assert.match(section(markup, "Apply").text, /Needs a fresh check.*Implement change.*Implementation ready.*Needs a fresh check/s);
-    assert.doesNotMatch(section(markup, "Apply").text + section(markup, "Verify").text, /text-success-foreground/);
+    assert.match(section(markup, "Apply").text, /Needs a fresh check.*Implement change.*Completed.*Needs a fresh check/s);
+    assert.doesNotMatch(section(markup, "Apply").text + section(markup, "Verify").text, /agent done/);
     assert.equal(section(markup, "Apply").open, false);
     assert.doesNotMatch(markup, /Repair/);
   });
 
-  await t.test("a workerless attempt says why it has no agent, with no link or Stop", () => {
+  await t.test("a workerless attempt says why it has no agent, with no link or Stop", async t => {
     const reviewer: LoopRunView = { ...completed, outcome: "iterate", title: "Review: feature" };
     const workerless = (extra: Partial<LoopRunView>): LoopRunView => ({
       ...running, phase: "Revise", heading: "Review", title: "Revise: feature", workerId: null, active: true, canStop: false,
-      state: "reserved", startedAt: null, outcome: null, ...extra,
+      state: "reserved", startedAt: null, outcome: null, continuation: "suspended", ...extra,
     });
     for (const [extra, label, action] of [
       [{ launch: "waiting" as const }, /Reserved · waiting for a worker/, null],
       [{ launch: "blocked" as const, diagnostic: "A launch check blocked dispatch. The owning parent can inspect Loop status." },
-        /Revision blocked before launch/, /Parent needs to review the launch/],
+        /Couldn’t start agent/, /Parent needs to review the launch/],
       [{ launch: "rejected" as const, state: "rejected" as const, active: false }, /Launch rejected/, /rejected the launch before creating a worker/],
       [{ launch: "uncertain" as const, state: "held" as const, active: false }, /Worker attachment unverified/, /could not verify that a worker attached/],
     ] as const) {
@@ -550,13 +564,30 @@ test("Loop delivery preview, composer and action tab", async t => {
       assert.match(text.text, new RegExp(`Review plan.*Changes requested.*Revise plan.*${label.source}`, "s"));
       if (action) assert.match(text.text, action);
       assert.doesNotMatch(text.text, /Open worker for Revise|Stop worker/);
-      assert.match(text.text, /data-loop-planned="true"[^>]*><span[^>]*>Review revision<\/span>.*Planned/s);
+      assert.match(text.text, /data-loop-planned="true"[^>]*>.*?<span[^>]*>Review revision<\/span>.*Planned/s);
       assert.doesNotMatch(text.text, /Open worker for Review revision/);
       assert.equal(text.open, true);
       assert.doesNotMatch(markup, /Worker attachment unverified.*Stop worker/s);
+      if (extra.launch === "blocked") {
+        assert.doesNotMatch(text.text, /Parent inspection required/);
+        const mounted = mountPanel(t);
+        await mounted.show();
+        const trigger = mounted.container.querySelector<HTMLButtonElement>(".agent.blocked")!;
+        const guidance = mounted.container.ownerDocument.getElementById(trigger.getAttribute("aria-controls")!)!;
+        assert.equal(trigger.getAttribute("aria-describedby"), guidance.id);
+        assert.equal(trigger.getAttribute("aria-expanded"), "false");
+        assert.equal(guidance.hasAttribute("data-open"), false);
+        await act(() => trigger.click());
+        assert.equal(trigger.getAttribute("aria-expanded"), "true");
+        assert.equal(guidance.hasAttribute("data-open"), true);
+        assert.match(guidance.textContent ?? "", action!);
+        await act(() => trigger.click());
+        assert.equal(guidance.hasAttribute("data-open"), false);
+      }
     }
     // An ordinary reservation is not a failure, and the reviewer keeps its own outcome.
-    value = delivery(workerless({ launch: "waiting" }), [reviewer, workerless({ launch: "waiting" })]);
+    const waiting = workerless({ launch: "waiting", continuation: "explicit" });
+    value = delivery(waiting, [reviewer, waiting]);
     assert.doesNotMatch(panel(), /blocked|rejected|unverified|Parent needs/i);
   });
 
@@ -567,7 +598,7 @@ test("Loop delivery preview, composer and action tab", async t => {
     value = { ...delivery(running, [completed], strip("Apply", { Verify: { status: "recheck" } })), nextCursor: earlyId };
     const mounted = mountPanel(t);
     const before = panel();
-    assert.match(section(before, "Apply").text, /Implement change.*Running/s);
+    assert.match(section(before, "Apply").text, /Running.*Implement change/s);
     assert.match(before, /Show more attempts/);
     assert.equal((section(before, "Review").text.match(/<li data-loop-attempt="true">/g) ?? []).length, 1);
     const count = mutations.length;
@@ -621,7 +652,7 @@ test("Loop delivery preview, composer and action tab", async t => {
     assert.doesNotMatch(broken, /Stop worker.*Stop worker/s);
   });
 
-  function mountPanel(t: TestContext) {
+  function mountPanel(t: TestContext, inChat = false) {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
     const container = createWindow().document.body;
     const root = createRoot(container);
@@ -630,7 +661,14 @@ test("Loop delivery preview, composer and action tab", async t => {
       await act(() => root.unmount());
       Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
     });
-    const show = () => act(() => root.render(createElement(Panel, { threadId: owner, environment: null, params: { handoffId } })));
+    const show = () => act(() => root.render(inChat
+      ? createElement(directives[0].component, {
+          attributes: { handoff: handoffId },
+          source: `::openspec-loop-preview{handoff="${handoffId}"}`,
+          message: { id: "fixture-message", threadId: owner, turnId: null, projectId: null },
+          openWorkspaceFile: null,
+        })
+      : createElement(Panel, { threadId: owner, environment: null, params: { handoffId } })));
     const button = (label: string) => Array.from(container.querySelectorAll("button")).find(b => b.textContent === label);
     return { container, show, button };
   }
@@ -649,7 +687,7 @@ test("Loop delivery preview, composer and action tab", async t => {
     if (cached) {
       nextPage = delivery(running, [running]);
       await act(() => mounted.button("Show more attempts")!.click());
-      assert.match(section(mounted.container.innerHTML, "Apply").text, /Implement change.*Running.*Elapsed time/s);
+      assert.match(section(mounted.container.innerHTML, "Apply").text, /Running.*Implement change.*Elapsed time/s);
     }
     await act(() => mounted.button("Stop worker")!.click());
     const original = { ...running, state: "completed", active: false, canStop: false, outcome: "next", clearanceRefused: true } as const;
@@ -660,14 +698,14 @@ test("Loop delivery preview, composer and action tab", async t => {
     await mounted.show();
     const retained = () => section(mounted.container.innerHTML, "Apply").text;
     assert.match(retained(), /Implement change.*Attempt status unavailable.*Requesting Stop/s);
-    assert.doesNotMatch(retained(), /Running|Implementation ready|Elapsed time/);
+    assert.doesNotMatch(retained(), /Running|Completed|Elapsed time/);
     await act(async () => refuse());
     assert.match(retained(), /Implement change.*Attempt status unavailable.*no longer eligible/s);
-    assert.doesNotMatch(retained(), /Running|Implementation ready|Elapsed time/);
+    assert.doesNotMatch(retained(), /Running|Completed|Elapsed time/);
     nextPage = delivery(successor, [original, successor]);
     if (cached) await mounted.show();
     else await act(() => mounted.button("Show more attempts")!.click());
-    assert.match(section(mounted.container.innerHTML, "Apply").text, /Implement change.*Implementation ready.*no longer eligible/s);
+    assert.match(section(mounted.container.innerHTML, "Apply").text, /Implement change.*Completed.*no longer eligible/s);
     assert.match(section(mounted.container.innerHTML, "Apply").text, /Clearance refused/);
     assert.doesNotMatch(retained(), /Attempt status unavailable/);
     assert.equal((retained().match(/Open worker for Implement change/g) ?? []).length, 1);
@@ -682,12 +720,12 @@ test("Loop delivery preview, composer and action tab", async t => {
 
   await t.test("attempt rows keep accepted outcomes alongside BB failures and other terminal states", () => {
     for (const [phase, state, outcome, status, result] of [
-      ["Review", "failed", "next", "Failed", "Plan accepted"],
-      ["Apply", "failed", "next", "Failed", "Implementation ready"],
+      ["Review", "failed", "next", "Failed", "Passed"],
+      ["Apply", "failed", "next", "Failed", "Completed"],
       ["Verify", "failed", "iterate", "Failed", "Fix needed"],
       ["Review", "interrupted", "escalate", "Interrupted", "Needs owner attention"],
-      ["Apply", "cancelled", "next", "Cancelled", "Implementation ready"],
-      ["Review", "completed", "next", "Plan accepted", "Plan accepted"],
+      ["Apply", "cancelled", "next", "Cancelled", "Completed"],
+      ["Review", "completed", "next", "Passed", "Passed"],
       ["Verify", "completed", "iterate", "Fix needed", "Fix needed"],
       ["Apply", "completed", "escalate", "Needs owner attention", "Needs owner attention"],
     ] as const) {
@@ -697,11 +735,11 @@ test("Loop delivery preview, composer and action tab", async t => {
       const row = text.slice(text.indexOf("<ul"));
       assert.match(row, new RegExp(status));
       assert.equal((row.match(new RegExp(result, "g")) ?? []).length, 1, `${phase} ${state} ${outcome}`);
-      if (state !== "completed") assert.doesNotMatch(row, /text-success-foreground/);
+      if (state !== "completed") assert.doesNotMatch(row, /agent done/);
       if (state === "failed") {
         assert.equal(open, true);
         assert.match(text, /Blocked/);
-        assert.match(row, /text-destructive-text.*Failed/s);
+        assert.match(row, /agent blocked.*Failed/s);
       }
     }
   });
@@ -729,7 +767,7 @@ test("Loop delivery preview, composer and action tab", async t => {
     value = delivery({ ...completed, state: "interrupted", outcome: "escalate", blocker: "permission" },
       undefined, strip("Review", { Review: { status: "blocked" } }));
     assert.match(panel(), /Interrupted.*BB permission blocked/s);
-    assert.doesNotMatch(panel(), /text-success-foreground/);
+    assert.doesNotMatch(panel(), /agent done/);
     value = delivery({ ...completed, state: "failed", outcome: null, diagnostic: "BB recorded a failure." });
     assert.match(panel(), /Failed.*BB recorded a failure/s);
   });
@@ -849,10 +887,17 @@ test("Loop delivery preview, composer and action tab", async t => {
           strip("Archive", { Archive: { status: "done", outcome: null } })),
         disposition: "confirmed-archive", checkoutReleased, hold: checkoutReleased ? null : "archive-settling",
       };
-      assert.match(panel(), checkoutReleased ? /Archive confirmed.*Checkout released/s : /Archive confirmed.*Checkout held · settling the archive/s);
-      assert.equal(section(panel(), "Archive").open, !checkoutReleased);
-      assert.match(panel(), checkoutReleased ? /data-loop-state[^>]*>Complete/ : /data-loop-state[^>]*>Settling/);
-      assert.doesNotMatch(panel(), /Pending confirmation/);
+      const markup = panel();
+      const archiveSection = section(markup, "Archive");
+      assert.equal(archiveSection.open, !checkoutReleased);
+      assert.match(markup, checkoutReleased ? /data-loop-state[^>]*>Complete/ : /data-loop-state[^>]*>Settling/);
+      assert.doesNotMatch(markup, /Pending confirmation/);
+      if (checkoutReleased) {
+        assert.match(archiveSection.text, /Archive change.*>Completed<.*Archive confirmed · Checkout released/s);
+        assert.doesNotMatch(markup.split("</details>")[1], /Archive confirmed|Checkout released/);
+      } else {
+        assert.match(markup, /Archive confirmed.*Checkout held · settling the archive/s);
+      }
     }
   });
 
@@ -931,7 +976,7 @@ test("Loop delivery preview, composer and action tab", async t => {
     });
   });
 
-  await t.test("a panel failure shows the same progress in the composer card", () => {
+  await t.test("a panel failure shows the same progress in the composer card and preview", async t => {
     panelAvailable = false;
     value = delivery(running, [completed, running]);
     rows = [{ kind: "handoff", id: handoffId, change: "feature", reason: "delivery" }];
@@ -940,8 +985,12 @@ test("Loop delivery preview, composer and action tab", async t => {
     assert.match(fallback, /Side panel unavailable.*Implement change/s);
     assert.doesNotMatch(fallback, /Draft inspection|Stop worker/);
     noIdentifiers(fallback);
-    activate = "Open in right panel";
-    assert.match(preview(), /Side panel unavailable/);
+    const mounted = mountPanel(t, true);
+    await mounted.show();
+    const opener = mounted.container.querySelector<HTMLButtonElement>("header button[data-loop-open-panel]")!;
+    assert.equal(opener.textContent, "feature");
+    await act(() => opener.click());
+    assert.match(mounted.container.innerHTML, /Side panel unavailable/);
     assert.deepEqual(opens.at(-1), opens[0]);
   });
 });

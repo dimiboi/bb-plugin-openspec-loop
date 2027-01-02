@@ -64,6 +64,7 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 - **WHEN** the winning start returns its first reservation, including a rejected or held launch
 - **THEN** the receipt supplies the immutable run ID and a Loop-specific delivery directive which the parent emits once
 - **AND** the preview follows that handoff and distinguishes execution state, typed failure and verified worker from acceptance and closeout
+- **AND** the change name and icon in the preview header open the right panel through a control with an accessible name
 - **AND** when a request fails before reservation it produces no new attempt or preview
 
 #### Scenario: A reserved attempt has no verified worker
@@ -72,7 +73,7 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 - **AND** it shows no agent, worker link or Stop for that attempt
 - **AND** verified late attachment refreshes the same entry, with Stop available only for an eligible current active execution
 - **WHEN** Review requested changes and a pre-dispatch launch check blocks the reserved Revise attempt
-- **THEN** Review stays open with “Changes requested” on the reviewer and “Revision blocked before launch” with parent action for the workerless attempt
+- **THEN** Review stays open with “Changes requested” on the reviewer and “Couldn’t start agent” on the workerless attempt, with parent guidance available on demand
 
 #### Scenario: A preview survives reload and a later attempt
 - **WHEN** a successor starts or the app reloads
@@ -113,6 +114,7 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 - **WHEN** Review leads to Revise and fresh Review, or Verify leads to Repair and fresh Verify
 - **THEN** Review contains the reviewer, reviser and fresh reviewer, and Verify contains the verifier, repair agent and fresh verifier, as each attempt is recorded, including an Apply repair that follows another repair
 - **AND** expansion reaches every saved attempt in predecessor order within its heading, with the assigned task, observed timing when known, typed outcome, refusal or later typed blocker, and navigation to any available verified worker
+- **AND** observed elapsed time is the running repair row’s only routine metadata
 - **AND** a missing, conflicting or cyclic predecessor makes the affected history visibly incomplete without inventing order or silently substituting current evidence
 
 #### Scenario: A delivery waits or closes
@@ -120,7 +122,7 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 - **THEN** the view distinguishes those saved facts and applicable holds, and labels pending confirmation separately from proved settlement
 - **AND** when a successful phase is waiting for the owning parent to advance and the saved state shows that responsibility, a short parent-wait status remains visible with the current phase heading collapsed
 - **AND** the closeout summary distinguishes pending confirmation, confirmed archive with a held checkout, and other dispositions such as owner closure or resolution
-- **AND** only confirmed archive and checkout release together show the overall **Complete** summary, with Archive collapsed by default and its attempt evidence available on expansion
+- **AND** only confirmed archive and checkout release together show the overall **Complete** badge. Archive is collapsed by default, with the attempt and its closeout evidence inside the expanded section
 
 #### Scenario: Full evidence needs parent inspection
 - **WHEN** a user needs an attempt's full evidence
@@ -148,6 +150,8 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 - **AND** the strip follows the same Review, Apply, Verify and Archive order as the headings below it, with no second visible row of phase labels. Text or state symbols supplement color, and the strip's status is accessible
 - **AND** phase headings and ordinary task rows are compact and unboxed. A visible chevron opens a heading with recorded attempts. The active or blocked section opens by default and its current task row has distinct emphasis. Completed sections collapse by default to a short summary, and a live refresh preserves manual expansion
 - **AND** task labels describe the assigned work in context, such as “Review plan” or “Fix findings”, without repeating the change name. Future headings show muted role or task labels for conditional work without worker links or timers
+- **AND** the running Review row shows the verified worker’s readable model name when known and elapsed time when observed
+- **AND** the card omits a progress footer and a redundant running line
 - **AND** a bare BB turn completion, failed or blocked launch, or successful result awaiting a gate cannot make the delivery appear successful
 
 #### Scenario: A correction has a fresh check ahead

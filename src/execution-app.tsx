@@ -1,5 +1,5 @@
 // Adapted from BB Workflows (BB 0.52.0), app.tsx. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
-import { useEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { useEffect, useId, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
   experimental_CollapsibleStackCard as CollapsibleStackCard,
   experimental_useAppPanel,
@@ -34,11 +34,13 @@ const reasonLabels: Record<CloseoutRow["reason"], string> = {
 type Outcome = NonNullable<LoopRunView["outcome"]>;
 
 // Short labels for what a checker or worker concluded, by the phase that produced it.
-function outcomeLabel(phase: string, outcome: Outcome) {
+function outcomeLabel(run: LoopRunView, outcome: Outcome) {
+  const { phase, heading } = run;
   if (outcome === "escalate") return "Needs owner attention";
   if (outcome === "iterate") return phase === "Review" ? "Changes requested" :
     phase === "Verify" ? "Fix needed" : "Needs another pass";
-  return { Review: "Plan accepted", Revise: "Plan revised", Apply: "Implementation ready", Verify: "Checks passed", Archive: "Archive requested" }[phase] ?? "Done";
+  if (phase === "Apply" && heading === "Verify") return "Updated";
+  return { Review: "Passed", Revise: "Updated", Apply: "Completed", Verify: "Passed", Archive: "Archive requested" }[phase];
 }
 
 const cancellationLabels: Record<NonNullable<LoopRunView["cancellation"]>, string> = {
@@ -69,7 +71,7 @@ const blockerLabels: Record<NonNullable<LoopRunView["blocker"]>, string> = {
 function launchLabel(run: LoopRunView) {
   switch (run.launch) {
     case "waiting": return "Reserved · waiting for a worker";
-    case "blocked": return run.phase === "Revise" ? "Revision blocked before launch" : "Launch blocked before dispatch";
+    case "blocked": return "Couldn’t start agent";
     case "rejected": return "Launch rejected";
     case "uncertain": return "Worker attachment unverified";
     default: return null;
@@ -91,6 +93,8 @@ const stateLabels: Partial<Record<LoopRunView["state"], string>> = {
 function rowLabel(run: LoopRunView, outcome: string | null) {
   const launch = launchLabel(run);
   if (launch) return launch;
+  if (run.state === "running") return run.active ? null : "Awaiting completion evidence";
+  if (run.state === "completed" && run.phase === "Archive" && run.closeout?.archiveConfirmed) return "Completed";
   if (run.state === "completed") return outcome ??
     (run.phase === "Archive" ? "Worker finished" : "Finished · result not accepted yet");
   return stateLabels[run.state] ?? run.state;
@@ -101,34 +105,46 @@ const taskNames = {
   Repair: "Fix findings", Verify: "Check implementation", Archive: "Archive change",
 };
 
-const activeColor = "text-[color:var(--timeline-accent)]";
-const doneColor = "text-success-foreground";
-const tint = "bg-[color:color-mix(in_srgb,currentColor_8%,transparent)]";
-const glyph = "size-3.5 shrink-0";
-const taskRow = "flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1.5";
+function ProgressGlyph({ name }: { name: "workflow" | "chevron" | "planned" | "running" | "done" | "blocked" }) {
+  const size = name === "workflow" ? 16 : 14;
+  const shapes = {
+    workflow: <>
+      <rect x="6" y="1" width="4" height="4" rx="1" />
+      <path d="M8 5v3H3v3m5-3h5v3" />
+      <rect x="1" y="11" width="4" height="4" rx="1" />
+      <rect x="11" y="11" width="4" height="4" rx="1" />
+    </>,
+    chevron: <path d="m6 4 4 4-4 4" />,
+    planned: <circle cx="8" cy="8" r="4.3" strokeWidth="1.2" />,
+    running: <>
+      <circle cx="8" cy="8" r="5.6" opacity=".22" />
+      <path d="M8 2.4A5.6 5.6 0 0 1 13.6 8" strokeWidth="2.3" />
+    </>,
+    done: <path d="m3 8 3.2 3.2L13 4.5" />,
+    blocked: <><circle cx="8" cy="8" r="5.7" /><path d="M8 5v3.4M8 11v.1" /></>,
+  };
+  return <svg width={size} height={size} viewBox="0 0 16 16" stroke="currentColor" fill="none"
+    strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{shapes[name]}</svg>;
+}
 
 function formatDuration(startedAt: number, finishedAt: number) {
   const totalSeconds = Math.max(0, Math.round((finishedAt - startedAt) / 1_000));
   if (totalSeconds < 60) return `${totalSeconds}s`;
   const hours = Math.floor(totalSeconds / 3_600);
   const minutes = Math.floor((totalSeconds % 3_600) / 60);
-  const seconds = totalSeconds % 60;
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
   return [hours > 0 ? `${hours}h` : null, `${minutes}m`, `${seconds}s`].filter(Boolean).join(" ");
 }
 
 // Show time only from an observed start, and stop at the observed finish.
-function RunDuration({ run }: { run: LoopRunView }) {
+function RunDuration({ startedAt, finishedAt, id }: { startedAt: number; finishedAt: number | null; id: string }) {
   const [now, setNow] = useState(() => Date.now());
-  const ticking = run.startedAt !== null && run.finishedAt === null &&
-    ((run.state === "running" && run.active) || run.state === "cancelling");
   useEffect(() => {
-    if (!ticking) return;
+    if (finishedAt !== null) return;
     const interval = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(interval);
-  }, [ticking]);
-  if (run.startedAt === null || (!ticking && run.finishedAt === null)) return null;
-  return <time className="shrink-0 text-2xs tabular-nums"
-    title="Elapsed time since the BB turn started">{formatDuration(run.startedAt, run.finishedAt ?? now)}</time>;
+  }, [finishedAt]);
+  return <time title="Elapsed time since the BB turn started" id={id}>{formatDuration(startedAt, finishedAt ?? now)}</time>;
 }
 
 type Scope = { threadId: string; handoffId: string };
@@ -144,6 +160,16 @@ function useOpenDelivery(handoffId: string, change: string) {
     }));
   }
   return { open, unavailable };
+}
+
+function CardName({ change, open }: { change: string; open?: () => void }) {
+  const name = <><ProgressGlyph name="workflow" /><b>{change}</b></>;
+  if (!open) return <div className="loop-card-name">{name}</div>;
+  return <div className="loop-hint-anchor">
+    <button type="button" className="loop-card-name" data-loop-open-panel aria-label={`${change} · Open in right panel`}
+      onClick={open}>{name}</button>
+    <span className="loop-hint loop-header-hint" aria-hidden="true">Open in right panel</span>
+  </div>;
 }
 
 function OpenChange({ row, threadId }: { row: CloseoutRow; threadId: string }) {
@@ -245,7 +271,8 @@ function Notice({ delivery, canGuide }: { delivery: LoopDeliveryView; canGuide: 
   const blocked = hold === "decision";
   const lines = [
     !pending && dispositions[disposition],
-    pending && continuationNotices[current.continuation],
+    pending && !(current.launch === "blocked" && current.continuation === "suspended") &&
+      continuationNotices[current.continuation],
     pending && hold && hold !== "decision" && hold !== "delivery" && reasonLabels[hold],
     pending && !blocked && current.phase === "Archive" && current.state === "completed" && "Pending confirmation",
     disposition === "confirmed-archive" && !checkoutReleased && "Checkout held · settling the archive",
@@ -299,38 +326,54 @@ function AgentRow({ run, unavailable, emphasis, extra }: {
   run: LoopRunView; unavailable: boolean; emphasis: "active" | "blocked" | null; extra?: ReactNode;
 }) {
   const navigate = useBbNavigate();
-  const { workerId } = run;
+  const rowId = useId();
+  const hintId = rowId + "-hint";
+  const outcomeId = rowId + "-outcome";
+  const timeId = rowId + "-time";
+  const [guidanceOpen, setGuidanceOpen] = useState(false);
+  const { workerId, startedAt, finishedAt } = run;
   const linked = !unavailable && workerId && !run.workerDeleted && run.state !== "deleted";
   const task = run.phase === "Apply" && run.heading === "Verify" ? taskNames.Repair :
     run.afterCorrection && run.phase === "Review" ? "Review revision" :
     run.afterCorrection && run.phase === "Verify" ? "Verify fix" : taskNames[run.phase];
-  const outcome = run.outcome && outcomeLabel(run.phase, run.outcome);
+  const outcome = run.outcome && outcomeLabel(run, run.outcome);
   const label = unavailable ? "Attempt status unavailable" : rowLabel(run, outcome);
   const failed = !unavailable && ["failed", "rejected", "interrupted", "cancelled", "deleted"].includes(run.state);
   const blocked = !unavailable && (emphasis === "blocked" || run.blocker || run.outcome === "escalate" ||
     (run.launch && run.launch !== "waiting"));
   const done = !unavailable && run.state === "completed" && !blocked && !run.recheck &&
     (run.phase === "Archive" ? run.closeout?.archiveConfirmed : !!run.outcome);
-  const live = !unavailable && (run.active || run.state === "cancelling") && !blocked;
-  const highlighted = !unavailable && !!emphasis;
-  const rowClass = taskRow + " w-full text-left " + (highlighted ? tint + " " : "") +
-    (failed ? "text-destructive-text" : blocked ? "text-warning-text" : live ? activeColor : "text-muted-foreground");
+  const live = !unavailable && run.active && run.state === "running" && !blocked;
+  const tone = unavailable ? "plan" : emphasis === "blocked" ? "blocked" : failed ? "failed" :
+    blocked ? "issue" : emphasis === "active" ? "live" : done ? "done" : "plan";
+  const guidance = !unavailable && run.launch === "blocked";
+  const archiveProof = !unavailable && run.closeout?.archiveConfirmed && run.closeout.checkoutReleased;
+  const hint = guidance ? launchActions.blocked : archiveProof ? "Archive confirmed · Checkout released" : null;
+  const outcomeText = !unavailable && run.active && run.state === "running" && run.phase === "Review" ? run.modelLabel : label;
+  const note = run.launch ? run.launch === "waiting" || guidance ? null : launchActions[run.launch] : run.diagnostic;
+  const timed = !unavailable && startedAt !== null &&
+    (finishedAt !== null || (run.state === "running" && run.active) || run.state === "cancelling");
   const summary = <>
-    <Icon name={failed || blocked ? "CircleAlert" : done ? "Check" : live ? "LoaderCircle" : "Circle"}
-      className={glyph + (done ? " " + doneColor : "")} aria-hidden />
-    <span data-loop-task className={"min-w-0 grow break-words " + (highlighted ? "font-semibold text-foreground" : "")}>{task}</span>
-    <span data-loop-outcome className="min-w-0 max-w-[55%] break-words text-right text-2xs">{label}</span>
-    {!unavailable && <RunDuration key={run.runId} run={run} />}
+    <ProgressGlyph name={failed || blocked ? "blocked" : done ? "done" : live ? "running" : "planned"} />
+    <span data-loop-task>{task}</span>
+    <small data-loop-outcome id={outcomeId}>{outcomeText}</small>
+    {timed && <RunDuration startedAt={startedAt} finishedAt={finishedAt} id={timeId} />}
   </>;
-  const note = run.launch ? run.launch !== "waiting" ? launchActions[run.launch] : null : run.diagnostic;
-  return <li data-loop-attempt>
-    {linked
-      ? <button type="button" className={rowClass + " cursor-pointer hover:ring-1 hover:ring-inset hover:ring-border focus-visible:outline"}
-          aria-label={`Open worker for ${task}`} onClick={() => navigate.toThread(workerId)}>{summary}</button>
-      : <div className={rowClass}>{summary}</div>}
-    <div className="space-y-0.5 pl-7 pr-2 text-2xs text-muted-foreground empty:hidden">
+  const className = "agent " + tone;
+  return <li data-loop-attempt className={hint ? "loop-hint-anchor" : undefined}>
+    {linked ? <button type="button" className={className} aria-label={`Open worker for ${task}`}
+      aria-describedby={[outcomeId, timed && timeId, hint && hintId].filter(Boolean).join(" ")}
+      onClick={() => navigate.toThread(workerId)}>{summary}</button> :
+      guidance ? <button type="button" className={className} aria-expanded={guidanceOpen}
+        aria-controls={hintId} aria-describedby={hintId} onClick={() => setGuidanceOpen(open => !open)}
+        onKeyDown={event => { if (event.key === "Escape") setGuidanceOpen(false); }}>{summary}</button> :
+        <div className={className} tabIndex={hint ? 0 : undefined} aria-describedby={hint ? hintId : undefined}>{summary}</div>}
+    {hint && <span id={hintId} className={guidance ? "loop-hint loop-guidance" : "loop-hint"}
+      data-open={guidance && guidanceOpen ? true : undefined}>{hint}</span>}
+    <div className="loop-row-notes">
       {!unavailable && <>
-        {outcome && outcome !== label && <p>{outcome}</p>}
+        {outcome && outcome !== label && !(run.closeout?.archiveConfirmed && run.state === "completed" &&
+          outcome === "Archive requested") && <p>{outcome}</p>}
         {run.from && <p>Returned from {run.from}</p>}
         {run.recheck && <p>Needs a fresh check</p>}
         {run.workerDeleted && run.state !== "deleted" && <p>Worker deleted</p>}
@@ -416,15 +459,13 @@ const statusWords: Record<LoopDeliveryView["phases"][number]["status"], string> 
   planned: "Planned", active: "In progress", blocked: "Blocked", stopped: "Stopped",
   done: "Done", recheck: "Needs a fresh check",
 };
-const statusColor: Record<LoopDeliveryView["phases"][number]["status"], string> = {
-  planned: "text-muted-foreground/30", active: activeColor, blocked: "text-warning-text",
-  stopped: "text-muted-foreground/55", done: doneColor, recheck: "text-warning-text/60",
+const phaseTone: Record<LoopDeliveryView["phases"][number]["status"], string> = {
+  planned: "plan", active: "live", blocked: "blocked", stopped: "muted", done: "done", recheck: "review-required",
 };
 
 function Strip({ phases }: { phases: LoopDeliveryView["phases"] }) {
-  return <ol aria-label="Delivery progress" className="m-0 grid list-none grid-cols-4 gap-1 p-0">
-    {phases.map(({ phase, status }) => <li key={phase} className={statusColor[status]}>
-      <div aria-hidden className="h-[3px] rounded-full bg-current" />
+  return <ol aria-label="Delivery progress" role="list" className="strip">
+    {phases.map(({ phase, status }) => <li key={phase} className={phaseTone[status]}>
       <span className="sr-only">{phase} · {statusWords[status]}</span>
     </li>)}
   </ol>;
@@ -444,42 +485,39 @@ function PhaseSection({ summary, runs, current, unavailable, actions, hasStopFee
   const open = manual ?? ((status === "active" && !settledCorrection) ||
     status === "blocked" || status === "stopped" || hasStopFeedback);
   const hasHistory = runs.length > 0 || (partial && status !== "planned");
-  const phaseClass = "flex min-h-9 min-w-0 items-center gap-1.5 rounded-md px-1";
-  const title = <span data-loop-phase-name className={status === "planned"
-    ? "shrink-0 font-medium text-muted-foreground @min-[350px]:min-w-[55px]"
-    : status === "done" ? "font-medium text-muted-foreground" : "font-semibold"}>{phase}</span>;
-  if (!hasHistory) return <div data-loop-phase={phase} className={phaseClass + " text-muted-foreground"}>
-    <Icon name="Circle" className={glyph} aria-hidden />
+  const phaseClass = "phase " + phaseTone[status];
+  const title = <strong data-loop-phase-name>{phase}</strong>;
+  if (!hasHistory) return <div data-loop-phase={phase} className={phaseClass}>
+    <ProgressGlyph name="planned" />
     {title}
-    {planned.length > 0 && <span className="min-w-0 break-words">{planned.map(task => taskNames[task]).join(" · ")}</span>}
-    <span className="ml-auto shrink-0 text-2xs">{statusWords[status]}</span>
+    {planned.length > 0 && <span className="role">{planned.map(task => taskNames[task]).join(" · ")}</span>}
+    <small>{statusWords[status]}</small>
   </div>;
   const statusText = waitingForParent ? "Waiting for parent" : isCurrent && currentStatus ? currentStatus : status === "done" && !partial ?
     `${runs.length} ${runs.length === 1 ? "run" : "runs"}` : statusWords[status];
   return <details data-loop-phase={phase} open={open}
-    onToggle={event => { if (event.currentTarget.open !== open) setManual(event.currentTarget.open); }} className="group">
-    <summary className={phaseClass + " cursor-pointer list-none hover:bg-muted focus-visible:outline [&::-webkit-details-marker]:hidden"}>
-      <Icon name="ChevronRight" className={glyph + " text-muted-foreground group-open:rotate-90"} aria-hidden />
+    onToggle={event => { if (event.currentTarget.open !== open) setManual(event.currentTarget.open); }}>
+    <summary className={phaseClass}>
+      <i><ProgressGlyph name="chevron" /></i>
       {title}
-      <span data-loop-phase-status className={"ml-auto text-right text-2xs " +
-        (status === "active" ? activeColor : status === "blocked" ? "text-warning-text" : "text-muted-foreground")}>{statusText}</span>
-      {status === "done" && <Icon name="Check" className={glyph + " " + doneColor} aria-hidden />}
+      <small data-loop-phase-status>{statusText}</small>
+      {status === "done" && <ProgressGlyph name="done" />}
     </summary>
-    <div className="ml-1.5 sm:ml-3.5">
+    <div>
       {runs.length === 0 && <p className="px-2 text-2xs text-muted-foreground">Earlier attempts are available through the history below.</p>}
-      <ul className="m-0 list-none space-y-0.5 p-0">
+      <ul role="list" className="loop-attempts">
         {runs.map(run => <AgentRow key={run.runId} run={run} unavailable={unavailable.has(run.runId)}
           emphasis={run.runId !== current.runId ? null : status === "blocked" ? "blocked" :
             status === "active" && (run.active || run.state === "cancelling") ? "active" : null}
           extra={actions(run)} />)}
-        {planned.map(task => <li key={task} data-loop-planned className={taskRow + " text-muted-foreground"}>
-          <Icon name="Circle" className={glyph} aria-hidden />
-          <span className="min-w-0 break-words">{
+        {planned.map(task => <li key={task} data-loop-planned className="agent plan">
+          <ProgressGlyph name="planned" />
+          <span>{
             task === "Review" && ((isCurrent && current.phase === "Revise") || planned.includes("Revise")) ? "Review revision" :
             task === "Verify" && ((isCurrent && current.phase === "Apply" && phase === "Verify") || planned.includes("Repair")) ? "Verify fix" :
             taskNames[task]
           }</span>
-          <span className="ml-auto shrink-0 text-2xs">Planned</span>
+          <small>Planned</small>
         </li>)}
       </ul>
       {isCurrent && notice}
@@ -497,11 +535,11 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
       [...previous, { ...run, active: false, canStop: false }]);
   }
   return <section aria-label={panel ? "OpenSpec Loop delivery details" : embedded ? "Open delivery progress" : "OpenSpec Loop preview"}
-    className={panel ? "h-full overflow-y-auto p-2 text-xs sm:p-4" : "my-2 text-xs"}>
+    className={panel ? "loop-progress h-full overflow-y-auto" : "loop-progress"}>
     {unavailable && <p role="status">Side panel unavailable. Showing progress here.</p>}
     {error && <p role="alert">Could not refresh Loop delivery. Saved details may be stale.</p>}
     {loading ? <p aria-busy="true">Loading Loop delivery…</p> : delivery ?
-      <article className="@container mx-auto max-w-[530px] rounded-xl border border-border bg-muted/30 p-2 pb-1.5 sm:p-3 sm:pb-2">
+      <div className="loop-card-frame"><article className="loop-card">
       <Pager lookup={lookup} cursor={delivery.nextCursor} rows={delivery.history} currentRunId={delivery.current.runId}
         render={(rows, more, stale, partial) => {
         const { current, hold, disposition, checkoutReleased } = delivery;
@@ -521,8 +559,7 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
         const running = current.active && current.state === "running";
         const overall = error ? "Status stale" : complete ? "Complete" : confirmed ? "Settling" :
           stopped ? "Stopped" : blocked ? "Blocked" : running ? "Running" : "Waiting";
-        const overallColor = error || stopped ? "text-muted-foreground" : complete ? doneColor :
-          blocked ? "text-warning-text" : activeColor;
+        const overallTone = error || stopped ? "muted" : complete ? "done" : blocked ? "blocked" : "live";
         const currentStatus = confirmed && !complete ? "Settling" :
           status === "active" ? stateLabels[current.state] ?? "Waiting" : null;
         // Keep exact Stop feedback mounted when the attempt leaves the loaded
@@ -543,16 +580,15 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
           return panel && (currentRow || tracked) && <StopWorker threadId={threadId} run={run}
             eligible={currentRow && !error} retain={retain} refresh={refresh} />;
         }
-        const notice = <Notice delivery={delivery} canGuide={!embedded && !error && !fetching && !delivery.incomplete} />;
+        const notice = !complete &&
+          <Notice delivery={delivery} canGuide={!embedded && !error && !fetching && !delivery.incomplete} />;
         return <>
-          <header className="mb-3 flex items-center gap-2">
-            <Icon name="Workflow" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-            <span className="min-w-0 grow break-words text-sm font-semibold">{current.change}</span>
-            <span data-loop-state className={"shrink-0 rounded-full px-2 py-0.5 text-2xs font-medium " +
-              tint + " " + overallColor}>{overall}</span>
+          <header>
+            <CardName change={current.change} open={!panel && !embedded ? open : undefined} />
+            <em data-loop-state className={overallTone}>{overall}</em>
           </header>
           <Strip phases={phases} />
-          <div className="mt-1">
+          <div>
             {phases.map(summary => <PhaseSection key={summary.phase} summary={summary}
               runs={[...runs.values()].filter(run => run.heading === summary.phase)} current={current}
               unavailable={unavailableRuns} actions={actions} currentStatus={currentStatus} partial={partial}
@@ -564,8 +600,6 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
         </>;
       }} />
       {delivery.incomplete && <p role="alert">Incomplete history. Some attempts could not be ordered.</p>}
-      {!panel && !embedded && <button type="button" className={buttonClass} onClick={open}>Open in right panel
-        <Icon name="ArrowRight" className="size-3" aria-hidden /></button>}
-    </article> : !error && <p role="alert">Loop delivery unavailable in this thread.</p>}
+    </article></div> : !error && <p role="alert">Loop delivery unavailable in this thread.</p>}
   </section>;
 }

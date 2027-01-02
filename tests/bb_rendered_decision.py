@@ -33,6 +33,7 @@ const formSelector = 'section[data-question-form][aria-label="OpenSpec Loop deci
 const form = one(document, formSelector);
 const button = (root, label) => [...(root?.querySelectorAll("button") ?? [])]
   .find(b => b.innerText.trim() === label && b.getClientRects().length);
+const openLoopPanel = () => one(preview, "header button[data-loop-open-panel]");
 const submit = button(form, "Submit answer");
 const headings = ["Review", "Apply", "Verify", "Archive"];
 const sections = root => [...(root?.querySelectorAll("[data-loop-phase]") ?? [])];
@@ -174,12 +175,14 @@ class Chrome:
 
 
 HEADINGS = ("Review", "Apply", "Verify", "Archive")
-PASSED = {"Review": "Plan accepted", "Revise": "Plan revised", "Apply": "Implementation ready", "Verify": "Checks passed",
+PASSED = {"Review": "Passed", "Revise": "Updated", "Apply": "Completed", "Verify": "Passed",
           "Archive": "Archive requested"}
 TASKS = {"Review": "Review plan", "Revise": "Revise plan", "Apply": "Implement change", "Verify": "Check implementation",
          "Archive": "Archive change"}
-STATES = {"failed": ["Failed"], "interrupted": ["Interrupted"], "cancelled": ["Cancelled"], "running": ["Queued", "Starting", "Running"],
-          "held": ["Worker attachment unverified"], "reserved": ["Reserved"], "dispatching": ["Reserved"]}
+STATES = {"failed": ["Failed"], "interrupted": ["Interrupted"], "cancelled": ["Cancelled"], "running": [""],
+          "queued": ["Queued"], "attached": ["Starting"], "cancelling": ["Stopping"], "deleted": ["Worker deleted"],
+          "archived": ["Worker archived"], "rejected": ["Launch rejected"], "held": ["Worker attachment unverified"],
+          "reserved": ["Reserved · waiting for a worker"], "dispatching": ["Reserved · waiting for a worker"]}
 
 
 def heading(run):
@@ -189,18 +192,28 @@ def heading(run):
     return "Verify" if run["phase"] == "Apply" and run["title"].startswith("Repair:") else run["phase"]
 
 
-def row_labels(run, outcome):
+def row_labels(run, outcome, *, archive_confirmed=False):
     """Labels a row may show, from saved state and the saved typed outcome."""
+    if run["state"] == "reserved" and not run["workerId"] and run.get("diagnostic"):
+        return ["Couldn’t start agent"]
     if run["state"] != "completed":
         return STATES[run["state"]]
+    if run["phase"] == "Archive" and archive_confirmed:
+        return ["Completed"]
     if outcome == "escalate":
         return ["Needs owner attention"]
     if outcome == "iterate":
         return [{"Review": "Changes requested", "Verify": "Fix needed"}.get(run["phase"], "Needs another pass")]
-    return [PASSED[run["phase"]]] if outcome else ["Worker finished", "Finished · result not accepted yet"]
+    if outcome:
+        return ["Updated" if run["phase"] == "Apply" and heading(run) == "Verify" else PASSED[run["phase"]]]
+    return ["Worker finished" if run["phase"] == "Archive" else "Finished · result not accepted yet"]
 
 
-def expected_rows(attempts, outcomes):
+def expected_rows(attempts, handoff):
+    """Derive row evidence from the package's journal."""
+    outcomes = {a["run"]: a["result"]["destination"] for a in handoff.get("acceptances", [])
+                if not a.get("superseded") and isinstance(a.get("result"), dict) and a["result"].get("destination")}
+    confirmed_attempt = handoff["args"]["attempt"] if (handoff.get("outcome") or {}).get("kind") == "success" else None
     by_id = {run["runId"]: run for run in attempts}
     rows = []
     for run in attempts:
@@ -214,16 +227,17 @@ def expected_rows(attempts, outcomes):
             name = "Review revision"
         elif corrected and phase == "Verify" and previous["phase"] == "Apply" and heading(previous) == "Verify":
             name = "Verify fix"
-        rows.append(dict(heading=group, name=name, labels=row_labels(run, outcomes.get(run["runId"])),
+        labels = row_labels(run, outcomes.get(run["runId"]),
+                            archive_confirmed=confirmed_attempt is not None and run["attempt"] == confirmed_attempt)
+        rows.append(dict(heading=group, name=name, labels=labels,
                          link=bool(run["workerId"]) and not run.get("workerDeleted")))
     return rows
 
 
-def saved_outcomes(instance, attempts):
-    """The typed outcome Loop accepted for each attempt, from the saved record."""
+def saved_handoff(instance, attempts):
+    """Read the exact handoff independently of the rendered view."""
     record, = (r for r in instance.loop_records(instance.trial_parent) if r["id"] == attempts[-1]["handoffId"])
-    return {a["run"]: a["result"]["destination"] for a in record.get("acceptances", [])
-            if not a.get("superseded") and isinstance(a.get("result"), dict) and a["result"].get("destination")}
+    return record
 
 
 def hidden_ids(attempts, *extra):
@@ -233,7 +247,7 @@ def hidden_ids(attempts, *extra):
 
 
 def history_count(browser, expected, hidden=()):
-    browser.action(browser.wait('return button(preview, "Open in right panel");'))
+    browser.action(browser.wait("return openLoopPanel();"))
     check_panel_history(browser, expected, hidden, previews=1)
     return 1
 
@@ -258,7 +272,10 @@ def check_panel_history(browser, expected, hidden, *, previews):
           if (rows.length !== expected.length) return false;
           for (let i = 0; i < rows.length; i++) {
             const [link, ...more] = links(rows[i]), row = expected[i];
-            if (task(rows[i]) !== row.name || !row.labels.some(l => rows[i].querySelector("[data-loop-outcome]")?.textContent.includes(l)) ||
+            const label = rows[i].querySelector("[data-loop-outcome]")?.textContent;
+            const activeReview = row.name.startsWith("Review ") && row.labels.includes("") &&
+              rows[i].querySelector(".agent.live time")?.getClientRects().length;
+            if (task(rows[i]) !== row.name || (!row.labels.includes(label) && !(activeReview && label && label !== "Running")) ||
                 more.length || !!link !== row.link || (link && link.ariaLabel !== "Open worker for " + row.name))
               return false;
           }
@@ -299,7 +316,7 @@ def observe_lost_admission(instance, attempt, change):
             return entry?.ariaLabel === "Open delivery " + arguments[0] && entry;
         """, change, click=True)
         attempts = [attempt]
-        expected = expected_rows(attempts, saved_outcomes(instance, attempts))
+        expected = expected_rows(attempts, saved_handoff(instance, attempts))
         print("Checking the recovered panel against the saved Review", flush=True)
         check_panel_history(browser, expected, hidden_ids(attempts), previews=0)
         print("Following the recovered Review worker", flush=True)
@@ -329,7 +346,7 @@ class RenderedDecision(TrialBB):
             self.bb("settings", "general", "onboardingCompletedAt", '"2026-01-01T00:00:00.000Z"')
             browser = self.browser = Chrome(self, stage)
         before = observation_state(self, attempts, browser.deadline)
-        expected = expected_rows(attempts, saved_outcomes(self, attempts))
+        expected = expected_rows(attempts, saved_handoff(self, attempts))
         hidden = hidden_ids(attempts)
         for refreshed in (False, True):
             if refreshed:
@@ -350,11 +367,21 @@ class RenderedDecision(TrialBB):
             else:
                 browser.wait("""
                     return preview?.querySelector("[data-loop-state]")?.textContent === "Complete"
-                        && preview.textContent.includes("Archive confirmed") && preview.textContent.includes("Checkout released")
+                        && !preview.innerText.includes("Archive confirmed") && !preview.innerText.includes("Checkout released")
                         && section(preview, "Archive")?.open === false
                         && !document.querySelector(formSelector);
                 """)
             count = history_count(browser, expected, hidden)
+            if stage not in ("decision", "repair", "held"):
+                browser.wait("""
+                    const archive = section(panel, "Archive");
+                    const row = attempts(archive).at(-1);
+                    const agent = row?.querySelector(".agent[aria-describedby]");
+                    if (!archive?.open || !agent?.getClientRects().length) return false;
+                    const evidence = row.querySelector(".loop-hint");
+                    return agent.getAttribute("aria-describedby").split(" ").includes(evidence?.id) &&
+                        evidence?.textContent === "Archive confirmed · Checkout released";
+                """)
             if stage == "held":
                 print("Checking that the held Apply has no verified worker, link or Stop", flush=True)
                 browser.wait("""
@@ -493,7 +520,7 @@ def coexist(instance, report, timeout):
         """, TASKS["Review"]), loop_worker)
         browser.owner(instance)
         report["milestone"] = "checking-isolated-stop"
-        browser.action(browser.wait('return button(preview, "Open in right panel");'))
+        browser.action(browser.wait("return openLoopPanel();"))
         browser.action(browser.wait("""
             return task(attempts(section(panel, "Review"))[0]) === arguments[0] && button(panel, "Stop worker");
         """, TASKS["Review"]))

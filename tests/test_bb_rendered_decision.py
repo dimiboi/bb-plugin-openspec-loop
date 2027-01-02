@@ -18,14 +18,14 @@ from bb_decision import DecisionTrial
 import bb_rendered_decision
 from bb_rendered_decision import Chrome, RenderedDecision, coexist_main, expected_rows, heading, observe_lost_admission, row_labels
 from bb_scripted_delivery import ScriptedDelivery
-from bb_test_instance import WaitTimeout, until
+from bb_test_instance import DisposableBB, WaitTimeout, until
 from bb_trial import failure_summary
 
 
 class RenderedDecisionTests(unittest.TestCase):
-    @patch("bb_rendered_decision.saved_outcomes", return_value={})
+    @patch("bb_rendered_decision.saved_handoff", return_value={})
     @patch("bb_rendered_decision.observation_state")
-    def test_reload_and_worker_navigation_require_matching_phase_rows(self, state, outcomes):
+    def test_reload_and_worker_navigation_require_matching_phase_rows(self, state, handoff):
         attempts = [dict(handoffId="fixture", runId=str(i), attempt="attempt" + str(i), callId="call" + str(i),
                          workerId="worker" + str(i), state=state, phase=phase, title=title)
                     for i, (state, phase, title) in enumerate((("completed", "Review", "Review: feature"),
@@ -45,7 +45,7 @@ class RenderedDecisionTests(unittest.TestCase):
                 self.assertEqual([row["name"] for row in expected],
                                  ["Review plan", "Implement change", "Fix findings", "Check implementation"])
                 self.assertEqual(expected[1]["labels"], ["Failed"])
-                self.assertIn("Running", expected[2]["labels"])
+                self.assertEqual(expected[2]["labels"], [""])
                 self.assertTrue(all(row["link"] for row in expected))
                 self.assertLessEqual({"worker1", "call2", "attempt0", "fixture", "Review: feature", "Repair: feature"}, set(hidden))
                 browser.wait_for_worker.assert_called_once_with(worker)
@@ -74,9 +74,9 @@ class RenderedDecisionTests(unittest.TestCase):
                 RenderedDecision.observe_widget(instance, "released", attempts)
             chrome.return_value.wait_for_worker.assert_not_called()
 
-    @patch("bb_rendered_decision.saved_outcomes", return_value={"review": "next"})
+    @patch("bb_rendered_decision.saved_handoff", return_value={"acceptances": [{"run": "review", "result": {"destination": "next"}}]})
     @patch("bb_rendered_decision.Chrome")
-    def test_composer_recovery_requires_matching_panel_without_a_preview(self, chrome, outcomes):
+    def test_composer_recovery_requires_matching_panel_without_a_preview(self, chrome, handoff):
         attempt = dict(handoffId="fixture", runId="review", attempt="a0", callId="c0", workerId="worker0",
                        state="completed", phase="Review", title="Review: feature")
         instance = SimpleNamespace(bb=Mock())
@@ -89,7 +89,7 @@ class RenderedDecisionTests(unittest.TestCase):
         self.assertIn("aria-controls", entry.args[0])
         self.assertEqual(entry.args[1], "feature")
         self.assertEqual(panel.args[1], [dict(heading="Review", name="Review plan",
-                                              labels=["Plan accepted"], link=True)])
+                                              labels=["Passed"], link=True)])
         self.assertEqual(panel.args[3], 0)
         self.assertEqual(worker.args[1:], (panel.args[1][0], 0))
         browser.wait_for_worker.assert_called_once_with("worker0")
@@ -119,7 +119,8 @@ class RenderedDecisionTests(unittest.TestCase):
                     responses += [(200, element("ready-entry")), (200, None), (200, True),
                                   (200, element("worker")), (200, None), (200, True)]
                 with patch("bb_rendered_decision.Chrome", return_value=browser), \
-                        patch("bb_rendered_decision.saved_outcomes", return_value={"review": "next"}), \
+                        patch("bb_rendered_decision.saved_handoff", return_value={"acceptances": [
+                            {"run": "review", "result": {"destination": "next"}}]}), \
                         patch("bb_rendered_decision.HTTPConnection") as connection:
                     wire = connection.return_value
                     wire.getresponse.side_effect = [
@@ -139,9 +140,9 @@ class RenderedDecisionTests(unittest.TestCase):
                     self.assertEqual(wire.request.call_count, len(responses))
                     browser.close.assert_called_once()
 
-    @patch("bb_rendered_decision.saved_outcomes", return_value={"review": "next"})
+    @patch("bb_rendered_decision.saved_handoff", return_value={"acceptances": [{"run": "review", "result": {"destination": "next"}}]})
     @patch("bb_rendered_decision.observation_state")
-    def test_held_apply_is_checked_after_reload_without_a_worker_link(self, state, outcomes):
+    def test_held_apply_is_checked_after_reload_without_a_worker_link(self, state, handoff):
         attempts = [dict(handoffId="fixture", runId="review", attempt="a0", callId="c0", workerId="worker0",
                          state="completed", phase="Review", title="Review: feature"),
                     dict(handoffId="fixture", runId="apply", attempt="a1", callId="c1", workerId=None,
@@ -153,7 +154,7 @@ class RenderedDecisionTests(unittest.TestCase):
             browser.request.assert_called_once_with("POST", "/refresh", {})
             expected = history.call_args.args[1]
             self.assertEqual([(row["heading"], row["link"], row["labels"]) for row in expected],
-                             [("Review", True, ["Plan accepted"]), ("Apply", False, ["Worker attachment unverified"])])
+                             [("Review", True, ["Passed"]), ("Apply", False, ["Worker attachment unverified"])])
             self.assertEqual(history.call_count, 2)
             script = "".join(str(call.args[0]) for call in browser.wait.call_args_list)
             self.assertIn("Stop worker", script)
@@ -163,12 +164,15 @@ class RenderedDecisionTests(unittest.TestCase):
 
     def test_labels_come_from_saved_state_and_typed_outcomes(self):
         run = lambda phase, state="completed", title=None: dict(phase=phase, state=state, title=title or phase + ": x", workerId="w")
-        self.assertEqual(row_labels(run("Verify"), "next"), ["Checks passed"])
+        self.assertEqual(row_labels(run("Verify"), "next"), ["Passed"])
+        self.assertEqual(row_labels(run("Apply", title="Repair: x"), "next"), ["Updated"])
+        self.assertEqual(row_labels(dict(run("Revise", state="reserved"), workerId=None, diagnostic="fixture"), None),
+                         ["Couldn’t start agent"])
         self.assertEqual(row_labels(run("Verify"), "iterate"), ["Fix needed"])
         self.assertEqual(row_labels(run("Apply"), "iterate"), ["Needs another pass"])
         self.assertEqual(row_labels(run("Review"), "escalate"), ["Needs owner attention"])
         # A bare completion is not a result.
-        self.assertNotIn("Checks passed", row_labels(run("Verify"), None))
+        self.assertNotIn("Passed", row_labels(run("Verify"), None))
         self.assertEqual(heading(run("Revise")), "Review")
         self.assertEqual(heading(run("Apply", title="Repair: x")), "Verify")
         self.assertEqual(heading(run("Apply")), "Apply")
@@ -176,11 +180,29 @@ class RenderedDecisionTests(unittest.TestCase):
                  dict(run("Apply", title="Repair: x"), runId="fix", predecessor="check"),
                  dict(run("Verify"), runId="recheck", predecessor="fix"),
                  dict(run("Verify"), runId="retry", predecessor="recheck")]
-        self.assertEqual([row["name"] for row in expected_rows(chain, {"check": "iterate", "fix": "next"})],
+        handoff = {"acceptances": [{"run": "check", "result": {"destination": "iterate"}},
+                                  {"run": "fix", "result": {"destination": "next"}}]}
+        self.assertEqual([row["name"] for row in expected_rows(chain, handoff)],
                          ["Check implementation", "Fix findings", "Verify fix", "Check implementation"])
 
-    @patch("bb_rendered_decision.saved_outcomes", return_value={})
-    def test_navigation_cannot_change_a_decision_or_dispatch_an_extra_worker(self, outcomes):
+    def test_released_archive_label_uses_the_handoff_over_packaged_attempts(self):
+        earlier = dict(id="archive-first", attempt="a0", call="c0", phase="Archive", title="Archive: feature",
+                       completion={"kind": "completed"}, attachment={"workerId": "worker0"})
+        final = dict(earlier, id="archive-final", attempt="a1", call="c1", predecessor=earlier["id"],
+                     attachment={"workerId": "worker1"})
+        record = dict(id="fixture", owner="thr_fixture_parent", args={"attempt": final["attempt"]},
+                      executions=[earlier, final], outcome={"kind": "success", "intentId": "fixture-intent"}, closed=True)
+        instance = SimpleNamespace(trial_parent=record["owner"],
+                                   loop_records=lambda owner: [dict(record, id="other"), record])
+        attempts = DisposableBB.loop_attempts(instance, record["owner"], record["id"])
+        self.assertTrue(all("closeout" not in run for run in attempts))
+        saved = bb_rendered_decision.saved_handoff(instance, attempts)
+        self.assertEqual([row["labels"] for row in expected_rows(attempts, saved)], [["Worker finished"], ["Completed"]])
+        del saved["outcome"]
+        self.assertEqual([row["labels"] for row in expected_rows(attempts, saved)], [["Worker finished"], ["Worker finished"]])
+
+    @patch("bb_rendered_decision.saved_handoff", return_value={})
+    def test_navigation_cannot_change_a_decision_or_dispatch_an_extra_worker(self, handoff):
         instance = SimpleNamespace(bb=Mock(), trial_parent="parent", loop_records=Mock(), thread_events=Mock())
         attempts = [dict(handoffId="fixture", runId="review", workerId="worker", callId="call", phase="Review",
                          attempt="attempt", state="completed", title="Review: feature")]

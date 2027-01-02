@@ -46,12 +46,31 @@ function launchState(run: ExecutionView): LoopRunView["launch"] {
   }
 }
 
+// Show a short name only when the frozen model identifies a known family and version.
+// Catalog aliases and custom deployments need not have a public display name.
+function reviewModelLabel(run: ExecutionView) {
+  if (run.phase !== "Review" || run.state !== "running" || !run.active || !run.workerId) return;
+  const model = run.selection.model;
+  const claude = /^(?:claude-)?(opus|sonnet|haiku)[- ](\d+)[.-](\d+)(?:-\d{8})?$/i.exec(model);
+  if (claude) {
+    const [, family, major, minor] = claude;
+    return family[0].toUpperCase() + family.slice(1).toLowerCase() + ` ${major}.${minor}`;
+  }
+  const codex = /^(gpt-\d+(?:\.\d+)?)(?:-(astra|sol|luna|codex|mini|nano))?$/i.exec(model);
+  if (codex) {
+    const [, version, variant] = codex;
+    return version.toUpperCase() + (variant ? " " + variant[0].toUpperCase() + variant.slice(1).toLowerCase() : "");
+  }
+}
+
 function runView(run: ExecutionView, heading: Heading, from: Heading | null, recheck: boolean): LoopRunView {
   const { runId, change, phase, title, state, active, canStop, reservedAt } = run;
+  const modelLabel = reviewModelLabel(run);
   return {
     handoffId: run.handoffId, callId: run.callId, attempt: run.attempt,
     runId, change, phase, title, state, active, canStop, reservedAt, continuation: run.continuation,
     heading, from, recheck, launch: launchState(run),
+    ...(modelLabel && { modelLabel }),
     ...(run.decisionStates?.length && { decisionStates: run.decisionStates }),
     workerId: run.workerId ?? null,
     workerDeleted: !!run.workerDeleted,

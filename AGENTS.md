@@ -17,6 +17,12 @@ Read and apply the [design principles](docs/design-principles.md) across deliver
 - Check the [canonical OpenSpec requirements and scenarios](openspec/specs/openspec-change-loop/spec.md). Update the affected requirement and operator docs when changing behavior.
 - Use the [pinned Node version](.node-version) for tests and child processes. Run `npm ci` if dependencies are missing. See [test environment](CONTRIBUTING.md#test-environment).
 
+## Implement an approved UI prototype
+
+When a UI prototype is approved, give its source to both the implementer and the independent reviewer as the binding acceptance reference. Use its markup and styles with live data. Preserve its copy, hierarchy, spacing and default states. Omit demo controls and demo-only explanations, and agree on any design departures before implementing them.
+
+Before marking the PR ready, compare browser renders side by side using matching data, widths and states, including a narrow view. Resolve differences against the approved design and record what the comparison verified and any limits in the PR.
+
 ## Find the relevant code
 
 | Task | Start with | Focused checks |
