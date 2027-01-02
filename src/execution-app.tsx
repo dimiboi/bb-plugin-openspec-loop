@@ -306,21 +306,22 @@ function StopWorker({ threadId, run, eligible, retain, refresh }: {
     </button> : null;
 }
 
-function AgentRow({ run, extra }: { run: LoopRunView; extra?: ReactNode }) {
+function AgentRow({ run, unavailable, extra }: { run: LoopRunView; unavailable: boolean; extra?: ReactNode }) {
   const navigate = useBbNavigate();
   const { workerId } = run;
-  const linked = workerId && !run.workerDeleted && run.state !== "deleted";
-  const activity = activityState(run);
-  const label = rowLabel(run);
+  const linked = !unavailable && workerId && !run.workerDeleted && run.state !== "deleted";
+  const activity = unavailable ? "muted" : activityState(run);
+  const label = unavailable ? "Attempt status unavailable" : rowLabel(run);
+  const tone = unavailable ? "muted" : rowTone(run);
   const summary = <>
     <ActivityRowIcon state={activity} name="Workflow" className="size-3.5 shrink-0" />
     <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
       <ActivityRowText state={activity} className="min-w-0 truncate no-underline" title={run.title}>
         {run.title}
       </ActivityRowText>
-      <RunDuration key={run.runId} run={run} />
+      {!unavailable && <RunDuration key={run.runId} run={run} />}
     </span>
-    <span className={"shrink-0 rounded-full px-2 py-0.5 text-2xs font-medium " + toneClass[rowTone(run)]}>{label}</span>
+    <span className={"shrink-0 rounded-full px-2 py-0.5 text-2xs font-medium " + toneClass[tone]}>{label}</span>
   </>;
   const note = run.launch ? run.launch !== "waiting" ? launchActions[run.launch] : null : run.diagnostic;
   return <li className="space-y-1 py-1">
@@ -329,14 +330,17 @@ function AgentRow({ run, extra }: { run: LoopRunView; extra?: ReactNode }) {
           aria-label={`Open worker for ${run.title}`} onClick={() => navigate.toThread(workerId)}>{summary}</button>
       : <div className="flex items-center gap-2">{summary}</div>}
     <div className="space-y-0.5 pl-5 text-muted-foreground">
-      {run.from && <p>Returned from {run.from}</p>}
-      {run.recheck && <p>Needs a fresh check</p>}
-      {run.workerDeleted && run.state !== "deleted" && <p>Worker deleted</p>}
-      {note && <p role="status">{note}</p>}
-      {run.cancellation && <p>{cancellationLabels[run.cancellation]}</p>}
-      {run.clearanceRefused && <p className="text-warning-text">Clearance refused</p>}
-      {run.blocker && <p className="text-warning-text">{blockerLabels[run.blocker]}</p>}
-      {run.decisionStates?.map((state, index) => <p key={index}>Decision {index + 1} · {decisionLabels[state]}</p>)}
+      {!unavailable && <>
+        {run.active && run.outcome && <p>{outcomeLabel(run.phase, run.outcome)}</p>}
+        {run.from && <p>Returned from {run.from}</p>}
+        {run.recheck && <p>Needs a fresh check</p>}
+        {run.workerDeleted && run.state !== "deleted" && <p>Worker deleted</p>}
+        {note && <p role="status">{note}</p>}
+        {run.cancellation && <p>{cancellationLabels[run.cancellation]}</p>}
+        {run.clearanceRefused && <p className="text-warning-text">Clearance refused</p>}
+        {run.blocker && <p className="text-warning-text">{blockerLabels[run.blocker]}</p>}
+        {run.decisionStates?.map((state, index) => <p key={index}>Decision {index + 1} · {decisionLabels[state]}</p>)}
+      </>}
       {extra}
     </div>
   </li>;
@@ -421,9 +425,10 @@ function Strip({ phases }: { phases: LoopDeliveryView["phases"] }) {
 }
 
 // Completed sections collapse to their outcome. A person's own toggle survives live refresh.
-function PhaseSection({ summary, runs, current, actions, hasStopFeedback, notice, closing }: {
+function PhaseSection({ summary, runs, current, unavailable, actions, hasStopFeedback, notice, closing }: {
   summary: LoopDeliveryView["phases"][number]; runs: LoopRunView[]; current: LoopRunView;
-  actions(run: LoopRunView): ReactNode; hasStopFeedback: boolean; notice: ReactNode; closing: boolean;
+  unavailable: ReadonlySet<string>; actions(run: LoopRunView): ReactNode;
+  hasStopFeedback: boolean; notice: ReactNode; closing: boolean;
 }) {
   const { phase, status, outcome, planned } = summary;
   const [manual, setManual] = useState<boolean>();
@@ -441,7 +446,7 @@ function PhaseSection({ summary, runs, current, actions, hasStopFeedback, notice
       {planned.length > 0 && <span className="font-normal text-subtle-foreground">· {planned.join(" → ")}</span>}
     </summary>
     <ul className="m-0 list-none space-y-0.5 p-0">
-      {runs.map(run => <AgentRow key={run.runId} run={run} extra={actions(run)} />)}
+      {runs.map(run => <AgentRow key={run.runId} run={run} unavailable={unavailable.has(run.runId)} extra={actions(run)} />)}
     </ul>
     {holdsCurrent && notice}
   </details>;
@@ -465,11 +470,16 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
       <Strip phases={delivery.phases} />
       <Pager lookup={lookup} cursor={delivery.nextCursor} rows={delivery.history} render={(rows, more) => {
         const { current } = delivery;
-        // A Stop target can leave the loaded pages when a successor arrives.
-        // Keep its row until the history supplies its latest saved view.
+        // Keep exact Stop feedback mounted when the attempt leaves the loaded
+        // pages. Its status comes from history once that page arrives.
         const runs = new Map(rows.map(run => [run.runId, run]));
+        const unavailableRuns = new Set<string>();
         if (!delivery.incomplete) {
-          for (const run of stopTargets) if (!runs.has(run.runId)) runs.set(run.runId, run);
+          for (const run of stopTargets) {
+            if (run.runId === current.runId || runs.has(run.runId)) continue;
+            runs.set(run.runId, run);
+            unavailableRuns.add(run.runId);
+          }
         }
         runs.set(current.runId, current);
         function actions(run: LoopRunView) {
@@ -481,7 +491,8 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
         const notice = <Notice delivery={delivery} canGuide={!embedded && !error && !fetching && !delivery.incomplete} />;
         return <div className="space-y-2">
           {delivery.phases.map(summary => <PhaseSection key={summary.phase} summary={summary}
-            runs={[...runs.values()].filter(run => run.heading === summary.phase)} current={current} actions={actions}
+            runs={[...runs.values()].filter(run => run.heading === summary.phase)} current={current}
+            unavailable={unavailableRuns} actions={actions}
             hasStopFeedback={stopTargets.some(run => run.heading === summary.phase)} notice={notice}
             closing={delivery.disposition !== "pending"} />)}
           {more}

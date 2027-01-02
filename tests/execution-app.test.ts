@@ -343,6 +343,11 @@ test("Loop delivery preview, composer and action tab", async t => {
     }
     assert.doesNotMatch(preview(), /Stop worker/);
     assert.match(panel(), /Stop worker/);
+    value = delivery({ ...reviewing, outcome: "next" });
+    const accepted = section(panel(), "Review");
+    assert.equal(accepted.open, true);
+    assert.match(accepted.text, /In progress.*Review: feature.*Running.*Plan accepted/s);
+    assert.doesNotMatch(accepted.text, /Done/);
     // A bare BB completion, or a successful result waiting for the next step, never reads as a finished delivery.
     value = delivery({ ...reviewing, state: "completed", active: false, canStop: false, outcome: null, finishedAt: 1002 });
     assert.match(panel(), /Finished · result not accepted yet/);
@@ -572,13 +577,18 @@ test("Loop delivery preview, composer and action tab", async t => {
     // The original was visible as current but its historical page is still unloaded.
     value = { ...delivery(successor, [completed]), nextCursor: laterId };
     await mounted.show();
+    const retained = () => section(mounted.container.innerHTML, "Apply").text;
+    assert.match(retained(), /Apply: feature.*Attempt status unavailable.*Requesting Stop/s);
+    assert.doesNotMatch(retained(), /Running|Implementation ready|Elapsed time/);
     await act(async () => refuse());
-    assert.match(section(mounted.container.innerHTML, "Apply").text, /Apply: feature.*no longer eligible/s);
+    assert.match(retained(), /Apply: feature.*Attempt status unavailable.*no longer eligible/s);
+    assert.doesNotMatch(retained(), /Running|Implementation ready|Elapsed time/);
     nextPage = delivery(successor, [original, successor]);
     t.after(() => { nextPage = undefined; });
     await act(() => mounted.button("Show more attempts")!.click());
     assert.match(section(mounted.container.innerHTML, "Apply").text, /Apply: feature.*Implementation ready.*no longer eligible/s);
     assert.match(section(mounted.container.innerHTML, "Apply").text, /Clearance refused/);
+    assert.doesNotMatch(retained(), /Attempt status unavailable/);
     const verify = section(mounted.container.innerHTML, "Verify").text;
     assert.doesNotMatch(verify, /no longer eligible|Clearance refused/);
     assert.match(verify, /Stop worker/);

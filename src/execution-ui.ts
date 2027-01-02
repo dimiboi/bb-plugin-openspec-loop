@@ -123,16 +123,25 @@ export function deliveryView(r: Handoff, runId?: string, cursor?: string): LoopD
   const latest = executionView(r, head);
   const change = r.request.change;
   const order = (h: Heading) => headings.indexOf(h);
-  const headHeading = headingOf(head, change);
   const byId = new Map(attempts.map(e => [e.id, e]));
-  const destination = (view: ExecutionView) => runOutcome.safeParse(view.acceptance?.result).data?.destination ?? null;
+  const checkpoints = { Review: r.reviewed, Apply: r.applied, Verify: r.verified, Archive: r.outcome };
+  const invalidated = new Set<string>();
+  let earliestLaterHeading: number = headings.length;
+  // A return invalidates downstream work even after the delivery reaches
+  // that heading again. Its saved checkpoint, rather than dispatch, clears it.
+  for (const e of [...ordered ?? []].reverse()) {
+    const heading = headingOf(e, change);
+    const index = order(heading);
+    if (index > earliestLaterHeading && !checkpoints[heading]) invalidated.add(e.id);
+    earliestLaterHeading = Math.min(earliestLaterHeading, index);
+  }
   const project = (e: PhaseExecution) => {
     const view = e === head ? latest : executionView(r, e);
     const heading = headingOf(e, change);
     const previous = ordered && e.predecessor ? byId.get(e.predecessor) : undefined;
     const earlier = previous && headingOf(previous, change);
     const run = runView(view, heading, earlier && order(heading) < order(earlier) ? earlier : null,
-      !!ordered && order(heading) > order(headHeading) && destination(view) === "next");
+      invalidated.has(e.id) && runOutcome.safeParse(view.acceptance?.result).data?.destination === "next");
     if (!ordered) run.canStop = false;
     return run;
   };
@@ -174,7 +183,8 @@ function phaseSummaries(r: Handoff, chain: PhaseExecution[], head: PhaseExecutio
     // acceptance can satisfy a recheck still carried in its entry arguments.
     const unchecked = checker && (e.phase !== heading || !checkpoint || view.blocker ||
       (r.args.rechecks?.[heading] && e !== head));
-    outcomes.set(heading, outcome === "next" && unchecked ? null : outcome);
+    const awaitingSettlement = e === head && view.state !== "completed";
+    outcomes.set(heading, outcome === "next" && (unchecked || awaitingSettlement) ? null : outcome);
   }
   const closed = disposition !== "pending" && disposition !== "confirmed-archive" && disposition !== "inspection";
   const blocked = current.blocker !== null || current.outcome === "escalate" ||

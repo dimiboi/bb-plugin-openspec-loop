@@ -91,6 +91,26 @@ test("a saved Review next advances through Apply, Verify and Archive from Loop r
   assert.equal(archive.checks?.[0], "full suite");
 });
 
+test("accepted results keep their current heading active until saved settlement", async t => {
+  const f = harness(t);
+  const { handoff } = (await f.api.start("parent", request))!;
+  for (const [heading, successor] of [["Review", "apply"], ["Apply", "verify"], ["Verify", "archive"]] as const) {
+    const { h, thread, r } = await runPhase(f, handoff);
+    await phaseCall(f, thread, { action: "result", handoff, attempt: r.args.attempt, phase: heading, result: nextOutcome });
+    const before = deliveryView(current(f, handoff))!;
+    assert.equal(before.current.active, true);
+    assert.equal(before.current.outcome, "next");
+    assert.equal(before.current.finishedAt, null);
+    assert.equal(before.phases.find(row => row.phase === heading)?.status, "active", heading);
+    h.calls[0].status = "succeeded";
+    await f.api.execution.settled({ outcome: "completed", thread: await f.bb.sdk.threads.get({ threadId: thread }), lastAssistantText: null });
+    const after = deliveryView(current(f, handoff))!;
+    assert.equal(after.current.state, "completed");
+    assert.equal(after.phases.find(row => row.phase === heading)?.status, "done", heading);
+    await advanceTo(f, handoff, successor);
+  }
+});
+
 test("Review iterate runs Revise and re-checks; Revise next returns to Review", async t => {
   const f = harness(t);
   const id = (await f.api.start("parent", request))!.handoff;
@@ -1436,6 +1456,8 @@ test("Verify carries all findings through a revision and independent implementat
   assert.equal(reset.assessed, undefined);
   assert.equal(reset.args.verifyCheckpoint, undefined);
   assert.deepEqual(reset.progress, pending.progress);
+  const historicalRepair = () => deliveryView(current(f, handoff))?.history.find(row => row.runId === repair.h.run.id);
+  assert.equal(historicalRepair()?.recheck, true);
   const { h, thread } = await runPhase(f, handoff);
   f.snapshots.value = { ...f.snapshots.value, full: "revised", meaning: "revised" };
   await phaseCall(f, thread, { action: "result", handoff, attempt: revise.attempt, phase: "Revise", result: nextOutcome });
@@ -1455,8 +1477,12 @@ test("Verify carries all findings through a revision and independent implementat
   const check = await advanceTo(f, handoff, "verify");
   assert.equal(check.progress?.Verify?.rounds, 1);
   assert.deepEqual(check.args.rechecks?.Verify?.repairs.map(a => a.call), [repair.h.calls[0].id, next.h.calls[0].id]);
+  assert.equal(check.verified, undefined);
+  assert.equal(historicalRepair()?.recheck, true, "dispatch alone leaves the old repair historical");
   const clean = await runPhase(f, handoff, nextOutcome);
   assert.notEqual(clean.thread, second.thread);
+  assert.equal(current(f, handoff).verified?.full, "revised");
+  assert.equal(historicalRepair()?.recheck, false);
   const archive = await advanceTo(f, handoff, "archive");
   assert.equal(archive.args.rechecks?.Verify, undefined);
   assert.equal(archive.assessed?.verified.full, "revised");
