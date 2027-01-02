@@ -13,40 +13,36 @@ env:
   DO_NOT_TRACK: '1'
 
 jobs:
-  verify:
-    name: ${{ matrix.check }}
+  select:
+    name: Select checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      checks: ${{ steps.select.outputs.checks }}
+      checklist: ${{ steps.select.outputs.checklist }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Select checks from the changed paths
+        id: select
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: node --experimental-strip-types --disable-warning=ExperimentalWarning .github/select-checks.ts select
+
+  checklist:
+    name: checklist
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'checklist') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        check:
-          - checklist
-          - harness
-          - trial-greeting
-          - trial-decisions
-          - trial-brief-delivery
-          - trial-brief-guidance
-          - trial-revision-within
-          - trial-revision-beyond
-          - trial-revision-delivered
-          - trial-stock-correction
-          - stock-fresh
-          - stock-phase-models
-          - stock-phase-models-no-primary
-          - stock-content
-          - stock-mode
-          - stock-close-apply
-          - stock-close-archive
-          - stock-ownership
-          - stock-retention
-          - stock-stale-release
-          - stock-verify-only
-          - stock-verify-fallback
-          - stock-archive-dispatch
-          - stock-apply-drift
-          - stock-node-free-path
-    steps:
+    steps: &verify_steps
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -72,17 +68,219 @@ jobs:
           echo "$tools/bin" >> "$GITHUB_PATH"
       - name: Run verification
         env:
-          CHECK: ${{ matrix.check }}
+          CHECK: ${{ github.job }}
+          CHECKLIST_PARTS: ${{ needs.select.outputs.checklist }}
         run: bash .github/verify-isolated.sh "$CHECK"
+
+  harness:
+    name: harness
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'harness') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-greeting:
+    name: trial-greeting
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-greeting') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-decisions:
+    name: trial-decisions
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-decisions') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-brief-delivery:
+    name: trial-brief-delivery
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-brief-delivery') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-brief-guidance:
+    name: trial-brief-guidance
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-brief-guidance') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-revision-within:
+    name: trial-revision-within
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-revision-within') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-revision-beyond:
+    name: trial-revision-beyond
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-revision-beyond') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-revision-delivered:
+    name: trial-revision-delivered
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-revision-delivered') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  trial-stock-correction:
+    name: trial-stock-correction
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'trial-stock-correction') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-fresh:
+    name: stock-fresh
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-fresh') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-phase-models:
+    name: stock-phase-models
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-phase-models') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-phase-models-no-primary:
+    name: stock-phase-models-no-primary
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-phase-models-no-primary') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-content:
+    name: stock-content
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-content') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-mode:
+    name: stock-mode
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-mode') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-close-apply:
+    name: stock-close-apply
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-close-apply') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-close-archive:
+    name: stock-close-archive
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-close-archive') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-ownership:
+    name: stock-ownership
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-ownership') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-retention:
+    name: stock-retention
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-retention') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-stale-release:
+    name: stock-stale-release
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-stale-release') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-verify-only:
+    name: stock-verify-only
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-verify-only') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-verify-fallback:
+    name: stock-verify-fallback
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-verify-fallback') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-archive-dispatch:
+    name: stock-archive-dispatch
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-archive-dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-apply-drift:
+    name: stock-apply-drift
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-apply-drift') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
+
+  stock-node-free-path:
+    name: stock-node-free-path
+    needs: select
+    if: ${{ contains(fromJSON(needs.select.outputs.checks), 'stock-node-free-path') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps: *verify_steps
 
   required:
     name: Repository verification
-    needs: verify
+    needs: [select, checklist, harness, trial-greeting, trial-decisions, trial-brief-delivery, trial-brief-guidance, trial-revision-within, trial-revision-beyond, trial-revision-delivered, trial-stock-correction, stock-fresh, stock-phase-models, stock-phase-models-no-primary, stock-content, stock-mode, stock-close-apply, stock-close-archive, stock-ownership, stock-retention, stock-stale-release, stock-verify-only, stock-verify-fallback, stock-archive-dispatch, stock-apply-drift, stock-node-free-path]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every matrix job
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Require the selection and every selected check
         env:
-          RESULT: ${{ needs.verify.result }}
-        run: test "$RESULT" = success
+          CHECKS: ${{ needs.select.outputs.checks }}
+          CHECKLIST_PARTS: ${{ needs.select.outputs.checklist }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: node --experimental-strip-types --disable-warning=ExperimentalWarning .github/select-checks.ts require

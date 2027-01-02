@@ -21,12 +21,12 @@ Fetch enough history in this job to compare both trees. Read Git's NUL-delimited
 | Changed paths | Checks |
 | --- | --- |
 | Root `README.md`, `CONTRIBUTING.md`, `PLUGIN_OVERVIEW.md`, `AGENTS.md`, `CLAUDE.md` and Markdown under `docs/`, `openspec/specs/` or `openspec/changes/` | Run `tests/docs.test.ts`, `npm run test:docs:archived` and strict OpenSpec validation |
-| Root `package.json` or `package-lock.json` | Run the full `checklist` and `stock-fresh`, including its packaged Review controls |
-| Direct children of `tests/` matching `*.test.ts` | Run `npm test` and `npm run typecheck` |
+| Root `package.json` or `package-lock.json` | Run the full `checklist`, `stock-fresh` (including its packaged Review controls), `harness` and `trial-greeting`, which exercise the `test:harness` and `test:trial` scripts that `package.json` defines |
+| Direct children of `tests/` matching `*.test.ts` | Run `npm test`, `npm run typecheck` and `npm run test:docs:archived` |
 | Direct children of `tests/` matching `test_bb_*.py` | Run `harness` |
 | Anything else, including skills, fixtures, CI, configuration and plugin code | Run all 25 existing checks |
 
-Take the union across paths. Run each command once where groups overlap. For example, docs plus TypeScript tests need the Node suite, type check, archived docs and strict validation. The Node suite already runs the current docs test. The complete checklist covers both groups. Keep the existing checklist command intact and use focused commands for its subsets. Documentation alone starts no general unit suite, build or delivery trial.
+Take the union across paths. Run each command once where groups overlap. For example, docs plus TypeScript tests need the Node suite, type check, archived docs and strict validation. The Node suite runs the docs test against current specs only, and `test:docs:archived` reruns it after archiving every active change, so a test edit selects both. The complete checklist covers both groups. Keep the existing checklist command intact and use focused commands for its subsets. Documentation alone starts no general unit suite, build or delivery trial.
 
 ### Keep required jobs visible
 
@@ -36,6 +36,6 @@ Have the selector identify the checks to run and the scope of `checklist`. Use t
 
 ## Risks / Trade-offs
 
-- Package changes can affect runtime behavior → exercise installation, build and a real packaged delivery. Broader integration cases remain outside this group.
+- Package changes can affect runtime behavior or the scripts that CI calls → exercise installation, build, a real packaged delivery, the harness script and one trial through the trial script. Broader integration cases remain outside this group.
 - A new path could miss coverage → keep the reduced groups narrow and default to full verification.
 - This workflow change itself selects every check → prove the reduced combinations locally, confirm the full path on the draft PR and inspect the first ordinary reduced PR for skipped checks and merge eligibility.
