@@ -60,14 +60,6 @@ When a delivery stalls, first ask which part failed. Did the worker make a mista
 
 Loop combines deterministic checks and instructions for fallible agents. Code can compare machine-defined values such as exit codes, digests and enum fields. It never infers intent from prose. An agent's judgement cannot override an invariant.
 
-## Enforce ownership of writes
-
-**Reliable automation requires enforceable ownership of writes.** Loop's claims serialize cooperating deliveries. Its [settlement checks](concepts.md#settlement) inspect workers, queues, terminals and processes. A quiet worker can become active after the last check. Neither a saved claim nor another scan revokes access to the files.
-
-The design goal is to prevent an earlier attempt from changing the checkout or shared spec root after release or transfer. BB or the host could revoke access and wait for existing writers to finish before releasing either resource. Another approach is to isolate each attempt and let a trusted operation publish only the exact verified changes against an unchanged baseline. A separate worktree alone gives no such guarantee if the old worker can still write to the destination.
-
-Keep the current checks and holds wherever ownership remains uncertain. Diagnostics can explain a refusal. Before adding a safety check, identify the write it would prevent, what enforces that boundary and which checks the guarantee could replace. Test that the old attempt cannot write while the checkout is unclaimed or after a new writer takes over. Verify that the new writer can make its authorized changes.
-
 ## Results
 
 - **One authoritative result.** A worker submits a structured result through Loop's tool. Loop validates it, saves it once and routes on typed fields. The executor records BB completion separately.
@@ -85,7 +77,7 @@ Today the parent [emits one preview on admission](guides/follow-progress.md#read
 
 - **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop accounts for any BB retry or additional dispatch in clearance and settlement. An answer requires explicit resume. The owner can direct a fresh attempt after settlement. Limit identical repeats to one after a failure that provides no information.
 - **Keep choices with the owner.** The parent reports evidence and uses the authorized command. Beyond-scope changes and irreversible choices go to the human. The parent's confidence cannot grant authority.
-- **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit or bypass a required Verify. Loop must refuse release when required evidence is missing or shows unsettled work.
+- **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit, bypass a required Verify or release a checkout without settlement proof.
 - **Use status for action.** The parent uses [Loop status](reference/status.md) for outcomes, rounds and frozen settings. Contributors diagnosing a failure can also inspect worker transcripts.
 
 ## Evidence before mechanism
@@ -135,11 +127,13 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 ## Known gaps
 
-Two dependencies can still interrupt a valid delivery. Watch for these symptoms in ordinary runs.
+Two dependencies can still interrupt a valid delivery, and a third limits what release guarantees. Watch for these symptoms in ordinary runs.
 
 **Upstream diagnostic envelopes.** Where the installed BB plugin SDK exposes no machine code, Loop matches documented BB envelopes for expired runs, resume rejection, deleted owners and terminal failed turns. A reworded upstream message is treated as unavailable evidence and keeps the handoff and claims held. Status names the unsupported envelope. A BB release that adds machine codes for these envelopes would remove this dependency.
 
 **Host path and permission observation.** The BB SDK exposes no inventory of a worker's effective write roots. Loop checks that the pinned checkout and planning root exist and are accessible on the host, and relies on BB's permission policy and native permission events for actual tool permission. A worker is never asked to declare an unrestricted policy. An Archive helper's exit and diagnostics are still visible only to the worker that ran it.
+
+**Write ownership after release.** Claims serialize Loop's own deliveries, and [settlement](concepts.md#settlement) observes workers, dispatches, terminals and processes when it checks. Neither revokes a worker's access to the files, so an old worker that later receives a turn can still write to a released checkout or shared spec root. Loop therefore holds both while settlement is uncertain. A BB capability to revoke a worker's write access, or isolated attempts whose verified changes a trusted step publishes, would turn this observation into enforcement. When one exists, prefer it and delete the settlement checks it replaces.
 
 ## Before you add code, check
 
