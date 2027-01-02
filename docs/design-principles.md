@@ -77,7 +77,7 @@ Today the parent [emits one preview on admission](guides/follow-progress.md#read
 
 - **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop accounts for any BB retry or additional dispatch in clearance and settlement. An answer requires explicit resume. The owner can direct a fresh attempt after settlement. Limit identical repeats to one after a failure that provides no information.
 - **Keep choices with the owner.** The parent reports evidence and uses the authorized command. Beyond-scope changes and irreversible choices go to the human. The parent's confidence cannot grant authority.
-- **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit, bypass a required Verify or release an unsettled checkout.
+- **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit, bypass a required Verify or release a checkout without settlement proof, except by the owner-directed abandonment of an unbound initial submission.
 - **Use status for action.** The parent uses [Loop status](reference/status.md) for outcomes, rounds and frozen settings. Contributors diagnosing a failure can also inspect worker transcripts.
 
 ## Evidence before mechanism
@@ -127,11 +127,13 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 ## Known gaps
 
-Two dependencies can still interrupt a valid delivery. Watch for these symptoms in ordinary runs.
+Two dependencies can still interrupt a valid delivery. Watch for these symptoms in ordinary runs. A third gap limits what release guarantees.
 
 **Upstream diagnostic envelopes.** Where the installed BB plugin SDK exposes no machine code, Loop matches documented BB envelopes for expired runs, resume rejection, deleted owners and terminal failed turns. A reworded upstream message is treated as unavailable evidence and keeps the handoff and claims held. Status names the unsupported envelope. A BB release that adds machine codes for these envelopes would remove this dependency.
 
 **Host path and permission observation.** The BB SDK exposes no inventory of a worker's effective write roots. Loop checks that the pinned checkout and planning root exist and are accessible on the host, and relies on BB's permission policy and native permission events for actual tool permission. A worker is never asked to declare an unrestricted policy. An Archive helper's exit and diagnostics are still visible only to the worker that ran it.
+
+**Write ownership after release.** Claims serialize Loop's deliveries per checkout and change, and [settlement](concepts.md#settlement) observes workers, dispatches, terminals and processes when it checks. Neither revokes a worker's access to the files, so an old worker that later receives a turn can still write to a released checkout or shared spec root. Loop therefore keeps the checkout and change claimed, and any archive hold on the shared spec root, while settlement is uncertain. The one exception is owner-directed abandonment of an unbound initial submission, which releases the reservation while the launch outcome is unknown, so a delayed launch can still start a worker. Loop will not bind it and requests a BB stop once it observes it, but cannot revoke its write access, so the worker can write before or despite that stop. A BB capability to revoke a worker's write access, or a design that isolates each attempt and lets a trusted step publish only verified changes, would turn this observation into enforcement. Where one is available, prefer it and delete the settlement checks it replaces.
 
 ## Before you add code, check
 
