@@ -10,6 +10,7 @@ test("the plugin observes settlement and records teardown evidence before BB pur
   t.after(() => db.close());
   const backgroundTouched: string[] = [];
   const rpcMethods: string[] = [];
+  const disposers: (() => void)[] = [];
   const bb = {
     pluginId: "openspec-loop",
     storage: {
@@ -32,8 +33,11 @@ test("the plugin observes settlement and records teardown evidence before BB pur
     events: { on: (name: string) => backgroundTouched.push(name) },
     experimental_hooks: { on: (name: string) => backgroundTouched.push(name) },
     sdk: {},
+    log: { warn: () => {} },
+    onDispose: (hook: () => void) => disposers.push(hook),
   } as unknown as BbPluginApi;
   server.default(bb);
+  assert.equal(disposers.length, 1);
   assert.deepEqual(backgroundTouched, ["experimental_thread.settled", "thread.delete_finalize"]);
   assert.deepEqual(rpcMethods.sort(), ["closeout", "loopDeliveryView", "loopStopRun", "readSettings", "savePreferences"]);
 });

@@ -37,6 +37,10 @@ bb openspec-loop status <handoff> --json
 bb openspec-loop status <run-id> --json
 ```
 
+When Loop loads, it inspects each open delivery's current attached run once. If BB saved a terminal turn for the original request before Loop recorded it, Loop saves that outcome and end time on the original attempt and sends the owning parent one ordinary completion notice. This pass starts no worker, launches no successor, does not poll and reconciles no Archive intent or claim. If the worker is still running or its history is unavailable, it records nothing and the parent's status read remains the way to inspect.
+
+After such a notice for a successful run, read the saved attempt and [advance that exact run](#read-completion-and-failure-evidence) during an authorized delivery. Recovery on load grants no permission to advance, and a later BB callback cannot turn it into an automatic launch. A completion that the live callback saves first follows the normal rules instead, with at most one delegated successor and no routine notice. A status request alone also grants no permission to advance.
+
 For “how's it going?”, give one current progress report and end the turn. For explicit ongoing updates in chat, post the current progress before the first wait. Use a short wait followed by a separate status read. As soon as status shows a requested phase, post it before waiting again, even if `disposition` is still `pending`. After the requested updates, yield to BB's completion notice.
 
 Live [worker](../concepts.md#terms) titles and attempt labels use the assigned action and exact change name, for example `Review: add-search`. `Repair` labels an Apply repair. The owning parent handles archive reconciliation.
@@ -90,6 +94,7 @@ See [Status JSON](../reference/status.md) for field presence and [Close out a ha
 - [Panel Stop](../../openspec/specs/openspec-change-loop/spec.md#requirement-panel-stop-cancels-only-the-current-execution)
 - [Parent-authorized phase transitions](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-authorized-phase-transitions)
 - [Parent completion and advance](../../openspec/specs/openspec-change-loop/spec.md#requirement-parent-completion-and-advance)
+- [Recover missed completions on plugin load](../../openspec/specs/openspec-change-loop/spec.md#requirement-recover-missed-completions-on-plugin-load)
 - [Exact execution failure attribution](../../openspec/specs/openspec-change-loop/spec.md#requirement-exact-execution-failure-attribution)
 - [Owner-visible closeout and execution status](../../openspec/specs/openspec-change-loop/spec.md#requirement-owner-visible-closeout-and-execution-status)
 - [Open handoff closeout card](../../openspec/specs/openspec-change-loop/spec.md#requirement-open-handoff-closeout-card)

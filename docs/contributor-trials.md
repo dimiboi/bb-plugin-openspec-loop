@@ -46,6 +46,28 @@ For a focused check use `sh tests/pinned-node.sh npm run test:stock -- --case de
 
 These focused controls stop at the specified evidence boundary. They make no native Archive invocation. If re-entry fails, preserve the first failure and the held state. Never substitute a generic resume or discard partial work to obtain a pass.
 
+## Packaged recovery across BB restarts
+
+The [restart trials](../openspec/specs/bb-test-trials/spec.md#requirement-packaged-recovery-across-bb-restarts) use a private BB instance with Workflows disabled and a scripted parent that stays passive. The driver reads BB events, the Loop journal, parent notices and worker launches directly, then records the outcome before it issues a command that can reconcile a handoff. Even a `status` call can recover a missed completion and mask a failed recovery on plugin load. The fixture parent holds its notice (`hold-notice`), and every pause has a bounded limit and fails the case when it is missed or never released.
+
+```sh
+sh tests/pinned-node.sh python3 tests/restart-integration.py --case callback-loss --restart orderly
+sh tests/pinned-node.sh python3 tests/restart-integration.py --case callback-loss --restart forced
+sh tests/pinned-node.sh python3 tests/restart-integration.py --case interrupted-review
+sh tests/pinned-node.sh python3 tests/restart-integration.py --case owner-stop
+sh tests/pinned-node.sh python3 tests/restart-integration.py --case review-control
+sh tests/pinned-node.sh python3 tests/restart-integration.py --case callback-control
+```
+
+| Case | Observation |
+| --- | --- |
+| `callback-loss` | A granted Review succeeds in BB and the driver pauses Loop's read of the worker before it records the result. The driver verifies BB's saved turn and acceptance and the empty completion, then stops only the server by orderly shutdown or forced termination. The journal still has the gap after the process exits. After restart, with no parent command, Loop records the original completion and sends one parent notice. The checkout stays held and nothing launches. The driver then advances exactly once. The grant delegates Verify and Archive, for four launches, one native archive and the separate parent confirmation. |
+| `interrupted-review` | The driver restarts the host daemon and server during a cleared Review. It checks the structured restart reason, the preserved interrupted completion, the suspended grant, one notice and zero successors. It records BB's actual retirement and provider-retry evidence. An explicit resume starts one replacement Review and its success delegates the remaining phases, with five launches. Add `--restart reproduce` to observe only. Against a package without this change it reports the refused resume (`worker is not settled (error/error)`). |
+| `owner-stop` | Owner Stop on the same Review revokes the grant. Nothing launches by itself, and progress after explicit resume needs another parent advance. |
+| `review-control`, `callback-control` | The same pauses end without a restart. Each control shows four launches, three delegated transitions and only the Archive notice. |
+
+Every case asserts closed ports, stopped services and workers, and removal of the scratch directory on success and on failure. Add `--delay-notice` to `callback-loss` to hold the passive parent's handling of the notice until the driver has seen BB accept it unhandled. That proves the driver waits for the parent instead of reading its log early. Use `--source <directory>` to install another copy of the package, for example an earlier revision for a baseline.
+
 ## Deterministic trials
 
 The delivery trials install the selected Loop package with Workflows disabled and fail if it attempts to use a Workflows route. A separate [browser control](#rendered-deliveries) enables Workflows to check coexistence. Use the pinned Node version and a full BB app package as described in the [test environment](../CONTRIBUTING.md#test-environment).

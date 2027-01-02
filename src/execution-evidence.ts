@@ -64,7 +64,8 @@ export function liveDispatch({ observation }: DispatchEvidence): LiveDispatch["t
 }
 const dispatchTypes = ["client/thread/start", "client/turn/start", "client/turn/requested", "client/turn/rejected",
   "turn/started", "turn/input/accepted", "turn/completed"] as const;
-const dispatchAndErrors = [...dispatchTypes, "provider/error"] as const;
+const dispatchAndErrors = [...dispatchTypes, "provider/error", "system/thread/interrupted"] as const;
+const restartReasons = ["server-restarted", "host-daemon-restarted"] as const;
 const permissionTypes = ["system/permissionGrant/lifecycle", "system/interaction/lifecycle"] as const;
 
 export function executionEvents(sdk: Sdk, threadId: string, permissions = false) {
@@ -197,6 +198,31 @@ function originalEvents(events: Event[], pluginId: string) {
     ((event.type === "turn/started" || event.type === "turn/completed") && event.scope.kind === "turn" && turnIds.has(event.scope.turnId)))];
 }
 
+// A restart owns an interrupted turn only when BB records exactly one restart reason for the thread after that turn's
+// completion and before any later dispatch, with no other interruption or dispatch of another request inside the
+// original lifecycle. A connection loss is reported with a cause and never counts.
+function restartInterruption(events: Event[], requestId: string, turnId: string, requested: number, completed: number) {
+  const dispatch = (event: Event) => (dispatchTypes as readonly string[]).includes(event.type) &&
+    event.type !== "client/thread/start" && event.type !== "client/turn/start";
+  const own = (event: Event) => {
+    // A steer can share the original turn while belonging to another request.
+    if (event.scope.kind === "turn" && event.scope.turnId !== turnId) return false;
+    if (event.type === "client/turn/requested" || event.type === "client/turn/rejected")
+      return event.data.requestId === requestId;
+    if (event.type === "turn/input/accepted") return event.data.clientRequestId === requestId;
+    return event.scope.kind === "turn";
+  };
+  if (events.some(event => event.seq > requested && event.seq < completed &&
+      (event.type === "system/thread/interrupted" || (dispatch(event) && !own(event))))) return;
+  const later = events.find(event => event.seq > completed && dispatch(event))?.seq ?? Infinity;
+  const marks = events.filter((event): event is Extract<Event, { type: "system/thread/interrupted" }> =>
+    event.type === "system/thread/interrupted" && event.seq > completed && event.seq < later);
+  const [mark] = marks;
+  if (marks.length === 1 && mark.scope.kind === "thread" && !mark.data.cause &&
+      (restartReasons as readonly string[]).includes(mark.data.reason))
+    return { reason: mark.data.reason as typeof restartReasons[number], seq: mark.seq };
+}
+
 export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExecution): DispatchEvidence {
   const observation = observe(events, pluginId, e);
   const own = observation?.kind === "conflict" ? observe(originalEvents(events, pluginId), pluginId, e) : observation;
@@ -214,6 +240,10 @@ export function dispatchEvidence(events: Event[], pluginId: string, e: PhaseExec
   if (!original.turnId || !identifiedCompletion || end?.type !== "turn/completed") return { observation, original };
   const { turnId } = original;
   const completion: NonNullable<PhaseExecution["completion"]> = { kind: end.data.status, at: end.createdAt, requestId, turnId };
+  if (end.data.status === "interrupted" && own.facts.requested !== undefined) {
+    const restart = restartInterruption(events, requestId, turnId, own.facts.requested, end.seq);
+    if (restart) completion.restart = restart;
+  }
   if (end.data.status === "failed") {
     completion.error = end.data.error?.message ?? "BB worker turn failed.";
     const turn = events.filter(event => event.scope.kind === "turn" && event.scope.turnId === turnId);

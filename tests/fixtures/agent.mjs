@@ -22,6 +22,14 @@ const configOptions = [{
   currentValue: "medium", options: [{ value: "medium", name: "Medium" }],
 }];
 const trace = (entry) => appendFileSync(join(root, "events.jsonl"), JSON.stringify(entry) + "\n");
+// A bounded pause. The driver releases it by removing the marker and fails if it never does.
+async function hold(name, limit = 120_000) {
+  const end = Date.now() + limit;
+  while (existsSync(join(root, name))) {
+    if (Date.now() >= end) throw Error("Fixture pause " + name + " was never released");
+    await delay(100);
+  }
+}
 const send = (v) => {
   process.stdout.write(JSON.stringify(v) + "\n");
 };
@@ -193,6 +201,12 @@ async function turn(prompt, update, sessionId) {
         log("loop-phase-notice", { phase, runId, successor: receipt?.runId, receipt });
         return;
       }
+      // A passive parent observes the notice and issues no Loop command until the driver releases it.
+      if (existsSync(join(root, "hold-notice"))) {
+        await hold("delay-notice"); // Optional barrier: BB acknowledges the tell before this turn runs.
+        log("notice-held", { runId });
+        await hold("hold-notice");
+      }
       const status = bb("openspec-loop", "status", runId);
       log("loop-review-notice", { runId, state: status.execution?.state, accepted: !!status.execution?.acceptance });
       return;
@@ -286,7 +300,8 @@ async function turn(prompt, update, sessionId) {
   if (stage === "Review" && existsSync(join(root, "permission-probe")))
     await permissionProbe("permission-probe");
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
-    while (existsSync(join(root, "pause-first"))) await delay(250);
+    log("paused", { runId, name: "pause-first" });
+    await hold("pause-first");
   }
   if (stage === "Review" && args.change === "reuse-checkout" && existsSync(join(root, "block-reuse")))
     { const reuse = phase("result", { result: {
@@ -546,6 +561,12 @@ async function turn(prompt, update, sessionId) {
     return "Greeting verification complete.";
   }
   const response = phase("result", { result });
+  if (stage === "Review" && existsSync(join(root, "hold-callback"))) {
+    // Pause Loop's next read of this worker. BB has saved the terminal turn, yet Loop has yet to record it.
+    writeFileSync(join(root, "pause-sdk-read"), JSON.stringify({
+      route: "/api/v1/threads/" + process.env.BB_THREAD_ID, ordinal: 1 }));
+    log("callback-armed", { runId });
+  }
   return { phaseResult: issuedResult(response), stage, runId };
 }
 function preparedPhase(control, stage, runId, clearance, phase) {

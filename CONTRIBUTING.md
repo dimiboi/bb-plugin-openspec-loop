@@ -48,7 +48,7 @@ New BB worktrees run [`.bb-env-setup.sh`](.bb-env-setup.sh), which installs the 
 
 ### Start with a focused check
 
-For documentation, run the first command. For coordinator or executor changes, choose a relevant test file. For packaged Review or Archive recovery, run the disposable control with BB 0.52.0.
+For documentation, run the first command. For coordinator or executor changes, choose a relevant test file. For packaged Review or Archive recovery, run the disposable control with BB 0.52.0. The [restart trials](docs/contributor-trials.md#packaged-recovery-across-bb-restarts) cover recovery across BB restarts.
 
 ```sh
 node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts
@@ -56,6 +56,7 @@ node --disable-warning=ExperimentalWarning --experimental-strip-types --test tes
 node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/phase-execution.test.ts
 sh tests/pinned-node.sh python3 tests/review-integration.py --case review
 sh tests/pinned-node.sh python3 tests/review-integration.py --case matching
+sh tests/pinned-node.sh python3 tests/restart-integration.py --case callback-loss --restart orderly
 ```
 
 The packaged control installs the source copy on a private BB server and host with Workflows disabled and uses a deterministic ACP provider. Review checks the accepted result and exact parent notice. The Archive controls cover a dropped helper reply with matching disk evidence, a conflicting observation or owner stop. They count native invocations and check teardown. Set `BB_APP_PACKAGE` to the local full bb-app package directory if the harness cannot infer it from `BB_CLI`. Scope both variables to the disposable test command.
