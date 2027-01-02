@@ -15,7 +15,7 @@ from bb_test_instance import (DisposableBB, WaitTimeout, archive_closeout, bound
                               qualify_stock_guard, stop_on_signals, time_left, until)
 from bb_trial import cleanup_details, configure_greeting_fixture, seed
 from bb_live_probe import classify_interventions, completion_notices, notice_request_ids, starting_notice
-from bb_rendered_decision import observe_lost_admission
+from bb_rendered_decision import WebDriverError, observe_lost_admission
 from bb_scripted_delivery import assistant_messages, delivery_counts, directive, fixture_notice
 from bb_trial_evidence import phase_observation
 
@@ -417,7 +417,10 @@ def main(argv=None):
         category = "timeout" if isinstance(error, (WaitTimeout, TimeoutError, subprocess.TimeoutExpired)) else (
             "assertion" if isinstance(error, AssertionError) else "command")
         cleanup["temporaryRootRemoved"] = root is None or not root.exists()
-        print(json.dumps(dict(case=case, status="failed", category=category, cleanup=cleanup_details(cleanup))))
+        failure = dict(case=case, status="failed", category=category, cleanup=cleanup_details(cleanup))
+        if isinstance(error, WebDriverError):
+            failure["webDriverCode"] = error.code
+        print(json.dumps(failure))
         return 1
     print(json.dumps({**result, "temporaryRootRemoved": not root.exists()}))
     return 0

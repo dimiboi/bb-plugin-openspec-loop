@@ -16,6 +16,9 @@ from bb_scripted_delivery import assistant_messages
 from bb_trial import configure_greeting_fixture, execute, main, require
 
 
+ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
+
+
 # Keep the transcript and response in the disposable browser. Return only
 # observations or WebDriver element references to the driver.
 DOM = """
@@ -61,6 +64,15 @@ def stop_session(session, sig):
     return not alive
 
 
+class WebDriverError(RuntimeError):
+    # These responses reject the click before delivering it to the page.
+    REJECTED_CLICKS = ("element click intercepted", "element not interactable", "stale element reference")
+
+    def __init__(self, code=None):
+        self.code = code if code in self.REJECTED_CLICKS else "other"
+        super().__init__("WebDriver command failed")
+
+
 class Chrome:
     """One local W3C session with a private profile and the normal Chrome sandbox."""
 
@@ -89,6 +101,9 @@ class Chrome:
 
     def visit_worker(self, element, worker):
         self.action(element)
+        self.wait_for_worker(worker)
+
+    def wait_for_worker(self, worker):
         self.wait('return location.pathname.endsWith("/threads/" + arguments[0]);', worker)
 
     def owner(self, instance):
@@ -102,17 +117,38 @@ class Chrome:
                                {"Content-Type": "application/json"})
             response = connection.getresponse()
             if response.status != 200:
-                raise RuntimeError("WebDriver command failed")
+                try:
+                    reply = json.load(response)
+                except (OSError, ValueError) as error:
+                    raise WebDriverError() from error
+                value = reply.get("value") if isinstance(reply, dict) else None
+                raise WebDriverError(value.get("error") if isinstance(value, dict) else None)
             return json.load(response)["value"]
         finally:
             connection.close()
 
-    def wait(self, script, *args):
-        return until(lambda: self.request("POST", "/execute/sync", {"script": DOM + script, "args": args}),
-                     timeout=min(20, time_left(self.deadline)))
+    def wait(self, script, *args, click=False):
+        def ready():
+            result = self.request("POST", "/execute/sync", {"script": DOM + script, "args": args})
+            if not click or not result:
+                return result
+            try:
+                self.action(result)
+            except WebDriverError as error:
+                if error.code not in WebDriverError.REJECTED_CLICKS:
+                    raise
+                # The composer card can expose a node before its animation finishes.
+                # Locate it again for the next poll, since React may replace it.
+                return False
+            except (OSError, ValueError) as error:
+                # The click may have reached the page. Prevent until() from repeating it.
+                raise RuntimeError("WebDriver click response unavailable") from error
+            return True
+
+        return until(ready, timeout=min(20, time_left(self.deadline)))
 
     def action(self, element, text=None):
-        path = "/element/" + element["element-6066-11e4-a52e-4f735466cecf"]
+        path = "/element/" + element[ELEMENT_KEY]
         if text is None:
             self.request("POST", path + "/click", {})
         else:
@@ -212,13 +248,13 @@ def follow_worker(browser, attempts, expected, index):
     target = expected[index]
     assert target["link"]
     position = sum(row["heading"] == target["heading"] for row in expected[:index])
-    link = browser.wait("""
+    browser.wait("""
         const [target, position] = arguments;
         const row = section(panel, target.heading)?.querySelectorAll("li")[position];
         const link = row && links(row)[0];
         return link?.ariaLabel === "Open worker for " + target.title && link.getClientRects().length && link;
-    """, target, position)
-    browser.visit_worker(link, attempts[index]["workerId"])
+    """, target, position, click=True)
+    browser.wait_for_worker(attempts[index]["workerId"])
 
 
 def observe_lost_admission(instance, attempt, change):
@@ -226,20 +262,23 @@ def observe_lost_admission(instance, attempt, change):
     instance.bb("settings", "general", "onboardingCompletedAt", '"2026-01-01T00:00:00.000Z"')
     browser = Chrome(instance, "lost-admission")
     try:
-        print("Opening the saved delivery from the composer after the lost launch reply", flush=True)
-        browser.action(browser.wait("""
+        print("Expanding the composer card after the lost launch reply", flush=True)
+        browser.wait("""
             if (panel || document.querySelectorAll(previewSelector).length) return false;
             return one(document, 'button[aria-label="OpenSpec Loop"][aria-expanded="false"]');
-        """))
-        browser.action(browser.wait("""
+        """, click=True)
+        print("Opening the saved delivery from the composer card", flush=True)
+        browser.wait("""
             const toggle = one(document, 'button[aria-label="OpenSpec Loop"][aria-expanded="true"]');
             const body = document.getElementById(toggle?.getAttribute("aria-controls") ?? "");
             const entry = one(body, 'button[aria-label^="Open delivery "]');
             return entry?.ariaLabel === "Open delivery " + arguments[0] && entry;
-        """, change))
+        """, change, click=True)
         attempts = [attempt]
         expected = expected_rows(attempts, saved_outcomes(instance, attempts))
+        print("Checking the recovered panel against the saved Review", flush=True)
         check_panel_history(browser, expected, hidden_ids(attempts), previews=0)
+        print("Following the recovered Review worker", flush=True)
         follow_worker(browser, attempts, expected, 0)
     finally:
         browser.close()

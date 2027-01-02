@@ -1,5 +1,6 @@
 """Offline failure controls. No BB, Chrome or WebDriver service is started."""
 import ast
+from http.client import RemoteDisconnected
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from bb_decision import DecisionTrial
 import bb_rendered_decision
@@ -46,14 +47,14 @@ class RenderedDecisionTests(unittest.TestCase):
                 self.assertIn("Running", expected[2]["labels"])
                 self.assertTrue(all(row["link"] for row in expected))
                 self.assertLessEqual({"worker1", "call2", "attempt0", "fixture"}, set(hidden))
-                browser.visit_worker.assert_called_once_with(browser.wait.return_value, worker)
+                browser.wait_for_worker.assert_called_once_with(worker)
                 browser.owner.assert_called_once_with(instance)
                 self.assertEqual(history.call_count, 3)
                 if stage == "decision":
                     browser.close.assert_not_called()
                     fresh = dict(attempts[-1], runId="fresh", workerId="worker4", attempt="a4", callId="c4")
                     RenderedDecision.observe_widget(instance, "released", [*attempts, fresh])
-                    self.assertEqual([call.args[1] for call in browser.visit_worker.call_args_list],
+                    self.assertEqual([call.args[0] for call in browser.wait_for_worker.call_args_list],
                                      ["worker3", "worker0", "worker3", "worker4"])
                     positions = [(call.args[1]["heading"], call.args[2]) for call in browser.wait.call_args_list
                                  if "const [target, position]" in call.args[0]]
@@ -63,14 +64,14 @@ class RenderedDecisionTests(unittest.TestCase):
                     RenderedDecision.observe_widget(instance, "released", attempts)
                     chrome.assert_called_once_with(instance, "repair")
                     self.assertEqual(history.call_count, 6)
-                    self.assertEqual(browser.visit_worker.call_count, 2)
+                    self.assertEqual(browser.wait_for_worker.call_count, 2)
                 browser.close.assert_called_once()
 
         with patch("bb_rendered_decision.Chrome") as chrome, \
                 patch("bb_rendered_decision.history_count", side_effect=[1, WaitTimeout("mismatch")]):
             with self.assertRaises(WaitTimeout):
                 RenderedDecision.observe_widget(instance, "released", attempts)
-            chrome.return_value.visit_worker.assert_not_called()
+            chrome.return_value.wait_for_worker.assert_not_called()
 
     @patch("bb_rendered_decision.saved_outcomes", return_value={"review": "next"})
     @patch("bb_rendered_decision.Chrome")
@@ -81,8 +82,8 @@ class RenderedDecisionTests(unittest.TestCase):
         browser = chrome.return_value
         browser.wait.side_effect = ["composer toggle", "delivery entry", True, "worker link"]
         observe_lost_admission(instance, attempt, "feature")
-        self.assertEqual(browser.action.call_args_list, [call("composer toggle"), call("delivery entry")])
         toggle, entry, panel, worker = browser.wait.call_args_list
+        self.assertTrue(all(step.kwargs == {"click": True} for step in (toggle, entry, worker)))
         self.assertIn("previewSelector", toggle.args[0])
         self.assertIn("aria-controls", entry.args[0])
         self.assertEqual(entry.args[1], "feature")
@@ -90,15 +91,52 @@ class RenderedDecisionTests(unittest.TestCase):
                                               labels=["Plan accepted"], link=True)])
         self.assertEqual(panel.args[3], 0)
         self.assertEqual(worker.args[1:], (panel.args[1][0], 0))
-        browser.visit_worker.assert_called_once_with("worker link", "worker0")
+        browser.wait_for_worker.assert_called_once_with("worker0")
         browser.close.assert_called_once()
 
         browser.reset_mock()
         browser.wait.side_effect = ["composer toggle", "delivery entry", WaitTimeout("mismatched delivery")]
         with self.assertRaises(WaitTimeout):
             observe_lost_admission(instance, attempt, "feature")
-        browser.visit_worker.assert_not_called()
+        browser.wait_for_worker.assert_not_called()
         browser.close.assert_called_once()
+
+    def test_composer_click_waits_out_interception_and_does_not_repeat_an_unknown_click(self):
+        attempt = dict(handoffId="fixture", runId="review", attempt="a0", callId="c0", workerId="worker0",
+                       state="completed", phase="Review", title="Review: feature")
+        for error in ("element click intercepted", "unknown error", None):
+            with self.subTest(error=error):
+                browser = Chrome.__new__(Chrome)
+                browser.port, browser.session = 1234, "/session/fixture"
+                browser.deadline = time.monotonic() + 10
+                browser.close = Mock()
+                def element(name):
+                    return {bb_rendered_decision.ELEMENT_KEY: name}
+                responses = [(200, element("toggle")), (200, None), (200, element("entry")),
+                             (400, {"error": error, "message": "fixture@example.invalid"}) if error else (None, None)]
+                if error == "element click intercepted":
+                    responses += [(200, element("ready-entry")), (200, None), (200, True),
+                                  (200, element("worker")), (200, None), (200, True)]
+                with patch("bb_rendered_decision.Chrome", return_value=browser), \
+                        patch("bb_rendered_decision.saved_outcomes", return_value={"review": "next"}), \
+                        patch("bb_rendered_decision.HTTPConnection") as connection:
+                    wire = connection.return_value
+                    wire.getresponse.side_effect = [
+                        SimpleNamespace(status=status, read=lambda value=value: json.dumps({"value": value})) if status
+                        else RemoteDisconnected("fixture@example.invalid")
+                        for status, value in responses
+                    ]
+                    if error == "element click intercepted":
+                        observe_lost_admission(SimpleNamespace(bb=Mock()), attempt, "feature")
+                        clicks = [call.args[1] for call in wire.request.call_args_list if call.args[1].endswith("/click")]
+                        self.assertEqual([path.split("/")[-2] for path in clicks],
+                                         ["toggle", "entry", "ready-entry", "worker"])
+                    else:
+                        with self.assertRaises(RuntimeError) as raised:
+                            observe_lost_admission(SimpleNamespace(bb=Mock()), attempt, "feature")
+                        self.assertNotIn("fixture@example.invalid", str(raised.exception))
+                    self.assertEqual(wire.request.call_count, len(responses))
+                    browser.close.assert_called_once()
 
     @patch("bb_rendered_decision.saved_outcomes", return_value={"review": "next"})
     @patch("bb_rendered_decision.observation_state")
@@ -119,7 +157,7 @@ class RenderedDecisionTests(unittest.TestCase):
             script = "".join(str(call.args[0]) for call in browser.wait.call_args_list)
             self.assertIn("Stop worker", script)
             self.assertIn("links(apply).length === 0", script)
-            browser.visit_worker.assert_not_called()
+            browser.wait_for_worker.assert_not_called()
             browser.close.assert_called_once()
 
     def test_labels_come_from_saved_state_and_typed_outcomes(self):
