@@ -14,12 +14,23 @@ trial() {
 
 case "$1" in
   checklist)
-    pinned npm test
-    pinned npm run typecheck
-    bb plugin types --check
-    pinned npm run test:docs:archived
-    bb plugin build
-    openspec validate --all --strict
+    # CHECKLIST_PARTS narrows the checklist to the listed parts; unset means every part.
+    read -r -a parts <<< "${CHECKLIST_PARTS:-full}"
+    if [[ ${CHECKLIST_PARTS:-full} == full ]]; then
+      parts=(unit typecheck types-check docs-archived build validate)
+    fi
+    for part in "${parts[@]}"; do
+      case "$part" in
+        unit) pinned npm test ;;
+        docs-test) pinned node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts ;;
+        typecheck) pinned npm run typecheck ;;
+        types-check) bb plugin types --check ;;
+        docs-archived) pinned npm run test:docs:archived ;;
+        build) bb plugin build ;;
+        validate) openspec validate --all --strict ;;
+        *) echo "Unknown checklist part $part" >&2; exit 1 ;;
+      esac
+    done
     ;;
   harness) pinned npm run test:harness ;;
   stock-*)
