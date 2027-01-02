@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import { deliveryView } from "../src/execution-ui.ts";
+import type { LoopDeliveryView } from "../src/ui-contract.ts";
+
 import { loopCommand } from "../src/cli.ts";
 import { checkVerdict, phaseInput, supportedBbVersion, transition, verdict } from "../src/loop.ts";
 import { advanceTo, current, harness, lifecycleEvents, phaseCall, request, runPhase } from "./fixtures/workflow-harness.ts";
 import { phaseAssignment } from "../src/assignment.ts";
+// Muted tasks across the four headings, in order.
+const planned = (view?: LoopDeliveryView | null) => view?.phases.flatMap(p => p.planned);
 
 const issue = { location: "feature.ts:3", expected: "Handle all inputs", evidence: "Empty input failed" };
 const nextOutcome = { destination: "next" as const, reason: "accepted", findings: [], checks: ["full suite"] };
@@ -98,8 +102,10 @@ test("Review iterate runs Revise and re-checks; Revise next returns to Review", 
   const recheck = await advanceTo(f, id, "review");
   const revision = deliveryView(recheck)!;
   assert.deepEqual(revision.history.map(row => row.phase), ["Review", "Revise", "Review"]);
-  assert.deepEqual(revision.completed.map(row => row.outcome), ["iterate", "next"]);
-  assert.deepEqual(revision.remaining, ["Apply", "Verify", "Archive"]);
+  assert.deepEqual(revision.history.map(row => row.heading), ["Review", "Review", "Review"]);
+  assert.deepEqual(revision.phases.map(row => [row.phase, row.status, row.outcome]),
+    [["Review", "active", null], ["Apply", "planned", null], ["Verify", "planned", null], ["Archive", "planned", null]]);
+  assert.deepEqual(planned(revision), ["Apply", "Verify", "Archive"]);
   assert.equal(recheck.progress?.Review?.rounds, 1);
   assert.equal(recheck.progress?.Review?.repaired, true);
   assert.deepEqual(recheck.args.rechecks?.Review?.repairs.map(repair => repair.phase), ["Revise"]);
@@ -307,7 +313,7 @@ test("native Review findings allow checker repair but still veto a clean result"
   f.hooks.review = () => ({ findings: [{ evidence: "Native prerequisite missing" }], requirements: [] });
   await runPhase(f, id, iterateOutcome);
   assert.equal(current(f, id).latest?.blocker?.kind, "native-review");
-  assert.deepEqual(deliveryView(current(f, id))?.remaining, ["Revise", "Review", "Apply", "Verify", "Archive"]);
+  assert.deepEqual(planned(deliveryView(current(f, id))), ["Revise", "Review", "Apply", "Verify", "Archive"]);
   const repair = await advanceTo(f, id, "revise");
   assert.deepEqual(repair.args.rechecks?.Review?.verdict.result, iterateOutcome);
   await runPhase(f, id, nextOutcome);
@@ -331,7 +337,7 @@ test("Review iterate cannot skip an unavailable native reassessment", async t =>
   await f.api.advance("parent", h.run.id);
   assert.equal(f.dispatches.length, before);
   assert.equal(current(f, id).latest?.blocker?.kind, "native-review");
-  assert.deepEqual(deliveryView(current(f, id))?.remaining, []);
+  assert.deepEqual(planned(deliveryView(current(f, id))), []);
   assert.equal(current(f, id).latest?.stop, true);
 });
 
@@ -349,9 +355,11 @@ test("Verify iterate runs Apply repair and then returns to Verify", async t => {
   const recheck = await advanceTo(f, id, "verify");
   const repair = deliveryView(recheck)!;
   assert.deepEqual(repair.history.map(row => row.phase), ["Review", "Apply", "Verify", "Apply", "Verify"]);
-  assert.deepEqual(repair.completed.map(row => row.phase), ["Review", "Verify", "Apply"]);
-  assert.match(repair.completed[2].title, /^Repair:/);
-  assert.deepEqual(repair.remaining, ["Archive"]);
+  assert.deepEqual(repair.history.map(row => row.heading), ["Review", "Apply", "Verify", "Verify", "Verify"]);
+  assert.match(repair.history[3].title, /^Repair:/);
+  assert.deepEqual(repair.phases.map(row => [row.phase, row.status]),
+    [["Review", "done"], ["Apply", "done"], ["Verify", "active"], ["Archive", "planned"]]);
+  assert.deepEqual(planned(repair), ["Archive"]);
   assert.equal(recheck.progress?.Verify?.repaired, true);
   assert.deepEqual(recheck.args.rechecks?.Verify?.repairs.map(repair => repair.phase), ["Apply"]);
   await runPhase(f, id, nextOutcome);
@@ -414,7 +422,7 @@ test("replaying a stopped checker preserves its first judgment and round", async
     assert.equal(report.stopReason?.kind, "checker-progress");
     assert.equal(f.dispatches.length, before);
     const saved = current(f, handoff);
-    assert.deepEqual(deliveryView(saved)?.remaining, [], "a stopped checker has no fixed successor");
+    assert.deepEqual(planned(deliveryView(saved)), [], "a stopped checker has no fixed successor");
     assert.equal(saved.progress?.[phase]?.rounds, 2);
     assert.equal(saved.acceptances?.filter(entry => entry.call === h.calls[0].id).length, 1);
     assert.deepEqual(saved.latest?.result, iterateOutcome);
@@ -605,7 +613,7 @@ test("plan drift during Apply is a veto: it records a parent decision and starts
   const blocked = current(f, id);
   assert.deepEqual(blocked.decision, saved.decision);
   const revisionPath = ["Revise", "Review", "Apply", "Verify", "Archive"];
-  assert.deepEqual(deliveryView(blocked)?.remaining, revisionPath);
+  assert.deepEqual(planned(deliveryView(blocked)), revisionPath);
   assert.deepEqual(blocked.decisionSources, saved.decisionSources);
   assert.deepEqual(blocked.latest?.result, nextOutcome);
   assert.deepEqual(blocked.acceptances?.at(-1)?.requested, requestAgain);
@@ -615,7 +623,7 @@ test("plan drift during Apply is a veto: it records a parent decision and starts
     [nextOutcome, restored, repeated, escalateOutcome]);
 
   await f.api.answer("parent", id, r.args.attempt, saved.decision.id, "Revise the approved plan", "human");
-  assert.deepEqual(deliveryView(current(f, id))?.remaining, revisionPath);
+  assert.deepEqual(planned(deliveryView(current(f, id))), revisionPath);
   f.snapshots.value = reviewedInputs;
   await assert.rejects(phaseCall(f, thread, { ...apply, action: "begin" }), /pending/);
   await assert.rejects(phaseCall(f, thread, { ...apply, action: "opened" }), /pending/);
@@ -907,12 +915,12 @@ test("explicit Verify-only resume starts a fresh Verify from the saved Apply che
   const failed = deliveryView(current(f, id))!;
   assert.equal(failed.current.state, "failed");
   assert.equal(failed.current.outcome, null);
-  assert.deepEqual(failed.remaining, [], "a failed Verify cannot predict Archive as its successor");
+  assert.deepEqual(planned(failed), [], "a failed Verify cannot predict Archive as its successor");
   const resumed = await f.api.resume("parent", id, true);
   assert.ok(resumed?.runId);
   const saved = current(f, id);
   assert.equal(saved.args.entry, "verify");
-  assert.deepEqual(deliveryView(saved)?.remaining, ["Archive"]);
+  assert.deepEqual(planned(deliveryView(saved)), ["Archive"]);
   assert.ok(saved.args.verifyCheckpoint);
   assert.equal(saved.progress?.Verify?.rounds, 3);
 
@@ -1567,6 +1575,11 @@ test("the eighth Verify finding stops with the other checker budget and repair h
     if (round < 8) await advanceTo(f, handoff, "apply");
   }
   const stopped = current(f, handoff);
+  // Every repair and re-check stays under Verify, in the order they ran.
+  const grouped = deliveryView(stopped)!;
+  assert.deepEqual(grouped.history.map(run => run.heading), ["Review", "Apply", ...Array(15).fill("Verify")]);
+  assert.equal(grouped.history.filter(run => run.title.startsWith("Repair:")).length, 7);
+  assert.deepEqual(grouped.phases.map(row => row.planned), [[], [], [], []], "a stopped checker has no fixed successor");
   const resumed = await f.reload().advance("parent", stopped.boundRunId!);
   assert.equal(resumed.stopReason?.kind, "checker-progress");
   assert.equal(f.dispatches.length, 17);

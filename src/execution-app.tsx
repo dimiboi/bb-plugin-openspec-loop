@@ -1,21 +1,18 @@
 // Adapted from BB Workflows (BB 0.52.0), app.tsx. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   experimental_CollapsibleStackCard as CollapsibleStackCard,
-  experimental_copyToClipboard,
   experimental_useAppPanel,
   experimental_useRpcMutation,
   experimental_useRpcQuery,
   useBbNavigate,
   useComposer,
-  type ComposerDraftSnapshot,
   type ExperimentalThreadActionTabProps,
   type PluginMessageDirectiveProps,
 } from "@get-bb/plugin-sdk/app";
 import { ActivityRowIcon, ActivityRowText } from "../components/ui/activity-row.tsx";
 import type { ActivityRowState } from "../components/ui/activity-row-styles.ts";
 import { Icon } from "../components/ui/icon.tsx";
-import { WorkflowStatusPill } from "../components/ui/workflow-progress.tsx";
 import { closeoutContract, type CloseoutRow } from "./closeout.ts";
 import {
   directiveHandoffId, loopRunTabId, loopUiRpcContract, panelHandoffId, type LoopDeliveryView, type LoopRunView,
@@ -36,33 +33,19 @@ const reasonLabels: Record<CloseoutRow["reason"], string> = {
   preparation: "Held for plan preparation",
 };
 
-const stateLabels: Record<LoopRunView["state"], string> = {
-  reserved: "Reserved",
-  dispatching: "Dispatching",
-  queued: "Queued",
-  attached: "Attached",
-  running: "Running",
-  held: "Held",
-  cancelling: "Cancelling",
-  completed: "Completed",
-  failed: "Failed",
-  interrupted: "Interrupted",
-  cancelled: "Cancelled",
-  archived: "Worker archived",
-  deleted: "Worker deleted",
-  rejected: "Rejected before launch",
-};
+type Outcome = NonNullable<LoopRunView["outcome"]>;
+
+// Short labels for what a checker or worker concluded, by the phase that produced it.
+function outcomeLabel(phase: string, outcome: Outcome) {
+  if (outcome === "escalate") return "Needs owner attention";
+  if (outcome === "iterate") return phase === "Review" || phase === "Verify" ? "Changes requested" : "Needs another pass";
+  return { Review: "Plan accepted", Revise: "Plan revised", Apply: "Implementation ready", Verify: "Checks passed", Archive: "Archive requested" }[phase] ?? "Done";
+}
 
 const cancellationLabels: Record<NonNullable<LoopRunView["cancellation"]>, string> = {
   requested: "Worker stop requested",
   acknowledged: "BB acknowledged the stop request",
   uncertain: "BB stop acknowledgement unavailable.",
-};
-
-const outcomeLabels: Record<NonNullable<LoopRunView["outcome"]>, string> = {
-  next: "Next phase requested",
-  iterate: "Needs another pass",
-  escalate: "Needs owner attention",
 };
 
 const decisionLabels = {
@@ -84,20 +67,55 @@ const blockerLabels: Record<NonNullable<LoopRunView["blocker"]>, string> = {
   "checker-progress": "Checker stopped",
 };
 
-function runActivityState(run: LoopRunView): ActivityRowState {
+function launchLabel(run: LoopRunView) {
+  switch (run.launch) {
+    case "waiting": return "Reserved · waiting for a worker";
+    case "blocked": return run.phase === "Revise" ? "Revision blocked before launch" : "Launch blocked before dispatch";
+    case "rejected": return "Launch rejected";
+    case "uncertain": return "Worker attachment unverified";
+    default: return null;
+  }
+}
+
+const launchActions = {
+  blocked: "Parent needs to review the launch. No worker started.",
+  rejected: "BB rejected the launch before creating a worker. The parent decides what happens next.",
+  uncertain: "Loop could not verify that a worker attached. The parent needs to inspect the delivery.",
+} as const;
+
+const stateLabels: Partial<Record<LoopRunView["state"], string>> = {
+  queued: "Queued", attached: "Starting", running: "Running", cancelling: "Stopping",
+  failed: "Failed", interrupted: "Interrupted", cancelled: "Cancelled", deleted: "Worker deleted", archived: "Worker archived",
+};
+
+// A bare BB completion is not a result. Only a saved typed outcome says what happened.
+function rowLabel(run: LoopRunView) {
+  const launch = launchLabel(run);
+  if (launch) return launch;
+  if (run.state === "completed") return run.outcome ? outcomeLabel(run.phase, run.outcome) :
+    run.phase === "Archive" ? "Worker finished" : "Finished · result not accepted yet";
+  return stateLabels[run.state] ?? run.state;
+}
+
+type Tone = "good" | "bad" | "muted" | "warn";
+function rowTone(run: LoopRunView): Tone {
+  if (run.blocker || run.outcome === "escalate" || (run.launch && run.launch !== "waiting")) return "warn";
+  if (run.state === "failed" || run.state === "rejected") return "bad";
+  if (run.state === "completed" && run.outcome === "next") return "good";
+  return "muted";
+}
+
+const toneClass: Record<Tone, string> = {
+  good: "bg-success/10 text-success",
+  bad: "bg-destructive/10 text-destructive-text",
+  warn: "bg-warning/10 text-warning-text",
+  muted: "bg-surface-recessed text-muted-foreground",
+};
+
+function activityState(run: LoopRunView): ActivityRowState {
   if (run.state === "failed" || run.state === "rejected") return "failed";
   if (run.state === "completed") return "completed";
   return run.active && run.state === "running" ? "active" : "muted";
-}
-
-function RunState({ run }: { run: LoopRunView }) {
-  if (run.state === "completed" || run.state === "failed" || run.state === "cancelled")
-    return <WorkflowStatusPill state={run.state} />;
-  return (
-    <span className="shrink-0 rounded-full bg-surface-recessed px-2 py-0.5 text-2xs font-medium text-muted-foreground">
-      {stateLabels[run.state]}
-    </span>
-  );
 }
 
 function formatDuration(startedAt: number, finishedAt: number) {
@@ -109,6 +127,7 @@ function formatDuration(startedAt: number, finishedAt: number) {
   return [hours > 0 ? `${hours}h` : null, `${minutes}m`, `${seconds}s`].filter(Boolean).join(" ");
 }
 
+// Show time only from an observed start, and stop at the observed finish.
 function RunDuration({ run }: { run: LoopRunView }) {
   const [now, setNow] = useState(() => Date.now());
   const ticking = run.startedAt !== null && run.finishedAt === null &&
@@ -123,63 +142,7 @@ function RunDuration({ run }: { run: LoopRunView }) {
     title="Elapsed time since the BB turn started">{formatDuration(run.startedAt, run.finishedAt ?? now)}</span>;
 }
 
-function RunSummary({ run }: { run: LoopRunView }) {
-  const activity = runActivityState(run);
-  return (
-    <>
-      <ActivityRowIcon state={activity} name="Workflow" className="size-3.5 shrink-0" />
-      <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-        <ActivityRowText state={activity} className="min-w-0 truncate no-underline" title={run.title}>
-          {run.title}
-        </ActivityRowText>
-        <RunDuration key={run.runId} run={run} />
-      </span>
-      <RunState run={run} />
-    </>
-  );
-}
-
 type Scope = { threadId: string; handoffId: string };
-
-// Session storage is site scoped. Share an explicit selection between a mounted
-// directive and an already open tab. Never store evidence or Stop eligibility.
-const listeners = new Set<() => void>();
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
-const lastSelection = new Map<string, string>();
-const volatileSelections = new Map<string, string | null>();
-function useSelection({ threadId, handoffId }: Scope) {
-  const key = `openspec-loop:selection:${threadId}:${handoffId}`;
-  function read() {
-    if (volatileSelections.has(key)) return volatileSelections.get(key);
-    try {
-      const id = window.sessionStorage.getItem(key);
-      if (id === null) lastSelection.delete(key);
-      else lastSelection.set(key, id);
-      return id;
-    } catch {
-      const id = lastSelection.get(key) ?? null;
-      volatileSelections.set(key, id);
-      return id;
-    }
-  }
-  const runId = useSyncExternalStore(subscribe, read, read);
-  function select(id: string | null) {
-    try {
-      if (id === null) window.sessionStorage.removeItem(key);
-      else window.sessionStorage.setItem(key, id);
-      volatileSelections.delete(key);
-    } catch {
-      volatileSelections.set(key, id);
-    }
-    if (id === null) lastSelection.delete(key);
-    else lastSelection.set(key, id);
-    for (const listener of listeners) listener();
-  }
-  return { runId, select, storageError: runId === undefined || volatileSelections.has(key) };
-}
 
 function useOpenDelivery(handoffId: string, change: string) {
   const panel = experimental_useAppPanel();
@@ -200,9 +163,8 @@ function OpenChange({ row, threadId }: { row: CloseoutRow; threadId: string }) {
     <div className="flex items-center justify-between gap-2">
       <span className="min-w-0 break-words"><strong>{row.change}</strong> · {reasonLabels[row.reason]}</span>
       {row.kind === "handoff" && <button type="button" className={buttonClass} onClick={open}
-        aria-label={`Open delivery ${row.change} ${row.id}`}>Open <Icon name="ArrowRight" className="size-3" aria-hidden /></button>}
+        aria-label={`Open delivery ${row.change}`}>Open <Icon name="ArrowRight" className="size-3" aria-hidden /></button>}
     </div>
-    <code className="break-all text-xs text-muted-foreground">bb openspec-loop status {row.id} --json</code>
     {unavailable && <><p role="status">Side panel unavailable. Showing progress here.</p>
       <Delivery threadId={threadId} handoffId={row.id} embedded /></>}
   </li>;
@@ -250,61 +212,11 @@ export function LoopRunPanel({ threadId, params }: ExperimentalThreadActionTabPr
     : <p role="alert">Open a Loop delivery from its preview or progress card.</p>;
 }
 
-const triggerLabels = {
-  start: "Parent start",
-  advance: "Parent advance",
-  resume: "Parent resume",
-  delegated: "Delegated transition",
-};
-
-const continuationLabels = {
-  explicit: "Parent advances each phase",
-  granted: "Loop can continue eligible phases",
+const continuationNotices: Partial<Record<LoopRunView["continuation"], string>> = {
   suspended: "Parent inspection required",
   revoked: "Delegation revoked",
   ended: "Delegation ended",
 };
-
-const noticeLabels = {
-  sending: "Sending",
-  sent: "Sent",
-  uncertain: "Delivery uncertain",
-  unavailable: "Unavailable",
-  delegated: "Routine notice skipped",
-};
-
-function Attempt({ run, expanded = false }: { run: LoopRunView; expanded?: boolean }) {
-  const navigate = useBbNavigate();
-  const { workerId, selection, startedAt, finishedAt } = run;
-  return <div className="space-y-1.5">
-    <div className="flex items-center gap-2"><RunSummary run={run} /></div>
-    <p className="text-muted-foreground">{triggerLabels[run.trigger]}</p>
-    {run.holdNotice && <p role="status">Launch hold notice · {noticeLabels[run.holdNotice]}</p>}
-    {run.diagnostic && <p role="status">{run.diagnostic}</p>}
-    {run.cancellation && <p>{cancellationLabels[run.cancellation]}</p>}
-    {run.outcome && <p>Loop result · {outcomeLabels[run.outcome]}</p>}
-    {run.blocker && <p className="text-warning-text">{blockerLabels[run.blocker]}</p>}
-    {run.decisionStates?.map((state, index) => <p key={index}>Decision {index + 1} · {decisionLabels[state]}</p>)}
-    {run.clearanceRefused && <p>Clearance refusal recorded</p>}
-    <code className="block break-all text-2xs text-muted-foreground">{run.runId}</code>
-    {expanded && <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-muted-foreground">
-      <dt>At launch</dt><dd>{run.continuePhases ? "Continuation granted" : "Explicit parent control"}</dd>
-      <dt>Completion notice</dt><dd>{run.notice ? noticeLabels[run.notice] : "None recorded"}</dd>
-      <dt>Attempt</dt><dd className="break-all font-mono">{run.attempt}</dd>
-      <dt>Call</dt><dd className="break-all font-mono">{run.callId}</dd>
-      <dt>Model</dt><dd className="break-words">{[selection.provider, selection.model, selection.reasoningLevel].filter(Boolean).join(" · ")}</dd>
-      <dt>Reserved</dt><dd>{new Date(run.reservedAt).toLocaleString()}</dd>
-      {startedAt !== null && <><dt>Started</dt><dd>{new Date(startedAt).toLocaleString()}</dd></>}
-      {finishedAt !== null && <><dt>Finished</dt><dd>{new Date(finishedAt).toLocaleString()}</dd></>}
-    </dl>}
-    {run.workerDeleted && run.state !== "deleted" && <p className="text-muted-foreground">Worker deleted</p>}
-    {workerId && !run.workerDeleted && run.state !== "deleted" && <button type="button" className={buttonClass}
-      aria-label={`Open worker thread ${workerId}`} onClick={() => navigate.toThread(workerId)}>
-      Open worker <Icon name="ArrowRight" className="size-3" aria-hidden />
-    </button>}
-    {expanded && !workerId && <p className="text-muted-foreground">No verified worker</p>}
-  </div>;
-}
 
 const dispositions = {
   pending: "",
@@ -319,83 +231,42 @@ const progressLabels: Record<NonNullable<LoopDeliveryView["decision"]>, string> 
   waiting: "Decision pending",
   presented: "Waiting for your decision",
   interrupted: "Interrupted · Ask the parent to check the decision",
-  received: "Response received · Awaiting parent interpretation",
+  received: "Response received · The parent needs to review it",
   answered: "Decision answered",
   reserved: "Resuming · Awaiting clearance",
   delivered: "Answer delivered",
   blocked: "Blocked · Ask the parent to inspect the delivery",
 };
 
-function Answer({ id }: { id: string }) {
+// The view cannot see the composer, so it never points at a particular form.
+function Answer() {
   const [expanded, setExpanded] = useState(false);
   return <>
     <button type="button" className={buttonClass + " border border-border"}
       aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Answer</button>
-    {expanded && <p role="status">Check the parent composer at the bottom of this conversation.
-      Only answer if Decision details shows decision <code className="break-all">{id}</code>.
-      If the matching form is missing, ask the parent to inspect the delivery.</p>}
+    {expanded && <p role="status">Answer in the parent composer at the bottom of this conversation.
+      If no decision form is there, ask the parent to check the delivery.</p>}
   </>;
 }
 
-function Progress({ delivery, canGuide }: { delivery: LoopDeliveryView; canGuide: boolean }) {
-  const { completed, current, remaining, hold, disposition, decision, checkoutReleased } = delivery;
+// The message for the current row: who needs to act, and what the delivery waits for.
+function Notice({ delivery, canGuide }: { delivery: LoopDeliveryView; canGuide: boolean }) {
+  const { current, hold, disposition, decision, checkoutReleased } = delivery;
   const pending = disposition === "pending";
   const blocked = hold === "decision";
-  return <div className="space-y-2">
-    {completed.length > 0 && <div className="flex flex-wrap gap-1" aria-label="Completed outcomes">
-      {completed.map(({ phase, title, outcome }, index) =>
-        <span key={index} className="rounded-md bg-surface-recessed px-2 py-1 text-2xs text-muted-foreground">
-          <strong>{title.split(":")[0] || phase}</strong> · {outcomeLabels[outcome]}
-        </span>)}
-    </div>}
-    <div className="space-y-1 border-l-2 border-border pl-2.5">
-      {pending && <p>{continuationLabels[current.continuation]}</p>}
-      {!pending && <p className="font-medium">{dispositions[disposition]}</p>}
-      {decision && <p className={blocked ? "font-medium text-warning-text" : undefined}>{progressLabels[decision]}</p>}
-      {pending && blocked && decision === "presented" && delivery.decisionId && canGuide &&
-        <Answer key={delivery.decisionId} id={delivery.decisionId} />}
-      {pending && hold && hold !== "decision" && hold !== "delivery" && <p>{reasonLabels[hold]}</p>}
-      {pending && !blocked && current.state === "completed" && <p>Pending confirmation</p>}
-      <p className="text-muted-foreground">{checkoutReleased ? "Checkout released" : "Checkout held"}</p>
-    </div>
-    {pending && remaining.length > 0 && <p className="text-muted-foreground">
-      If work continues · {remaining.join(" → ")}
-    </p>}
-  </div>;
-}
-
-function empty(draft: ComposerDraftSnapshot) {
-  return !draft.text.length && !draft.mentions.length && !draft.attachments.length;
-}
-
-function Inspection({ threadId, run }: { threadId: string; run: LoopRunView }) {
-  const composer = useComposer();
-  const [notice, setNotice] = useState("");
-  const disclosure = "For the current Archive run, status may reconcile an existing Archive intent and release the checkout.";
-  const request = `For OpenSpec Loop delivery ${run.handoffId}, run only bb openspec-loop status ${run.runId} --json ` +
-    `in this parent thread and report the evidence. ${disclosure} Do not advance or resume the delivery or run any other command.`;
-  const ownsDraft = composer.scope.kind === "thread" && composer.scope.threadId === threadId;
-  function draft() {
-    if (!ownsDraft || composer.isSubmitting) return;
-    try {
-      // The owner may have started typing after the button was rendered.
-      composer.replace(current => empty(current) ? { ...current, text: request } : current);
-      setNotice(composer.draft.text === request ? "Draft ready for review." : "Draft unchanged. Copy the request instead.");
-    } catch {
-      setNotice("Draft unavailable. Copy the request instead.");
-    }
-  }
-  async function copy() {
-    setNotice(await experimental_copyToClipboard({ text: request }) ? "Request copied." : request);
-  }
-  return <div className="space-y-1">
-    <p className="text-muted-foreground">Review and send the request yourself. {disclosure}</p>
-    <div className="flex flex-wrap gap-1">
-      {ownsDraft && !composer.isSubmitting && empty(composer.draft) &&
-        <button type="button" className={buttonClass} onClick={draft}>Draft inspection request</button>}
-      <button type="button" className={buttonClass} onClick={copy}>Copy inspection request</button>
-    </div>
-    {notice && <p role="status" className="break-words text-muted-foreground">{notice}</p>}
+  const lines = [
+    !pending && dispositions[disposition],
+    pending && continuationNotices[current.continuation],
+    pending && hold && hold !== "decision" && hold !== "delivery" && reasonLabels[hold],
+    pending && !blocked && current.phase === "Archive" && current.state === "completed" && "Pending confirmation",
+    disposition === "confirmed-archive" && !checkoutReleased && "Checkout held · settling the archive",
+    checkoutReleased && "Checkout released",
+  ].filter(Boolean);
+  if (!lines.length && !decision) return null;
+  return <div className="space-y-1 border-l-2 border-border pl-2.5">
+    {lines.map(line => <p key={String(line)} className="font-medium">{line}</p>)}
+    {decision && <p className={blocked ? "font-medium text-warning-text" : undefined}>{progressLabels[decision]}</p>}
+    {pending && blocked && decision === "presented" && canGuide && <Answer />}
   </div>;
 }
 
@@ -424,8 +295,7 @@ function StopWorker({ threadId, run, refresh }: { threadId: string; run: LoopRun
     }
   }
   if (notice && (!input || !notice.refused || notice.refused === input.target)) return <p role="status" className="text-muted-foreground">
-    {notice.text} This panel shows saved state. For current evidence ask the parent to inspect{" "}
-    <code className="break-all">bb openspec-loop status {runId} --json</code>.
+    {notice.text} This panel shows saved state. For current evidence ask the parent to inspect the delivery.
   </p>;
   return input ?
     <button type="button" onClick={submit} className={buttonClass + " border border-border text-destructive-text"}>
@@ -433,82 +303,145 @@ function StopWorker({ threadId, run, refresh }: { threadId: string; run: LoopRun
     </button> : null;
 }
 
-type Lookup = Scope & { runId?: string | null };
-function useDelivery({ threadId, handoffId, runId }: Lookup, cursor?: string) {
-  const input = { ownerThreadId: threadId, handoffId, ...(runId != null && { runId }), ...(cursor && { cursor }) };
+function AgentRow({ run, extra }: { run: LoopRunView; extra?: ReactNode }) {
+  const navigate = useBbNavigate();
+  const { workerId } = run;
+  const linked = workerId && !run.workerDeleted && run.state !== "deleted";
+  const activity = activityState(run);
+  const label = rowLabel(run);
+  const summary = <>
+    <ActivityRowIcon state={activity} name="Workflow" className="size-3.5 shrink-0" />
+    <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
+      <ActivityRowText state={activity} className="min-w-0 truncate no-underline" title={run.title}>
+        {run.title}
+      </ActivityRowText>
+      <RunDuration key={run.runId} run={run} />
+    </span>
+    <span className={"shrink-0 rounded-full px-2 py-0.5 text-2xs font-medium " + toneClass[rowTone(run)]}>{label}</span>
+  </>;
+  const note = run.launch ? run.launch !== "waiting" ? launchActions[run.launch] : null : run.diagnostic;
+  return <li className="space-y-1 py-1">
+    {linked
+      ? <button type="button" className="flex w-full cursor-pointer items-center gap-2 rounded-md text-left hover:bg-accent focus-visible:outline"
+          aria-label={`Open worker for ${run.title}`} onClick={() => navigate.toThread(workerId)}>{summary}</button>
+      : <div className="flex items-center gap-2">{summary}</div>}
+    <div className="space-y-0.5 pl-5 text-muted-foreground">
+      {run.from && <p>Returned from {run.from}</p>}
+      {run.recheck && <p>Needs a fresh check</p>}
+      {run.workerDeleted && run.state !== "deleted" && <p>Worker deleted</p>}
+      {note && <p role="status">{note}</p>}
+      {run.cancellation && <p>{cancellationLabels[run.cancellation]}</p>}
+      {run.blocker && <p className="text-warning-text">{blockerLabels[run.blocker]}</p>}
+      {run.decisionStates?.map((state, index) => <p key={index}>Decision {index + 1} · {decisionLabels[state]}</p>)}
+      {extra}
+    </div>
+  </li>;
+}
+
+type Lookup = Scope;
+function useDelivery({ threadId, handoffId }: Lookup, cursor?: string) {
+  const input = { ownerThreadId: threadId, handoffId, ...(cursor && { cursor }) };
   const enabled = loopUiRpcContract.loopDeliveryView.input.safeParse(input).success;
   const query = experimental_useRpcQuery({ contract: loopUiRpcContract, method: "loopDeliveryView", input, enabled });
   useRefreshOnMount(query);
   const data = query.data?.delivery;
-  const delivery = enabled && data && data.current.handoffId === handoffId && data.selected.handoffId === handoffId &&
-    data.selected.runId === (runId ?? data.current.runId) && data.history.every(row => row.handoffId === handoffId)
+  const delivery = enabled && data && data.current.handoffId === handoffId && data.history.every(row => row.handoffId === handoffId)
     ? data : null;
   return { delivery, fetching: query.isFetching, loading: enabled && !query.data && !query.error, error: !!query.error, refresh: query.refetch };
 }
 
-type HistoryProps = { lookup: Lookup; select(id: string): void };
-function MoreHistory({ lookup, select, cursor }: HistoryProps & { cursor: string }) {
+// Saved attempts arrive oldest first in bounded pages. The current attempt is always in the first read,
+// so later pages only add the attempts in between. Merge by exact attempt and keep chain order.
+type Render = (rows: LoopRunView[], more: ReactNode) => ReactNode;
+function Pager({ lookup, cursor, rows, render }: { lookup: Lookup; cursor: string | null; rows: LoopRunView[]; render: Render }) {
+  const [asked, setAsked] = useState(false);
+  if (!cursor) return <>{render(rows, null)}</>;
+  if (!asked) return <>{render(rows, <button type="button" className={buttonClass} onClick={() => setAsked(true)}>Show more attempts</button>)}</>;
+  return <Page lookup={lookup} cursor={cursor} rows={rows} render={render} />;
+}
+
+function Page({ lookup, cursor, rows, render }: { lookup: Lookup; cursor: string; rows: LoopRunView[]; render: Render }) {
   const { delivery, loading, error } = useDelivery(lookup, cursor);
-  if (loading) return <p aria-busy="true">Loading more attempts…</p>;
-  if (!delivery || delivery.incomplete) return <p role="alert">Incomplete history. More attempts are unavailable.</p>;
+  if (loading) return <>{render(rows, <p aria-busy="true">Loading more attempts…</p>)}</>;
+  if (!delivery || delivery.incomplete)
+    return <>{render(rows, <p role="alert">Incomplete history. More attempts are unavailable.</p>)}</>;
+  const merged = [...rows, ...delivery.history.filter(run => !rows.some(known => known.runId === run.runId))];
   return <>
     {error && <p role="alert">Could not refresh history. These attempts may be stale.</p>}
-    <HistoryPage lookup={lookup} select={select} page={delivery} />
+    <Pager key={delivery.nextCursor ?? "end"} lookup={lookup} cursor={delivery.nextCursor} rows={merged} render={render} />
   </>;
 }
 
-function HistoryPage({ lookup, select, page }: HistoryProps & { page: LoopDeliveryView }) {
-  const [expanded, setExpanded] = useState(false);
-  const { nextCursor } = page;
-  return <>
-    <ol className="m-0 list-none space-y-3 p-0">
-      {page.history.map(run => <li key={run.runId} className="my-3 space-y-1 border-l border-border pl-3">
-        <Attempt run={run} expanded />
-        <button type="button" className={buttonClass} onClick={() => select(run.runId)}
-          aria-pressed={lookup.runId === run.runId}>Select attempt</button>
-      </li>)}
-    </ol>
-    {nextCursor && (expanded
-      ? <MoreHistory key={nextCursor} lookup={lookup} select={select} cursor={nextCursor} />
-      : <button type="button" className={buttonClass} onClick={() => setExpanded(true)}>Show more attempts</button>)}
-  </>;
+const statusWords: Record<LoopDeliveryView["phases"][number]["status"], string> = {
+  planned: "Planned", active: "In progress", blocked: "Needs attention", stopped: "Stopped",
+  done: "Done", recheck: "Needs a fresh check",
+};
+const barClass: Record<LoopDeliveryView["phases"][number]["status"], string> = {
+  planned: "bg-surface-recessed", active: "bg-primary", blocked: "bg-warning", stopped: "bg-muted-foreground/50",
+  done: "bg-success", recheck: "bg-warning/50",
+};
+
+function Strip({ phases }: { phases: LoopDeliveryView["phases"] }) {
+  return <ol aria-label="Delivery progress" className="m-0 grid list-none grid-cols-4 gap-1 p-0">
+    {phases.map(({ phase, status }) => <li key={phase} className="min-w-0 space-y-1">
+      <div aria-hidden className={"h-1.5 rounded-full " + barClass[status]} />
+      <span className="block truncate text-2xs text-muted-foreground">{phase} · {statusWords[status]}</span>
+    </li>)}
+  </ol>;
+}
+
+// Completed sections collapse to their outcome. A person's own toggle survives live refresh.
+function PhaseSection({ summary, runs, current, panel, refresh, threadId, notice, closing }: {
+  summary: LoopDeliveryView["phases"][number]; runs: LoopRunView[]; current: LoopRunView; panel: boolean;
+  refresh(): Promise<void>; threadId: string; notice: ReactNode; closing: boolean;
+}) {
+  const { phase, status, outcome, planned } = summary;
+  const [manual, setManual] = useState<boolean>();
+  const holdsCurrent = runs.some(run => run.runId === current.runId);
+  // A closing delivery keeps its final disposition in view.
+  const open = manual ?? (status === "active" || status === "blocked" || status === "stopped" || (closing && holdsCurrent));
+  const detail = outcome && status !== "planned" ? outcomeLabel(phase, outcome) : null;
+  return <details open={open} onToggle={event => { if (event.currentTarget.open !== open) setManual(event.currentTarget.open); }}
+    className="rounded-md border border-border px-2 py-1">
+    <summary className="flex cursor-pointer flex-wrap items-center gap-x-2 font-medium">
+      <span>{phase}</span>
+      <span className="text-muted-foreground">{statusWords[status]}</span>
+      {detail && <span className="font-normal text-muted-foreground">· {detail}</span>}
+      {planned.length > 0 && <span className="font-normal text-subtle-foreground">· {planned.join(" → ")}</span>}
+    </summary>
+    <ul className="m-0 list-none space-y-0.5 p-0">
+      {runs.map(run => <AgentRow key={run.runId} run={run} extra={panel && run.runId === current.runId &&
+        <StopWorker key={"stop:" + run.runId} threadId={threadId} run={run} refresh={refresh} />} />)}
+    </ul>
+    {holdsCurrent && notice}
+  </details>;
 }
 
 function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scope & { panel?: boolean; embedded?: boolean }) {
-  const { runId, select, storageError } = useSelection({ threadId, handoffId });
-  const lookup = { threadId, handoffId, runId };
+  const lookup = { threadId, handoffId };
   const { delivery, loading, error, fetching, refresh } = useDelivery(lookup);
   const { open, unavailable } = useOpenDelivery(handoffId, delivery?.current.change ?? "");
-  const selected = delivery?.selected;
-  const history = useRef<HTMLDetailsElement>(null);
-  function inspect(id: string) {
-    select(id);
-    if (history.current) history.current.open = false;
-  }
   return <section aria-label={panel ? "OpenSpec Loop delivery details" : embedded ? "Open delivery progress" : "OpenSpec Loop preview"}
     className={panel ? "h-full space-y-3 overflow-y-auto p-4 text-xs" : "my-2 space-y-3 rounded-lg border border-border bg-popover p-3 text-xs"}>
-    {storageError && <p role="status">Session storage unavailable. Selection may be lost on reload.</p>}
     {unavailable && <p role="status">Side panel unavailable. Showing progress here.</p>}
     {error && <p role="alert">Could not refresh Loop delivery. Saved details may be stale.</p>}
-    {runId != null && <button type="button" className={buttonClass} onClick={() => select(null)}>Follow current work</button>}
-    {loading ? <p aria-busy="true">Loading Loop delivery…</p> : delivery && selected ? <>
-      <Attempt run={delivery.current} expanded={panel && runId == null} />
-      <Progress delivery={delivery} canGuide={!embedded && !error && !fetching && !delivery.incomplete &&
-        selected.runId === delivery.current.runId && selected.attempt === delivery.current.attempt &&
-        selected.callId === delivery.current.callId && !!selected.decisionStates?.includes("presented")} />
-      {runId != null && <section aria-label="Selected attempt" className="space-y-2 border-t border-border pt-3">
-        <h3 className="font-medium">Selected attempt</h3><Attempt run={selected} expanded />
-      </section>}
-      {panel && !error && selected.runId === delivery.current.runId &&
-        <StopWorker key={"stop:" + selected.runId} threadId={threadId} run={selected} refresh={refresh} />}
-      {!embedded && <Inspection key={"inspection:" + selected.runId} threadId={threadId} run={selected} />}
+    {loading ? <p aria-busy="true">Loading Loop delivery…</p> : delivery ? <>
+      <p className="font-medium">{delivery.current.change}</p>
+      <Strip phases={delivery.phases} />
+      <Pager lookup={lookup} cursor={delivery.nextCursor} rows={delivery.history} render={(rows, more) => {
+        const runs = rows.some(run => run.runId === delivery.current.runId)
+          ? rows.map(run => run.runId === delivery.current.runId ? delivery.current : run) : [...rows, delivery.current];
+        const notice = <Notice delivery={delivery} canGuide={!embedded && !error && !fetching && !delivery.incomplete} />;
+        return <div className="space-y-2">
+          {delivery.phases.map(summary => <PhaseSection key={summary.phase} summary={summary}
+            runs={runs.filter(run => run.heading === summary.phase)} current={delivery.current} panel={panel && !error}
+            refresh={refresh} threadId={threadId} notice={notice} closing={delivery.disposition !== "pending"} />)}
+          {more}
+        </div>;
+      }} />
       {delivery.incomplete && <p role="alert">Incomplete history. Some attempts could not be ordered.</p>}
-      <details ref={history} className="border-t border-border pt-2">
-        <summary className="cursor-pointer font-medium">Attempt history</summary>
-        <HistoryPage lookup={lookup} page={delivery} select={inspect} />
-      </details>
       {!panel && !embedded && <button type="button" className={buttonClass} onClick={open}>Open in right panel
         <Icon name="ArrowRight" className="size-3" aria-hidden /></button>}
-    </> : !error && <p role="alert">Loop delivery or selected attempt unavailable in this thread.</p>}
+    </> : !error && <p role="alert">Loop delivery unavailable in this thread.</p>}
   </section>;
 }

@@ -2,14 +2,14 @@
 
 ## 1. Saved progress and shared view
 
-- [ ] 1.1 Group saved attempts and conditional plans under four phases. In `tests/phase-execution.test.ts`, check consecutive repairs under Verify, a return to Review with invalidated results, pagination, incomplete history and privacy. Each attempt appears once and old results cannot imply current success.
-- [ ] 1.2 Render the shared strip, headings and agent rows in chat and the panel. Keep compact composer access. Remove the separate ledger, inspection requests and visible internal IDs. In `tests/execution-app.test.ts`, check default expansion, manual expansion across refresh, planned tasks, observed timing, verified worker links, deleted workers and exact Stop targeting.
-- [ ] 1.3 Distinguish a blocked revision from a normal reservation, rejection and uncertain attachment. In the same UI tests, show the reviewer’s outcome and who needs to act, with no agent, link or Stop for the blocked launch.
-- [ ] 1.4 Keep the question and change context in `src/decision-form.tsx` without the ID block. In `src/execution-app.tsx`, use neutral composer guidance unless the exact opening is verified. Test missing and replaced forms under the same decision, response, resumption, permission blockers, archive confirmation, release and owner closure.
-- [ ] 1.5 Update `docs/guides/follow-progress.md` and related progress references. Run the focused Node tests above and `tests/docs.test.ts` with the pinned Node version.
+- [x] 1.1 Group saved attempts and conditional plans under four phases. In `tests/phase-execution.test.ts`, check consecutive repairs under Verify, a return to Review with invalidated results, pagination, incomplete history and privacy. Each attempt appears once and old results cannot imply current success.
+- [x] 1.2 Render the shared strip, headings and agent rows in chat and the panel. Keep compact composer access. Remove the separate ledger, inspection requests and visible internal IDs. In `tests/execution-app.test.ts`, check default expansion, manual expansion across refresh, planned tasks, observed timing, verified worker links, deleted workers and exact Stop targeting.
+- [x] 1.3 Distinguish a blocked revision from a normal reservation, rejection and uncertain attachment. In the same UI tests, show the reviewer’s outcome and who needs to act, with no agent, link or Stop for the blocked launch.
+- [x] 1.4 Keep the question and change context in `src/decision-form.tsx` without the ID block. In `src/execution-app.tsx`, use neutral composer guidance unless the exact opening is verified. Test missing and replaced forms under the same decision, response, resumption, permission blockers, archive confirmation, release and owner closure.
+- [x] 1.5 Update `docs/guides/follow-progress.md` and related progress references. Run the focused Node tests above and `tests/docs.test.ts` with the pinned Node version.
 
 ## 2. Packaged evidence
 
-- [ ] 2.1 Update `tests/bb_rendered_decision.py` and the contributor guide for the clean, repair, revision, decision and coexistence journeys. Compare rendered phase rows and outcomes with independent run evidence. Reopen an earlier worker after reload and check its identity. Preserve side-effect counts and keep identifiers out of reports.
-- [ ] 2.2 Connect the existing `--uncertain-apply` control to the browser observer in `trial-greeting`. After reload verify that Apply has no verified attachment, worker link or Stop. Preserve the existing non-rendered restart checks.
+- [x] 2.1 Update `tests/bb_rendered_decision.py` and the contributor guide for the clean, repair, revision, decision and coexistence journeys. Compare rendered phase rows and outcomes with independent run evidence. Reopen an earlier worker after reload and check its identity. Preserve side-effect counts and keep identifiers out of reports.
+- [x] 2.2 Connect the existing `--uncertain-apply` control to the browser observer in `trial-greeting`. After reload verify that Apply has no verified attachment, worker link or Stop. Preserve the existing non-rendered restart checks.
 - [ ] 2.3 Run the isolated `trial-greeting`, `trial-revision-within` and `trial-decisions` jobs with `LOOP_RENDERED_DECISION=1` and the hosted verification checklist. Record rendered observations, checks and teardown. CLI evidence alone cannot verify the UI.

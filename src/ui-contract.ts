@@ -23,17 +23,23 @@ const runState = z.enum([
 export const runOutcome = z.object({ destination: z.enum(["next", "iterate", "escalate"]) });
 
 const handoffId = z.string().uuid();
-const sendState = z.enum(["sending", "sent", "uncertain", "unavailable"]);
+// The four headings that group every attempt. Revise belongs under Review, and a repair under Verify.
+export const headings = ["Review", "Apply", "Verify", "Archive"] as const;
+export type Heading = typeof headings[number];
+const headingSchema = z.enum(headings);
+
 const runView = z.object({
-  trigger: z.enum(["start", "advance", "resume", "delegated"]),
-  continuePhases: z.boolean(),
   continuation: z.enum(["explicit", "granted", "suspended", "revoked", "ended"]),
-  notice: z.union([sendState, z.literal("delegated")]).nullable(),
-  holdNotice: sendState.nullable(),
   handoffId,
   callId: z.string(),
   attempt: z.string(),
-  clearanceRefused: z.boolean(),
+  heading: headingSchema,
+  // The heading of the attempt this one returned from, when it returned to an earlier heading.
+  from: headingSchema.nullable(),
+  // An accepted result whose heading ran before the current work and so needs a fresh check.
+  recheck: z.boolean(),
+  // Why an attempt without a verified worker has none, from saved typed facts.
+  launch: z.enum(["waiting", "blocked", "rejected", "uncertain"]).nullable(),
   decisionStates: z.array(z.enum(["unanswered", "presented", "interrupted", "received", "answered", "reserved", "delivered"])).optional(),
   runId: runIdSchema,
   change: z.string(),
@@ -47,7 +53,6 @@ const runView = z.object({
   reservedAt: z.number(),
   startedAt: z.number().nullable(),
   finishedAt: z.number().nullable(),
-  selection: z.object({ provider: z.string(), model: z.string(), reasoningLevel: z.string() }).strict(),
   diagnostic: z.string().nullable(),
   cancellation: z.enum(["requested", "acknowledged", "uncertain"]).nullable(),
   outcome: runOutcome.shape.destination.nullable(),
@@ -66,8 +71,13 @@ const deliveryView = z.object({
   decisionId: z.string().uuid().optional(),
   disposition: z.enum(["pending", "inspection", "confirmed-archive", "owner-closed", "owner-resolved", "stale-released"]),
   checkoutReleased: z.boolean(),
-  completed: z.array(z.object({phase: z.enum(phases), title: z.string(), outcome: runOutcome.shape.destination}).strict()),
-  remaining: z.array(z.enum(phases)),
+  phases: z.array(z.object({
+    phase: headingSchema,
+    status: z.enum(["planned", "active", "blocked", "stopped", "done", "recheck"]),
+    outcome: runOutcome.shape.destination.nullable(),
+    // Muted tasks still expected under this heading, in order.
+    planned: z.array(z.enum(["Review", "Revise", "Apply", "Repair", "Verify", "Archive"])),
+  }).strict()).length(headings.length),
 }).strict();
 export type LoopDeliveryView = z.infer<typeof deliveryView>;
 

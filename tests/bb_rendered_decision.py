@@ -30,6 +30,10 @@ const form = one(document, formSelector);
 const button = (root, label) => [...(root?.querySelectorAll("button") ?? [])]
   .find(b => b.innerText.trim() === label && b.getClientRects().length);
 const submit = button(form, "Submit answer");
+const headings = ["Review", "Apply", "Verify", "Archive"];
+const section = (root, heading) => [...(root?.querySelectorAll("details") ?? [])]
+  .find(d => d.querySelector("summary span")?.textContent === heading);
+const links = li => [...li.querySelectorAll('button[aria-label^="Open worker for "]')];
 """
 
 
@@ -130,25 +134,73 @@ class Chrome:
             self.process = None
 
 
-TRIGGERS = {"start": "Parent start", "resume": "Parent resume",
-            "advance": "Parent advance", "delegated": "Delegated transition"}
+HEADINGS = ("Review", "Apply", "Verify", "Archive")
+PASSED = {"Review": "Plan accepted", "Revise": "Plan revised", "Apply": "Implementation ready", "Verify": "Checks passed",
+          "Archive": "Archive requested"}
+STATES = {"failed": ["Failed"], "interrupted": ["Interrupted"], "cancelled": ["Cancelled"], "running": ["Queued", "Starting", "Running"],
+          "held": ["Worker attachment unverified"], "reserved": ["Reserved"], "dispatching": ["Reserved"]}
 
 
-def history_count(browser, expected):
+def heading(run):
+    """The fixed heading for an attempt, from its saved phase and assignment label."""
+    if run["phase"] == "Revise":
+        return "Review"
+    return "Verify" if run["phase"] == "Apply" and run["title"].startswith("Repair:") else run["phase"]
+
+
+def row_labels(run, outcome):
+    """Labels a row may show, from saved state and the saved typed outcome."""
+    if run["state"] != "completed":
+        return STATES[run["state"]]
+    if outcome == "escalate":
+        return ["Needs owner attention"]
+    if outcome == "iterate":
+        return ["Changes requested" if run["phase"] in ("Review", "Verify") else "Needs another pass"]
+    return [PASSED[run["phase"]]] if outcome else ["Worker finished", "Finished · result not accepted yet"]
+
+
+def expected_rows(attempts, outcomes):
+    return [dict(heading=heading(run), title=run["title"], labels=row_labels(run, outcomes.get(run["runId"])),
+                 link=bool(run["workerId"]) and not run.get("workerDeleted")) for run in attempts]
+
+
+def saved_outcomes(instance, attempts):
+    """The typed outcome Loop accepted for each attempt, from the saved record."""
+    record, = (r for r in instance.loop_records(instance.trial_parent) if r["id"] == attempts[-1]["handoffId"])
+    return {a["run"]: a["result"]["destination"] for a in record.get("acceptances", [])
+            if not a.get("superseded") and isinstance(a.get("result"), dict) and a["result"].get("destination")}
+
+
+def hidden_ids(attempts, *extra):
+    """Identifiers and worker IDs that must never appear in what the person reads."""
+    return sorted({value for run in attempts for value in (run["handoffId"], run["runId"], run["attempt"], run["callId"],
+                                                           run["workerId"]) if value} | set(extra))
+
+
+def history_count(browser, expected, hidden=()):
+    """Compare the rendered phase rows, outcomes and worker links with independent run evidence."""
     browser.action(browser.wait('return button(preview, "Open in right panel");'))
     return browser.wait("""
         if (!preview || !panel) return false;
-        const history = one(panel, "details");
-        if (!history) return false;
-        history.open = true;
-        const rows = [...history.querySelectorAll("li")];
-        const expected = arguments[0];
-        if (rows.length !== expected.length || !expected.every((run, i) =>
-            [run.runId, run.attempt, run.callId, run.trigger, run.authority].every(id => rows[i].innerText.includes(id)) &&
-            one(rows[i], "button[aria-label]")?.ariaLabel === "Open worker thread " + run.workerId))
-          return false;
+        const want = arguments[0], hidden = arguments[1];
+        for (const name of headings) {
+          const d = section(panel, name);
+          if (!d) return false;
+          d.open = true;
+          const rows = [...d.querySelectorAll("li")], expected = want.filter(r => r.heading === name);
+          if (rows.length !== expected.length) return false;
+          for (let i = 0; i < rows.length; i++) {
+            const [link, ...more] = links(rows[i]), row = expected[i];
+            if (!rows[i].textContent.includes(row.title) || !row.labels.some(l => rows[i].textContent.includes(l)) ||
+                more.length || !!link !== row.link || (link && link.ariaLabel !== "Open worker for " + row.title))
+              return false;
+          }
+        }
+        if (preview.querySelectorAll("details li").length !== want.length) return false;
+        const text = preview.textContent + panel.textContent + (form?.textContent ?? "");
+        if (hidden.some(id => text.includes(id))) return false;
         return document.querySelectorAll('section[aria-label="OpenSpec Loop preview"]').length;
-    """, expected)
+    """, expected, list(hidden))
 
 
 def observation_state(instance, attempts, deadline):
@@ -160,89 +212,91 @@ def observation_state(instance, attempts, deadline):
     return record.get("decisions", [])
 
 
-def check_selection(browser, selected, current):
-    browser.wait("""
-        const row = one(preview, 'section[aria-label="Selected attempt"]');
-        return row?.innerText.includes(arguments[0]) && preview.innerText.includes(arguments[1]);
-    """, selected, current)
-
-
 class RenderedDecision(TrialBB):
     def observe_widget(self, stage, attempts):
-        assert stage in ("decision", "repair", "released")
-        selection = getattr(self, "repair_selection", None)
-        if selection:
-            # Keep the selected failed attempt open across live successor dispatch.
-            assert stage == "released"
-            browser = self.browser
+        assert stage in ("decision", "repair", "released", "held")
+        persisted = getattr(self, "browser", None) if stage == "released" and getattr(self, "repair_target", None) else None
+        if persisted:
+            # Keep the same session across the live successor dispatch that follows the failed attempt.
+            browser = persisted
             browser.deadline = time.monotonic() + 75
         else:
             self.bb("settings", "general", "onboardingCompletedAt", '"2026-01-01T00:00:00.000Z"')
             browser = self.browser = Chrome(self, stage)
         before = observation_state(self, attempts, browser.deadline)
-        expected = [dict(runId=row["runId"], attempt=row["attempt"], callId=row["callId"],
-                         workerId=row["workerId"], trigger=TRIGGERS[row["trigger"]],
-                         authority="Continuation granted" if row["continuePhases"] else "Explicit parent control")
-                    for row in attempts]
+        expected = expected_rows(attempts, saved_outcomes(self, attempts))
+        hidden = hidden_ids(attempts)
         for refreshed in (False, True):
             if refreshed:
                 print("Reloading the owning conversation", flush=True)
                 browser.request("POST", "/refresh", {})
-            print("Checking one matching preview, ordered attempts and worker links", flush=True)
-            browser.wait("return preview?.innerText.includes(arguments[0]);", expected[-1]["runId"])
+            print("Checking one matching preview, ordered phase rows and worker links", flush=True)
+            browser.wait("return !!preview;")
             if stage == "decision":
                 browser.wait("""
-                    return preview?.innerText.includes("Checkout held") && !!button(preview, "Answer")
+                    return preview?.textContent.includes("Waiting for your decision") && !!button(preview, "Answer")
                         && form?.textContent.includes(arguments[0]) && submit?.disabled && !form.querySelector("input:checked");
-                """, expected[-1]["attempt"])
+                """, attempts[-1]["title"].split(":")[0])
             elif stage == "repair":
-                browser.wait('return preview?.innerText.includes("Checkout held") && !document.querySelector(formSelector);')
+                browser.wait("return !document.querySelector(formSelector) && !preview?.textContent.includes('Archive confirmed');")
+            elif stage == "held":
+                browser.wait("return !document.querySelector(formSelector) && !preview?.textContent.includes('Archive confirmed');")
             else:
                 browser.wait("""
-                    return preview?.innerText.includes("Archive confirmed") && preview.innerText.includes("Checkout released")
+                    return preview?.textContent.includes("Archive confirmed") && preview.textContent.includes("Checkout released")
                         && !document.querySelector(formSelector);
                 """)
-            if selection:
-                check_selection(browser, selection, expected[-1]["runId"])
-            count = history_count(browser, expected)
+            count = history_count(browser, expected, hidden)
+            if stage == "held":
+                print("Checking that the held Apply has no verified worker, link or Stop", flush=True)
+                browser.wait("""
+                    const apply = section(panel, "Apply");
+                    return /Apply · Needs attention/.test(preview.textContent) && !!apply && links(apply).length === 0 &&
+                        !button(panel, "Stop worker") && apply.textContent.includes("could not verify that a worker attached");
+                """)
+        if stage == "held":
+            assert observation_state(self, attempts, browser.deadline) == before
+            browser.close()
+            return count
         if stage == "decision":
             assert observation_state(self, attempts, browser.deadline) == before
             return count  # Keep the composer in the same session through submission.
-        print("Following an exact earlier worker and returning to its attempt", flush=True)
+        print("Following an exact earlier worker and returning to the phase rows", flush=True)
         index = next(i for i, row in enumerate(attempts) if row["state"] == "failed") if stage == "repair" else 0
         target = expected[index]
-        browser.action(browser.wait("""
-            return button(panel?.querySelectorAll("details li")[arguments[0]], "Select attempt");
-        """, index))
+        position = sum(row["heading"] == target["heading"] for row in expected[:index])
         link = browser.wait("""
-            const selected = one(panel, 'section[aria-label="Selected attempt"]');
-            const run = arguments[0];
-            const link = one(selected, "button[aria-label]");
-            return [run.runId, run.attempt, run.callId].every(id => selected?.innerText.includes(id)) &&
-                link?.ariaLabel === "Open worker thread " + run.workerId && link;
-        """, target)
-        browser.visit_worker(link, target["workerId"])
+            const [target, position] = arguments;
+            const row = section(panel, target.heading)?.querySelectorAll("li")[position];
+            const link = row && links(row)[0];
+            return link?.ariaLabel === "Open worker for " + target.title && link;
+        """, target, position)
+        browser.visit_worker(link, attempts[index]["workerId"])
         browser.owner(self)
-        check_selection(browser, target["runId"], expected[-1]["runId"])
+        history_count(browser, expected, hidden)
         assert observation_state(self, attempts, browser.deadline) == before
         if stage == "repair":
-            self.repair_selection = target["runId"]
+            self.repair_target = target
         else:
             browser.close()
         return count
 
     def observe_decision_form(self, interaction):
-        print("Matching Answer guidance to the composer and saved decision", flush=True)
+        print("Matching the neutral Answer guidance to the composer form", flush=True)
+        data = interaction["payload"]["data"]
         self.browser.action(self.browser.wait('return button(preview, "Answer");'))
         return self.browser.wait("""
             const p = arguments[0];
-            if (!preview?.innerText.includes(p.decision) || !submit?.disabled || form.querySelector("input:checked"))
-              return false;
-            const fields = [p.handoff, p.run, p.attempt, p.decision, p.question, p.evidence, p.consequence,
-                            p.rationale, "Recommended", "Custom answer", ...p.options.flatMap(o => [o.label, o.consequence])];
-            return fields.every(field => form.textContent.includes(field)) &&
+            const ids = [p.handoff, p.run, p.attempt, p.decision];
+            const guidance = preview?.textContent.includes("Answer in the parent composer") &&
+                preview.textContent.includes("If no decision form is there");
+            if (!guidance || !submit?.disabled || form.querySelector("input:checked")) return false;
+            const fields = [p.change, p.phase, p.question, p.evidence, p.consequence, p.rationale, "Recommended", "Custom answer",
+                            ...p.options.flatMap(o => [o.label, o.consequence])];
+            const shown = preview.textContent + form.textContent;
+            return fields.every(field => form.textContent.includes(field)) && !ids.some(id => shown.includes(id)) &&
                    !!one(form, 'input[type="radio"][value=""]:enabled');
-        """, interaction["payload"]["data"])
+        """, data)
 
     def submit_decision(self, mode, interaction, value):
         assert mode == "idle" and value["opening"] == interaction["payload"]["data"]["opening"]
@@ -306,8 +360,8 @@ def coexist(instance, report, timeout):
         browser.action(browser.wait("""
             const links = [...document.querySelectorAll("button")].filter(b =>
                 b.innerText.trim() === "Open in right panel" && b.getClientRects().length && !preview?.contains(b));
-            return preview?.innerText.includes(arguments[0]) && links.length === 1 && links[0];
-        """, run["runId"]))
+            return preview?.textContent.includes(arguments[0]) && links.length === 1 && links[0];
+        """, run["title"]))
         browser.visit_worker(browser.wait("""
             let scope = button(document, "Stop workflow");
             while (scope && !scope.innerText.includes("Independent fixture")) scope = scope.parentElement;
@@ -317,17 +371,17 @@ def coexist(instance, report, timeout):
         browser.owner(instance)
         report["milestone"] = "checking-loop-navigation"
         browser.visit_worker(browser.wait("""
-            const link = button(preview, "Open worker");
-            return link?.ariaLabel === "Open worker thread " + arguments[0] && link;
-        """, loop_worker), loop_worker)
+            const [link, ...more] = links(section(preview, "Review"));
+            return link?.ariaLabel === "Open worker for " + arguments[0] && !more.length && link;
+        """, run["title"]), loop_worker)
         browser.owner(instance)
         report["milestone"] = "checking-isolated-stop"
         browser.action(browser.wait('return button(preview, "Open in right panel");'))
         browser.action(browser.wait("""
-            return panel?.innerText.includes(arguments[0]) && button(panel, "Stop worker");
-        """, run["runId"]))
+            return panel?.textContent.includes(arguments[0]) && button(panel, "Stop worker");
+        """, run["title"]))
         browser.wait("""
-            return preview?.innerText.includes("Interrupted") && panel?.innerText.includes("Interrupted")
+            return preview?.textContent.includes("Interrupted") && panel?.textContent.includes("Interrupted")
                 && !button(panel, "Stop worker");
         """)
         browser.close()

@@ -6,7 +6,7 @@ Track delivery in the [owning parent](../concepts.md#terms), the BB project thre
 | --- | --- | --- |
 | Preparation ID | `id` from `prepare` | `status` and `release` during planning. This becomes the handoff ID on admission. |
 | Handoff ID | `handoff` from Loop | Use it for current `status`, `stop`, `answer` and `close`. It stays stable through delivery. |
-| Loop run ID | `runId` in the receipt or the exact run ID in a BB completion notice | Select it in **Attempt history** or query `bb openspec-loop status <run-id> --json`. Use the notice ID for `advance` and the current run ID for decision resume. |
+| Loop run ID | `runId` in the receipt or the exact run ID in a BB completion notice | Query `bb openspec-loop status <run-id> --json`. Use the notice ID for `advance` and the current run ID for decision resume. |
 | Attempt and decision IDs | `attempt`, `decisions` and `governingDecisions` from current status | [Answer each question](review-repair-resume.md#answer-a-decision-or-stop-a-run) with the handoff and attempt. Resume with the current run, attempt, complete governing ID set and one operation. |
 
 ## Read the launch receipt
@@ -47,33 +47,37 @@ Live [worker](../concepts.md#terms) titles and attempt labels use the assigned a
 
 ## Inspect a Loop attempt in BB
 
-Choose **Open in right panel** on the preview or open the change above the composer. Both routes use the same delivery tab. Expand **Attempt history** to see how each attempt started, whether it carried a grant and how Loop handled the notice. It shows calls in order, including revisions, failed launches and repairs. Use **Show more attempts** for older deliveries with many steps. Select an attempt to keep it visible as work advances. **Follow current work** clears the selection. The browser remembers the selected run in this session across reloads when storage is available. If a selection is unavailable, check its exact ID in the owning parent. Refresh stale evidence before acting.
+Choose **Open in right panel** on the preview or open the change above the composer. Both routes show the same view. A strip shows **Review**, **Apply**, **Verify** and **Archive**, each as planned, in progress, needs attention, stopped, done or needs a fresh check. Each heading expands to its agents in the order they ran. Active or blocked headings open by default, and done headings collapse to their outcome. Your own expansion stays open as work advances.
 
-The panel distinguishes queued, attached and running work. Elapsed time starts at the observed turn start. A completed worker can still await confirmation. Check saved outcomes, clearance refusals and blockers alongside current activity and remaining checks. **Open worker** goes to a verified worker when available. Archive confirmation and checkout release are separate facts.
+Revisions stay under Review. Repairs and their fresh checks stay under Verify, and a repair that follows another repair stays there too. When work goes back to an earlier heading, the row says where it returned from. Results under later headings show **Needs a fresh check** until new proof exists. They keep their original outcome for reference. Muted labels show the work still expected, such as a correction or fresh check the saved findings call for. Use **Show more attempts** for deliveries with many steps.
+
+An agent row shows the assigned task, observed elapsed time, saved outcome (for example **Changes requested** or **Checks passed**) and any later blocker. Select a row with a verified worker to open that worker. A deleted worker leaves its saved row with no link. A bare BB completion without an accepted result reads as **Finished · result not accepted yet**.
+
+A reserved attempt without a worker explains why: waiting for a worker, **Launch blocked before dispatch** (or **Revision blocked before launch**) with the parent's next step, **Launch rejected** before BB created a worker, or an attachment that could not be verified. These rows have no link or Stop. When a worker attaches, the same row updates in place.
+
+The panel distinguishes queued, starting and running work. Archive confirmation and checkout release are separate facts. The view uses no identifiers. For exact run, call and attempt evidence, ask the owning parent to run `bb openspec-loop status <run-id> --json` or the handoff form. Status for the current Archive run can reconcile an existing intent and release the checkout after disk proof and settlement. Status for an earlier attempt leaves it alone.
 
 ## Answer in the composer
 
-When the parent needs your direction, use **Answer** in the delivery view to find the original question in the owning conversation's composer. Match the delivery and decision before answering, especially if several changes are open. Compare the consequences and recommendation. Select an option or write a custom answer and submit once. There is no command to run. BB can also display this interaction in a compact child card.
+When the parent needs your direction, the phase row says you are waiting. **Answer** tells you to use the composer at the bottom of the owning conversation. It does not name a form, because the delivery view cannot see the composer. Check that the form names the right change and phase, especially if several changes are open. Compare the consequences and recommendation. Select an option or write a custom answer and submit once. There is no command to run. BB can also display this interaction in a compact child card.
 
 If the form is missing after reload, the parent can [inspect the request](review-repair-resume.md#answer-a-decision-or-stop-a-run). A saved opening alone cannot confirm that a form is still available. Cancellation leaves the decision open. A native BB approval stays in its own interaction.
 
 The original attempt shows whether the question is waiting, a response needs interpretation, the parent has recorded a resolution or the answer is moving to a worker. A routine decision may need only the parent. The local view omits question text, answers, interpretations and private evidence. The parent can inspect the [exact history](../reference/status.md#decision-history).
 
-## Inspect or stop a worker
+## Stop a worker
 
-Use **Draft inspection request** with an empty parent composer or **Copy inspection request** if you already have a draft. Neither action sends a message or runs a command. Review and send the request yourself. It asks the owning parent to run only `bb openspec-loop status <run-id> --json` for the selected attempt and report the evidence. **Status for the current Archive run can reconcile an existing intent and release the checkout** after disk proof and settlement. Status for an earlier attempt leaves that intent alone. The request gives no instruction to advance or resume.
-
-**Stop worker** in the panel requests external cancellation of the exact current eligible queued message or running turn. Loop rechecks the delivery, run, worker and target. A queued click cannot stop a turn that has since started. If Loop refuses the queued request and the running turn becomes eligible, use a fresh click to stop that turn. For an uncertain acknowledgement, inspect the same attempt in the owning parent. Never replay a stale click. The checkout claim and any archive hold remain. Use the owning parent's CLI for owner stop, answers, advance, resume, close, release or resolution.
+**Stop worker** in the panel requests external cancellation of the exact current eligible queued message or running turn. It appears only on that row. Loop rechecks the delivery, run, worker and target. A queued click cannot stop a turn that has since started. If Loop refuses the queued request and the running turn becomes eligible, use a fresh click to stop that turn. For an uncertain acknowledgement, ask the owning parent to inspect the delivery. Never replay a stale click. The checkout claim and any archive hold remain. Use the owning parent's CLI for owner stop, answers, advance, resume, close, release or resolution.
 
 ### Local client access
 
-BB applies its local access policy to plugin RPC. Under SDK 0.6.255, app, agent and CLI RPC calls share a client kind without a trusted caller thread. A local client with matching selectors can read the saved view or request cancellation of an eligible exact worker. These IDs select records. The view exposes typed progress and blockers. Use the owning parent for private results and exact diagnostics.
+BB applies its local access policy to plugin RPC. Under SDK 0.6.255, app, agent and CLI RPC calls share a client kind without a trusted caller thread. A local client with matching selectors can read the saved view or request cancellation of an eligible exact worker. These IDs select records and the app never displays them. The view exposes typed progress and blockers. Use the owning parent for private results and exact diagnostics.
 
 BB's CLI route passes the request-supplied thread context under its local access policy. Loop checks the owning parent and the applicable project, environment and target for delivery operations. The native Archive helper checks the assigned worker context and its exact current handoff, attempt, call, phase, attachment, clearance and native intent gates. These checks coordinate cooperating participants. A local client able to supply a false thread context falls outside that trust model. UI and RPC lookups confer no CLI or Archive helper authority.
 
 ## Glance at the closeout card
 
-The OpenSpec Loop card above the parent thread's composer lists each open handoff or preparation by change name and typed hold reason. It refreshes when Loop saves changes and is visible while the owning thread has a composer and open work. Use the exact status command in the owning parent to inspect decision questions, escalation details, disk differences or live evidence. See [hold reason precedence](../reference/status.md#closeout-card).
+The OpenSpec Loop card above the parent thread's composer lists each open handoff or preparation by change name and typed hold reason, with a route to its delivery. It shows no identifiers or commands. It refreshes when Loop saves changes and is visible while the owning thread has a composer and open work. Ask the owning parent to inspect decision questions, escalation details, disk differences or live evidence. See [hold reason precedence](../reference/status.md#closeout-card).
 
 ## Read completion and failure evidence
 

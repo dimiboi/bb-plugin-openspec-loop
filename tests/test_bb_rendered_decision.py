@@ -12,38 +12,45 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bb_decision import DecisionTrial
-from bb_rendered_decision import Chrome, RenderedDecision, coexist_main
+from bb_rendered_decision import Chrome, RenderedDecision, coexist_main, heading, row_labels
 from bb_scripted_delivery import ScriptedDelivery
 from bb_test_instance import WaitTimeout, until
 from bb_trial import failure_summary
 
 
 class RenderedDecisionTests(unittest.TestCase):
+    @patch("bb_rendered_decision.saved_outcomes", return_value={})
     @patch("bb_rendered_decision.observation_state")
-    def test_reload_and_worker_navigation_require_matching_history(self, state):
-        attempts = [dict(runId=str(i), attempt="attempt" + str(i), callId="call" + str(i),
-                         workerId="worker" + str(i), state=state, continuePhases=True,
-                         trigger="start" if not i else "delegated")
-                    for i, state in enumerate(("completed", "failed", "running"))]
+    def test_reload_and_worker_navigation_require_matching_phase_rows(self, state, outcomes):
+        attempts = [dict(handoffId="fixture", runId=str(i), attempt="attempt" + str(i), callId="call" + str(i),
+                         workerId="worker" + str(i), state=state, phase=phase, title=title)
+                    for i, (state, phase, title) in enumerate((("completed", "Review", "Review: feature"),
+                                                              ("failed", "Apply", "Apply: feature"),
+                                                              ("running", "Apply", "Repair: feature")))]
         for stage, worker in (("released", "worker0"), ("repair", "worker1"), ("decision", None)):
             with self.subTest(stage=stage), patch("bb_rendered_decision.Chrome") as chrome, \
                     patch("bb_rendered_decision.history_count", return_value=1) as history:
                 browser, instance = chrome.return_value, SimpleNamespace(bb=Mock())
                 self.assertEqual(RenderedDecision.observe_widget(instance, stage, attempts), 1)
                 browser.request.assert_called_once_with("POST", "/refresh", {})
-                self.assertEqual(history.call_count, 2)
                 self.assertEqual(history.call_args_list[0], history.call_args_list[1])
-                expected = history.call_args.args[1]
-                self.assertEqual(expected[1]["trigger"], "Delegated transition")
-                self.assertEqual(expected[1]["authority"], "Continuation granted")
+                expected, hidden = history.call_args.args[1:]
+                # A repair belongs under Verify, and the row states come from saved run state.
+                self.assertEqual([row["heading"] for row in expected], ["Review", "Apply", "Verify"])
+                self.assertEqual([row["title"] for row in expected], [run["title"] for run in attempts])
+                self.assertEqual(expected[1]["labels"], ["Failed"])
+                self.assertIn("Running", expected[2]["labels"])
+                self.assertTrue(all(row["link"] for row in expected))
+                self.assertLessEqual({"worker1", "call2", "attempt0", "fixture"}, set(hidden))
                 if worker:
                     browser.visit_worker.assert_called_once_with(browser.wait.return_value, worker)
                     browser.owner.assert_called_once_with(instance)
+                    self.assertEqual(history.call_count, 3)
                     if stage == "repair":
                         browser.close.assert_not_called()
                         RenderedDecision.observe_widget(instance, "released", attempts)
                         chrome.assert_called_once_with(instance, "repair")
-                        self.assertEqual(history.call_count, 4)
+                        self.assertEqual(history.call_count, 6)
                         self.assertEqual(browser.visit_worker.call_count, 2)
                     browser.close.assert_called_once()
                 else:
@@ -56,10 +63,45 @@ class RenderedDecisionTests(unittest.TestCase):
                 RenderedDecision.observe_widget(instance, "released", attempts)
             chrome.return_value.visit_worker.assert_not_called()
 
-    def test_navigation_cannot_change_a_decision_or_dispatch_an_extra_worker(self):
+    @patch("bb_rendered_decision.saved_outcomes", return_value={"review": "next"})
+    @patch("bb_rendered_decision.observation_state")
+    def test_held_apply_is_checked_after_reload_without_a_worker_link(self, state, outcomes):
+        attempts = [dict(handoffId="fixture", runId="review", attempt="a0", callId="c0", workerId="worker0",
+                         state="completed", phase="Review", title="Review: feature"),
+                    dict(handoffId="fixture", runId="apply", attempt="a1", callId="c1", workerId=None,
+                         state="held", phase="Apply", title="Apply: feature")]
+        with patch("bb_rendered_decision.Chrome") as chrome, \
+                patch("bb_rendered_decision.history_count", return_value=1) as history:
+            browser, instance = chrome.return_value, SimpleNamespace(bb=Mock())
+            self.assertEqual(RenderedDecision.observe_widget(instance, "held", attempts), 1)
+            browser.request.assert_called_once_with("POST", "/refresh", {})
+            expected = history.call_args.args[1]
+            self.assertEqual([(row["heading"], row["link"], row["labels"]) for row in expected],
+                             [("Review", True, ["Plan accepted"]), ("Apply", False, ["Worker attachment unverified"])])
+            self.assertEqual(history.call_count, 2)
+            script = "".join(str(call.args[0]) for call in browser.wait.call_args_list)
+            self.assertIn("Stop worker", script)
+            self.assertIn("links(apply).length === 0", script)
+            browser.visit_worker.assert_not_called()
+            browser.close.assert_called_once()
+
+    def test_labels_come_from_saved_state_and_typed_outcomes(self):
+        run = lambda phase, state="completed", title=None: dict(phase=phase, state=state, title=title or phase + ": x", workerId="w")
+        self.assertEqual(row_labels(run("Verify"), "next"), ["Checks passed"])
+        self.assertEqual(row_labels(run("Verify"), "iterate"), ["Changes requested"])
+        self.assertEqual(row_labels(run("Apply"), "iterate"), ["Needs another pass"])
+        self.assertEqual(row_labels(run("Review"), "escalate"), ["Needs owner attention"])
+        # A bare completion is not a result.
+        self.assertNotIn("Checks passed", row_labels(run("Verify"), None))
+        self.assertEqual(heading(run("Revise")), "Review")
+        self.assertEqual(heading(run("Apply", title="Repair: x")), "Verify")
+        self.assertEqual(heading(run("Apply")), "Apply")
+
+    @patch("bb_rendered_decision.saved_outcomes", return_value={})
+    def test_navigation_cannot_change_a_decision_or_dispatch_an_extra_worker(self, outcomes):
         instance = SimpleNamespace(bb=Mock(), trial_parent="parent", loop_records=Mock(), thread_events=Mock())
-        attempts = [dict(handoffId="fixture", runId="review", workerId="worker", callId="call",
-                         attempt="attempt", trigger="start", continuePhases=True)]
+        attempts = [dict(handoffId="fixture", runId="review", workerId="worker", callId="call", phase="Review",
+                         attempt="attempt", state="completed", title="Review: feature")]
         record = dict(id="fixture", executions=[dict(id="review")], decisions=[])
         message = dict(type="item/completed", data=dict(item=dict(type="agentMessage", text="::openspec-loop-preview")))
         for duplicate, after in ((False, dict(record, decisions=[dict(answer=True)])),

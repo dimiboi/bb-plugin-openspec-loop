@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Open handoff closeout card
-Loop SHALL show one compact closeout card above the parent composer listing each open handoff and active preparation by change name, distinct selector and single saved hold reason. Each open delivery SHALL provide a route back to its live view. Loop SHALL hide the card when nothing remains open.
+Loop SHALL show one compact closeout card above the parent composer listing each open handoff and active preparation by change name and single saved hold reason. Each row SHALL be keyed to its distinct saved selector for navigation without displaying the selector. Each open delivery SHALL provide a route back to its live view. Loop SHALL hide the card when nothing remains open.
 
 #### Scenario: An owner decision is pending
 - **GIVEN** the parent owns an open handoff with a recorded owner decision that has no answer

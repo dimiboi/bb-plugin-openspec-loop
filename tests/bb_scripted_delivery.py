@@ -120,7 +120,7 @@ def delivery_counts(trace, parent, handoff, history=None):
 def verify_uncertain_apply(driver):
     """Prove the failed attachment, parent handoff and durable claim without retrying dispatch."""
     from bb_test_instance import fixture_events, until
-    from bb_trial_evidence import phase_observation
+    from bb_trial_evidence import observed_widget, phase_observation
     from bb_scripted_revision import saved_acceptance
     instance, parent = driver.instance, driver.parent
     review, held = driver.launch_binding
@@ -185,6 +185,9 @@ def verify_uncertain_apply(driver):
                                    "helper-launch") for e in trace)
     counts = delivery_counts(trace, parent, driver.handoff, history)
     assert counts["receivedDirectives"] == counts["assistantDirectives"] == counts["fixtureReports"] == 1
+    # A rendered trial also shows, after the restart and a reload, that the held Apply has no worker, link or Stop.
+    driver.wait_name = "rendered-held"
+    counts["renderedPreviews"] = observed_widget(instance, "held", [first, current])
     counts.update(continuationGrants=1, workerLaunches=2, savedOutcomes=1, holdReceipts=1, workerlessHolds=1,
                   acceptedNotices=0, nativeInvocations=0, archiveReleases=0, parentCloseouts=0, parentTransitions=0)
     driver.report["deliveryCounts"] = counts

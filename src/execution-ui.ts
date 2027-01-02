@@ -5,7 +5,8 @@ import type { Record as Handoff } from "./handoffs.ts";
 import type { Phase } from "./phases.ts";
 import { executionView, type PhaseExecution } from "./execution-record.ts";
 import type { phaseExecution } from "./phase-execution.ts";
-import { loopUiRpcContract, publicLaunchDiagnostics, runOutcome, type LoopRunView, type LoopDeliveryView } from "./ui-contract.ts";
+import { repairTitle } from "./assignment.ts";
+import { headings, loopUiRpcContract, publicLaunchDiagnostics, runOutcome, type Heading, type LoopRunView, type LoopDeliveryView } from "./ui-contract.ts";
 
 type ExecutionView = ReturnType<typeof executionView>;
 
@@ -27,20 +28,35 @@ function publicDiagnostic(run: ExecutionView): string | null {
   }
 }
 
-function runView(run: ExecutionView): LoopRunView {
-  const { runId, change, phase, title, state, active, canStop, reservedAt, selection } = run;
-  const { provider, model, reasoningLevel } = selection;
+// Revise belongs under Review. A repair is the Apply attempt that carries the saved Repair title.
+function headingOf(e: Pick<PhaseExecution, "phase" | "title">, change: string): Heading {
+  if (e.phase === "Revise") return "Review";
+  return e.phase === "Apply" && e.title === repairTitle(change) ? "Verify" : e.phase;
+}
+
+// Workerless attempts are told apart by saved typed facts, never by diagnostic text.
+function launchState(run: ExecutionView): LoopRunView["launch"] {
+  if (run.workerId) return null;
+  switch (run.state) {
+    case "rejected": return "rejected";
+    case "held": return "uncertain";
+    case "reserved": return run.diagnostic ? "blocked" : "waiting";
+    case "dispatching": return "waiting";
+    default: return null;
+  }
+}
+
+function runView(run: ExecutionView, heading: Heading, from: Heading | null, recheck: boolean): LoopRunView {
+  const { runId, change, phase, title, state, active, canStop, reservedAt } = run;
   return {
-    handoffId: run.handoffId, callId: run.callId, attempt: run.attempt, clearanceRefused: run.clearanceRefused,
-    runId, change, phase, title, state, active, canStop, reservedAt,
-    trigger: run.trigger, continuePhases: run.continuePhases, continuation: run.continuation,
-    notice: run.notice?.state ?? null, holdNotice: run.holdNotice?.state ?? null,
+    handoffId: run.handoffId, callId: run.callId, attempt: run.attempt,
+    runId, change, phase, title, state, active, canStop, reservedAt, continuation: run.continuation,
+    heading, from, recheck, launch: launchState(run),
     ...(run.decisionStates?.length && { decisionStates: run.decisionStates }),
     workerId: run.workerId ?? null,
     workerDeleted: !!run.workerDeleted,
     startedAt: run.startedAt ?? null,
     finishedAt: run.completion?.at ?? null,
-    selection: { provider, model, reasoningLevel },
     diagnostic: publicDiagnostic(run),
     cancellation: run.cancellation?.state ?? null,
     outcome: runOutcome.safeParse(run.acceptance?.result).data?.destination ?? null,
@@ -104,30 +120,70 @@ export function deliveryView(r: Handoff, runId?: string, cursor?: string): LoopD
   const start = cursor === undefined ? 0 : ordered?.findIndex(e => e.id === cursor);
   if (start === undefined || start < 0) return null;
   const latest = executionView(r, head);
+  const change = r.request.change;
+  const order = (h: Heading) => headings.indexOf(h);
+  const headHeading = headingOf(head, change);
+  const byId = new Map(attempts.map(e => [e.id, e]));
+  const destination = (view: ExecutionView) => runOutcome.safeParse(view.acceptance?.result).data?.destination ?? null;
   const project = (e: PhaseExecution) => {
-    const view = runView(e === head ? latest : executionView(r, e));
-    if (!ordered) view.canStop = false;
-    return view;
+    const view = e === head ? latest : executionView(r, e);
+    const heading = headingOf(e, change);
+    const previous = ordered && e.predecessor ? byId.get(e.predecessor) : undefined;
+    const earlier = previous && headingOf(previous, change);
+    const run = runView(view, heading, earlier && order(heading) < order(earlier) ? earlier : null,
+      !!ordered && order(heading) > order(headHeading) && destination(view) === "next");
+    if (!ordered) run.canStop = false;
+    return run;
   };
   const current = project(head);
-  // Keep the latest accepted outcome per phase in predecessor order, including repairs.
-  const completed = (ordered ?? []).flatMap(e => {
-    const reference = r.evidence?.[e.phase];
-    if (reference?.call !== e.call || reference.attempt !== e.attempt) return [];
-    const { acceptance } = executionView(r, e);
-    if (!acceptance || (acceptance.acceptanceId ?? e.call) !== (reference.acceptanceId ?? e.call)) return [];
-    const outcome = runOutcome.safeParse(acceptance.result);
-    return outcome.success ? [{ phase: e.phase, title: e.title, outcome: outcome.data.destination }] : [];
-  });
   const hold = r.closed ? null : closeoutRows([r], [])[0].reason;
+  const disposition = deliveryDisposition(r);
+  const remaining = ordered ? remainingChecks(r, latest, current.outcome) : [];
   return {
     current, selected: selected === head ? current : project(selected),
     history: ordered?.slice(start, start + 20).map(project) ?? [],
     nextCursor: ordered?.[start + 20]?.id ?? null, incomplete: !ordered,
     hold, ...decisionProgress(r, head, hold),
-    disposition: deliveryDisposition(r),
-    checkoutReleased: !!r.closed, completed, remaining: ordered ? remainingChecks(r, latest, current.outcome) : [],
+    disposition,
+    checkoutReleased: !!r.closed,
+    phases: phaseSummaries(r, ordered ?? [head], head, current, remaining, hold, disposition),
   };
+}
+
+const blockingHolds: (LoopDeliveryView["hold"])[] = [
+  "decision", "inspection", "submission-unproven", "launch-rejected", "owner-stopped", "baseline-adopted",
+];
+const failedStates: LoopRunView["state"][] = ["failed", "interrupted", "cancelled", "held", "deleted", "rejected"];
+
+// One heading per phase, from saved facts only. Work that ran after the current heading is historical.
+function phaseSummaries(r: Handoff, chain: PhaseExecution[], head: PhaseExecution, current: LoopRunView,
+    remaining: Phase[], hold: LoopDeliveryView["hold"], disposition: LoopDeliveryView["disposition"]): LoopDeliveryView["phases"] {
+  const change = r.request.change;
+  const order = (h: Heading) => headings.indexOf(h);
+  const headIndex = order(current.heading);
+  const outcomes = new Map<Heading, LoopRunView["outcome"]>();
+  // The latest attempt under a heading speaks for it. A fresh attempt without a result clears an earlier one.
+  for (const e of chain)
+    outcomes.set(headingOf(e, change), runOutcome.safeParse(executionView(r, e).acceptance?.result).data?.destination ?? null);
+  const closed = disposition !== "pending" && disposition !== "confirmed-archive" && disposition !== "inspection";
+  const blocked = current.blocker !== null || current.outcome === "escalate" ||
+    (current.launch !== null && current.launch !== "waiting") || failedStates.includes(current.state) ||
+    blockingHolds.includes(hold);
+  const headStatus = disposition === "confirmed-archive" && current.heading === "Archive" ? "done" as const :
+    closed ? "stopped" as const : blocked ? "blocked" as const :
+    current.outcome === "next" && current.phase !== "Archive" ? "done" as const : "active" as const;
+  const planned = headings.map(() => [] as LoopDeliveryView["phases"][number]["planned"]);
+  remaining.forEach((phase, index) => {
+    const repair = index === 0 && phase === "Apply" && head.phase === "Verify";
+    const heading: Heading = repair ? "Verify" : phase === "Revise" ? "Review" : phase as Heading;
+    planned[order(heading)].push(repair ? "Repair" : phase as "Review");
+  });
+  return headings.map((phase, index) => {
+    const has = chain.some(e => headingOf(e, change) === phase);
+    const status = index === headIndex ? headStatus : !has ? "planned" as const :
+      index < headIndex ? "done" as const : "recheck" as const;
+    return { phase, status, outcome: has ? outcomes.get(phase) ?? null : null, planned: planned[index] };
+  });
 }
 
 export function registerExecutionUi(rpc: Pick<BbPluginApi["rpc"], "register">,
