@@ -21,7 +21,7 @@ ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
 
 # Keep the transcript and response in the disposable browser. Return only
 # observations or WebDriver element references to the driver.
-DOM = """
+DOM = r"""
 const one = (root, selector) => {
   const matches = root?.querySelectorAll(selector);
   return matches?.length === 1 && matches[0].getClientRects().length ? matches[0] : null;
@@ -41,6 +41,11 @@ const section = (root, heading) => sections(root).find(d => d.dataset.loopPhase 
 const attempts = root => [...(root?.querySelectorAll("[data-loop-attempt]") ?? [])];
 const task = row => row?.querySelector("[data-loop-task]")?.textContent;
 const links = li => [...(li?.querySelectorAll('button[aria-label^="Open worker for "]') ?? [])];
+const hasRunningTimer = (phase, row) => {
+    const timer = row?.querySelector(".agent.live time");
+    return phase?.querySelector("summary [data-loop-phase-status]")?.textContent === "Running" &&
+        !!timer?.getClientRects().length && /^(?:\d+h )?(?:\d+m )?\d+s$/.test(timer.textContent);
+};
 """
 
 
@@ -209,7 +214,7 @@ def row_labels(run, outcome, *, archive_confirmed=False):
     return ["Worker finished" if run["phase"] == "Archive" else "Finished · result not accepted yet"]
 
 
-def expected_rows(attempts, handoff):
+def expected_rows(attempts, handoff, *, running_run=None):
     """Derive row evidence from the package's journal."""
     outcomes = {a["run"]: a["result"]["destination"] for a in handoff.get("acceptances", [])
                 if not a.get("superseded") and isinstance(a.get("result"), dict) and a["result"].get("destination")}
@@ -231,6 +236,8 @@ def expected_rows(attempts, handoff):
                             archive_confirmed=confirmed_attempt is not None and run["attempt"] == confirmed_attempt)
         rows.append(dict(heading=group, name=name, labels=labels,
                          link=bool(run["workerId"]) and not run.get("workerDeleted")))
+        if run["runId"] == running_run:
+            rows[-1]["running"] = True
     return rows
 
 
@@ -273,6 +280,7 @@ def check_panel_history(browser, expected, hidden, *, previews):
           for (let i = 0; i < rows.length; i++) {
             const [link, ...more] = links(rows[i]), row = expected[i];
             const label = rows[i].querySelector("[data-loop-outcome]")?.textContent;
+            if (row.running && !hasRunningTimer(d, rows[i])) return false;
             const activeReview = row.name.startsWith("Review ") && row.labels.includes("") &&
               rows[i].querySelector(".agent.live time")?.getClientRects().length;
             if (task(rows[i]) !== row.name || (!row.labels.includes(label) && !(activeReview && label && label !== "Running")) ||
@@ -346,7 +354,16 @@ class RenderedDecision(TrialBB):
             self.bb("settings", "general", "onboardingCompletedAt", '"2026-01-01T00:00:00.000Z"')
             browser = self.browser = Chrome(self, stage)
         before = observation_state(self, attempts, browser.deadline)
-        expected = expected_rows(attempts, saved_handoff(self, attempts))
+        handoff = saved_handoff(self, attempts)
+        running_run = None
+        if stage == "repair":
+            repair = attempts[-1]
+            assert (repair["phase"] == "Apply" and heading(repair) == "Verify" and repair["state"] == "running"
+                    and repair["workerId"] and repair["attempt"] == handoff["args"]["attempt"]
+                    and repair["runId"] == handoff.get("boundRunId")
+                    and repair.get("dispatch", {}).get("startedAt") is not None), "The current repair needs a saved turn start."
+            running_run = repair["runId"]
+        expected = expected_rows(attempts, handoff, running_run=running_run)
         hidden = hidden_ids(attempts)
         for refreshed in (False, True):
             if refreshed:
@@ -481,7 +498,7 @@ def coexist(instance, report, timeout):
         loop_worker = worker("cleared")
         run, = instance.loop_attempts(owner)
         require(report, "loopReviewRunning", run["workerId"] == loop_worker and run["phase"] == "Review"
-                and run["state"] == "running")
+                and run["state"] == "running" and run.get("dispatch", {}).get("startedAt") is not None)
         script = """
             export const meta = { name: "ordinary-fixture", description: "Observe an isolated test worker",
                                   phases: [{title: "Check"}] };
@@ -515,14 +532,18 @@ def coexist(instance, report, timeout):
             const review = section(preview, "Review");
             if (!review) return false;
             review.open = true;
+            const [row] = attempts(review);
             const [link, ...more] = links(review);
-            return link?.ariaLabel === "Open worker for " + arguments[0] && !more.length && link.getClientRects().length && link;
+            return task(row) === arguments[0] && hasRunningTimer(review, row) &&
+                link?.ariaLabel === "Open worker for " + arguments[0] && !more.length && link.getClientRects().length && link;
         """, TASKS["Review"]), loop_worker)
         browser.owner(instance)
         report["milestone"] = "checking-isolated-stop"
         browser.action(browser.wait("return openLoopPanel();"))
         browser.action(browser.wait("""
-            return task(attempts(section(panel, "Review"))[0]) === arguments[0] && button(panel, "Stop worker");
+            const review = section(panel, "Review");
+            const [row] = attempts(review);
+            return task(row) === arguments[0] && hasRunningTimer(review, row) && button(panel, "Stop worker");
         """, TASKS["Review"]))
         browser.wait("""
             return preview?.textContent.includes("Interrupted") && panel?.textContent.includes("Interrupted")

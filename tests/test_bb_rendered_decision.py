@@ -30,22 +30,33 @@ class RenderedDecisionTests(unittest.TestCase):
                          workerId="worker" + str(i), state=state, phase=phase, title=title)
                     for i, (state, phase, title) in enumerate((("completed", "Review", "Review: feature"),
                                                               ("failed", "Apply", "Apply: feature"),
-                                                              ("running", "Apply", "Repair: feature"),
+                                                              ("completed", "Apply", "Repair: feature"),
                                                               ("completed", "Verify", "Verify: feature")))]
         for stage, worker in (("released", "worker0"), ("repair", "worker1"), ("decision", "worker3")):
             with self.subTest(stage=stage), patch("bb_rendered_decision.Chrome") as chrome, \
                     patch("bb_rendered_decision.history_count", return_value=1) as history:
                 browser, instance = chrome.return_value, SimpleNamespace(bb=Mock())
-                self.assertEqual(RenderedDecision.observe_widget(instance, stage, attempts), 1)
+                observed = attempts
+                handoff.return_value = {}
+                if stage == "repair":
+                    repair = dict(attempts[2], state="running", dispatch={
+                        "requestId": "fixture-request", "turnId": "fixture-turn",
+                        "providerSession": "fixture-session", "startedAt": 1_700,
+                    })
+                    handoff.return_value = dict(args={"attempt": repair["attempt"]}, boundRunId=repair["runId"])
+                    observed = [*attempts[:2], repair]
+                self.assertEqual(RenderedDecision.observe_widget(instance, stage, observed), 1)
                 browser.request.assert_called_once_with("POST", "/refresh", {})
                 self.assertEqual(history.call_args_list[0], history.call_args_list[1])
                 expected, hidden = history.call_args.args[1:]
                 # A repair belongs under Verify, and the row states come from saved run state.
-                self.assertEqual([row["heading"] for row in expected], ["Review", "Apply", "Verify", "Verify"])
+                self.assertEqual([row["heading"] for row in expected], ["Review", "Apply", "Verify", "Verify"][:len(observed)])
                 self.assertEqual([row["name"] for row in expected],
-                                 ["Review plan", "Implement change", "Fix findings", "Check implementation"])
+                                 ["Review plan", "Implement change", "Fix findings", "Check implementation"][:len(observed)])
                 self.assertEqual(expected[1]["labels"], ["Failed"])
-                self.assertEqual(expected[2]["labels"], [""])
+                self.assertEqual([row["name"] for row in expected if row.get("running")], ["Fix findings"] if stage == "repair" else [])
+                if stage == "repair":
+                    self.assertEqual(expected[2]["labels"], [""])
                 self.assertTrue(all(row["link"] for row in expected))
                 self.assertLessEqual({"worker1", "call2", "attempt0", "fixture", "Review: feature", "Repair: feature"}, set(hidden))
                 browser.wait_for_worker.assert_called_once_with(worker)
@@ -73,6 +84,18 @@ class RenderedDecisionTests(unittest.TestCase):
             with self.assertRaises(WaitTimeout):
                 RenderedDecision.observe_widget(instance, "released", attempts)
             chrome.return_value.wait_for_worker.assert_not_called()
+
+    @patch("bb_rendered_decision.Chrome")
+    @patch("bb_rendered_decision.observation_state")
+    def test_repair_observation_requires_the_saved_turn_start(self, state, chrome):
+        run = dict(runId="repair", attempt="a0", phase="Apply", title="Repair: feature", workerId="worker",
+                   handoffId="fixture", state="running")
+        handoff = dict(args={"attempt": run["attempt"]}, boundRunId=run["runId"])
+        instance = SimpleNamespace(bb=Mock(), trial_parent="thr_fixture_parent", loop_records=lambda owner: [dict(handoff, id="fixture")])
+        for repair in (run, dict(run, state="queued")):
+            with self.subTest(repair=repair), self.assertRaisesRegex(AssertionError, "saved turn start"):
+                RenderedDecision.observe_widget(instance, "repair", [repair])
+        chrome.return_value.wait.assert_not_called()
 
     @patch("bb_rendered_decision.saved_handoff", return_value={"acceptances": [{"run": "review", "result": {"destination": "next"}}]})
     @patch("bb_rendered_decision.Chrome")
@@ -292,6 +315,54 @@ time.sleep(20)
         result = subprocess.run(["node", "-e", driver, bb_rendered_decision.DOM + script],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "false"), result.stderr)
+
+    def test_running_row_requires_the_running_heading_and_a_visible_timer(self):
+        browser = Mock()
+        rows = [dict(heading="Verify", name="Fix findings", labels=[""], link=True, running=True)]
+        bb_rendered_decision.check_panel_history(browser, rows, [], previews=0)
+        script, *args = browser.wait.call_args.args
+        driver = """
+            const { createWindow } = require("domino");
+            const [source, args] = JSON.parse(process.argv[1]);
+            const evaluate = new Function(source);
+            const { document, HTMLElement } = createWindow();
+            globalThis.document = document;
+            HTMLElement.prototype.getClientRects = function () { return this.hidden ? [] : [{}]; };
+            Object.defineProperties(HTMLElement.prototype, {
+                ariaLabel: { get() { return this.getAttribute("aria-label"); } },
+                dataset: { get() { return { loopPhase: this.getAttribute("data-loop-phase") }; } },
+            });
+            function matches(status, tone, duration) {
+                document.body.innerHTML = `
+                    <section aria-label="OpenSpec Loop delivery details">
+                        <div data-loop-phase="Review"><strong data-loop-phase-name>Review</strong></div>
+                        <div data-loop-phase="Apply"><strong data-loop-phase-name>Apply</strong></div>
+                        <details data-loop-phase="Verify">
+                            <summary><strong data-loop-phase-name>Verify</strong><small data-loop-phase-status>${status}</small></summary>
+                            <div data-loop-attempt>
+                                <button class="agent ${tone}" aria-label="Open worker for Fix findings">
+                                    <span data-loop-task>Fix findings</span><small data-loop-outcome></small>${duration}
+                                </button>
+                            </div>
+                        </details>
+                        <div data-loop-phase="Archive"><strong data-loop-phase-name>Archive</strong></div>
+                    </section>`;
+                return evaluate(...args);
+            }
+            const timer = "<time>46s</time>";
+            console.log(JSON.stringify([
+                matches("Running", "live", timer),
+                matches("Planned", "plan", ""),
+                matches("Planned", "live", timer),
+                matches("Running", "live", ""),
+                matches("Running", "live", "<time hidden>46s</time>"),
+                matches("Running", "plan", timer),
+            ]));
+        """
+        result = subprocess.run(["node", "-e", driver, json.dumps([bb_rendered_decision.DOM + script, args])],
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [True, False, False, False, False, False])
 
     def test_browser_wait_expiry_reports_the_exact_view(self):
         for released in (False, True):
