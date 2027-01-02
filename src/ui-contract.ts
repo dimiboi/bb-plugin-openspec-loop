@@ -55,6 +55,7 @@ const runView = z.object({
   finishedAt: z.number().nullable(),
   diagnostic: z.string().nullable(),
   cancellation: z.enum(["requested", "acknowledged", "uncertain"]).nullable(),
+  clearanceRefused: z.boolean(),
   outcome: runOutcome.shape.destination.nullable(),
   blocker: z.enum(["native-review", "native-archive", "decision", "revision", "permission", "checker-progress"]).nullable(),
   closeout: z.object({ archiveConfirmed: z.boolean(), checkoutReleased: z.boolean() }).strict().nullable(),

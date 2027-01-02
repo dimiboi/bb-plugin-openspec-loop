@@ -99,6 +99,10 @@ test("Review iterate runs Revise and re-checks; Revise next returns to Review", 
   assert.equal(current(f, id).progress?.Review?.rounds, 1);
 
   await runPhase(f, id, nextOutcome);
+  const revised = deliveryView(current(f, id))!;
+  assert.equal(revised.current.outcome, "next");
+  assert.equal(current(f, id).reviewed, undefined);
+  assert.deepEqual(revised.phases[0], { phase: "Review", status: "active", outcome: null, planned: ["Review"] });
   const recheck = await advanceTo(f, id, "review");
   const revision = deliveryView(recheck)!;
   assert.deepEqual(revision.history.map(row => row.phase), ["Review", "Revise", "Review"]);
@@ -112,6 +116,8 @@ test("Review iterate runs Revise and re-checks; Revise next returns to Review", 
 
   await runPhase(f, id, nextOutcome);
   assert.equal(current(f, id).progress?.Review, undefined);
+  assert.deepEqual(deliveryView(current(f, id))?.phases[0],
+    { phase: "Review", status: "done", outcome: "next", planned: [] });
   await advanceTo(f, id, "apply");
 });
 
@@ -352,6 +358,10 @@ test("Verify iterate runs Apply repair and then returns to Verify", async t => {
   await advanceTo(f, id, "apply");
   assert.equal(current(f, id).progress?.Verify?.rounds, 1);
   await runPhase(f, id, nextOutcome);
+  const repaired = deliveryView(current(f, id))!;
+  assert.equal(repaired.current.outcome, "next");
+  assert.equal(current(f, id).verified, undefined);
+  assert.deepEqual(repaired.phases[2], { phase: "Verify", status: "active", outcome: null, planned: ["Verify"] });
   const recheck = await advanceTo(f, id, "verify");
   const repair = deliveryView(recheck)!;
   assert.deepEqual(repair.history.map(row => row.phase), ["Review", "Apply", "Verify", "Apply", "Verify"]);
@@ -363,6 +373,8 @@ test("Verify iterate runs Apply repair and then returns to Verify", async t => {
   assert.equal(recheck.progress?.Verify?.repaired, true);
   assert.deepEqual(recheck.args.rechecks?.Verify?.repairs.map(repair => repair.phase), ["Apply"]);
   await runPhase(f, id, nextOutcome);
+  assert.deepEqual(deliveryView(current(f, id))?.phases[2],
+    { phase: "Verify", status: "done", outcome: "next", planned: [] });
   await advanceTo(f, id, "archive");
 });
 
@@ -1013,6 +1025,11 @@ test("a refused begin records its exact error and a successful clearance clears 
   const api = f.reload();
   assert.equal((await api.status("parent", id))?.execution.clearanceRefused, false);
   assert.deepEqual((await api.status("parent", h.run.id))?.execution.beginRefusal, refusal);
+  const view = deliveryView(current(f, id), h.run.id)!;
+  assert.equal(view.current.clearanceRefused, false);
+  assert.equal(view.selected.clearanceRefused, true);
+  assert.equal(view.history.find(run => run.runId === h.run.id)?.clearanceRefused, true);
+  assert.doesNotMatch(JSON.stringify(view), /beginRefusal|pending-decision/);
 });
 
 test("resumptions retain exact evidence beyond 48 accepted calls without widening clearance", async t => {

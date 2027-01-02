@@ -1,5 +1,5 @@
 // Adapted from BB Workflows (BB 0.52.0), app.tsx. See LICENSES/BB-WORKFLOWS.txt and NOTICE.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
   experimental_CollapsibleStackCard as CollapsibleStackCard,
   experimental_useAppPanel,
@@ -270,17 +270,20 @@ function Notice({ delivery, canGuide }: { delivery: LoopDeliveryView; canGuide: 
   </div>;
 }
 
-function StopWorker({ threadId, run, refresh }: { threadId: string; run: LoopRunView; refresh(): Promise<void> }) {
+function StopWorker({ threadId, run, eligible, retain, refresh }: {
+  threadId: string; run: LoopRunView; eligible: boolean; retain(run: LoopRunView): void; refresh(): Promise<void>;
+}) {
   const stop = experimental_useRpcMutation({ contract: loopUiRpcContract, method: "loopStopRun" });
   type Target = "queued" | "running";
   const [notice, setNotice] = useState<{ text: string; refused?: Target }>();
   const sent = useRef<Target | "all" | null>(null);
   const { handoffId, workerId, runId, state } = run;
-  const input = run.canStop && run.active && workerId && (state === "queued" || state === "running")
+  const input = eligible && run.canStop && run.active && workerId && (state === "queued" || state === "running")
     ? { ownerThreadId: threadId, handoffId, workerId, runId, target: state } as const : null;
   async function submit() {
     if (!input || sent.current === "all" || sent.current === input.target) return;
     sent.current = "all";
+    retain(run);
     setNotice({ text: "Requesting Stop…" });
     try {
       const result = await stop.mutate(input);
@@ -331,6 +334,7 @@ function AgentRow({ run, extra }: { run: LoopRunView; extra?: ReactNode }) {
       {run.workerDeleted && run.state !== "deleted" && <p>Worker deleted</p>}
       {note && <p role="status">{note}</p>}
       {run.cancellation && <p>{cancellationLabels[run.cancellation]}</p>}
+      {run.clearanceRefused && <p className="text-warning-text">Clearance refused</p>}
       {run.blocker && <p className="text-warning-text">{blockerLabels[run.blocker]}</p>}
       {run.decisionStates?.map((state, index) => <p key={index}>Decision {index + 1} · {decisionLabels[state]}</p>)}
       {extra}
@@ -350,26 +354,52 @@ function useDelivery({ threadId, handoffId }: Lookup, cursor?: string) {
   return { delivery, fetching: query.isFetching, loading: enabled && !query.data && !query.error, error: !!query.error, refresh: query.refetch };
 }
 
-// Saved attempts arrive oldest first in bounded pages. The current attempt is always in the first read,
-// so later pages only add the attempts in between. Merge by exact attempt and keep chain order.
+// Load pages beside the phase tree so loading or extending history never remounts its rows.
 type Render = (rows: LoopRunView[], more: ReactNode) => ReactNode;
+type Pages = Map<string, { delivery: LoopDeliveryView | null; loading: boolean; error: boolean } | null>;
+
 function Pager({ lookup, cursor, rows, render }: { lookup: Lookup; cursor: string | null; rows: LoopRunView[]; render: Render }) {
-  const [asked, setAsked] = useState(false);
-  if (!cursor) return <>{render(rows, null)}</>;
-  if (!asked) return <>{render(rows, <button type="button" className={buttonClass} onClick={() => setAsked(true)}>Show more attempts</button>)}</>;
-  return <Page lookup={lookup} cursor={cursor} rows={rows} render={render} />;
+  const [pages, setPages] = useState<Pages>(() => new Map());
+  const merged = new Map(rows.map(run => [run.runId, run]));
+  const requested = new Set<string>();
+  const alerts: ReactNode[] = [];
+  let next = cursor;
+  while (next && pages.has(next) && !requested.has(next)) {
+    requested.add(next);
+    const page = pages.get(next);
+    if (!page || page.loading) {
+      alerts.push(<p key="loading" aria-busy="true">Loading more attempts…</p>);
+      break;
+    }
+    if (!page.delivery || page.delivery.incomplete) {
+      alerts.push(<p key="incomplete" role="alert">Incomplete history. More attempts are unavailable.</p>);
+      break;
+    }
+    if (page.error) alerts.push(<p key={next} role="alert">Could not refresh history. These attempts may be stale.</p>);
+    for (const run of page.delivery.history) {
+      if (!merged.has(run.runId)) merged.set(run.runId, run);
+    }
+    next = page.delivery.nextCursor;
+  }
+  const more = next && !pages.has(next) ? next : null;
+  return <>
+    {render([...merged.values()], <>
+      {alerts}
+      {more && <button type="button" className={buttonClass}
+        onClick={() => setPages(previous => previous.has(more) ? previous : new Map(previous).set(more, null))}>
+        Show more attempts
+      </button>}
+    </>)}
+    {[...requested].map(id => <Page key={id} lookup={lookup} cursor={id} setPages={setPages} />)}
+  </>;
 }
 
-function Page({ lookup, cursor, rows, render }: { lookup: Lookup; cursor: string; rows: LoopRunView[]; render: Render }) {
+function Page({ lookup, cursor, setPages }: { lookup: Lookup; cursor: string; setPages: Dispatch<SetStateAction<Pages>> }) {
   const { delivery, loading, error } = useDelivery(lookup, cursor);
-  if (loading) return <>{render(rows, <p aria-busy="true">Loading more attempts…</p>)}</>;
-  if (!delivery || delivery.incomplete)
-    return <>{render(rows, <p role="alert">Incomplete history. More attempts are unavailable.</p>)}</>;
-  const merged = [...rows, ...delivery.history.filter(run => !rows.some(known => known.runId === run.runId))];
-  return <>
-    {error && <p role="alert">Could not refresh history. These attempts may be stale.</p>}
-    <Pager key={delivery.nextCursor ?? "end"} lookup={lookup} cursor={delivery.nextCursor} rows={merged} render={render} />
-  </>;
+  useEffect(() => {
+    setPages(previous => new Map(previous).set(cursor, { delivery, loading, error }));
+  }, [cursor, delivery, loading, error, setPages]);
+  return null;
 }
 
 const statusWords: Record<LoopDeliveryView["phases"][number]["status"], string> = {
@@ -391,15 +421,16 @@ function Strip({ phases }: { phases: LoopDeliveryView["phases"] }) {
 }
 
 // Completed sections collapse to their outcome. A person's own toggle survives live refresh.
-function PhaseSection({ summary, runs, current, panel, refresh, threadId, notice, closing }: {
-  summary: LoopDeliveryView["phases"][number]; runs: LoopRunView[]; current: LoopRunView; panel: boolean;
-  refresh(): Promise<void>; threadId: string; notice: ReactNode; closing: boolean;
+function PhaseSection({ summary, runs, current, actions, hasStopFeedback, notice, closing }: {
+  summary: LoopDeliveryView["phases"][number]; runs: LoopRunView[]; current: LoopRunView;
+  actions(run: LoopRunView): ReactNode; hasStopFeedback: boolean; notice: ReactNode; closing: boolean;
 }) {
   const { phase, status, outcome, planned } = summary;
   const [manual, setManual] = useState<boolean>();
   const holdsCurrent = runs.some(run => run.runId === current.runId);
   // A closing delivery keeps its final disposition in view.
-  const open = manual ?? (status === "active" || status === "blocked" || status === "stopped" || (closing && holdsCurrent));
+  const open = manual ?? (status === "active" || status === "blocked" || status === "stopped" ||
+    hasStopFeedback || (closing && holdsCurrent));
   const detail = outcome && status !== "planned" ? outcomeLabel(phase, outcome) : null;
   return <details open={open} onToggle={event => { if (event.currentTarget.open !== open) setManual(event.currentTarget.open); }}
     className="rounded-md border border-border px-2 py-1">
@@ -410,8 +441,7 @@ function PhaseSection({ summary, runs, current, panel, refresh, threadId, notice
       {planned.length > 0 && <span className="font-normal text-subtle-foreground">· {planned.join(" → ")}</span>}
     </summary>
     <ul className="m-0 list-none space-y-0.5 p-0">
-      {runs.map(run => <AgentRow key={run.runId} run={run} extra={panel && run.runId === current.runId &&
-        <StopWorker key={"stop:" + run.runId} threadId={threadId} run={run} refresh={refresh} />} />)}
+      {runs.map(run => <AgentRow key={run.runId} run={run} extra={actions(run)} />)}
     </ul>
     {holdsCurrent && notice}
   </details>;
@@ -421,6 +451,11 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
   const lookup = { threadId, handoffId };
   const { delivery, loading, error, fetching, refresh } = useDelivery(lookup);
   const { open, unavailable } = useOpenDelivery(handoffId, delivery?.current.change ?? "");
+  const [stopTargets, setStopTargets] = useState<LoopRunView[]>([]);
+  function retain(run: LoopRunView) {
+    setStopTargets(previous => previous.some(row => row.runId === run.runId) ? previous :
+      [...previous, { ...run, active: false, canStop: false }]);
+  }
   return <section aria-label={panel ? "OpenSpec Loop delivery details" : embedded ? "Open delivery progress" : "OpenSpec Loop preview"}
     className={panel ? "h-full space-y-3 overflow-y-auto p-4 text-xs" : "my-2 space-y-3 rounded-lg border border-border bg-popover p-3 text-xs"}>
     {unavailable && <p role="status">Side panel unavailable. Showing progress here.</p>}
@@ -429,13 +464,26 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
       <p className="font-medium">{delivery.current.change}</p>
       <Strip phases={delivery.phases} />
       <Pager lookup={lookup} cursor={delivery.nextCursor} rows={delivery.history} render={(rows, more) => {
-        const runs = rows.some(run => run.runId === delivery.current.runId)
-          ? rows.map(run => run.runId === delivery.current.runId ? delivery.current : run) : [...rows, delivery.current];
+        const { current } = delivery;
+        // A Stop target can leave the loaded pages when a successor arrives.
+        // Keep its row until the history supplies its latest saved view.
+        const runs = new Map(rows.map(run => [run.runId, run]));
+        if (!delivery.incomplete) {
+          for (const run of stopTargets) if (!runs.has(run.runId)) runs.set(run.runId, run);
+        }
+        runs.set(current.runId, current);
+        function actions(run: LoopRunView) {
+          const currentRow = run.runId === current.runId;
+          const tracked = stopTargets.some(target => target.runId === run.runId);
+          return panel && (currentRow || tracked) && <StopWorker threadId={threadId} run={run}
+            eligible={currentRow && !error} retain={retain} refresh={refresh} />;
+        }
         const notice = <Notice delivery={delivery} canGuide={!embedded && !error && !fetching && !delivery.incomplete} />;
         return <div className="space-y-2">
           {delivery.phases.map(summary => <PhaseSection key={summary.phase} summary={summary}
-            runs={runs.filter(run => run.heading === summary.phase)} current={delivery.current} panel={panel && !error}
-            refresh={refresh} threadId={threadId} notice={notice} closing={delivery.disposition !== "pending"} />)}
+            runs={[...runs.values()].filter(run => run.heading === summary.phase)} current={current} actions={actions}
+            hasStopFeedback={stopTargets.some(run => run.heading === summary.phase)} notice={notice}
+            closing={delivery.disposition !== "pending"} />)}
           {more}
         </div>;
       }} />

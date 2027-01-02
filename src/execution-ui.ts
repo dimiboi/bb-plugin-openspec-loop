@@ -59,6 +59,7 @@ function runView(run: ExecutionView, heading: Heading, from: Heading | null, rec
     finishedAt: run.completion?.at ?? null,
     diagnostic: publicDiagnostic(run),
     cancellation: run.cancellation?.state ?? null,
+    clearanceRefused: run.clearanceRefused,
     outcome: runOutcome.safeParse(run.acceptance?.result).data?.destination ?? null,
     blocker: run.blocker ?? null,
     closeout: run.closeout ?? null,
@@ -163,15 +164,25 @@ function phaseSummaries(r: Handoff, chain: PhaseExecution[], head: PhaseExecutio
   const headIndex = order(current.heading);
   const outcomes = new Map<Heading, LoopRunView["outcome"]>();
   // The latest attempt under a heading speaks for it. A fresh attempt without a result clears an earlier one.
-  for (const e of chain)
-    outcomes.set(headingOf(e, change), runOutcome.safeParse(executionView(r, e).acceptance?.result).data?.destination ?? null);
+  for (const e of chain) {
+    const heading = headingOf(e, change);
+    const view = executionView(r, e);
+    const outcome = runOutcome.safeParse(view.acceptance?.result).data?.destination ?? null;
+    const checker = heading === "Review" || heading === "Verify";
+    const checkpoint = heading === "Review" ? r.reviewed : r.verified;
+    // A successful correction belongs to its row. A checker's own fresh
+    // acceptance can satisfy a recheck still carried in its entry arguments.
+    const unchecked = checker && (e.phase !== heading || !checkpoint || view.blocker ||
+      (r.args.rechecks?.[heading] && e !== head));
+    outcomes.set(heading, outcome === "next" && unchecked ? null : outcome);
+  }
   const closed = disposition !== "pending" && disposition !== "confirmed-archive" && disposition !== "inspection";
   const blocked = current.blocker !== null || current.outcome === "escalate" ||
     (current.launch !== null && current.launch !== "waiting") || failedStates.includes(current.state) ||
     blockingHolds.includes(hold);
   const headStatus = disposition === "confirmed-archive" && current.heading === "Archive" ? "done" as const :
     closed ? "stopped" as const : blocked ? "blocked" as const :
-    current.outcome === "next" && current.phase !== "Archive" ? "done" as const : "active" as const;
+    outcomes.get(current.heading) === "next" && current.phase !== "Archive" ? "done" as const : "active" as const;
   const planned = headings.map(() => [] as LoopDeliveryView["phases"][number]["planned"]);
   remaining.forEach((phase, index) => {
     const repair = index === 0 && phase === "Apply" && head.phase === "Verify";
@@ -179,10 +190,12 @@ function phaseSummaries(r: Handoff, chain: PhaseExecution[], head: PhaseExecutio
     planned[order(heading)].push(repair ? "Repair" : phase as "Review");
   });
   return headings.map((phase, index) => {
-    const has = chain.some(e => headingOf(e, change) === phase);
+    const has = outcomes.has(phase);
+    const outcome = outcomes.get(phase) ?? null;
+    const needsCheck = (phase === "Review" || phase === "Verify") && outcome !== "next";
     const status = index === headIndex ? headStatus : !has ? "planned" as const :
-      index < headIndex ? "done" as const : "recheck" as const;
-    return { phase, status, outcome: has ? outcomes.get(phase) ?? null : null, planned: planned[index] };
+      index < headIndex && !needsCheck ? "done" as const : "recheck" as const;
+    return { phase, status, outcome, planned: planned[index] };
   });
 }
 

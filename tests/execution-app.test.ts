@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { extname } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { createWindow } from "domino";
 import { act, createElement, Fragment, isValidElement, type ComponentType, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -26,7 +26,7 @@ const completed: LoopRunView = {
   heading: "Review", from: null, recheck: false, launch: null,
   runId: earlyId, change: "feature", phase: "Review", title: "Review: feature", state: "completed", active: false, canStop: false,
   workerId: worker, reservedAt: 1, startedAt: 2, finishedAt: 1002, outcome: "next", blocker: null, closeout: null,
-  diagnostic: null, cancellation: null, workerDeleted: false,
+  diagnostic: null, cancellation: null, workerDeleted: false, clearanceRefused: false,
 };
 const running: LoopRunView = {
   ...completed, runId: laterId, callId: "apply-call", attempt: "apply-attempt", phase: "Apply", heading: "Apply",
@@ -139,10 +139,10 @@ test("Loop delivery preview, composer and action tab", async t => {
   const reads: { method: string; input: Selector }[] = [];
   const opens: unknown[] = [];
   const navigated: string[] = [];
-  t.beforeEach(() => { activate = undefined; });
   let rows: CloseoutRow[] = [];
   let value = delivery(running, [completed, running]);
   let nextPage: LoopDeliveryView | undefined;
+  let loadingPage = false;
   let error = false;
   let panelAvailable = true;
   Object.defineProperty(globalThis, "window", {
@@ -150,6 +150,7 @@ test("Loop delivery preview, composer and action tab", async t => {
   });
   t.after(() => Reflect.deleteProperty(globalThis, "window"));
   const mutations: unknown[] = [];
+  t.beforeEach(() => { activate = undefined; mutations.length = 0; });
   let stopReply = async () => ({ cancellationRecorded: true });
   let compact = false;
   const runtime = {
@@ -172,7 +173,9 @@ test("Loop delivery preview, composer and action tab", async t => {
       assert.equal(method, "loopDeliveryView");
       // The view never selects an attempt. It follows current work and pages through the chain.
       assert.equal(input.runId, undefined);
-      if (input.cursor !== undefined) return { data: { delivery: nextPage ?? null }, error };
+      if (input.cursor !== undefined) return {
+        data: loadingPage ? undefined : { delivery: nextPage ?? null }, isFetching: loadingPage, refetch: async () => {}, error,
+      };
       return { refetch: async () => {}, data: { delivery: input.ownerThreadId === owner && input.handoffId === handoffId
         ? value : null }, error };
     },
@@ -484,28 +487,105 @@ test("Loop delivery preview, composer and action tab", async t => {
     assert.doesNotMatch(panel(), /blocked|rejected|unverified|Parent needs/i);
   });
 
-  await t.test("history expands one bounded page at a time and merges each attempt once", () => {
+  await t.test("mounted history pagination preserves disclosures and an in-flight Stop", async t => {
     const earlier: LoopRunView = { ...completed, runId: earlyId.slice(0, -1) + "2", title: "Revise: feature", phase: "Revise", workerId: "thr_fixture_2" };
     value = { ...delivery(running, [completed]), nextCursor: earlyId };
-    nextPage = { ...delivery(running, [completed, earlier]), phases: value.phases };
-    const before = preview();
-    // The current row is visible before the rest loads, and the control stays out of the way.
+    const mounted = mountPanel(t);
+    const before = panel();
     assert.match(section(before, "Apply").text, /Apply: feature.*Running/s);
     assert.match(before, /Show more attempts/);
     assert.equal((section(before, "Review").text.match(/<li class="space-y-1 py-1">/g) ?? []).length, 1);
-    activate = "Show more attempts";
-    const after = preview();
-    assert.deepEqual(reads.at(-1)?.input, { ownerThreadId: owner, handoffId, cursor: earlyId });
+    const count = mutations.length;
+    let finish!: () => void;
+    const normal = stopReply;
+    stopReply = () => new Promise(resolve => { finish = () => resolve({ cancellationRecorded: true }); });
+    t.after(() => { stopReply = normal; loadingPage = false; nextPage = undefined; });
+    await mounted.show();
+    const reviewHeading = mounted.container.querySelector("details")!;
+    await act(() => {
+      reviewHeading.open = true;
+      const event = mounted.container.ownerDocument.createEvent("Event");
+      event.initEvent("toggle", false, false);
+      reviewHeading.dispatchEvent(event);
+    });
+    await act(() => mounted.button("Stop worker")!.click());
+    loadingPage = true;
+    await act(() => mounted.button("Show more attempts")!.click());
+    assert.match(mounted.container.textContent!, /Loading more attempts/);
+    function stillMounted() {
+      assert.ok(mounted.container.querySelector("details") === reviewHeading, "Review must stay mounted");
+      assert.equal(reviewHeading.open, true);
+      assert.match(section(mounted.container.innerHTML, "Apply").text, /Requesting Stop/);
+      assert.equal(mounted.button("Stop worker"), undefined);
+      assert.equal(mutations.length, count + 1);
+    }
+    stillMounted();
+    loadingPage = false;
+    nextPage = { ...delivery(running, [completed, earlier]), phases: value.phases };
+    await mounted.show();
+    stillMounted();
+    assert.ok(reads.some(read => read.input.cursor === earlyId && read.input.handoffId === handoffId));
+    const after = mounted.container.innerHTML;
     const review = section(after, "Review").text;
     assert.equal((review.match(/<li class="space-y-1 py-1">/g) ?? []).length, 2, "each attempt appears once");
     assert.match(review, /Review: feature.*Revise: feature/s);
     assert.doesNotMatch(after, /Show more attempts/);
-    nextPage = undefined;
+    await act(async () => finish());
+    assert.match(section(mounted.container.innerHTML, "Apply").text, /Cancellation recorded/);
+  });
+
+  await t.test("incomplete history keeps the current attempt visible", () => {
     value = { ...delivery(running, [completed]), incomplete: true, history: [] };
     const broken = panel();
     assert.match(broken, /Incomplete history/);
     assert.match(section(broken, "Apply").text, /Apply: feature/);
     assert.doesNotMatch(broken, /Stop worker.*Stop worker/s);
+  });
+
+  function mountPanel(t: TestContext) {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = createWindow().document.body;
+    const root = createRoot(container);
+    const Panel = tabs[0].component as ComponentType<ExperimentalThreadActionTabProps>;
+    t.after(async () => {
+      await act(() => root.unmount());
+      Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+    });
+    const show = () => act(() => root.render(createElement(Panel, { threadId: owner, environment: null, params: { handoffId } })));
+    const button = (label: string) => Array.from(container.querySelectorAll("button")).find(b => b.textContent === label);
+    return { container, show, button };
+  }
+
+  await t.test("a mounted successor keeps a deferred Stop refusal on the original attempt", async t => {
+    const mounted = mountPanel(t);
+    const normal = stopReply;
+    t.after(() => { stopReply = normal; });
+    const count = mutations.length;
+    let refuse!: () => void;
+    stopReply = () => new Promise(resolve => { refuse = () => resolve({ cancellationRecorded: false }); });
+    value = delivery(running, [completed, running]);
+    await mounted.show();
+    await act(() => mounted.button("Stop worker")!.click());
+    const original = { ...running, state: "completed", active: false, canStop: false, outcome: "next", clearanceRefused: true } as const;
+    const successor: LoopRunView = { ...running, runId: earlyId.slice(0, -1) + "3", phase: "Verify", heading: "Verify",
+      title: "Verify: feature", workerId: "thr_fixture_successor" };
+    // The original was visible as current but its historical page is still unloaded.
+    value = { ...delivery(successor, [completed]), nextCursor: laterId };
+    await mounted.show();
+    await act(async () => refuse());
+    assert.match(section(mounted.container.innerHTML, "Apply").text, /Apply: feature.*no longer eligible/s);
+    nextPage = delivery(successor, [original, successor]);
+    t.after(() => { nextPage = undefined; });
+    await act(() => mounted.button("Show more attempts")!.click());
+    assert.match(section(mounted.container.innerHTML, "Apply").text, /Apply: feature.*Implementation ready.*no longer eligible/s);
+    assert.match(section(mounted.container.innerHTML, "Apply").text, /Clearance refused/);
+    const verify = section(mounted.container.innerHTML, "Verify").text;
+    assert.doesNotMatch(verify, /no longer eligible|Clearance refused/);
+    assert.match(verify, /Stop worker/);
+    assert.equal(Array.from(mounted.container.querySelectorAll("button")).filter(b => b.textContent === "Stop worker").length, 1);
+    assert.deepEqual(mutations.slice(count), [{
+      method: "loopStopRun", input: { ownerThreadId: owner, handoffId, runId: laterId, workerId: worker, target: "running" },
+    }]);
   });
 
   await t.test("elapsed time starts with a turn and worker links require an available attachment", () => {
