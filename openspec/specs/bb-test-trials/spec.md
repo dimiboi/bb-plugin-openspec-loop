@@ -319,7 +319,7 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 #### Scenario: An attempt without a worker has an inspectable preview
 
 - **WHEN** a disposable dispatch control produces a proved rejection or an uncertain launch without a verified attachment
-- **THEN** the CLI receipt and rendered delivery history identify the same reserved run ID and distinct typed reason after reload
+- **THEN** the trial matches the reserved run in the CLI receipt to the scoped saved view used by the browser and verifies its rendered phase, position and distinct typed reason after reload
 - **AND** neither worker navigation nor Stop is available for that attempt
 
 #### Scenario: Wrong CLI contexts and RPC lookups cross no authority boundary
@@ -331,8 +331,8 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 
 #### Scenario: A delivery spans multiple attempts
 - **WHEN** packaged controls exercise Review, Revise and fresh Review, and Verify, Repair and fresh Verify
-- **THEN** in each delivery the rendered widget follows current work while an earlier selected attempt matches exact status across successor dispatch and reload
-- **AND** expansion reaches all attempts in order and the composer restores access in a long conversation or after a lost reply
+- **THEN** in each delivery the rendered widget follows current work and the trial reopens the earlier phase across successor dispatch and reload, verifying that its earlier row matches exact status and opens the original verified worker when available
+- **AND** phase expansion reaches all attempts in predecessor order within each heading and the composer restores access in a long conversation or after a lost reply
 - **AND** observations distinguish pending and answered decisions, holds, terminal execution, confirmed archive and checkout release
 
 #### Scenario: A stale Stop overlaps progress
@@ -342,9 +342,9 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 
 #### Scenario: A scripted custom response changes a criterion during Verify
 - **GIVEN** a scripted parent waiting idle on a material Verify choice in disposable packaged BB
-- **WHEN** the browser reloads the owning conversation, follows Answer from the single delivery widget and submits a custom response through the matching composer form
+- **WHEN** the browser reloads the owning conversation and submits a custom response through the matching composer form, using targeted Answer guidance only if the widget verifies the exact current opening, or neutral composer guidance otherwise
 - **THEN** evidence links one scripted submission to the current decision, exact saved response, parent interpretation and scoped resume without a user command, nudge, delivery restart or second widget
-- **AND** the rendered history at the hold and at release matches the ordered attempts and worker links for the same delivery
+- **AND** the rendered phase rows at the hold and at release match the saved attempts in predecessor order within each heading and navigate to the corresponding verified workers
 - **AND** the trial verifies amended artifacts, fresh independent Review after Revise, Apply revisiting work, fresh independent Verify, one confirmed native archive and checkout release
 - **AND** the trial checks the amended behavior and unaffected criteria and replays the stale response and completion after release and during a later same-name delivery with zero extra effects
 - **AND** missing rendering evidence prevents a pass and the report counts the browser submission as scripted
@@ -363,8 +363,8 @@ The contributor trial SHALL demonstrate an actual Review through the standalone 
 
 #### Scenario: Follow delegated attempts through reload
 - **WHEN** a clean delivery, a repair and a decision detour are observed in rendered packaged BB
-- **THEN** a single live delivery widget survives reload in each journey and presents ordered attempts with their trigger, current holds and final release
-- **AND** selection of earlier attempts and navigation to actual verified worker threads agree with independent execution evidence across successor dispatch
+- **THEN** a single live delivery widget survives reload in each journey and presents ordered phase rows, current holds and final release
+- **AND** phase row order and navigation to actual verified worker threads agree with independent execution evidence across successor dispatch, and that evidence retains the exact attempts and launch triggers without displaying identifiers or triggers in the widget
 - **AND** reload and navigation produce no extra launch, answer or directive
 
 ### Requirement: Settlement blockers in focused delivery cases
