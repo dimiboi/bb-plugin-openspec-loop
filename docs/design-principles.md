@@ -127,13 +127,13 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 ## Known gaps
 
-Two dependencies can still interrupt a valid delivery, and a third limits what release guarantees. Watch for these symptoms in ordinary runs.
+Two dependencies can still interrupt a valid delivery. Watch for these symptoms in ordinary runs. A third gap limits what release guarantees.
 
 **Upstream diagnostic envelopes.** Where the installed BB plugin SDK exposes no machine code, Loop matches documented BB envelopes for expired runs, resume rejection, deleted owners and terminal failed turns. A reworded upstream message is treated as unavailable evidence and keeps the handoff and claims held. Status names the unsupported envelope. A BB release that adds machine codes for these envelopes would remove this dependency.
 
 **Host path and permission observation.** The BB SDK exposes no inventory of a worker's effective write roots. Loop checks that the pinned checkout and planning root exist and are accessible on the host, and relies on BB's permission policy and native permission events for actual tool permission. A worker is never asked to declare an unrestricted policy. An Archive helper's exit and diagnostics are still visible only to the worker that ran it.
 
-**Write ownership after release.** Claims serialize Loop's own deliveries, and [settlement](concepts.md#settlement) observes workers, dispatches, terminals and processes when it checks. Neither revokes a worker's access to the files, so an old worker that later receives a turn can still write to a released checkout or shared spec root. Loop therefore holds both while settlement is uncertain. A BB capability to revoke a worker's write access, or isolated attempts whose verified changes a trusted step publishes, would turn this observation into enforcement. When one exists, prefer it and delete the settlement checks it replaces.
+**Write ownership after release.** Claims serialize Loop's deliveries per checkout and change, and [settlement](concepts.md#settlement) observes workers, dispatches, terminals and processes when it checks. Neither revokes a worker's access to the files, so an old worker that later receives a turn can still write to a released checkout or shared spec root. Loop therefore keeps the checkout and change claimed, and any archive hold on the shared spec root, while settlement is uncertain. A BB capability to revoke a worker's write access, or a design that isolates each attempt and lets a trusted step publish only verified changes, would turn this observation into enforcement. Where one is available, prefer it and delete the settlement checks it replaces.
 
 ## Before you add code, check
 
