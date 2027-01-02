@@ -1,4 +1,6 @@
 """Offline failure controls. No BB, Chrome or WebDriver service is started."""
+import ast
+import json
 import os
 from pathlib import Path
 import select
@@ -12,6 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bb_decision import DecisionTrial
+import bb_rendered_decision
 from bb_rendered_decision import Chrome, RenderedDecision, coexist_main, heading, row_labels
 from bb_scripted_delivery import ScriptedDelivery
 from bb_test_instance import WaitTimeout, until
@@ -162,6 +165,18 @@ time.sleep(20)
             finally:
                 unrelated.kill()
                 unrelated.wait(3)
+
+    def test_every_browser_script_compiles_with_the_shared_prelude(self):
+        """Each script runs after DOM in one function body, so a repeated const name is a SyntaxError."""
+        tree = ast.parse(Path(bb_rendered_decision.__file__).read_text())
+        scripts = [node.args[0].value for node in ast.walk(tree)
+                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "wait"
+                   and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)]
+        self.assertGreater(len(scripts), 10)
+        driver = "let bad = []; for (const s of JSON.parse(process.argv[1])) { try { new Function(s); } catch (e) { bad.push(e.message + ' :: ' + s.slice(-200)); } } console.log(JSON.stringify(bad));"
+        result = subprocess.run(["node", "-e", driver, json.dumps([bb_rendered_decision.DOM + s for s in scripts])],
+                                capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual(json.loads(result.stdout), [])
 
     def test_browser_wait_expiry_reports_the_exact_view(self):
         for released in (False, True):

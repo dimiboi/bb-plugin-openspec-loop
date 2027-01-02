@@ -358,9 +358,9 @@ def coexist(instance, report, timeout):
         browser = Chrome(instance, "coexist")
         browser.deadline = min(browser.deadline, deadline)
         browser.action(browser.wait("""
-            const links = [...document.querySelectorAll("button")].filter(b =>
+            const openers = [...document.querySelectorAll("button")].filter(b =>
                 b.innerText.trim() === "Open in right panel" && b.getClientRects().length && !preview?.contains(b));
-            return preview?.textContent.includes(arguments[0]) && links.length === 1 && links[0];
+            return preview?.textContent.includes(arguments[0]) && openers.length === 1 && openers[0];
         """, run["title"]))
         browser.visit_worker(browser.wait("""
             let scope = button(document, "Stop workflow");
