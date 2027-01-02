@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -14,6 +15,7 @@ from bb_test_instance import (DisposableBB, WaitTimeout, archive_closeout, bound
                               qualify_stock_guard, stop_on_signals, time_left, until)
 from bb_trial import cleanup_details, configure_greeting_fixture, seed
 from bb_live_probe import classify_interventions, completion_notices, notice_request_ids, starting_notice
+from bb_rendered_decision import observe_lost_admission
 from bb_scripted_delivery import assistant_messages, delivery_counts, directive, fixture_notice
 from bb_trial_evidence import phase_observation
 
@@ -102,6 +104,13 @@ def lost_admission(instance, context):
     receipt = bb("openspec-loop", "status", row["id"], context=context)
     assert receipt["runId"] == attempt["runId"] and "previewDirective" not in receipt
     assert receipt["execution"]["workerId"] == attempt["workerId"] and not receipt["checkoutReleased"]
+    rendered = os.environ.get("LOOP_RENDERED_DECISION") == "1"
+    if rendered:
+        recovered, = instance.loop_attempts(owner, row["id"])
+        assert recovered["runId"] == attempt["runId"] and recovered["workerId"] == attempt["workerId"]
+        assert recovered["state"] == "completed"
+        instance.trial_parent = owner
+        observe_lost_admission(instance, recovered, receipt["change"])
     history = instance.thread_events(owner)
     counts = review_counts(instance, owner, history)
     assert counts["receivedDirectives"] == counts["assistantDirectives"] == counts["assistantMessages"] == 0
@@ -109,7 +118,8 @@ def lost_admission(instance, context):
     assert len(instance.loop_attempts(owner)) == 1
     spawn, = [e for e in packaged_boundaries(root) if e["action"] == "spawn-request"]
     assert spawn["metadata"]["runId"] == attempt["runId"]
-    return dict(case="lost-admission", deliveryCounts=counts, childDispatches=1, recoveredAfterRestart=True)
+    return dict(case="lost-admission", deliveryCounts=counts, childDispatches=1, recoveredAfterRestart=True,
+                renderedComposerRecovery=True if rendered else "unavailable")
 
 
 def review_only(instance, context, environment):

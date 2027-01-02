@@ -23,7 +23,8 @@ const one = (root, selector) => {
   const matches = root?.querySelectorAll(selector);
   return matches?.length === 1 && matches[0].getClientRects().length ? matches[0] : null;
 };
-const preview = one(document, 'section[aria-label="OpenSpec Loop preview"]');
+const previewSelector = 'section[aria-label="OpenSpec Loop preview"]';
+const preview = one(document, previewSelector);
 const panel = one(document, 'section[aria-label="OpenSpec Loop delivery details"]');
 const formSelector = 'section[data-question-form][aria-label="OpenSpec Loop decision"]';
 const form = one(document, formSelector);
@@ -178,11 +179,17 @@ def hidden_ids(attempts, *extra):
 
 
 def history_count(browser, expected, hidden=()):
-    """Compare the rendered phase rows, outcomes and worker links with independent run evidence."""
     browser.action(browser.wait('return button(preview, "Open in right panel");'))
+    check_panel_history(browser, expected, hidden, previews=1)
+    return 1
+
+
+def check_panel_history(browser, expected, hidden, *, previews):
+    """Compare the rendered phase rows, outcomes and worker links with independent run evidence."""
     return browser.wait("""
-        if (!preview || !panel) return false;
-        const want = arguments[0], hidden = arguments[1];
+        const [want, hidden, previews] = arguments;
+        if (!panel || document.querySelectorAll(previewSelector).length !== previews) return false;
+        if (previews && preview?.querySelectorAll("details li").length !== want.length) return false;
         for (const name of headings) {
           const d = section(panel, name);
           if (!d) return false;
@@ -196,11 +203,46 @@ def history_count(browser, expected, hidden=()):
               return false;
           }
         }
-        if (preview.querySelectorAll("details li").length !== want.length) return false;
-        const text = preview.textContent + panel.textContent + (form?.textContent ?? "");
-        if (hidden.some(id => text.includes(id))) return false;
-        return document.querySelectorAll('section[aria-label="OpenSpec Loop preview"]').length;
-    """, expected, list(hidden))
+        const text = (preview?.textContent ?? "") + panel.textContent + (form?.textContent ?? "");
+        return !hidden.some(id => text.includes(id));
+    """, expected, list(hidden), previews)
+
+
+def follow_worker(browser, attempts, expected, index):
+    target = expected[index]
+    assert target["link"]
+    position = sum(row["heading"] == target["heading"] for row in expected[:index])
+    link = browser.wait("""
+        const [target, position] = arguments;
+        const row = section(panel, target.heading)?.querySelectorAll("li")[position];
+        const link = row && links(row)[0];
+        return link?.ariaLabel === "Open worker for " + target.title && link.getClientRects().length && link;
+    """, target, position)
+    browser.visit_worker(link, attempts[index]["workerId"])
+
+
+def observe_lost_admission(instance, attempt, change):
+    """Recover the saved delivery from the composer when no chat preview was ever posted."""
+    instance.bb("settings", "general", "onboardingCompletedAt", '"2026-01-01T00:00:00.000Z"')
+    browser = Chrome(instance, "lost-admission")
+    try:
+        print("Opening the saved delivery from the composer after the lost launch reply", flush=True)
+        browser.action(browser.wait("""
+            if (panel || document.querySelectorAll(previewSelector).length) return false;
+            return one(document, 'button[aria-label="OpenSpec Loop"][aria-expanded="false"]');
+        """))
+        browser.action(browser.wait("""
+            const toggle = one(document, 'button[aria-label="OpenSpec Loop"][aria-expanded="true"]');
+            const body = document.getElementById(toggle?.getAttribute("aria-controls") ?? "");
+            const entry = one(body, 'button[aria-label^="Open delivery "]');
+            return entry?.ariaLabel === "Open delivery " + arguments[0] && entry;
+        """, change))
+        attempts = [attempt]
+        expected = expected_rows(attempts, saved_outcomes(instance, attempts))
+        check_panel_history(browser, expected, hidden_ids(attempts), previews=0)
+        follow_worker(browser, attempts, expected, 0)
+    finally:
+        browser.close()
 
 
 def observation_state(instance, attempts, deadline):
@@ -259,24 +301,28 @@ class RenderedDecision(TrialBB):
             browser.close()
             return count
         if stage == "decision":
-            assert observation_state(self, attempts, browser.deadline) == before
-            return count  # Keep the composer in the same session through submission.
-        print("Following an exact earlier worker and returning to the phase rows", flush=True)
-        index = next(i for i, row in enumerate(attempts) if row["state"] == "failed") if stage == "repair" else 0
-        target = expected[index]
-        position = sum(row["heading"] == target["heading"] for row in expected[:index])
-        link = browser.wait("""
-            const [target, position] = arguments;
-            const row = section(panel, target.heading)?.querySelectorAll("li")[position];
-            const link = row && links(row)[0];
-            return link?.ariaLabel === "Open worker for " + target.title && link;
-        """, target, position)
-        browser.visit_worker(link, attempts[index]["workerId"])
-        browser.owner(self)
-        history_count(browser, expected, hidden)
+            assert attempts[-1]["phase"] == "Verify"
+            self.decision_worker = (attempts[-1]["runId"], attempts[-1]["workerId"])
+            indices = [len(attempts) - 1]
+        elif stage == "repair":
+            indices = [next(i for i, row in enumerate(attempts) if row["state"] == "failed")]
+        else:
+            indices = [0]
+            if decision_worker := getattr(self, "decision_worker", None):
+                verify = [i for i, row in enumerate(attempts) if row["phase"] == "Verify"]
+                assert len(verify) >= 2
+                assert (attempts[verify[0]]["runId"], attempts[verify[0]]["workerId"]) == decision_worker
+                indices.extend(verify)
+        for index in indices:
+            print(f"Following a saved {attempts[index]['phase']} worker and returning to the phase rows", flush=True)
+            follow_worker(browser, attempts, expected, index)
+            browser.owner(self)
+            history_count(browser, expected, hidden)
         assert observation_state(self, attempts, browser.deadline) == before
+        if stage == "decision":
+            return count  # Keep the composer in the same session through submission.
         if stage == "repair":
-            self.repair_target = target
+            self.repair_target = expected[indices[0]]
         else:
             browser.close()
         return count
