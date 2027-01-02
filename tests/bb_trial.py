@@ -281,7 +281,7 @@ def delivery_details(evidence):
                  "scope-review", "review-completion", "archive-release", "closed-replay",
                  "parent-idle", "assertions", "apply-clearance", "repair-clearance", "repair-replay", "repair-inspection",
                  "progress-stop", "restart", "stale-answer", "decision-form", "decision-idle", "rendered-decision",
-                 "rendered-release", "rendered-repair", "later-review", "later-replay"),
+                 "rendered-release", "rendered-repair", "rendered-held", "later-review", "later-replay"),
         "phase": TRIAL_PHASES,
         "successorPhase": TRIAL_PHASES,
         "successorClearance": ("pending", "gate-error", "cleared"),
@@ -522,9 +522,9 @@ def main(*, rendered_idle=None):
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
     if rendered_idle and any((args.live, args.live_revision, args.brief_delivery, args.live_brief_delivery,
-            args.brief_guidance_control, args.same_call_validation, args.revision_retry_control, args.explicit, args.uncertain_apply,
+            args.brief_guidance_control, args.same_call_validation, args.revision_retry_control, args.explicit,
             args.decision not in (None, "idle"), args.revision not in (None, "combined"))):
-        parser.error("The rendered trial supports the greeting, --repair, --decision idle or --revision combined")
+        parser.error("The rendered trial supports the greeting, --uncertain-apply, --repair, --decision idle or --revision combined")
     limit = 480 if args.live_brief_delivery else 300
     args.timeout = args.timeout if args.timeout is not None else (480 if args.live_brief_delivery else 180)
     parser.error(f"--timeout must be between 10 and {limit} seconds") if not 10 <= args.timeout <= limit else None
@@ -577,7 +577,8 @@ def main(*, rendered_idle=None):
         def scenario(instance, report, timeout):
             require(report, "browserObserver", isinstance(instance, rendered_idle))
             run_case(instance, report, timeout)
-            require(report, "observedRelease", report["deliveryCounts"]["renderedPreviews"] == 1)
+            require(report, "observedHeld" if variant == "uncertain-apply" else "observedRelease",
+                    report["deliveryCounts"]["renderedPreviews"] == 1)
             if variant == "combined":
                 require(report, "observedRepair", report["revision"]["repairPreviews"] == 1)
     native_setup = args.live or args.live_revision or args.live_brief_delivery or args.revision_retry_control is not None

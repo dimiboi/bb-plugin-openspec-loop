@@ -49,15 +49,7 @@ function DecisionForm({ data, submit, cancel }: PluginPendingInteractionProps & 
   return <section data-question-form="" aria-label="OpenSpec Loop decision" aria-busy={busy}
     className={"min-w-0 text-foreground [overflow-wrap:anywhere] " + (compact ? "space-y-1 text-xs" : "space-y-2 text-sm")}>
     <div className={"space-y-2 overflow-y-auto overscroll-contain " + (compact ? "max-h-[36vh]" : "max-h-[48vh]")}>
-      <details className="text-xs text-muted-foreground">
-        <summary className="cursor-pointer">{data.phase} · {data.change} · Decision details</summary>
-        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 pt-1">
-          <dt>Delivery</dt><dd className="font-mono">{data.handoff}</dd>
-          <dt>Run</dt><dd className="font-mono">{data.run}</dd>
-          <dt>Attempt</dt><dd className="font-mono">{data.attempt}</dd>
-          <dt>Decision</dt><dd className="font-mono">{data.decision}</dd>
-        </dl>
-      </details>
+      <p className="text-xs text-muted-foreground">{data.phase} · {data.change}</p>
       <div className="space-y-1 whitespace-pre-wrap">
         {promptShownAbove !== question && <p className="font-medium">{question}</p>}
         <p className="text-xs text-muted-foreground">{data.evidence}</p>

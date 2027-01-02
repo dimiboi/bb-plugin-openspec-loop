@@ -57,6 +57,7 @@ case "$1" in
     pinned npm run --silent test:trial -- --source . --report "$RUNNER_TEMP/repair.json" --repair
     if [[ ${LOOP_RENDERED_DECISION:-0} == 1 ]]; then
       pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-greeting.json" --timeout 300
+      pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-uncertain-apply.json" --timeout 300 --uncertain-apply
       pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/rendered-repair.json" --timeout 300 --repair
       pinned python3 tests/bb_rendered_decision.py --source . --report "$RUNNER_TEMP/coexist.json" --timeout 300 --coexist
     fi

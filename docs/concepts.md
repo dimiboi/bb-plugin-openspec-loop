@@ -43,7 +43,7 @@ A complete delivery commissioned with `start --continue-phases` can progress fro
 
 BB sends the parent a completion notice for exceptions and final closeout, or for each phase without the grant. The parent runs `bb openspec-loop advance <completed-run-id> --json` for that notice, even if a newer phase is already visible. Repeating the same ID cannot start a second successor. A missed event can require explicit recovery. Reload, inspection and cleanup cannot start work.
 
-One preview follows the handoff. Its history keeps each attempt in predecessor order, including revisions, repairs and failed launches. Selecting a run keeps its evidence in view while the current phase moves on. Two deliveries of the same change have separate histories.
+One preview follows the handoff. It shows Review, Apply, Verify and Archive as four headings. Each heading keeps its attempts in predecessor order, including revisions, repairs and failed launches. Expanding a heading keeps its evidence in view while the current phase moves on. Two deliveries of the same change have separate views.
 
 Loop matches the saved acceptance to the exact run, attempt, phase, call and worker. It checks that the acceptance is still current, the workspace matches and the previous work has settled. A completed worker turn also needs the saved phase acceptance before a successor can start.
 

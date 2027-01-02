@@ -399,7 +399,7 @@ class TrialTests(unittest.TestCase):
 
     def test_rendered_continuation_checks_require_release_and_repair_observation(self):
         from bb_rendered_decision import RenderedDecision
-        for mode in ([], ["--repair"], ["--revision", "combined"]):
+        for mode in ([], ["--uncertain-apply"], ["--repair"], ["--revision", "combined"]):
             trial = dict(status="passed", scenario="scripted-greeting", cleanup={},
                          deliveryCounts=dict(renderedPreviews="unavailable"), revision=dict(repairPreviews="unavailable"))
             with (self.subTest(mode=mode), patch("bb_trial.run_scripted"),
@@ -409,7 +409,7 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(main(rendered_idle=RenderedDecision), 0)
                 scenario = run.call_args.kwargs["scenario"]
                 instance = Mock(spec=RenderedDecision)
-                with self.assertRaisesRegex(AssertionError, "observedRelease"):
+                with self.assertRaisesRegex(AssertionError, "observedHeld" if "--uncertain-apply" in mode else "observedRelease"):
                     scenario(instance, trial, 300)
                 trial["deliveryCounts"]["renderedPreviews"] = 1
                 if "--revision" in mode:

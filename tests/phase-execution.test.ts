@@ -261,6 +261,7 @@ test("Loop preview and panel parsers bind only exact handoff IDs", () => {
 
 test("saved active and exact historical views follow verified attachment and acceptance", async t => {
   const f = fixture(t);
+  f.hooks.execution = () => ({ model: "claude-opus-5-5", reasoningLevel: reviewModel.reasoningLevel, permissionMode });
   const reached = deferred(), release = deferred();
   f.controls.reply = async () => { reached.done(); await release.promise; };
   const launch = f.api.start(parentId, request);
@@ -272,6 +273,7 @@ test("saved active and exact historical views follow verified attachment and acc
     const pending = (await ui.details(runId))!;
     assert.equal(pending.state, "dispatching");
     assert.equal(pending.workerId, null);
+    assert.equal(pending.modelLabel, undefined);
     assert.equal(pending.canStop, false);
     assert.equal(pending.active, true);
     assert.deepEqual((await ui.delivery(f.saved().id))!.current, pending);
@@ -290,6 +292,7 @@ test("saved active and exact historical views follow verified attachment and acc
   assert.equal("previewDirective" in receipt && receipt.previewDirective, loopPreviewDirective(receipt.handoff));
   const attached = (await ui.details(runId!))!;
   assert.equal(attached.state, "running");
+  assert.equal(attached.modelLabel, "Opus 5.5");
   assert.equal(attached.workerId, workerId);
   assert.equal(attached.canStop, true);
   assert.equal(attached.outcome, null);
@@ -304,6 +307,7 @@ test("saved active and exact historical views follow verified attachment and acc
   const reloadedUi = uiClient(f.reload(), f.store);
   const historical = (await reloadedUi.details(runId!))!;
   assert.equal(historical.state, "completed");
+  assert.equal(historical.modelLabel, undefined);
   assert.equal(historical.workerId, workerId);
   assert.equal(historical.outcome, "next");
   assert.equal(historical.canStop, false);
@@ -1803,7 +1807,7 @@ test("a native denial discovered at advance is retained on its exact attempt wit
       assert.equal(blocker?.kind, "permission");
       assert.ok(blocker && "interactionId" in blocker);
       assert.equal(blocker.interactionId, "fixture-private-denial");
-      assert.deepEqual((await ui.delivery(handoff, runId))?.remaining, []);
+      assert.deepEqual((await ui.delivery(handoff, runId))?.phases.flatMap(p => p.planned), []);
       assert.equal(blocker.worker, apply.thread);
       assert.equal(blocker.call, apply.h.calls[0].id);
       await f.reload().resume(parentId, handoff);
@@ -1959,6 +1963,37 @@ test("delivery pages follow predecessor order and pin an exact selection without
   assert.deepEqual(f.reads, []);
   assert.equal(f.spawned.length, 1);
   assert.deepEqual(f.stopped, []);
+});
+
+test("consecutive repairs and a return to Review stay under the four headings in predecessor order", async t => {
+  const f = fixture(t);
+  const started = (await f.api.start(parentId, request))!;
+  const id = started.handoff;
+  // Review, Apply, Verify, two repairs in a row, Verify, then an authorized plan revision back to Review.
+  const path = [["Apply", false], ["Verify", false], ["Apply", true], ["Apply", true], ["Verify", false],
+    ["Revise", false], ["Review", false]] as const;
+  f.store.update(f.saved(), r => {
+    path.forEach(([phase, repair], i) => {
+      r.args.attempt = "fixture-attempt-" + i;
+      r.predecessor = r.executions!.at(0)!.id;
+      if (repair) r.args.rechecks = { Verify: { verdict: {} as never, repairs: [] } };
+      else delete r.args.rechecks;
+      r.executions!.unshift(reserveExecution(r, phase));
+    });
+  });
+  const view = (await uiClient(f.reload(), f.store).delivery(id))!;
+  assert.equal(view.incomplete, false);
+  assert.deepEqual(view.history.map(run => run.heading),
+    ["Review", "Apply", "Verify", "Verify", "Verify", "Verify", "Review", "Review"]);
+  assert.deepEqual(view.history.map(run => run.title.split(":")[0]),
+    ["Review", "Apply", "Verify", "Repair", "Repair", "Verify", "Revise", "Review"]);
+  // Only the attempt that went back to an earlier heading says where it returned from.
+  assert.deepEqual(view.history.map(run => run.from), [null, null, null, null, null, null, "Verify", null]);
+  // Work under later headings predates the return, so none of it can read as current proof.
+  assert.deepEqual(view.phases.map(row => [row.phase, row.status]),
+    [["Review", "active"], ["Apply", "recheck"], ["Verify", "recheck"], ["Archive", "planned"]]);
+  assert.equal(view.current.launch, "waiting");
+  assert.ok(view.history.every(run => !run.recheck), "no later result was accepted");
 });
 
 test("incomplete or conflicting delivery history cannot fabricate order or select a sibling", async t => {

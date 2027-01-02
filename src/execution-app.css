@@ -1,0 +1,181 @@
+.loop-progress {
+  container: loop-progress / inline-size;
+  --dim: var(--muted-foreground);
+  --ink: var(--foreground);
+  --green: light-dark(#157448, #69cd92);
+  --blue: light-dark(#1d60b0, #8cbdfb);
+  --amber: light-dark(#9d5506, #efb45e);
+  color-scheme: light dark;
+  color: var(--ink);
+  font: 13px var(--font-sans, system-ui);
+}
+
+@media (prefers-color-scheme: dark) {
+  .loop-progress { color-scheme: dark; }
+}
+
+/* Honor BB's theme when it is set independently of the system preference. */
+.light .loop-progress, [data-theme="light"] .loop-progress { color-scheme: light; }
+.dark .loop-progress, [data-theme="dark"] .loop-progress { color-scheme: dark; }
+
+.loop-progress *, .loop-progress { box-sizing: border-box; }
+
+.loop-progress .loop-card-frame {
+  max-width: 530px;
+  margin: auto;
+  padding: 6px 2px 4px;
+}
+
+.loop-progress .loop-card {
+  background: color-mix(in srgb, var(--muted) 32%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 13px 13px 8px;
+}
+
+.loop-progress header, .loop-progress .loop-card-name,
+.loop-progress .phase, .loop-progress .agent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.loop-progress header { margin-bottom: 13px; }
+.loop-progress b, .loop-progress strong { font-weight: 550; }
+.loop-progress b { overflow-wrap: anywhere; }
+.loop-progress svg { flex: none; }
+.loop-progress .loop-card-name { min-width: 0; }
+.loop-progress .loop-card-name svg { color: var(--dim); }
+.loop-progress em {
+  margin-left: auto;
+  flex: none;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 550;
+  border-radius: 20px;
+  padding: 3px 8px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.loop-progress .strip {
+  display: flex;
+  gap: 4px;
+  margin: 0 0 5px;
+  list-style: none;
+  padding: 0;
+}
+
+.loop-progress .strip li {
+  flex: 1;
+  background: color-mix(in srgb, var(--dim) 23%, transparent);
+  height: 3px;
+  border-radius: 4px;
+}
+
+.loop-progress .strip li:is(.live, .done, .blocked) { background: currentColor; }
+.loop-progress .strip li.review-required { background: color-mix(in srgb, var(--amber) 60%, transparent); }
+.loop-progress .phase { min-height: 36px; padding: 5px 3px; }
+.loop-progress .phase.done { gap: 6px; }
+.loop-progress .phase.done strong, .loop-progress .phase.done small { color: var(--dim); }
+.loop-progress .phase strong { color: var(--ink); }
+.loop-progress .phase.plan strong, .loop-progress .plan { color: var(--dim); }
+.loop-progress summary { list-style: none; cursor: pointer; }
+.loop-progress summary::-webkit-details-marker { display: none; }
+.loop-progress summary:hover { background: var(--muted); border-radius: 5px; }
+.loop-progress i { display: flex; color: var(--dim); }
+.loop-progress details[open] i { transform: rotate(90deg); }
+.loop-progress .loop-attempts { list-style: none; margin: 0; padding: 0; }
+.loop-progress .agent {
+  font-size: 12px;
+  padding: 7px 6px 7px 9px;
+  margin: 0 0 3px 14px;
+  border-radius: 5px;
+  color: var(--dim);
+}
+.loop-progress small { margin-left: auto; font-size: 11.5px; text-align: right; }
+.loop-progress time { font-variant-numeric: tabular-nums; font-size: 11.5px; white-space: nowrap; }
+.loop-progress .live { color: var(--blue); }
+.loop-progress .done { color: var(--green); }
+.loop-progress .blocked { color: var(--amber); }
+.loop-progress .muted { color: var(--dim); }
+.loop-progress .review-required { color: var(--amber); }
+.loop-progress .agent.done { color: var(--dim); }
+.loop-progress .agent.done svg { color: var(--green); }
+.loop-progress .agent:is(.live, .blocked) { background: color-mix(in srgb, currentColor 8%, transparent); }
+.loop-progress .agent:is(.live, .blocked) > span { color: var(--ink); font-weight: 500; }
+.loop-progress .role { font-size: 12px; line-height: 1.3; }
+.loop-progress .phase.plan strong { min-width: 55px; font-weight: 500; }
+.loop-progress .phase.plan { gap: 7px; }
+.loop-progress .phase.plan small { color: var(--dim); }
+
+/* Native controls use the same geometry as the static rows. */
+.loop-progress button:is(.loop-card-name, .agent) {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.loop-progress button.loop-card-name { color: inherit; border-radius: 5px; }
+.loop-progress .agent { position: relative; }
+.loop-progress button.agent {
+  width: calc(100% - 14px);
+  padding: 7px 6px 7px 9px;
+  font-size: 12px;
+}
+.loop-progress button.agent:hover { box-shadow: inset 0 0 0 1px var(--border); }
+.loop-progress button.loop-card-name:hover b,
+.loop-progress button.loop-card-name:focus-visible b { text-decoration: underline; }
+.loop-progress :is(summary, .loop-card-name, .agent):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+.loop-progress :is(.agent, .phase) > :is(span, small) { min-width: 0; overflow-wrap: anywhere; }
+.loop-progress .agent.failed svg { color: var(--destructive-text, var(--amber)); }
+.loop-progress .agent.issue svg { color: var(--amber); }
+.loop-progress .loop-row-notes {
+  padding: 0 6px 0 45px;
+  color: var(--dim);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.loop-progress .loop-row-notes:empty { display: none; }
+
+.loop-progress .loop-hint-anchor { position: relative; min-width: 0; }
+.loop-progress .loop-hint {
+  position: absolute;
+  z-index: 1;
+  inset: auto 0 100% auto;
+  width: max-content;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  font: 11.5px/1.55 var(--font-sans, system-ui);
+}
+.loop-progress .loop-header-hint {
+  inset: 100% auto auto 0;
+  max-width: calc(100cqi - 34px);
+}
+.loop-progress .loop-hint-anchor:not(:hover, :focus-within) > .loop-hint:not(.loop-guidance),
+.loop-progress .loop-hint.loop-guidance:not([data-open]) {
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+}
+
+@container loop-progress (max-width: 365px) {
+  .loop-progress .agent { margin-left: 5px; gap: 5px; }
+  .loop-progress button.agent { width: calc(100% - 5px); }
+  .loop-progress .phase.plan strong { min-width: auto; }
+  .loop-progress .role { font-size: 11.5px; }
+  .loop-progress .loop-card { padding: 10px 8px; }
+  .loop-progress .loop-row-notes { padding-left: 33px; }
+}

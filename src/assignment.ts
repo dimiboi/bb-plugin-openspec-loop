@@ -52,9 +52,10 @@ const directions = {
 const repairGuidance = "Reproduce the reported failure and trace it to the code that owns the decision. Check its direct callers for the same failure under the same rule. " +
   "Fix demonstrated related defects together and verify both the failing and normal success paths. " +
   "Stay within the approved scope. Avoid speculative fixes, unrelated refactoring and exhaustive edge-case exploration.";
+export const repairTitle = (change: string) => "Repair: " + change;
+
 export function assignmentTitle(args: Submission, phase: Phase) {
-  const action = phase === "Apply" && args.rechecks?.Verify ? "Repair" : phase;
-  return action + ": " + args.change;
+  return phase === "Apply" && args.rechecks?.Verify ? repairTitle(args.change) : phase + ": " + args.change;
 }
 
 export function phaseAssignment(args: Submission, phase: Phase) {

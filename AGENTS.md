@@ -9,13 +9,19 @@ Read and apply the [design principles](docs/design-principles.md) across deliver
 - Code owns durable facts, identity, permissions, settlement and safe transitions. Validate structured results, enforce independent checks and never interpret prose or ask agents to reproduce known facts.
 - Agents judge the work and revise the means within scope. Give them general operations to revisit phases and surface exceptions to the parent. Keep one history, invalidate affected proof and require fresh independent checks. Bound stalled work.
 - Humans decide intent, scope, consequential tradeoffs and irreversible actions. Pause dependent work, offer options and a recommendation, accept a custom answer and retain the exact decision across resume. Silence grants nothing.
-- Design for one live progress view per delivery with decisions in context and exact attempts available on demand. Keep routine progress quiet.
+- [Design and review for someone returning to the work](docs/design-principles.md#help-people-pick-up-where-they-left-off). Can they see what finished, what is happening now, what is planned and whether they need to act? Keep one live progress view per delivery with decisions in context and exact attempts available on demand. Keep routine progress quiet. Justify each field or control by the user need it serves.
 
 ## Before editing
 
 - Prefer a BB-managed worktree. Check the target branch and base. Start a descriptive branch from current `main`. Leave checkouts held by active deliveries alone because Loop treats edits as drift.
 - Check the [canonical OpenSpec requirements and scenarios](openspec/specs/openspec-change-loop/spec.md). Update the affected requirement and operator docs when changing behavior.
 - Use the [pinned Node version](.node-version) for tests and child processes. Run `npm ci` if dependencies are missing. See [test environment](CONTRIBUTING.md#test-environment).
+
+## Implement an approved UI prototype
+
+When a UI prototype is approved, give its source to both the implementer and the independent reviewer as the binding acceptance reference. Use its markup and styles with live data. Preserve its copy, hierarchy, spacing and default states. Omit demo controls and demo-only explanations, and agree on any design departures before implementing them.
+
+Before marking the PR ready, compare browser renders side by side using matching data, widths and states, including a narrow view. Resolve differences against the approved design and record what the comparison verified and any limits in the PR.
 
 ## Find the relevant code
 

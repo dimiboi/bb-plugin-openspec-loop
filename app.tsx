@@ -22,6 +22,7 @@ import { decisionRendererId } from "./src/decision-contract.ts";
 import { LoopDecision } from "./src/decision-form.tsx";
 import { LoopPreview, LoopProgressBanner, LoopRunPanel } from "./src/execution-app.tsx";
 import { loopPreviewId, loopRunTabId } from "./src/ui-contract.ts";
+import "./src/execution-app.css";
 
 type Row = SavedPreference | { error: string } | undefined;
 type Project = PickerProject & { name: string };
