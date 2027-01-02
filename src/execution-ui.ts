@@ -142,6 +142,10 @@ export function deliveryView(r: Handoff, runId?: string, cursor?: string): LoopD
     const earlier = previous && headingOf(previous, change);
     const run = runView(view, heading, earlier && order(heading) < order(earlier) ? earlier : null,
       invalidated.has(e.id) && runOutcome.safeParse(view.acceptance?.result).data?.destination === "next");
+    if (previous && ((e.phase === "Review" && previous.phase === "Revise") ||
+        (e.phase === "Verify" && previous.phase === "Apply" && earlier === "Verify")) &&
+        runOutcome.safeParse(executionView(r, previous).acceptance?.result).data?.destination === "next")
+      run.afterCorrection = true;
     if (!ordered) run.canStop = false;
     return run;
   };

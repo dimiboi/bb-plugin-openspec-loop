@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 from bb_decision import DecisionTrial
 import bb_rendered_decision
-from bb_rendered_decision import Chrome, RenderedDecision, coexist_main, heading, observe_lost_admission, row_labels
+from bb_rendered_decision import Chrome, RenderedDecision, coexist_main, expected_rows, heading, observe_lost_admission, row_labels
 from bb_scripted_delivery import ScriptedDelivery
 from bb_test_instance import WaitTimeout, until
 from bb_trial import failure_summary
@@ -42,11 +42,12 @@ class RenderedDecisionTests(unittest.TestCase):
                 expected, hidden = history.call_args.args[1:]
                 # A repair belongs under Verify, and the row states come from saved run state.
                 self.assertEqual([row["heading"] for row in expected], ["Review", "Apply", "Verify", "Verify"])
-                self.assertEqual([row["title"] for row in expected], [run["title"] for run in attempts])
+                self.assertEqual([row["name"] for row in expected],
+                                 ["Review plan", "Implement change", "Fix findings", "Check implementation"])
                 self.assertEqual(expected[1]["labels"], ["Failed"])
                 self.assertIn("Running", expected[2]["labels"])
                 self.assertTrue(all(row["link"] for row in expected))
-                self.assertLessEqual({"worker1", "call2", "attempt0", "fixture"}, set(hidden))
+                self.assertLessEqual({"worker1", "call2", "attempt0", "fixture", "Review: feature", "Repair: feature"}, set(hidden))
                 browser.wait_for_worker.assert_called_once_with(worker)
                 browser.owner.assert_called_once_with(instance)
                 self.assertEqual(history.call_count, 3)
@@ -87,7 +88,7 @@ class RenderedDecisionTests(unittest.TestCase):
         self.assertIn("previewSelector", toggle.args[0])
         self.assertIn("aria-controls", entry.args[0])
         self.assertEqual(entry.args[1], "feature")
-        self.assertEqual(panel.args[1], [dict(heading="Review", title="Review: feature",
+        self.assertEqual(panel.args[1], [dict(heading="Review", name="Review plan",
                                               labels=["Plan accepted"], link=True)])
         self.assertEqual(panel.args[3], 0)
         self.assertEqual(worker.args[1:], (panel.args[1][0], 0))
@@ -163,7 +164,7 @@ class RenderedDecisionTests(unittest.TestCase):
     def test_labels_come_from_saved_state_and_typed_outcomes(self):
         run = lambda phase, state="completed", title=None: dict(phase=phase, state=state, title=title or phase + ": x", workerId="w")
         self.assertEqual(row_labels(run("Verify"), "next"), ["Checks passed"])
-        self.assertEqual(row_labels(run("Verify"), "iterate"), ["Changes requested"])
+        self.assertEqual(row_labels(run("Verify"), "iterate"), ["Fix needed"])
         self.assertEqual(row_labels(run("Apply"), "iterate"), ["Needs another pass"])
         self.assertEqual(row_labels(run("Review"), "escalate"), ["Needs owner attention"])
         # A bare completion is not a result.
@@ -171,6 +172,12 @@ class RenderedDecisionTests(unittest.TestCase):
         self.assertEqual(heading(run("Revise")), "Review")
         self.assertEqual(heading(run("Apply", title="Repair: x")), "Verify")
         self.assertEqual(heading(run("Apply")), "Apply")
+        chain = [dict(run("Verify"), runId="check"),
+                 dict(run("Apply", title="Repair: x"), runId="fix", predecessor="check"),
+                 dict(run("Verify"), runId="recheck", predecessor="fix"),
+                 dict(run("Verify"), runId="retry", predecessor="recheck")]
+        self.assertEqual([row["name"] for row in expected_rows(chain, {"check": "iterate", "fix": "next"})],
+                         ["Check implementation", "Fix findings", "Verify fix", "Check implementation"])
 
     @patch("bb_rendered_decision.saved_outcomes", return_value={})
     def test_navigation_cannot_change_a_decision_or_dispatch_an_extra_worker(self, outcomes):
@@ -256,7 +263,7 @@ time.sleep(20)
         script, = [node.args[0].value for node in ast.walk(tree)
                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "wait"
                    and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
-                   and 'section(preview, "Review")' in node.args[0].value]
+                   and 'const review = section(preview, "Review")' in node.args[0].value]
         driver = ("const document = {querySelectorAll: () => []};"
                   "const f = new Function('document', 'arguments_', process.argv[1].replace(/arguments\\[0\\]/g, 'arguments_'));"
                   "console.log(JSON.stringify(f(document, 'Title')));")

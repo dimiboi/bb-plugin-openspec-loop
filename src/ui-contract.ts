@@ -36,6 +36,8 @@ const runView = z.object({
   heading: headingSchema,
   // The heading of the attempt this one returned from, when it returned to an earlier heading.
   from: headingSchema.nullable(),
+  // An independent check entered directly after an accepted correction.
+  afterCorrection: z.literal(true).optional(),
   // An accepted result whose heading ran before the current work and so needs a fresh check.
   recheck: z.boolean(),
   // Why an attempt without a verified worker has none, from saved typed facts.

@@ -125,6 +125,7 @@ test("Review iterate runs Revise and re-checks; Revise next returns to Review", 
   assert.deepEqual(revised.phases[0], { phase: "Review", status: "active", outcome: null, planned: ["Review"] });
   const recheck = await advanceTo(f, id, "review");
   const revision = deliveryView(recheck)!;
+  assert.equal(revision.current.afterCorrection, true);
   assert.deepEqual(revision.history.map(row => row.phase), ["Review", "Revise", "Review"]);
   assert.deepEqual(revision.history.map(row => row.heading), ["Review", "Review", "Review"]);
   assert.deepEqual(revision.phases.map(row => [row.phase, row.status, row.outcome]),
@@ -384,6 +385,7 @@ test("Verify iterate runs Apply repair and then returns to Verify", async t => {
   assert.deepEqual(repaired.phases[2], { phase: "Verify", status: "active", outcome: null, planned: ["Verify"] });
   const recheck = await advanceTo(f, id, "verify");
   const repair = deliveryView(recheck)!;
+  assert.equal(repair.current.afterCorrection, true);
   assert.deepEqual(repair.history.map(row => row.phase), ["Review", "Apply", "Verify", "Apply", "Verify"]);
   assert.deepEqual(repair.history.map(row => row.heading), ["Review", "Apply", "Verify", "Verify", "Verify"]);
   assert.match(repair.history[3].title, /^Repair:/);
@@ -952,7 +954,9 @@ test("explicit Verify-only resume starts a fresh Verify from the saved Apply che
   assert.ok(resumed?.runId);
   const saved = current(f, id);
   assert.equal(saved.args.entry, "verify");
-  assert.deepEqual(planned(deliveryView(saved)), ["Archive"]);
+  const retry = deliveryView(saved)!;
+  assert.equal(retry.current.afterCorrection, undefined);
+  assert.deepEqual(planned(retry), ["Archive"]);
   assert.ok(saved.args.verifyCheckpoint);
   assert.equal(saved.progress?.Verify?.rounds, 3);
 

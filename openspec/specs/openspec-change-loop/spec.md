@@ -2182,7 +2182,8 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 #### Scenario: Progress describes activity and outcome on the exact attempt
 - **WHEN** the original first message remains queued or the worker is attached without affirmative turn-start evidence
 - **THEN** the preview and panel distinguish queued or attached from running and measure running duration from the observed start
-- **AND** the view uses the assignment label, including Repair where applicable, and preserves eligible Stop for the exact queue
+- **AND** the card labels each row with its assigned task in context and preserves eligible Stop for the exact queue
+- **AND** the full assigned title is preserved as the worker's title at creation and in the owning parent's exact attempt status
 - **WHEN** the execution settles
 - **THEN** the view shows the saved typed outcome or blocker alongside the BB state, separates Archive confirmation from checkout release and never styles interruption as successful completion
 
@@ -2205,7 +2206,9 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 #### Scenario: A delivery waits or closes
 - **WHEN** work finishes, awaits a decision, receives an answer, fails, stops or requires inspection
 - **THEN** the view distinguishes those saved facts and applicable holds, and labels pending confirmation separately from proved settlement
-- **AND** it distinguishes confirmed archive with a held checkout from actual release and shows the final disposition including owner closure without claiming unproved delivery
+- **AND** when a successful phase is waiting for the owning parent to advance and the saved state shows that responsibility, a short parent-wait status remains visible with the current phase heading collapsed
+- **AND** the closeout summary distinguishes pending confirmation, confirmed archive with a held checkout, and other dispositions such as owner closure or resolution
+- **AND** only confirmed archive and checkout release together show the overall **Complete** summary, with Archive collapsed by default and its attempt evidence available on expansion
 
 #### Scenario: Full evidence needs parent inspection
 - **WHEN** a user needs an attempt's full evidence
@@ -2229,10 +2232,21 @@ Loop SHALL show one live preview per delivery in ordinary chat and the same comp
 
 #### Scenario: The initial Review shows the whole delivery
 - **WHEN** a delivery starts in Review
-- **THEN** chat and the right panel show a segmented progress strip and four collapsible headings in Review, Apply, Verify, Archive order
-- **AND** the active or blocked section opens by default, completed sections collapse by default to a short outcome, and a live refresh preserves manual expansion
-- **AND** later planned work is visible in muted role or task labels, conditional on earlier outcomes, without worker links, timers or speculative revisions, repairs or repeated checks
+- **THEN** chat and the right panel use the same quiet card with the change name and one overall state badge above a thin four-segment strip
+- **AND** the strip follows the same Review, Apply, Verify and Archive order as the headings below it, with no second visible row of phase labels. Text or state symbols supplement color, and the strip's status is accessible
+- **AND** phase headings and ordinary task rows are compact and unboxed. A visible chevron opens a heading with recorded attempts. The active or blocked section opens by default and its current task row has distinct emphasis. Completed sections collapse by default to a short summary, and a live refresh preserves manual expansion
+- **AND** task labels describe the assigned work in context, such as “Review plan” or “Fix findings”, without repeating the change name. Future headings show muted role or task labels for conditional work without worker links or timers
 - **AND** a bare BB turn completion, failed or blocked launch, or successful result awaiting a gate cannot make the delivery appear successful
+
+#### Scenario: A correction has a fresh check ahead
+- **WHEN** saved facts establish that a revision or repair calls for a fresh independent check and its attempt is not yet recorded
+- **THEN** the current phase shows a distinct muted planned row below its recorded work, such as “Review revision” or “Verify fix”
+- **AND** the planned row has no observed timing, worker link or Stop. Once the check is recorded it appears in the ordered attempt history without a duplicate planned row
+
+#### Scenario: The same delivery is visible at a narrow width
+- **WHEN** the delivery is shown at both normal and narrow widths in the same saved state
+- **THEN** the card preserves the change heading, overall state, four segments and phase order, and task and status text remain legible as space contracts
+- **AND** the product view shows the saved delivery state without scenario switches or demo tabs
 
 #### Scenario: Verify returns the delivery to Review
 - **WHEN** an authorized plan revision returns the delivery to Review after Verify has started

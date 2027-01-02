@@ -35,8 +35,10 @@ const button = (root, label) => [...(root?.querySelectorAll("button") ?? [])]
   .find(b => b.innerText.trim() === label && b.getClientRects().length);
 const submit = button(form, "Submit answer");
 const headings = ["Review", "Apply", "Verify", "Archive"];
-const section = (root, heading) => [...(root?.querySelectorAll("details") ?? [])]
-  .find(d => d.querySelector("summary span")?.textContent === heading);
+const sections = root => [...(root?.querySelectorAll("[data-loop-phase]") ?? [])];
+const section = (root, heading) => sections(root).find(d => d.dataset.loopPhase === heading);
+const attempts = root => [...(root?.querySelectorAll("[data-loop-attempt]") ?? [])];
+const task = row => row?.querySelector("[data-loop-task]")?.textContent;
 const links = li => [...(li?.querySelectorAll('button[aria-label^="Open worker for "]') ?? [])];
 """
 
@@ -174,6 +176,8 @@ class Chrome:
 HEADINGS = ("Review", "Apply", "Verify", "Archive")
 PASSED = {"Review": "Plan accepted", "Revise": "Plan revised", "Apply": "Implementation ready", "Verify": "Checks passed",
           "Archive": "Archive requested"}
+TASKS = {"Review": "Review plan", "Revise": "Revise plan", "Apply": "Implement change", "Verify": "Check implementation",
+         "Archive": "Archive change"}
 STATES = {"failed": ["Failed"], "interrupted": ["Interrupted"], "cancelled": ["Cancelled"], "running": ["Queued", "Starting", "Running"],
           "held": ["Worker attachment unverified"], "reserved": ["Reserved"], "dispatching": ["Reserved"]}
 
@@ -192,13 +196,27 @@ def row_labels(run, outcome):
     if outcome == "escalate":
         return ["Needs owner attention"]
     if outcome == "iterate":
-        return ["Changes requested" if run["phase"] in ("Review", "Verify") else "Needs another pass"]
+        return [{"Review": "Changes requested", "Verify": "Fix needed"}.get(run["phase"], "Needs another pass")]
     return [PASSED[run["phase"]]] if outcome else ["Worker finished", "Finished · result not accepted yet"]
 
 
 def expected_rows(attempts, outcomes):
-    return [dict(heading=heading(run), title=run["title"], labels=row_labels(run, outcomes.get(run["runId"])),
-                 link=bool(run["workerId"]) and not run.get("workerDeleted")) for run in attempts]
+    by_id = {run["runId"]: run for run in attempts}
+    rows = []
+    for run in attempts:
+        group, phase = heading(run), run["phase"]
+        previous = by_id.get(run.get("predecessor"))
+        corrected = previous and outcomes.get(previous["runId"]) == "next"
+        name = TASKS[phase]
+        if phase == "Apply" and group == "Verify":
+            name = "Fix findings"
+        elif corrected and phase == "Review" and previous["phase"] == "Revise":
+            name = "Review revision"
+        elif corrected and phase == "Verify" and previous["phase"] == "Apply" and heading(previous) == "Verify":
+            name = "Verify fix"
+        rows.append(dict(heading=group, name=name, labels=row_labels(run, outcomes.get(run["runId"])),
+                         link=bool(run["workerId"]) and not run.get("workerDeleted")))
+    return rows
 
 
 def saved_outcomes(instance, attempts):
@@ -209,9 +227,9 @@ def saved_outcomes(instance, attempts):
 
 
 def hidden_ids(attempts, *extra):
-    """Identifiers and worker IDs that must never appear in what the person reads."""
+    """Exact identifiers and full assignment titles omitted from the progress view."""
     return sorted({value for run in attempts for value in (run["handoffId"], run["runId"], run["attempt"], run["callId"],
-                                                           run["workerId"]) if value} | set(extra))
+                                                           run["workerId"], run["title"]) if value} | set(extra))
 
 
 def history_count(browser, expected, hidden=()):
@@ -225,17 +243,23 @@ def check_panel_history(browser, expected, hidden, *, previews):
     return browser.wait("""
         const [want, hidden, previews] = arguments;
         if (!panel || document.querySelectorAll(previewSelector).length !== previews) return false;
-        if (previews && preview?.querySelectorAll("details li").length !== want.length) return false;
+        if (previews && attempts(preview).length !== want.length) return false;
+        if (sections(panel).map(d => d.dataset.loopPhase).join() !== headings.join()) return false;
+        if (previews && sections(preview).map(d => d.dataset.loopPhase).join() !== headings.join()) return false;
         for (const name of headings) {
           const d = section(panel, name);
-          if (!d) return false;
+          const expected = want.filter(r => r.heading === name);
+          if (d.querySelector("[data-loop-phase-name]")?.textContent !== name) return false;
+          if (!!d.querySelector("summary") !== !!expected.length) return false;
+          if (previews && !!section(preview, name).querySelector("summary") !== !!expected.length) return false;
+          if (!expected.length) continue;
           d.open = true;
-          const rows = [...d.querySelectorAll("li")], expected = want.filter(r => r.heading === name);
+          const rows = attempts(d);
           if (rows.length !== expected.length) return false;
           for (let i = 0; i < rows.length; i++) {
             const [link, ...more] = links(rows[i]), row = expected[i];
-            if (!rows[i].textContent.includes(row.title) || !row.labels.some(l => rows[i].textContent.includes(l)) ||
-                more.length || !!link !== row.link || (link && link.ariaLabel !== "Open worker for " + row.title))
+            if (task(rows[i]) !== row.name || !row.labels.some(l => rows[i].querySelector("[data-loop-outcome]")?.textContent.includes(l)) ||
+                more.length || !!link !== row.link || (link && link.ariaLabel !== "Open worker for " + row.name))
               return false;
           }
         }
@@ -250,9 +274,9 @@ def follow_worker(browser, attempts, expected, index):
     position = sum(row["heading"] == target["heading"] for row in expected[:index])
     browser.wait("""
         const [target, position] = arguments;
-        const row = section(panel, target.heading)?.querySelectorAll("li")[position];
+        const row = attempts(section(panel, target.heading))[position];
         const link = row && links(row)[0];
-        return link?.ariaLabel === "Open worker for " + target.title && link.getClientRects().length && link;
+        return task(row) === target.name && link?.ariaLabel === "Open worker for " + target.name && link.getClientRects().length && link;
     """, target, position, click=True)
     browser.wait_for_worker(attempts[index]["workerId"])
 
@@ -316,6 +340,7 @@ class RenderedDecision(TrialBB):
             if stage == "decision":
                 browser.wait("""
                     return preview?.textContent.includes("Waiting for your decision") && !!button(preview, "Answer")
+                        && section(preview, "Verify")?.open
                         && form?.textContent.includes(arguments[0]) && submit?.disabled && !form.querySelector("input:checked");
                 """, attempts[-1]["title"].split(":")[0])
             elif stage == "repair":
@@ -324,7 +349,9 @@ class RenderedDecision(TrialBB):
                 browser.wait("return !document.querySelector(formSelector) && !preview?.textContent.includes('Archive confirmed');")
             else:
                 browser.wait("""
-                    return preview?.textContent.includes("Archive confirmed") && preview.textContent.includes("Checkout released")
+                    return preview?.querySelector("[data-loop-state]")?.textContent === "Complete"
+                        && preview.textContent.includes("Archive confirmed") && preview.textContent.includes("Checkout released")
+                        && section(preview, "Archive")?.open === false
                         && !document.querySelector(formSelector);
                 """)
             count = history_count(browser, expected, hidden)
@@ -332,7 +359,9 @@ class RenderedDecision(TrialBB):
                 print("Checking that the held Apply has no verified worker, link or Stop", flush=True)
                 browser.wait("""
                     const apply = section(panel, "Apply");
-                    return /Apply · Needs attention/.test(preview.textContent) && !!apply && links(apply).length === 0 &&
+                    const previewApply = section(preview, "Apply");
+                    return previewApply?.open && previewApply.querySelector("[data-loop-phase-status]")?.textContent === "Blocked"
+                        && !!apply && links(apply).length === 0 &&
                         !button(panel, "Stop worker") && apply.textContent.includes("could not verify that a worker attached");
                 """)
         if stage == "held":
@@ -445,8 +474,8 @@ def coexist(instance, report, timeout):
         browser.action(browser.wait("""
             const openers = [...document.querySelectorAll("button")].filter(b =>
                 b.innerText.trim() === "Open in right panel" && b.getClientRects().length && !preview?.contains(b));
-            return preview?.textContent.includes(arguments[0]) && openers.length === 1 && openers[0];
-        """, run["title"]))
+            return task(attempts(section(preview, "Review"))[0]) === arguments[0] && openers.length === 1 && openers[0];
+        """, TASKS["Review"]))
         browser.visit_worker(browser.wait("""
             let scope = button(document, "Stop workflow");
             while (scope && !scope.innerText.includes("Independent fixture")) scope = scope.parentElement;
@@ -461,13 +490,13 @@ def coexist(instance, report, timeout):
             review.open = true;
             const [link, ...more] = links(review);
             return link?.ariaLabel === "Open worker for " + arguments[0] && !more.length && link.getClientRects().length && link;
-        """, run["title"]), loop_worker)
+        """, TASKS["Review"]), loop_worker)
         browser.owner(instance)
         report["milestone"] = "checking-isolated-stop"
         browser.action(browser.wait('return button(preview, "Open in right panel");'))
         browser.action(browser.wait("""
-            return panel?.textContent.includes(arguments[0]) && button(panel, "Stop worker");
-        """, run["title"]))
+            return task(attempts(section(panel, "Review"))[0]) === arguments[0] && button(panel, "Stop worker");
+        """, TASKS["Review"]))
         browser.wait("""
             return preview?.textContent.includes("Interrupted") && panel?.textContent.includes("Interrupted")
                 && !button(panel, "Stop worker");
