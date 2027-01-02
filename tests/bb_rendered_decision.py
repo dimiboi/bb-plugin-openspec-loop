@@ -33,7 +33,7 @@ const submit = button(form, "Submit answer");
 const headings = ["Review", "Apply", "Verify", "Archive"];
 const section = (root, heading) => [...(root?.querySelectorAll("details") ?? [])]
   .find(d => d.querySelector("summary span")?.textContent === heading);
-const links = li => [...li.querySelectorAll('button[aria-label^="Open worker for "]')];
+const links = li => [...(li?.querySelectorAll('button[aria-label^="Open worker for "]') ?? [])];
 """
 
 
@@ -371,8 +371,11 @@ def coexist(instance, report, timeout):
         browser.owner(instance)
         report["milestone"] = "checking-loop-navigation"
         browser.visit_worker(browser.wait("""
-            const [link, ...more] = links(section(preview, "Review"));
-            return link?.ariaLabel === "Open worker for " + arguments[0] && !more.length && link;
+            const review = section(preview, "Review");
+            if (!review) return false;
+            review.open = true;
+            const [link, ...more] = links(review);
+            return link?.ariaLabel === "Open worker for " + arguments[0] && !more.length && link.getClientRects().length && link;
         """, run["title"]), loop_worker)
         browser.owner(instance)
         report["milestone"] = "checking-isolated-stop"

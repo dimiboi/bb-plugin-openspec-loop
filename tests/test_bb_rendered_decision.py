@@ -178,6 +178,20 @@ time.sleep(20)
                                 capture_output=True, text=True, timeout=30, check=True)
         self.assertEqual(json.loads(result.stdout), [])
 
+    def test_coexistence_navigation_script_waits_for_the_unrendered_preview(self):
+        """Before the Review row renders, the script returns false instead of throwing."""
+        tree = ast.parse(Path(bb_rendered_decision.__file__).read_text())
+        script, = [node.args[0].value for node in ast.walk(tree)
+                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "wait"
+                   and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                   and 'section(preview, "Review")' in node.args[0].value]
+        driver = ("const document = {querySelectorAll: () => []};"
+                  "const f = new Function('document', 'arguments_', process.argv[1].replace(/arguments\\[0\\]/g, 'arguments_'));"
+                  "console.log(JSON.stringify(f(document, 'Title')));")
+        result = subprocess.run(["node", "-e", driver, bb_rendered_decision.DOM + script],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "false"), result.stderr)
+
     def test_browser_wait_expiry_reports_the_exact_view(self):
         for released in (False, True):
             with self.subTest(released=released), tempfile.TemporaryDirectory() as temp:
