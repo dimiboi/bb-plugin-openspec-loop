@@ -26,11 +26,15 @@ When intent is missing or new authority is needed, pause dependent work. Ask one
 
 Save the question, evidence, answer, source and timing against the exact delivery, attempt and decision. The agent interprets the answer and chooses an allowed continuation. Carry the answer to the appropriate phase without requiring the user to run commands or restart delivery. A stale answer cannot direct later work. Stop, settlement, independent checks and archive safeguards still apply.
 
-### Show progress once
+### Help people pick up where they left off
 
-Aim for one live chat widget per delivery that remains easy to find after reload and in long conversations. Show completed phases and outcomes, current work and elapsed time, what remains, holds, decisions and final disposition. Distinguish queued from running work, waiting for an answer, confirmed archive and checkout release.
+Design for someone who started the work and stepped away. When they return, can they see the whole process at a glance? What did the agents finish, and with what result? What is happening now? What is planned, and what could change that plan? Does anything need their attention?
 
-Let the user answer in context and expand the history to inspect each step in order, including revisions and repairs, exact evidence and links to verified workers. Keep concurrent deliveries distinct. Users should be able to follow progress without opening worker threads or reading a new card or message for each phase. Keep open work accessible in long conversations.
+Keep one live view per delivery that people can find again, even after a reload or a long conversation. Show how revisions and repairs fit into the work. Keep routine updates quiet. Let people follow progress without piecing together repeated messages or opening worker threads. Make the ordered history and evidence for each attempt available on demand.
+
+When work stalls, say in plain language what happened, what it means for the delivery and who can act next. Keep decisions with the work they affect. Let agents handle internal coordination without asking people to relay instructions.
+
+In review, ask what question each visible detail answers or what task each control helps someone complete. Leave out anything that only reflects how the plugin works internally.
 
 ## Why this matters
 

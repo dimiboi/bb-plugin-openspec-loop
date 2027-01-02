@@ -9,7 +9,7 @@ Read and apply the [design principles](docs/design-principles.md) across deliver
 - Code owns durable facts, identity, permissions, settlement and safe transitions. Validate structured results, enforce independent checks and never interpret prose or ask agents to reproduce known facts.
 - Agents judge the work and revise the means within scope. Give them general operations to revisit phases and surface exceptions to the parent. Keep one history, invalidate affected proof and require fresh independent checks. Bound stalled work.
 - Humans decide intent, scope, consequential tradeoffs and irreversible actions. Pause dependent work, offer options and a recommendation, accept a custom answer and retain the exact decision across resume. Silence grants nothing.
-- Design for one live progress view per delivery with decisions in context and exact attempts available on demand. Keep routine progress quiet.
+- [Design and review for someone returning to the work](docs/design-principles.md#help-people-pick-up-where-they-left-off). Can they see what finished, what is happening now, what is planned and whether they need to act? Keep one live progress view per delivery with decisions in context and exact attempts available on demand. Keep routine progress quiet. Justify each field or control by the user need it serves.
 
 ## Before editing
 
