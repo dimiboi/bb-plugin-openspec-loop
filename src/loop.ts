@@ -40,7 +40,7 @@ import { loopPreviewDirective, ownerExecutionsTag } from "./ui-contract.ts";
 import { decisionControls, decisionInteraction } from "./decision-interaction.ts";
 import { currentOpening, decisionResponses, openDecision, matchDecisionResume, decisionProof, evidenceDigest, pendingDecision, decisionDigest } from "./decisions.ts";
 import { phaseExecution } from "./phase-execution.ts";
-import { acceptanceKey, awaitingOwner, checkVerdict, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayClear, mayDispatch, soleDispatch, successor, verdict,
+import { acceptanceKey, awaitingOwner, checkVerdict, continuation, currentAcceptance, decisionBlockingAttempt, mayAdvance, mayClear, mayDispatch, soleDispatch, successor, verdict,
   type Forms } from "./transition-policy.ts";
 
 export { checkVerdict, destination, transition, verdict } from "./transition-policy.ts";
@@ -761,6 +761,11 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
       } catch (error) {
         failure = error;
         settlement = String(error);
+        // Settlement can discover a conflicting interruption and revoke the grant during this very read.
+        if (r.request.continuePhases && !r.delegationRevoked) {
+          const latest = records.get(r.id);
+          if (latest.delegationRevoked) direct.continuation = continuation(latest);
+        }
         if (failedVerify(r, attempt)) recovery = { kind: "blocked", blocker: settlement };
       }
     }
@@ -975,9 +980,7 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     if ((await bb.sdk.threads.interactions.list({ threadId: thread.id })).length)
       throw new Error("BB worker still has an interaction");
     await checkBackgroundTasks(thread.id);
-    const { dispatch } = await checkCommands(r, e, thread.id);
-    if (e.completion?.restart && !isDeepStrictEqual(dispatch.completion?.restart, e.completion.restart))
-      throw new Error("BB restart evidence changed for the interrupted Loop worker " + thread.id);
+    await checkCommands(r, e, thread.id);
     await checkProcesses(r);
     const current = await execution.verifyWorker(r, e, thread.id);
     if (current.updatedAt !== thread.updatedAt || current.status !== thread.status || current.archivedAt !== thread.archivedAt ||
@@ -1025,12 +1028,38 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     const active = sessions.find(session => session.status !== "exited");
     if (active) throw new Error("Unsettled terminal command " + active.id + " (" + active.status + ")");
   }
+  function checkTerminalDispatch(e: PhaseExecution, dispatch: ReturnType<typeof dispatchEvidence>) {
+    if (!confirmsOriginal(e.dispatch, dispatch.original))
+      throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
+    const saved = e.completion, observed = dispatch.completion;
+    if (!saved || !observed || observed.requestId !== saved.requestId || observed.turnId !== saved.turnId ||
+        observed.kind !== saved.kind || observed.at !== saved.at)
+      throw new Error("Missing or conflicting terminal outcome for the original BB request");
+  }
   async function checkCommands(r: Handoff, e: PhaseExecution, threadId: string) {
     await checkTerminals(threadId);
     const pending = new Map<string, { id: string; seq: number }>();
     const background = new Map<string, string>();
     const events = await workerEvents(bb.sdk, threadId);
     const dispatch = dispatchEvidence(events, bb.pluginId, e);
+    const restart = e.completion?.restart;
+    if (restart) {
+      // Cleanup and settlement must both prove the original dispatch, terminal turn and restart.
+      checkTerminalDispatch(e, dispatch);
+      if (!isDeepStrictEqual(dispatch.completion?.restart, restart)) {
+        // A shorter history cannot prove a contradiction. A conflicting read covering the saved marker
+        // invalidates concurrent reservations and dispatches through the existing handoff comparison.
+        if (events.some(event => event.seq === restart.seq))
+          records.updateExecution(e.id, (row, attempt) => {
+            if (row.closed || attempt.restartConflict || attempt.attachment?.workerId !== threadId ||
+                !isDeepStrictEqual(attempt.completion, e.completion)) return false;
+            attempt.restartConflict = true;
+            if (row.request.continuePhases) row.delegationRevoked = true;
+            return true;
+          });
+        throw new Error("BB restart evidence changed for the interrupted Loop worker " + threadId);
+      }
+    }
     if (dispatch.permission?.denied && governing(r).some(d => d.run === e.id))
       records.updateExecution(e.id, (_row, current) => recordDenial(current, dispatch));
     for (const event of events) {
@@ -1110,16 +1139,9 @@ export function loop(bb: BbPluginApi, choices = preferences(bb.storage.kv, bb.sd
     // to the single dispatch that authorized a delegated transition.
     if (delegated && !soleDispatch({ observation: mergeDispatch(e.dispatchObservation, dispatch.observation) }))
       throw new Error("Competing activity on delegated predecessor " + e.id);
-    if (!confirmsOriginal(e.dispatch, dispatch.original))
-      throw new Error("Missing or conflicting BB dispatch evidence for Loop run " + e.id);
     const queuedCancellation = e.completion.kind === "cancelled" && e.completion.queueId && !e.dispatch &&
       e.completion.queueId === e.attachment?.queueId && !dispatch.observation;
-    if (!queuedCancellation && (!dispatch.completion || dispatch.completion.requestId !== e.completion.requestId ||
-        dispatch.completion.turnId !== e.completion.turnId || dispatch.completion.kind !== e.completion.kind ||
-        dispatch.completion.at !== e.completion.at ||
-        // A saved restart must still be proved by the retained history. Late restart evidence cannot add one.
-        (e.completion.restart && !isDeepStrictEqual(dispatch.completion.restart, e.completion.restart))))
-      throw new Error("Missing or conflicting terminal outcome for the original BB request");
+    if (!queuedCancellation && !e.completion.restart) checkTerminalDispatch(e, dispatch);
     const checked = queuedCancellation ? undefined : await checkDispatches(bb.sdk, workerId, events, bb.pluginId);
     const fresh = await execution.verifyWorker(r, e, workerId);
     if (!settledWorker(fresh.status, fresh.runtime?.displayStatus, fresh.archivedAt, e.completion) || fresh.activeBackgroundAgentCount !== 0)

@@ -157,6 +157,17 @@ const restartControls: Record<string, { restart: boolean; events: (w: string) =>
     rewrite: (rows, w) => [...rows.slice(0, 3), mark(w, 4, "server-restarted"), { ...rows[3], seq: 5 }] as Rows },
   "intervening request": { restart: false, events: () => [],
     rewrite: (rows, w) => [...rows.slice(0, 3), foreign(w, 4), { ...rows[3], seq: 5 }, mark(w, 6, "server-restarted")] as Rows },
+  "steer accepted on the original turn": { restart: false, events: () => [],
+    rewrite: (rows, w) => {
+      const [request, , accepted] = lifecycleEvents(w, "steer");
+      const scope = rows[2].scope;
+      return [...rows.slice(0, 3),
+        { ...request, seq: 4, scope, data: { ...request.data, target: { kind: "steer", expectedTurnId: "spawn-turn" } } },
+        { ...accepted, seq: 5, scope }, { ...rows[3], seq: 6 }, mark(w, 7, "server-restarted")] as Rows;
+    } },
+  "another accepted input on the original turn": { restart: false, events: () => [],
+    rewrite: (rows, w) => [...rows.slice(0, 3), { ...lifecycleEvents(w, "steer")[2], scope: rows[2].scope, seq: 4 },
+      { ...rows[3], seq: 5 }, mark(w, 6, "server-restarted")] as Rows },
   "reason after a later request": { restart: false, events: w => [foreign(w, 1), mark(w, 2, "server-restarted")] },
   "reason before a later request": { restart: true, events: w => [mark(w, 1, "server-restarted"), foreign(w, 2)] },
 };
@@ -311,6 +322,60 @@ test("cleanup alone never authorizes progress", async t => {
   // The archived worker proves retirement, yet nothing started until the owner resumed.
   retained(f, handoff);
   assert.equal(f.notices.length, 1);
+});
+
+test("cleanup checks the original terminal turn even when the restart marker matches", async t => {
+  const f = fixture(t);
+  const { handoff, runId } = (await f.api.start("parent", grant))!;
+  const { h, thread } = await runPhase(f, handoff);
+  h.calls[0].status = "cancelled";
+  f.hooks.events = w => [mark(w, 1, "server-restarted")];
+  f.hooks.listed = () => ({ status: "error", runtime: { displayStatus: "error" } });
+  let archives = 0;
+  f.hooks.archiveWorker = () => { archives++; };
+  f.hooks.send = () => {
+    f.hooks.rewriteEvents = ({ rows }) => rows.map(event => event.scope.kind === "turn"
+      ? { ...event, scope: { kind: "turn", turnId: "other-turn" } } : event);
+  };
+  await f.reload().execution.settled(await settled(f, thread));
+  assert.equal(archives, 0);
+  const attempt = currentExecution(current(f, handoff))!;
+  assert.equal(attempt.cleanup, undefined);
+  assert.equal(attempt.completion?.turnId, "spawn-turn");
+  await assert.rejects(f.reload().resume("parent", runId), /conflicting BB dispatch/);
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("an inspection during resume preserves a conflicting interruption before reservation", async t => {
+  const { f, handoff, runId, thread } = await interruptedReview(t);
+  let observed: string | undefined;
+  f.hooks.providers = async () => {
+    delete f.hooks.providers;
+    f.hooks.events = w => w === thread ? [mark(w, 1, "server-restarted"), mark(w, 2, "manual-stop")] : [];
+    observed = (await f.reload().status("parent", runId))!.execution.continuation;
+    return f.bb.sdk.providers.list({});
+  };
+  await assert.rejects(f.reload().resume("parent", runId), /evidence changed concurrently/);
+  assert.equal(observed, "revoked");
+  const saved = current(f, handoff);
+  assert.equal(saved.delegationRevoked, true);
+  assert.equal(saved.executions!.length, 1);
+  assert.equal(currentExecution(saved)!.restartConflict, true);
+  assert.equal(currentExecution(saved)!.completion?.restart?.reason, "server-restarted");
+  assert.equal(f.dispatches.length, 1);
+});
+
+test("a missing marker blocks resume without fabricating a conflicting interruption", async t => {
+  const { f, handoff, runId } = await interruptedReview(t);
+  const original = f.hooks.events;
+  f.hooks.events = () => [];
+  await assert.rejects(f.reload().resume("parent", runId), /restart evidence changed/);
+  retained(f, handoff);
+  assert.equal(currentExecution(current(f, handoff))!.restartConflict, undefined);
+  f.hooks.events = original;
+  await f.reload().resume("parent", runId);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(currentExecution(current(f, handoff))!.continuePhases, true);
 });
 
 test("an Apply interrupted by a restart is followed by an independent Review and then delegation", async t => {

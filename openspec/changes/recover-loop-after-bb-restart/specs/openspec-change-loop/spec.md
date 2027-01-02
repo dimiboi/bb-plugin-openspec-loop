@@ -48,6 +48,13 @@ Loop SHALL suspend an existing full-delivery grant when structured BB evidence p
 - **AND** neither late evidence nor an otherwise permitted explicit recovery restores delegation
 - **AND** if Stop wins before dispatch commitment, no worker is launched through the stale action
 
+#### Scenario: Another request or a conflicting observation prevents delegation
+
+- **WHEN** another request intervenes before the original interruption, even if BB accepts it on the same turn
+- **THEN** Loop cannot attribute that interruption to a restart of the original request
+- **WHEN** a later inspection finds a conflicting interruption for a previously recorded restart
+- **THEN** Loop keeps the saved outcome, revokes delegation and prevents any stale recovery from reserving or dispatching a successor
+
 ## MODIFIED Requirements
 
 ### Requirement: Settlement of BB restart continuations
@@ -67,6 +74,11 @@ The shared proof SHALL require positive evidence that BB host-daemon restart con
 - **WHEN** the owning parent explicitly requests recovery
 - **THEN** the error state alone does not block settlement when the exact original request, terminal turn and complete predecessor chain are accounted for, all retry and restart paths are closed and all work has settled
 - **AND** an eligible resume can reserve one fresh attempt while preserving the interruption, partial edits and outstanding findings without manufacturing a failed or successful result
+
+#### Scenario: Cleanup sees a different turn with the same restart marker
+
+- **WHEN** the worker history no longer matches the original dispatch and terminal turn
+- **THEN** Loop leaves the worker unarchived even if the restart reason and sequence still match
 
 #### Scenario: A restart leaves unresolved activity
 

@@ -204,8 +204,14 @@ function originalEvents(events: Event[], pluginId: string) {
 function restartInterruption(events: Event[], requestId: string, turnId: string, requested: number, completed: number) {
   const dispatch = (event: Event) => (dispatchTypes as readonly string[]).includes(event.type) &&
     event.type !== "client/thread/start" && event.type !== "client/turn/start";
-  const own = (event: Event) => event.scope.kind === "turn" ? event.scope.turnId === turnId :
-    "requestId" in event.data && event.data.requestId === requestId;
+  const own = (event: Event) => {
+    // A steer can share the original turn while belonging to another request.
+    if (event.scope.kind === "turn" && event.scope.turnId !== turnId) return false;
+    if (event.type === "client/turn/requested" || event.type === "client/turn/rejected")
+      return event.data.requestId === requestId;
+    if (event.type === "turn/input/accepted") return event.data.clientRequestId === requestId;
+    return event.scope.kind === "turn";
+  };
   if (events.some(event => event.seq > requested && event.seq < completed &&
       (event.type === "system/thread/interrupted" || (dispatch(event) && !own(event))))) return;
   const later = events.find(event => event.seq > completed && dispatch(event))?.seq ?? Infinity;

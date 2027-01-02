@@ -423,7 +423,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     try { await checks.cleanup(r, e, thread); }
     catch (error) { bb.log.warn(`Loop worker ${thread.id} cleanup deferred: ${diagnostic(error)}`); return; }
     const claim = records.updateExecution(e.id, (_r, v) => {
-      if (v.attachment?.workerId !== thread.id || !v.completion || v.cleanup) return false;
+      if (v.attachment?.workerId !== thread.id || !v.completion || v.cleanup || v.restartConflict) return false;
       v.cleanup = { at: Date.now(), state: "archiving" };
       return true;
     });
