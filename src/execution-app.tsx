@@ -89,18 +89,19 @@ const stateLabels: Partial<Record<LoopRunView["state"], string>> = {
 };
 
 // A bare BB completion is not a result. Only a saved typed outcome says what happened.
-function rowLabel(run: LoopRunView) {
+function rowLabel(run: LoopRunView, outcome: string | null) {
   const launch = launchLabel(run);
   if (launch) return launch;
-  if (run.state === "completed") return run.outcome ? outcomeLabel(run.phase, run.outcome) :
-    run.phase === "Archive" ? "Worker finished" : "Finished · result not accepted yet";
+  if (run.state === "completed") return outcome ??
+    (run.phase === "Archive" ? "Worker finished" : "Finished · result not accepted yet");
   return stateLabels[run.state] ?? run.state;
 }
 
 type Tone = "good" | "bad" | "muted" | "warn";
 function rowTone(run: LoopRunView): Tone {
+  if (run.state === "failed") return "bad";
   if (run.blocker || run.outcome === "escalate" || (run.launch && run.launch !== "waiting")) return "warn";
-  if (run.state === "failed" || run.state === "rejected") return "bad";
+  if (run.state === "rejected") return "bad";
   if (run.state === "completed" && run.outcome === "next") return "good";
   return "muted";
 }
@@ -311,7 +312,8 @@ function AgentRow({ run, unavailable, extra }: { run: LoopRunView; unavailable: 
   const { workerId } = run;
   const linked = !unavailable && workerId && !run.workerDeleted && run.state !== "deleted";
   const activity = unavailable ? "muted" : activityState(run);
-  const label = unavailable ? "Attempt status unavailable" : rowLabel(run);
+  const outcome = run.outcome && outcomeLabel(run.phase, run.outcome);
+  const label = unavailable ? "Attempt status unavailable" : rowLabel(run, outcome);
   const tone = unavailable ? "muted" : rowTone(run);
   const summary = <>
     <ActivityRowIcon state={activity} name="Workflow" className="size-3.5 shrink-0" />
@@ -331,7 +333,7 @@ function AgentRow({ run, unavailable, extra }: { run: LoopRunView; unavailable: 
       : <div className="flex items-center gap-2">{summary}</div>}
     <div className="space-y-0.5 pl-5 text-muted-foreground">
       {!unavailable && <>
-        {run.active && run.outcome && <p>{outcomeLabel(run.phase, run.outcome)}</p>}
+        {outcome && outcome !== label && <p>{outcome}</p>}
         {run.from && <p>Returned from {run.from}</p>}
         {run.recheck && <p>Needs a fresh check</p>}
         {run.workerDeleted && run.state !== "deleted" && <p>Worker deleted</p>}
@@ -359,12 +361,15 @@ function useDelivery({ threadId, handoffId }: Lookup, cursor?: string) {
 }
 
 // Load pages beside the phase tree so loading or extending history never remounts its rows.
-type Render = (rows: LoopRunView[], more: ReactNode) => ReactNode;
+type Render = (rows: LoopRunView[], more: ReactNode, stale: ReadonlySet<string>) => ReactNode;
 type Pages = Map<string, { delivery: LoopDeliveryView | null; loading: boolean; error: boolean } | null>;
 
-function Pager({ lookup, cursor, rows, render }: { lookup: Lookup; cursor: string | null; rows: LoopRunView[]; render: Render }) {
+function Pager({ lookup, cursor, rows, currentRunId, render }: {
+  lookup: Lookup; cursor: string | null; rows: LoopRunView[]; currentRunId: string; render: Render;
+}) {
   const [pages, setPages] = useState<Pages>(() => new Map());
   const merged = new Map(rows.map(run => [run.runId, run]));
+  const stale = new Set<string>();
   const requested = new Set<string>();
   const alerts: ReactNode[] = [];
   let next = cursor;
@@ -381,7 +386,11 @@ function Pager({ lookup, cursor, rows, render }: { lookup: Lookup; cursor: strin
     }
     if (page.error) alerts.push(<p key={next} role="alert">Could not refresh history. These attempts may be stale.</p>);
     for (const run of page.delivery.history) {
-      if (!merged.has(run.runId)) merged.set(run.runId, run);
+      if (merged.has(run.runId)) continue;
+      merged.set(run.runId, run);
+      // The first page may see a successor before this page refreshes.
+      if (run.runId === page.delivery.current.runId && run.runId !== currentRunId &&
+          (run.active || run.state === "running" || run.state === "cancelling")) stale.add(run.runId);
     }
     next = page.delivery.nextCursor;
   }
@@ -393,7 +402,7 @@ function Pager({ lookup, cursor, rows, render }: { lookup: Lookup; cursor: strin
         onClick={() => setPages(previous => previous.has(more) ? previous : new Map(previous).set(more, null))}>
         Show more attempts
       </button>}
-    </>)}
+    </>, stale)}
     {[...requested].map(id => <Page key={id} lookup={lookup} cursor={id} setPages={setPages} />)}
   </>;
 }
@@ -468,12 +477,13 @@ function Delivery({ threadId, handoffId, panel = false, embedded = false }: Scop
     {loading ? <p aria-busy="true">Loading Loop delivery…</p> : delivery ? <>
       <p className="font-medium">{delivery.current.change}</p>
       <Strip phases={delivery.phases} />
-      <Pager lookup={lookup} cursor={delivery.nextCursor} rows={delivery.history} render={(rows, more) => {
+      <Pager lookup={lookup} cursor={delivery.nextCursor} rows={delivery.history} currentRunId={delivery.current.runId}
+        render={(rows, more, stale) => {
         const { current } = delivery;
         // Keep exact Stop feedback mounted when the attempt leaves the loaded
         // pages. Its status comes from history once that page arrives.
         const runs = new Map(rows.map(run => [run.runId, run]));
-        const unavailableRuns = new Set<string>();
+        const unavailableRuns = new Set(stale);
         if (!delivery.incomplete) {
           for (const run of stopTargets) {
             if (run.runId === current.runId || runs.has(run.runId)) continue;

@@ -561,20 +561,27 @@ test("Loop delivery preview, composer and action tab", async t => {
     return { container, show, button };
   }
 
-  await t.test("a mounted successor keeps a deferred Stop refusal on the original attempt", async t => {
+  for (const cached of [false, true]) await t.test(
+    `a mounted successor keeps a deferred Stop refusal on the original attempt with ${cached ? "cached" : "unloaded"} history`, async t => {
     const mounted = mountPanel(t);
     const normal = stopReply;
     t.after(() => { stopReply = normal; });
     const count = mutations.length;
     let refuse!: () => void;
     stopReply = () => new Promise(resolve => { refuse = () => resolve({ cancellationRecorded: false }); });
-    value = delivery(running, [completed, running]);
+    value = { ...delivery(running, [completed]), nextCursor: laterId };
+    t.after(() => { nextPage = undefined; });
     await mounted.show();
+    if (cached) {
+      nextPage = delivery(running, [running]);
+      await act(() => mounted.button("Show more attempts")!.click());
+      assert.match(section(mounted.container.innerHTML, "Apply").text, /Apply: feature.*Elapsed time.*Running/s);
+    }
     await act(() => mounted.button("Stop worker")!.click());
     const original = { ...running, state: "completed", active: false, canStop: false, outcome: "next", clearanceRefused: true } as const;
     const successor: LoopRunView = { ...running, runId: earlyId.slice(0, -1) + "3", phase: "Verify", heading: "Verify",
       title: "Verify: feature", workerId: "thr_fixture_successor" };
-    // The original was visible as current but its historical page is still unloaded.
+    // The first page follows the successor before the old attempt's page refreshes.
     value = { ...delivery(successor, [completed]), nextCursor: laterId };
     await mounted.show();
     const retained = () => section(mounted.container.innerHTML, "Apply").text;
@@ -584,11 +591,12 @@ test("Loop delivery preview, composer and action tab", async t => {
     assert.match(retained(), /Apply: feature.*Attempt status unavailable.*no longer eligible/s);
     assert.doesNotMatch(retained(), /Running|Implementation ready|Elapsed time/);
     nextPage = delivery(successor, [original, successor]);
-    t.after(() => { nextPage = undefined; });
-    await act(() => mounted.button("Show more attempts")!.click());
+    if (cached) await mounted.show();
+    else await act(() => mounted.button("Show more attempts")!.click());
     assert.match(section(mounted.container.innerHTML, "Apply").text, /Apply: feature.*Implementation ready.*no longer eligible/s);
     assert.match(section(mounted.container.innerHTML, "Apply").text, /Clearance refused/);
     assert.doesNotMatch(retained(), /Attempt status unavailable/);
+    assert.equal((retained().match(/Open worker for Apply: feature/g) ?? []).length, 1);
     const verify = section(mounted.container.innerHTML, "Verify").text;
     assert.doesNotMatch(verify, /no longer eligible|Clearance refused/);
     assert.match(verify, /Stop worker/);
@@ -596,6 +604,32 @@ test("Loop delivery preview, composer and action tab", async t => {
     assert.deepEqual(mutations.slice(count), [{
       method: "loopStopRun", input: { ownerThreadId: owner, handoffId, runId: laterId, workerId: worker, target: "running" },
     }]);
+  });
+
+  await t.test("attempt rows keep accepted outcomes alongside BB failures and other terminal states", () => {
+    for (const [phase, state, outcome, status, result] of [
+      ["Review", "failed", "next", "Failed", "Plan accepted"],
+      ["Apply", "failed", "next", "Failed", "Implementation ready"],
+      ["Verify", "failed", "iterate", "Failed", "Changes requested"],
+      ["Review", "interrupted", "escalate", "Interrupted", "Needs owner attention"],
+      ["Apply", "cancelled", "next", "Cancelled", "Implementation ready"],
+      ["Review", "completed", "next", "Plan accepted", "Plan accepted"],
+      ["Verify", "completed", "iterate", "Changes requested", "Changes requested"],
+      ["Apply", "completed", "escalate", "Needs owner attention", "Needs owner attention"],
+    ] as const) {
+      const run = { ...completed, state, phase, heading: phase, outcome, title: phase + ": feature" };
+      value = delivery(run, [run], strip(phase, { [phase]: { status: state === "failed" ? "blocked" : "active" } }));
+      const { text, open } = section(panel(), phase);
+      const row = text.slice(text.indexOf("<ul"));
+      assert.match(row, new RegExp(status));
+      assert.equal((row.match(new RegExp(result, "g")) ?? []).length, 1, `${phase} ${state} ${outcome}`);
+      if (state !== "completed") assert.doesNotMatch(row, /bg-success/);
+      if (state === "failed") {
+        assert.equal(open, true);
+        assert.match(text, /Needs attention/);
+        assert.match(row, /bg-destructive\/10 text-destructive-text[^>]*>Failed/);
+      }
+    }
   });
 
   await t.test("elapsed time starts with a turn and worker links require an available attachment", () => {
