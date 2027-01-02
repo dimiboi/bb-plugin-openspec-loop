@@ -76,19 +76,8 @@ const runParams = z.object({ runId: runIdSchema }).strict();
 const runLookup = ownerLookup.extend(runParams.shape);
 
 export const ownerExecutionsTag = (ownerThreadId: string) => "loop-executions:" + ownerThreadId;
-export const executionTag = (runId: string) => "loop-execution:" + runId;
 
 export const loopUiRpcContract = defineRpcContract({
-  loopActiveRuns: {
-    tags: ({ ownerThreadId }) => [ownerExecutionsTag(ownerThreadId)],
-    input: ownerLookup,
-    output: z.object({ runs: z.array(runView) }).strict(),
-  },
-  loopRunView: {
-    tags: ({ ownerThreadId, runId }) => [ownerExecutionsTag(ownerThreadId), executionTag(runId)],
-    input: runLookup,
-    output: z.object({ run: runView.nullable() }).strict(),
-  },
   loopDeliveryView: {
     tags: ({ ownerThreadId }) => [ownerExecutionsTag(ownerThreadId)],
     input: ownerLookup.extend({ handoffId, runId: runIdSchema.optional(), cursor: runIdSchema.optional() }),

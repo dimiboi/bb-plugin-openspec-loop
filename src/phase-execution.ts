@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { dispatchEvidence, exactInput, executionEvents, liveDispatch, matchesExecution, recordDenial } from "./execution-evidence.ts";
-import { confirmsOriginal, currentExecution, executionPrompt, executionView, matchesDispatchTarget, promptDigest, recordDispatch,
+import { confirmsOriginal, currentExecution, executionPrompt, matchesDispatchTarget, promptDigest, recordDispatch,
   workerMetadata, type InspectedDispatch, type LiveDispatch, type PhaseExecution } from "./execution-record.ts";
 import { bind, type Record as Handoff, type Store } from "./handoffs.ts";
 import { selectionCatalog } from "./workflow-selection.ts";
@@ -44,21 +44,6 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
   function delivery({ ownerThreadId, handoffId }: { ownerThreadId: string; handoffId: string }) {
     const saved = records.find(handoffId);
     return saved?.id === handoffId && saved.owner === ownerThreadId ? saved : null;
-  }
-
-  function details({ ownerThreadId, runId }: Lookup) {
-    const row = records.execution(runId);
-    if (row?.handoff.owner === ownerThreadId) return executionView(row.handoff, row.attempt);
-    return null;
-  }
-
-  function active(ownerThreadId: string) {
-    return records.held(ownerThreadId).handoffs.flatMap(r => {
-      const attempt = currentExecution(r);
-      if (!attempt) return [];
-      const view = executionView(r, attempt);
-      return view.active ? [view] : [];
-    });
   }
 
   async function notify(runId: string, key: "notice" | "holdNotice" = "notice") {
@@ -580,7 +565,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     }
   }
 
-  return { active, details, launch, live, inspect, settled, recover,
+  return { launch, live, inspect, settled, recover,
     notifyHold: (id: string) => notify(id, "holdNotice"), waitForAttachment, lookupWorker, verifyWorker,
     delivery, observeWorker,
     cancelExternal,

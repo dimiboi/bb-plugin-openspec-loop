@@ -300,10 +300,10 @@ class Delivery:
     def panel(self, receipt):
         execution = receipt["execution"]
         data = {"ownerThreadId": self.owner, "runId": receipt["runId"]}
-        view = rpc(self.bb, self.root, "loopRunView", data)["run"]
         delivery = rpc(self.bb, self.root, "loopDeliveryView", {**data, "handoffId": self.handoff})["delivery"]
+        view = delivery["selected"]
         selected, = [e for e in delivery["history"] if e["runId"] == receipt["runId"]]
-        assert selected == delivery["selected"] == view
+        assert selected == view
         for key in ("runId", "handoffId", "attempt", "callId", "phase", "state", "canStop"):
             assert view[key] == execution[key], (view, receipt)
         assert view["workerId"] == execution.get("workerId"), view
@@ -1342,8 +1342,6 @@ def ownership_case(delivery):
     delivery.refuse("stop", launch["runId"], contains="owning parent", context=other)
     delivery.refuse("advance", launch["runId"], contains="owning parent", context={"BB_THREAD_ID": worker})
     delivery.refuse("close", launch["runId"], contains="thread", context={})
-    assert rpc(delivery.bb, root, "loopRunView",
-               dict(ownerThreadId=other["BB_THREAD_ID"], runId=launch["runId"]))["run"] is None
     assert rpc(delivery.bb, root, "loopDeliveryView", dict(ownerThreadId=other["BB_THREAD_ID"],
                handoffId=delivery.handoff, runId=launch["runId"]))["delivery"] is None
     stopped = interrupt(delivery, launch, via_panel=True)
