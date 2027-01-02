@@ -84,6 +84,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
   const mock = {
     pluginId: "openspec-loop",
     log: { warn: () => {} },
+    onDispose: () => {},
     rpc: { experimental_invalidate: async (tags: string[]) => {
       invalidated.push(tags);
       return hooks.invalidate?.(tags);

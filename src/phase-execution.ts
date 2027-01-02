@@ -423,7 +423,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     try { await checks.cleanup(r, e, thread); }
     catch (error) { bb.log.warn(`Loop worker ${thread.id} cleanup deferred: ${diagnostic(error)}`); return; }
     const claim = records.updateExecution(e.id, (_r, v) => {
-      if (v.attachment?.workerId !== thread.id || !v.completion || v.cleanup) return false;
+      if (v.attachment?.workerId !== thread.id || !v.completion || v.cleanup || v.restartConflict) return false;
       v.cleanup = { at: Date.now(), state: "archiving" };
       return true;
     });
@@ -462,7 +462,8 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     }
   }
 
-  async function inspect(runId: string, lifecycle?: Settled, freshTrigger?: (id: string) => void | Promise<void>) {
+  async function inspect(runId: string, lifecycle?: Settled, freshTrigger?: (id: string) => void | Promise<void>,
+      onlyCurrent = false) {
     let row = records.execution(runId);
     if (!row) return;
     if (!row.attempt.attachment && row.attempt.acknowledgedWorker) {
@@ -505,7 +506,7 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     const archivedAt = thread?.archivedAt;
     let first = false;
     records.updateExecution(runId, (_r, v) => {
-      if (v.attachment?.workerId !== workerId) return false;
+      if (v.attachment?.workerId !== workerId || (onlyCurrent && (_r.closed || currentExecution(_r)?.id !== v.id))) return false;
       // Prior activity fences live Stop. An exact queue lifecycle witness still has its own settlement check.
       const exactCompletion = completion?.queueId ? !v.dispatch :
         !dispatch?.completion || confirmsOriginal(v.dispatch, dispatch.original);
@@ -516,7 +517,12 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
       if (newCompletion) {
         first = true;
         v.completion = newCompletion;
-        if (_r.request.continuePhases && (newCompletion.kind === "interrupted" || newCompletion.kind === "cancelled"))
+        // A restart proved at this commit only suspends the grant. Stop, closure and any other interruption revoke it,
+        // and later evidence cannot undo that.
+        const restarted = newCompletion.kind === "interrupted" && !!newCompletion.restart && !_r.ownerStopped && !_r.closed &&
+          !v.cancellation;
+        if (_r.request.continuePhases && (newCompletion.kind === "cancelled" ||
+            (newCompletion.kind === "interrupted" && !restarted)))
           _r.delegationRevoked = true;
       }
       if (newArchive) v.workerArchivedAt = archivedAt;
@@ -546,7 +552,20 @@ export function phaseExecution(bb: BbPluginApi, records: Store, checks: {
     if (found) await inspect(found.attempt.id, event, event.outcome === "completed" ? continueFrom : undefined);
   }
 
-  return { launch, live, inspect, settled,
+  // One bounded pass at plugin load over attached attempts that lack a completion. It reads exact history and notifies
+  // the owner like a lost callback would have. Without a trigger it can never launch, release or reconcile Archive.
+  async function recover(cancelled?: AbortSignal) {
+    const ids = records.open().flatMap(r => {
+      const e = currentExecution(r);
+      return e?.attachment && !e.completion ? [e.id] : [];
+    });
+    for (let i = 0; i < ids.length && !cancelled?.aborted; i += 4) {
+      for (const result of await Promise.allSettled(ids.slice(i, i + 4).map(id => inspect(id, undefined, undefined, true))))
+        if (result.status === "rejected") bb.log.warn(`Loop load recovery skipped a run: ${diagnostic(result.reason)}`);
+    }
+  }
+
+  return { launch, live, inspect, settled, recover,
     notifyHold: (id: string) => notify(id, "holdNotice"), waitForAttachment, lookupWorker, verifyWorker,
     delivery, observeWorker,
     cancelExternal,
