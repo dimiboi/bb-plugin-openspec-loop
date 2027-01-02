@@ -4,7 +4,7 @@ import Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { openHandoffs, type Submission } from "../../src/handoffs.ts";
 import { loop, phaseInput } from "../../src/loop.ts";
-import { stockRun, type History } from "../../src/stock.ts";
+import { currentExecution, workerMetadata } from "../../src/execution-record.ts";
 import { phases } from "../../src/phases.ts";
 import { phasePreferences, preferences } from "../../src/phase-preferences.ts";
 export const fixturePin = { provider: "codex", model: "gpt-6.2-sol", reasoningLevel: "medium" };
@@ -36,40 +36,54 @@ export const domainEvidence = {
 } as unknown as Evidence;
 // Evidence of an accepted clean Verify.
 export const verifiedEvidence = domainEvidence;
+type CallState = { id: string; childThreadId: string; status: "running" | "failed" | "cancelled" | "succeeded" };
+type WorkerState = { run: { id: string }; calls: CallState[] };
+type WorkerMetadataRow = { threadId: string; metadata: Record<string, unknown> };
+
 export function harness(t: Pick<TestContext, "after">, db = new Database(":memory:")) {
-  const hooks: { [method: string]: (input: any) => unknown } = {};
-  const published = new Map<string, History>();
-  const workers = new Map<string, { callId: string; runId: string; archived?: boolean; environmentId?: string }>();
+  const hooks: {
+    [method: string]: ((input: any) => unknown) | undefined;
+    workerMetadata?: (threadIds: string[]) => string[] | void | Promise<string[] | void>;
+    metadataRows?: (rows: WorkerMetadataRow[]) => WorkerMetadataRow[];
+    rewriteEvents?: (input: { threadId: string; rows: ReturnType<typeof lifecycleEvents> }) => ReturnType<typeof lifecycleEvents>;
+  } = {};
+  const published = new Map<string, WorkerState>();
+  const workers = new Map<string, { callId: string; runId: string; archived?: boolean; hidden?: boolean; environmentId?: string; owner?: string; prompt?: string; execution?: { model?: string; reasoningLevel?: string; permissionMode?: string } }>();
   t.after(() => db.close());
-  let history: History | undefined;
   const reads: string[] = [];
+  const terminalTimes = new Map<string, number>();
   const snapshots = { value: { ...domainEvidence } };
   const dispatches: Submission[] = [];
-  const stock = {
-    launch: async (_script: string, input: unknown, predecessor: string | null): Promise<{ runId: string } | { rejectedResume: string }> => {
-      const args = input as Submission;
-      dispatches.push(args);
-      const r = store.get(args.handoff);
-      const run = stockRun.parse({
-        type: "run", id: "stock-" + args.attempt, originThreadId: r.owner, projectId: r.projectId,
-        environmentId: r.environmentId, args: JSON.parse(JSON.stringify(args)), sourceHash: r.sourceHash,
-        resumedFromRunId: predecessor, status: "running", phase: null,
-      });
-      published.set(run.id, { run, calls: [] });
-      return { runId: run.id };
-    },
-    validate: async (_script: string) => ({ valid: true as const }),
-    history: async (id: string, _complete?: boolean) => {
-      if (published.has(id)) return published.get(id)!;
-      if (!history) throw Error("missing stock history");
-      return history;
-    },
-    stop: async (_id: string) => ({}),
+  type Spawn = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0];
+  const spawn = async (input: Spawn) => {
+    const r = store.get(String(input.pluginMetadata?.handoffId));
+    const e = currentExecution(r)!;
+    await hooks.beforeSpawn?.(input);
+    dispatches.push(r.args);
+    const child = "child-" + e.attempt;
+    workers.set(child, { callId: e.call, runId: e.id, owner: r.owner, prompt: input.prompt,
+      execution: { model: input.model, reasoningLevel: input.reasoningLevel, permissionMode: input.permissionMode } });
+    publish(r.id, e.phase);
+    await hooks.afterSpawn?.(input);
+    return mock.sdk.threads.get({ threadId: child });
+  };
+  // The test only controls BB lifecycle evidence. It never writes completion or attachment records.
+  const workerStatus = (id: string) => {
+    const w = workers.get(id);
+    const state = w && published.get(w.runId)?.calls.find(c => c.childThreadId === id)?.status;
+    return state === "running" ? "active" : state === "failed" ? "error" : "idle";
+  };
+  const meta = (id: string) => {
+    const w = workers.get(id);
+    const saved = w && store.execution(w.runId);
+    return saved ? { ...workerMetadata(saved.handoff, saved.attempt), callId: w.callId, ownerThreadId: w.owner ?? saved.handoff.owner }
+      : w ? { loopWorker: 1, runId: w.runId, callId: w.callId, ownerThreadId: w.owner ?? "parent" } : undefined;
   };
   const kv = new Map<string, unknown>();
   const invalidated: string[][] = [];
   const mock = {
     pluginId: "openspec-loop",
+    log: { warn: () => {} },
     rpc: { experimental_invalidate: async (tags: string[]) => {
       invalidated.push(tags);
       return hooks.invalidate?.(tags);
@@ -83,13 +97,13 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     server: { loopbackBaseUrl: "fixture" },
     sdk: {
       system: { version: async () => ({ currentVersion: hooks.version ? await hooks.version(null) : "0.52.0" }) },
-      plugins: { callRpc: async ({ input }: { input: { threadId: string } }) => hooks.retryDecision?.(input.threadId) ?? null },
+      plugins: { callRpc: async ({ input }: { input: { threadId: string } }) => hooks.retryDecision ? hooks.retryDecision(input.threadId) : { requestId: "spawn", decision: { kind: "decline" } } },
       terminals: { list: async ({ scope }: { scope: { threadId: string } }) =>
         hooks.terminalInventory ? hooks.terminalInventory(scope.threadId) : { sessions: hooks.terminals?.(scope.threadId) ?? [] } },
       projects: { list: async () => hooks.projects?.(null) ?? ["proj_one", "proj_two"].map(id => ({ id, kind: "standard" })) },
       providers: {
         list: async (input: unknown) => hooks.providers?.(input) ?? ["codex", "claude-code", "acp-unknown"].map(id =>
-          ({ id, available: true, capabilities: { permissionModes: ["workspace-write", "full-access"] } })),
+          ({ id, available: true, capabilities: { permissionModes: ["accept-edits", "full"] } })),
         models: async (input: { selectedModel: string }) => hooks.models?.(input) ?? ({
           modelLoadError: null, models: [{ id: input.selectedModel, model: input.selectedModel,
             reasoningDiscovery: "known", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
@@ -97,16 +111,35 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
         }),
       },
       threads: {
-        defaultExecutionOptions: async (input: unknown) => hooks.execution?.(input) ??
-          { model: fixturePin.model, reasoningLevel: "medium", permissionMode: "workspace-write" },
-        events: { list: async ({ threadId, afterSeq, beforeSeq, limit, order }: {
-          threadId: string; afterSeq?: string; beforeSeq?: string; limit: string; order: "asc" | "desc";
+        spawn,
+        send: async (input: unknown) => { await hooks.send?.(input); },
+        stop: async ({ threadId }: { threadId: string }) => {
+          await hooks.stop?.(threadId);
+          const call = published.get(workers.get(threadId)?.runId ?? "")?.calls.find(c => c.childThreadId === threadId);
+          if (call?.status === "running") call.status = "cancelled";
+        },
+        archive: async ({ threadId }: { threadId: string }) => { await hooks.archiveWorker?.(threadId); },
+        defaultExecutionOptions: async (input: { threadId: string }) => workers.get(input.threadId)?.execution ?? hooks.execution?.(input) ??
+          { model: fixturePin.model, reasoningLevel: "medium", permissionMode: "accept-edits" },
+        events: { list: async ({ threadId, afterSeq, beforeSeq, limit, order, types }: {
+          threadId: string; afterSeq?: string; beforeSeq?: string; limit: string; order: "asc" | "desc"; types?: string[];
         }) => {
-          const events = await hooks.lifecycle?.(threadId) as ReturnType<typeof lifecycleEvents> | undefined ??
-            (workers.has(threadId) ? lifecycleEvents(threadId) : []);
+          const w = workers.get(threadId);
+          const state = w && published.get(w.runId)?.calls.find(c => c.childThreadId === threadId)?.status;
+          const synthesized = w ? lifecycleEvents(threadId, "spawn", state === "failed" ? "failed" : state === "cancelled" ? "interrupted" : "completed") : [];
+          if (synthesized.length && w) {
+            Object.assign(synthesized[0].data, { originPluginId: "openspec-loop", input: [{ type: "text", text: w.prompt, mentions: [] }], execution: w.execution });
+            if (state === "running") synthesized.pop();
+            else {
+              if (!terminalTimes.has(threadId)) terminalTimes.set(threadId, Date.now());
+              synthesized[3].createdAt = terminalTimes.get(threadId)!;
+            }
+          }
+          const events = await hooks.lifecycle?.(threadId) as ReturnType<typeof lifecycleEvents> | undefined ?? synthesized;
           const extra = (await hooks.events?.(threadId) ?? []) as ReturnType<typeof lifecycleEvents>;
-          const rows = [...events, ...extra.map(event => ({ ...event, seq: event.seq + events.length }))]
-            .filter(event => event.seq > Number(afterSeq ?? 0) && event.seq < Number(beforeSeq ?? Infinity));
+          const combined = [...events, ...extra.map(event => ({ ...event, seq: event.seq + events.length }))];
+          const rows = (hooks.rewriteEvents?.({ threadId, rows: combined }) ?? combined)
+            .filter(event => (!types || types.includes(event.type)) && event.seq > Number(afterSeq ?? 0) && event.seq < Number(beforeSeq ?? Infinity));
           return (order === "desc" ? rows.reverse() : rows).slice(0, Number(limit));
         } },
         list: async ({ archived, includeHidden, environmentId, projectId, originPluginId, limit, offset = 0 }: {
@@ -115,23 +148,25 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
         }) => {
           assert.equal(includeHidden, true);
           assert.equal(projectId, "project");
-          assert.equal(originPluginId, "workflows");
+          assert.equal(originPluginId, "openspec-loop");
           const listed = [...workers].filter(([, w]) => archived === undefined || !!w.archived === archived)
+            .filter(([, w]) => includeHidden || !w.hidden)
             .filter(([, w]) => !environmentId || environmentId === (w.environmentId ?? "environment"))
-            .map(([id, w]) => ({ id, lifecycleOwnerThreadId: "parent", environmentId: w.environmentId ?? "environment",
-              status: "idle", runtime: { displayStatus: "idle" }, queuedWork: "none", hasPendingInteraction: false,
+            .map(([id, w]) => ({ id, lifecycleOwnerThreadId: w.owner ?? "parent", environmentId: w.environmentId ?? "environment",
+              status: workerStatus(id), runtime: { displayStatus: workerStatus(id) }, queuedWork: "none", hasPendingInteraction: false,
               archivedAt: w.archived ? 1 : null,
               activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: hooks.commands?.(id) ?? 0, activeWorkflowCount: 0 },
               ...hooks.listed?.(id) as object }));
-          return hooks.page ? hooks.page({ listed, limit, offset }) : listed.slice(offset, offset + limit);
+          return hooks.page ? hooks.page({ archived, listed, limit, offset }) : listed.slice(offset, offset + limit);
         },
         experimental_listPluginMetadata: async ({ pluginId, threadIds }: {pluginId: string; threadIds: string[]}) => {
-          assert.equal(pluginId, "workflows");
+          assert.equal(pluginId, "openspec-loop");
           assert.ok(threadIds.length <= 200);
-          await hooks.workerMetadata?.(threadIds);
-          return { threads: threadIds.map(threadId => ({
-            threadId, metadata: { workflowWorker: 1, originThreadId: "parent", ...workers.get(threadId) }
-          })) };
+          const omitted = await hooks.workerMetadata?.(threadIds);
+          const rows = threadIds.filter(threadId => !omitted?.includes(threadId)).map(threadId => ({
+            threadId, metadata: meta(threadId)!
+          }));
+          return { threads: hooks.metadataRows?.(rows) ?? rows };
         },
         experimental_backgroundTasks: {
           list: async ({ threadId }: { threadId: string }) =>
@@ -141,18 +176,21 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
         queue: { list: async ({threadId}: {threadId: string}) => hooks.queue?.(threadId) ?? [] },
         interactions: { list: async ({ threadId }: { threadId: string }) =>
           hooks.interactions ? hooks.interactions(threadId) : [] },
+        getPluginMetadata: async ({ threadId }: { threadId: string }) => meta(threadId),
         get: async ({ threadId }: { threadId: string }) => ({
           id: threadId,
-          originPluginId: workers.has(threadId) ? "workflows" : null,
-          lifecycleOwnerThreadId: "parent",
-          runtime: { displayStatus: "idle" },
+          originPluginId: workers.has(threadId) ? "openspec-loop" : null,
+          originKind: null, visibility: workers.has(threadId) ? "hidden" : "visible",
+          lifecycleOwnerThreadId: workers.get(threadId)?.owner ?? "parent",
+          runtime: { displayStatus: workerStatus(threadId) },
           queuedMessageCount: 0,
           activeBackgroundAgentCount: 0,
           environmentId: workers.get(threadId)?.environmentId ?? "environment",
           projectId: "project",
-          providerId: "codex",
-          status: "idle",
+          providerId: store.execution(workers.get(threadId)?.runId ?? "")?.attempt.selection.provider ?? "codex",
+          status: workerStatus(threadId),
           archivedAt: workers.get(threadId)?.archived ? 1 : null,
+          ...(workers.has(threadId) ? hooks.listed?.(threadId) : undefined) as object,
           ...hooks.thread?.(threadId) as object,
         }),
       },
@@ -234,7 +272,7 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
       }),
     },
   };
-  const reload = () => loop(mock as unknown as BbPluginApi, () => { hooks.stockAccess?.(null); return stock; }, undefined);
+  const reload = () => loop(mock as unknown as BbPluginApi);
   const api = reload();
   const durable = openHandoffs(db);
   // Test-only: every stored handoff, closed or not, newest first.
@@ -242,71 +280,20 @@ export function harness(t: Pick<TestContext, "after">, db = new Database(":memor
     .map((row) => JSON.parse(row.body));
   const store = { ...durable, rows, create: (record: Parameters<typeof durable.create>[0], input: Parameters<typeof durable.create>[1]) =>
     durable.create(record, input, fixturePhaseModels) };
-  function publish(id: string, phase: string) {
-    const r = store.get(id);
-    const callId = "call-" + r.args.attempt;
-    const childThreadId = "child-" + r.args.attempt;
-    history = {
-      run: stockRun.parse({
-        type: "run",
-        id: "stock-" + r.args.attempt,
-        originThreadId: r.owner,
-        projectId: "project",
-        environmentId: "environment",
-        args: JSON.parse(JSON.stringify(r.args)),
-        sourceHash: r.sourceHash,
-        resumedFromRunId: r.predecessor,
-        status: "running",
-        phase,
-      }),
-      calls: [
-        {
-          type: "call",
-          id: callId,
-          providerRetryAttempts: 0,
-          repairAttempts: 0,
-          runId: "stock-" + r.args.attempt,
-          phase,
-          source: "live",
-          status: "running",
-          childThreadId,
-          result: null,
-        },
-      ],
+  function publish(id: string, _phase: string) {
+    const e = currentExecution(store.get(id))!;
+    const previous = published.get(e.id);
+    if (previous) return previous;
+    const state: WorkerState = {
+      run: { id: e.id },
+      calls: [{ id: e.call, status: "running", childThreadId: "child-" + e.attempt }],
     };
-    published.set(history.run.id, history);
-    workers.set(childThreadId, { callId, runId: history.run.id });
-    return history;
-  }
-  function bindFixture(id: string) {
-    const row = store.get(id);
-    if (!row.workflowId) {
-      assert.equal(history?.run.args && (history.run.args as Submission).handoff, id);
-      store.submission(row, (r) => { r.workflowId = history!.run.id; });
-    }
-  }
-  // Simulates a process death at a named point of one launch: the invocation never continues, and the
-  // test reloads the store from the same database to repeat the operation. Reserved rows are read from the store.
-  const never = () => new Promise<never>(() => {});
-  function injectCrash(point: "before dispatch" | "after dispatch" | "after launch" | "after acknowledge") {
-    const { launch, history: read } = stock;
-    let reach!: () => void;
-    const reached = new Promise<void>(resolve => { reach = resolve; });
-    if (point === "before dispatch") hooks.stockAccess = () => {
-      if (rows().some(row => row.submission?.state === "reserved" && !row.workflowId)) { reach(); throw new Error("crash before dispatch"); }
-    };
-    if (point === "after dispatch") stock.launch = async () => { reach(); return never(); };
-    if (point === "after launch") stock.launch = async (...args) => { await launch(...args); reach(); return never(); };
-    if (point === "after acknowledge") stock.history = async (...args) => {
-      if (!rows().some(row => row.submission?.state === "acknowledged" && !row.workflowId)) return read(...args);
-      reach();
-      return never();
-    };
-    return { reached, restore() { Object.assign(stock, { launch, history: read }); delete hooks.stockAccess; } };
+    published.set(e.id, state);
+    return state;
   }
   // Ends the reserving invocation's lease, as if its time had passed.
   const expireLease = (id: string) => db.prepare("UPDATE workflow_handoffs SET body=json_set(body,'$.submission.leaseUntil',0) WHERE id=?").run(id);
-  return { injectCrash, expireLease, api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), reload, store, db, reads, publish, bindFixture, snapshots, stock, hooks, workers, dispatches, invalidated };
+  return { bb: mock as unknown as BbPluginApi, expireLease, api, kv, preferences: preferences(mock.storage.kv, mock.sdk as never), reload, store, db, reads, publish, snapshots, hooks, workers, dispatches, invalidated };
 }
 
 export function lifecycleEvents(threadId: string, requestId = "spawn", status = "completed", offset = 0) {
@@ -335,7 +322,7 @@ export function current(f: Fixture, id: string) {
   return f.store.get(id);
 }
 
-export async function runPhase(f: Fixture, id: string, result?: unknown) {
+export async function runPhase(f: Fixture, id: string, result?: unknown, decision?: unknown) {
   const r = current(f, id);
   const stage = stages[r.args.entry as keyof typeof stages];
   const h = f.publish(id, stage);
@@ -344,16 +331,18 @@ export async function runPhase(f: Fixture, id: string, result?: unknown) {
   if (r.skills[stage as keyof typeof r.skills])
     await phaseCall(f, thread, { action: "opened", handoff: id, attempt: r.args.attempt, phase: stage });
   const response = result === undefined ? undefined
-    : await phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt, phase: stage, result });
-  h.run.status = "succeeded";
-  h.calls[0].status = "succeeded";
+    : await phaseCall(f, thread, { action: "result", handoff: id, attempt: r.args.attempt, phase: stage, result, decision });
+  if (result !== undefined) {
+    h.calls[0].status = "succeeded";
+    await f.api.execution.settled({ outcome: "completed", thread: await f.bb.sdk.threads.get({ threadId: thread }), lastAssistantText: null });
+  }
   return { h, r, stage, thread, response };
 }
 
 export async function advanceTo(f: Fixture, id: string, expected: string) {
   const before = current(f, id);
   const dispatched = f.dispatches.length;
-  await f.api.advance("parent", before.workflowId!);
+  await f.api.advance("parent", before.boundRunId!);
   const after = current(f, id);
   assert.equal(after.args.entry, expected);
   assert.notEqual(after.args.attempt, before.args.attempt);

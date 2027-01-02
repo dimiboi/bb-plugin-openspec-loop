@@ -16,6 +16,21 @@
     "host": "./host.ts",
     "app": "./app.tsx"
   },
+  "files": [
+    "dist",
+    "skills",
+    "server.ts",
+    "host.ts",
+    "app.tsx",
+    "src",
+    "components",
+    "components.json",
+    "lib",
+    "docs",
+    "NOTICE",
+    "LICENSES",
+    "PLUGIN_OVERVIEW.md"
+  ],
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
     "@lezer/markdown": "^1.8.1",
@@ -32,6 +47,7 @@
     "@radix-ui/react-select": "^2.4.2",
     "@types/react-dom": "^19.0.0",
     "clsx": "^2.1.1",
+    "domino": "^2.1.9",
     "tailwind-merge": "^3.7.3"
   },
   "scripts": {

@@ -1,0 +1,7 @@
+OpenSpec Loop contains code adapted from BB Workflows in BB 0.52.0.
+https://github.com/get-bb/bb/tree/desktop-v0.52.0/plugins/workflows/src
+
+This includes the Workflows app and RPC contract and UI components from the BB 0.52.0 plugin registry.
+https://github.com/get-bb/bb/tree/desktop-v0.52.0/packages/plugin-registry
+
+The upstream MIT license and copyright notice are reproduced in LICENSES/BB-WORKFLOWS.txt.

@@ -6,7 +6,7 @@ import tempfile
 import sqlite3
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bb_live_revision import (PHASES, CHILD, PARENT, FIXTURE_SELECTION, PERMISSION_MODE, ROLE_PROVIDERS,
                               assess, assignment, parent_archive_receipt, permission_compatibility, run_live_revision,
@@ -32,14 +32,14 @@ def valid_evidence(*, revision=False):
     final = {} if revision else {"disposition": "confirmed-archive", "checkoutReleased": True,
                                 "outcome": {"checks": checks.copy()}}
     for index, phase in enumerate(phases):
-        run = "wfr_fixture_run_" + str(index)
+        run = "loop_fixture_run_" + str(index)
         created, finished, received, wake, advanced, ended = (
             10 + index * 100, 30 + index * 100, 40 + index * 100, 50 + index * 100, 60 + index * 100, 120 + index * 100)
-        status = "failed" if revision and phase == "Apply" else "succeeded"
+        status = "failed" if revision and phase == "Apply" else "completed"
         args = {"handoff": "fixture-handoff", "attempt": "fixture-attempt-" + str(index), "entry": phase.lower()}
         runs.append(dict(id=run, status=status, createdAt=created, finishedAt=finished, originThreadId=parent,
-            notificationOutcome="delivered", sourceHash="fixture-source", args=args,
-            resumedFromRunId="wfr_fixture_run_" + str(index - 1) if index else None))
+            notificationOutcome="sent", sourceHash="fixture-source", args=args,
+            resumedFromRunId="loop_fixture_run_" + str(index - 1) if index else None))
         turn = "turn-fixture-" + str(index + 2)
         incoming = notice(run, received)
         request_id = "creq_fixture_notice_" + str(index)
@@ -49,7 +49,7 @@ def valid_evidence(*, revision=False):
             event("turn/input/accepted", wake + 1, turn, clientRequestId=request_id),
             advanced_event, event("turn/completed", ended, turn)])
         if phase == "Archive":
-            advanced_event["data"]["item"]["aggregatedOutput"] = "Final output:\n" + json.dumps({"workflowId": run, **final})
+            advanced_event["data"]["item"]["aggregatedOutput"] = "Final output:\n" + json.dumps({"runId": run, **final})
         child = "thr_fixture_child_" + str(index)
         selected = CHILD if phase == "Verify" else FIXTURE_SELECTION
         call = dict(id="fixture-call-" + str(index), runId=run, phase=phase, source="live", status=status,
@@ -69,10 +69,10 @@ def valid_evidence(*, revision=False):
                 saved.update(revision={"id": "fixture-decision", "source": "requested"}, requested={"planRevision": True})
                 decision = {"id": "fixture-decision", "kind": "scope", "planRevision": True}
                 advanced_event["data"]["item"]["aggregatedOutput"] = json.dumps({
-                    "workflowId": run, "disposition": "pending", "decision": decision, "checkoutReleased": False})
+                    "runId": run, "disposition": "pending", "decision": decision, "checkoutReleased": False})
                 fault.extend([{"action": "accepted-revision", "runId": run, "thread": child,
                                "destination": "escalate", "planRevision": True},
-                              {"action": "response-dropped-before-stock", "thread": child}])
+                              {"action": "response-dropped-after-acceptance", "thread": child}])
         else:
             fault.append({"action": "native-invocation"})
         events[child] = [event("client/turn/requested", created + 1), event("turn/started", created + 2),
@@ -83,8 +83,17 @@ def valid_evidence(*, revision=False):
             if row.get("type") == "client/turn/requested":
                 row["data"]["execution"] = {"permissionMode": PERMISSION_MODE}
     return dict(parent=parent, events=events, runs=runs, calls=calls, eventsComplete=True, threadCount=len(events),
-        effective=effective, fixtureResult=True, archiveArtifacts=True, sourceHash="fixture-source", acceptances=acceptances,
-        final=final, fault=fault, strictNoticeBindings=True, revisionProbe=revision)
+        effective=effective, fixtureResult=True, archiveArtifacts=True, exactWorkerTurns=True, acceptances=acceptances,
+        final=final, fault=fault, revisionProbe=revision)
+
+
+def add_notice_receipts(evidence):
+    for call in evidence["calls"]:
+        call["attemptEvidence"] = {
+            "runId": call["runId"], "ownerThreadId": evidence["parent"],
+            "completion": {"at": call["finishedAt"]},
+            "notice": {"state": "sent", "at": call["finishedAt"] + 5, "messageSequence": call["finishedAt"] + 10}}
+    return evidence
 
 
 def coalesced_evidence():
@@ -105,37 +114,50 @@ def coalesced_evidence():
         rows.extend([incoming,accepted,executed])
     observed['events'][parent]=sorted(rows,key=lambda row:row['seq'])
     observed['effective'][parent]=[PARENT.copy() for _ in range(2)]
-    observed['strictNoticeBindings']=True
     return observed
 
 
 class EvidenceTests(unittest.TestCase):
-    def assert_rejected(self, mutate):
-        evidence = valid_evidence()
-        mutate(evidence)
-        self.assertNotEqual(assess(evidence)["status"], "passed")
+    def test_revision_notices_are_attributed_without_resolving_the_owner_gate(self):
+        evidence = add_notice_receipts(valid_evidence(revision=True))
+        result = assess(evidence)
+        self.assertTrue(result["assertions"]["completionNoticeAttribution"])
+        self.assertEqual(result["interventionCount"], 0)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["observedCause"], "owner-decision-required")
+        self.assertTrue(result["assertions"]["unansweredOwnerDecisionHeld"])
 
-    def test_complete_phase_chain_uses_saved_outcomes_and_allowlisted_report(self):
+    def assert_loses_evidence(self, assertion, mutate):
+        evidence = valid_evidence()
+        self.assertIs(assess(evidence)["assertions"][assertion], True)
+        mutate(evidence)
+        self.assertIsNot(assess(evidence)["assertions"][assertion], True)
+
+    def test_complete_phase_chain_retains_outcomes_without_crediting_notice_delivery(self):
         evidence = valid_evidence()
         evidence["calls"][2]["result"] = {"untrusted": "private transport"}
         result = assess(evidence)
-        self.assertEqual(result["status"], "passed", result)
-        self.assertEqual(result["stockCallsByRun"], [1, 1, 1, 1])
+        self.assertEqual(result["status"], "inconclusive", result)
+        self.assertIsNone(result["assertions"]["completionNoticeAttribution"])
+        self.assertEqual(result["workerCallsByRun"], [1, 1, 1, 1])
         self.assertEqual([row["destination"] for row in result["savedOutcomes"]], ["next"] * 3)
         self.assertEqual(result["effectiveSelections"][0]["observed"][0], PARENT)
         self.assertEqual(result["effectiveSelections"][1]["observed"], [CHILD])
-        self.assertEqual(result["interventionCount"], 0)
-        for forbidden in ("thr_fixture", "wfr_fixture", "fixture-source", "private transport", "Verify evidence"):
+        self.assertEqual(result["interventionCount"], "unknown")
+        for forbidden in ("thr_fixture", "loop_fixture", "fixture-source", "private transport", "Verify evidence"):
             self.assertNotIn(forbidden, json.dumps(result))
 
     def test_saved_verify_identity_destination_and_checks_are_required(self):
         for field in ("handoff", "attempt", "run", "call", "child", "phase"):
-            self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"].update({field: "fixture-other"}))
-        self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"]["result"].update(destination="iterate"))
-        self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"]["result"]["checks"].pop())
-        self.assert_rejected(lambda e: e["acceptances"]["fixture-call-2"].update(matchesSavedChecks=False))
-        self.assert_rejected(lambda e: e.update(acceptances={}))
-        self.assert_rejected(lambda e: e["final"]["outcome"]["checks"].reverse())
+            self.assert_loses_evidence("savedPhaseOutcomes",
+                                      lambda e: e["acceptances"]["fixture-call-2"].update({field: "fixture-other"}))
+        self.assert_loses_evidence("savedPhaseOutcomes",
+                                  lambda e: e["acceptances"]["fixture-call-2"]["result"].update(destination="iterate"))
+        self.assert_loses_evidence("sevenAcceptedVerifyChecksPreserved",
+                                  lambda e: e["acceptances"]["fixture-call-2"]["result"]["checks"].pop())
+        self.assert_loses_evidence("savedPhaseOutcomes", lambda e: e.update(acceptances={}))
+        self.assert_loses_evidence("sevenAcceptedVerifyChecksPreserved",
+                                  lambda e: e["final"]["outcome"]["checks"].reverse())
 
     def test_public_tool_observations_are_redacted_and_optional(self):
         evidence = valid_evidence()
@@ -156,70 +178,121 @@ class EvidenceTests(unittest.TestCase):
     def test_native_revision_observes_lost_acceptance_and_unanswered_owner_gate(self):
         evidence = valid_evidence(revision=True)
         result = assess(evidence)
-        self.assertEqual((result["status"], result["observedCause"]), ("blocked", "owner-decision-required"), result)
+        self.assertEqual(result["status"], "inconclusive", result)
+        self.assertTrue(result["assertions"]["unansweredOwnerDecisionHeld"])
+        self.assertTrue(result["assertions"]["acceptedApplyResponseLost"])
         self.assertEqual(result["phaseOrder"], ["Review", "Apply"])
         self.assertEqual(result["verificationTiming"]["firstIndependentVerify"], "not-reached")
-        self.assertEqual(result["interventionCount"], 0)
+        self.assertEqual(result["interventionCount"], "unknown")
         self.assertEqual([row["destination"] for row in outcome_audit(evidence)], ["next", "escalate"])
-        for mutate in (
-                lambda e: e["fault"].pop(),
-                lambda e: e["acceptances"]["fixture-call-1"]["revision"].update(id="fixture-other"),
-                lambda e: e["acceptances"]["fixture-call-1"].update(ownerDecisionPending=False),
-                lambda e: e["fault"].append({"action": "cleared", "stage": "Revise"}),
-                lambda e: e["calls"].append(copy.deepcopy(e["calls"][1]))):
+        for assertion, mutate in (
+                ("acceptedApplyResponseLost", lambda e: e["fault"].pop()),
+                ("unansweredOwnerDecisionHeld", lambda e: e["acceptances"]["fixture-call-1"]["revision"].update(id="fixture-other")),
+                ("unansweredOwnerDecisionHeld", lambda e: e["acceptances"]["fixture-call-1"].update(ownerDecisionPending=False)),
+                ("unansweredOwnerDecisionHeld", lambda e: e["fault"].append({"action": "cleared", "stage": "Revise"})),
+                ("oneLiveCallPerRun", lambda e: e["calls"].append(copy.deepcopy(e["calls"][1])))):
             altered = copy.deepcopy(evidence)
             mutate(altered)
-            self.assertNotEqual(assess(altered)["observedCause"], "owner-decision-required")
+            self.assertFalse(assess(altered)["assertions"][assertion])
 
-    def test_wrong_or_missing_completion_cannot_authorize_advance(self):
-        self.assert_rejected(lambda e: e["events"][e["parent"]].__setitem__(4, notice("wfr_fixture_other", 40)))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][7]["data"]["item"].update(
-            command="bb openspec-loop advance wfr_fixture_run_0-other --json"))
-        self.assert_rejected(lambda e: e["runs"][1].update(createdAt=45))
-        self.assert_rejected(lambda e: e["runs"][1].update(resumedFromRunId="wfr_fixture_other"))
-        self.assert_rejected(lambda e: e["runs"][1]["args"].update(entry="revise"))
-        self.assert_rejected(lambda e: e["runs"][0].update(notificationOutcome="pending"))
+    def test_exact_advance_and_successor_lineage_are_observed_independently(self):
+        self.assert_loses_evidence("parentAdvancesEachExactCompletedRun", lambda e:
+            e["events"][e["parent"]][7]["data"]["item"].update(command="bb openspec-loop advance loop_fixture_run_0-other --json"))
+        self.assert_loses_evidence("oneSuccessorPerCompletedRun",
+                                  lambda e: e["runs"][1].update(resumedFromRunId="loop_fixture_other"))
+        self.assert_loses_evidence("oneLiveCallPerRun", lambda e: e["runs"][1]["args"].update(entry="revise"))
 
-    def test_authenticated_steers_are_bound_to_actual_containing_turn(self):
+    def test_actions_inside_coalesced_turn_do_not_prove_a_notice_trigger(self):
         evidence = coalesced_evidence()
         result = assess(evidence)
-        self.assertEqual(result["status"], "passed", result)
-        self.assertEqual([row["delivery"] for row in result["completionProof"]], ["wake", "steer", "steer", "steer"])
-        rows = evidence["events"][evidence["parent"]]
-        accepted = next(row for row in rows if row.get("data", {}).get("clientRequestId") == "creq_fixture_notice_1")
-        accepted.update(seq=161, createdAt=161)
-        self.assertNotEqual(assess(evidence)["status"], "passed")
+        self.assertTrue(result["assertions"]["parentAdvancesEachExactCompletedRun"])
+        self.assertIsNone(result["assertions"]["completionNoticeAttribution"])
+        self.assertEqual([row["delivery"] for row in result["completionProof"]], ["unavailable"] * 4)
+        self.assertEqual(result["interventionCount"], "unknown")
 
-    def test_approval_or_extra_input_cannot_be_zero_interventions(self):
+    def test_unrelated_loop_origin_spawn_cannot_prove_parent_wake(self):
+        evidence = valid_evidence()
+        request = evidence["events"][evidence["parent"]][4]["data"]
+        request.update(source="spawn", target={"kind": "thread-start"})
+        request["input"][0]["text"] = "Unrelated plugin assignment"
+        result = assess(evidence)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["interventionCount"], "unknown")
+        self.assertTrue(result["assertions"]["parentAdvancesEachExactCompletedRun"])
+
+    def test_approval_or_extra_input_is_still_counted(self):
         for thread in ("thr_fixture_parent", "thr_fixture_child_2"):
-            self.assert_rejected(lambda e: e["events"][thread].append(event("client/turn/requested", 900, initiator="user")))
-            self.assert_rejected(lambda e: e["events"][thread].append(event("system/interaction/lifecycle", 900,
-                interaction={"id": "fixture-approval", "status": "resolved", "resolution": {"decision": "approved"}})))
+            evidence = valid_evidence()
+            evidence["events"][thread].append(event("client/turn/requested", 900, initiator="user"))
+            evidence["events"][thread].append(event("system/interaction/lifecycle", 901,
+                interaction={"id": "fixture-approval", "status": "resolved", "resolution": {"decision": "approved"}}))
+            interventions = assess(evidence)["interventions"]
+            self.assertEqual(interventions["knownHumanCount"], 1)
+            self.assertEqual(interventions["unknownCount"], 5)
 
-    def test_missing_native_evidence_blocks_a_positive_claim(self):
-        self.assert_rejected(lambda e: e.update(effective={}))
-        self.assert_rejected(lambda e: e["effective"]["thr_fixture_child_2"][0].update(reasoningLevel="medium"))
-        self.assert_rejected(lambda e: e["calls"][2].update(resolvedProvider="acp-loop-fixture"))
-        self.assert_rejected(lambda e: e.update(eventsComplete=None))
-        self.assert_rejected(lambda e: e["events"][e["parent"]].append(event("provider/modelFallback", 901)))
-        self.assert_rejected(lambda e: e.update(threadCount=9))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][0]["data"]["execution"].update(permissionMode="auto"))
+    def test_missing_native_evidence_stays_visible(self):
+        self.assert_loses_evidence("nativeSelection-0", lambda e: e.update(effective={}))
+        self.assert_loses_evidence("nativeSelection-1", lambda e: e["effective"]["thr_fixture_child_2"][0].update(reasoningLevel="medium"))
+        self.assert_loses_evidence("frozenWorkerSelections", lambda e: e["calls"][2].update(resolvedProvider="acp-loop-fixture"))
+        self.assert_loses_evidence("completeEventHistory", lambda e: e.update(eventsComplete=None))
+        self.assert_loses_evidence("noFallback", lambda e: e["events"][e["parent"]].append(event("provider/modelFallback", 901)))
+        self.assert_loses_evidence("noUnexpectedThreads", lambda e: e.update(threadCount=9))
+        self.assert_loses_evidence("appliedPermission-0", lambda e: e["events"][e["parent"]][0]["data"]["execution"].update(permissionMode="auto"))
+
+    def test_conflicting_worker_terminals_leave_provider_refusal_unknown(self):
+        evidence = valid_evidence()
+        call = evidence["calls"][0]
+        rows = evidence["events"][call["childThreadId"]]
+        request = "fixture-worker-request"
+        rows[0]["data"]["requestId"] = request
+        rows[2:] = [event("turn/input/accepted", 15, clientRequestId=request),
+                    event("provider/error", 20, errorInfo={"httpStatusCode": 403}),
+                    event("turn/completed", 30, status="failed")]
+        call["attemptEvidence"] = {"completion": {"kind": "failed", "at": 30,
+            "requestId": request, "turnId": "turn-fixture-1"}}
+        self.assertIn("providerAccess", assess(evidence)["missingEvidence"])
+
+        rows.append(event("turn/completed", 31, status="completed"))
+        result = assess(evidence)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertNotIn("providerAccess", result["missingEvidence"])
+        self.assertIn("providerAccessAttribution", result["missingEvidence"])
 
     def test_parent_confirmation_must_come_from_successful_advance(self):
         evidence = valid_evidence()
         parent = evidence["events"][evidence["parent"]]
         run = evidence["runs"][-1]["id"]
-        self.assertIsNotNone(parent_archive_receipt(parent, run, strict=True))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][-2]["data"]["item"].pop("aggregatedOutput"))
-        self.assert_rejected(lambda e: e["events"][e["parent"]][-2]["data"]["item"].update(
-            command="bb openspec-loop status " + run))
-        self.assert_rejected(lambda e: e.update(archiveArtifacts=False))
+        self.assertIsNotNone(parent_archive_receipt(parent, evidence["runs"][-1], evidence["parent"]))
+        self.assert_loses_evidence("parentConfirmedBeforeObserver",
+                                  lambda e: e["events"][e["parent"]][-2]["data"]["item"].pop("aggregatedOutput"))
+        self.assert_loses_evidence("parentConfirmedBeforeObserver", lambda e:
+            e["events"][e["parent"]][-2]["data"]["item"].update(command="bb openspec-loop status " + run))
+        self.assert_loses_evidence("archiveArtifactsAndCanonicalSpec", lambda e: e.update(archiveArtifacts=False))
+
+    def test_exact_advance_and_archive_receipt_require_typed_command_success(self):
+        for status, exit_code in (("completed", 0), ("interrupted", None), ("completed", None),
+                                  ("interrupted", 0), ("completed", False), ("completed", 1)):
+            with self.subTest(status=status, exit_code=exit_code):
+                evidence = valid_evidence()
+                parent = evidence["parent"]
+                rows = evidence["events"][parent]
+                item = rows[-2]["data"]["item"]
+                item["status"] = status
+                if exit_code is None:
+                    item.pop("exitCode")
+                else:
+                    item["exitCode"] = exit_code
+                expected = status == "completed" and type(exit_code) is int and exit_code == 0
+                self.assertEqual(parent_archive_receipt(rows, evidence["runs"][-1], parent) is not None, expected)
+                assertions = assess(evidence)["assertions"]
+                self.assertIs(assertions["parentConfirmedBeforeObserver"], expected)
+                self.assertIs(assertions["parentAdvancesEachExactCompletedRun"], expected)
 
     def test_terminal_blocker_is_observed_even_when_downstream_outputs_cannot_exist(self):
         evidence = valid_evidence(revision=True)
         command_event = evidence["events"][evidence["parent"]][-2]["data"]["item"]
         command_event["aggregatedOutput"] = json.dumps({
-            "workflowId": evidence["runs"][-1]["id"], "disposition": "pending", "checkoutReleased": False,
+            "runId": evidence["runs"][-1]["id"], "disposition": "pending", "checkoutReleased": False,
             "settlement": "Unresolved automatic retry"})
         threads = [{"id": evidence["parent"], "status": "idle", "queuedWork": "none", "hasPendingInteraction": False,
                     "activity": {"activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activeWorkflowCount": 0}}]
@@ -229,6 +302,64 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
         threads[0]["activity"]["activeBackgroundCommandCount"] = 1
         self.assertFalse(terminal_settlement_blocker(evidence, threads, True))
+
+    def test_later_archive_release_supersedes_the_prior_advance_refusal(self):
+        evidence = valid_evidence()
+        parent, archive = evidence["parent"], evidence["runs"][-1]
+        rows = evidence["events"][parent]
+        threads = [{"id": parent, "status": "idle", "queuedWork": "none", "hasPendingInteraction": False,
+                    "activity": {"activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activeWorkflowCount": 0}}]
+        previous_end = next(row for row in rows if row["type"] == "turn/completed" and row["createdAt"] == 320)
+        previous_end.update(createdAt=337, seq=337)
+        turn = previous_end["scope"]["turnId"]
+        release = rows[-2]
+        refusal = command(release["data"]["item"]["command"], 335, turn)
+        item = refusal["data"]["item"]
+        start = event("item/started", 333, turn, item={**item, "status": "pending"})
+        item.update(exitCode=1, aggregatedOutput='{"error":"Fixture advance refused"}')
+        start["data"]["item"].pop("exitCode")
+        rows.extend([start, refusal])
+        rows.remove(release)
+        rows.sort(key=lambda row: row["seq"])
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        refusals = public_outcome_evidence(evidence)["parentRefusals"]
+        self.assertEqual(len(refusals), 1)
+        rows.insert(-1, release)
+        release_item = release["data"]["item"]
+        output = release_item["aggregatedOutput"]
+        release_item["aggregatedOutput"] = json.dumps({"runId": "loop_fixture_other", **evidence["final"]})
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        release_item["aggregatedOutput"] = output + "\n" + json.dumps({"runId": archive["id"],
+            "disposition": "pending", "checkoutReleased": False})
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        release_item["aggregatedOutput"] = output
+        duplicate = copy.deepcopy(release)
+        duplicate.update(createdAt=361, seq=361)
+        duplicate["data"]["item"].update(exitCode=1, aggregatedOutput="{}")
+        rows.insert(-1, duplicate)
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        rows.remove(duplicate)
+
+        release_item["aggregatedOutput"] = json.dumps({"runId": archive["id"], "disposition": "pending",
+            "checkoutReleased": False, "settling": {"run": archive["id"], "since": archive["finishedAt"]}})
+        self.assertFalse(terminal_settlement_blocker(evidence, threads, True))
+        self.assertIsNone(parent_archive_receipt(rows, archive, parent))
+        self.assertEqual(public_outcome_evidence(evidence)["parentRefusals"], refusals)
+        release_item["aggregatedOutput"] = output
+
+        self.assertIs(parent_archive_receipt(rows, archive, parent)["checkoutReleased"], True)
+        self.assertEqual(public_outcome_evidence(evidence)["parentRefusals"], refusals)
+        evidence["terminalBlocker"] = terminal_settlement_blocker(evidence, threads, True)
+        self.assertEqual(assess(evidence)["status"], "inconclusive")
+
+        later = command(release_item["command"], 370, release["scope"]["turnId"])
+        later["data"]["item"].update(aggregatedOutput=json.dumps({"runId": archive["id"],
+            "disposition": "pending", "checkoutReleased": False, "settlement": "Unresolved worker settlement"}))
+        rows.insert(-1, later)
+        self.assertTrue(terminal_settlement_blocker(evidence, threads, True))
 
     def test_verification_timing_uses_accepted_loop_timestamp(self):
         evidence = valid_evidence()
@@ -240,12 +371,12 @@ class EvidenceTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
-    def test_durable_acceptance_read_binds_existing_stock_identity_without_reconciliation(self):
+    def test_durable_acceptance_read_binds_exact_attempt_without_reconciliation(self):
         evidence = valid_evidence()
         call = evidence["calls"][2]
         witness = evidence["acceptances"].pop(call["id"])
         entry = {name: witness[name] for name in ("run", "phase", "child", "attempt", "call", "fingerprint", "result")}
-        record = {"id": witness["handoff"], "acceptances": [entry], "checks": entry["result"]["checks"],
+        record = {"id": witness["handoff"], "owner": evidence["parent"], "acceptances": [entry], "checks": entry["result"]["checks"],
                   "evidence": {"Verify": entry}, "latest": {**entry, "at": witness["acceptedAt"]}}
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -254,8 +385,16 @@ class BoundaryTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 db.execute("CREATE TABLE workflow_handoffs(body TEXT)")
                 db.execute("INSERT INTO workflow_handoffs(body) VALUES (?)", (json.dumps(record),))
+            from bb_test_instance import DisposableBB
             instance = SimpleNamespace(root=root)
-            self.assertEqual(capture_acceptances(instance, evidence), {call["id"]: witness})
+            instance.loop_records = lambda owner: DisposableBB.loop_records(instance, owner)
+            self.assertEqual(capture_acceptances(instance, evidence),
+                             {call["id"]: {**witness, "continuationGranted": False}})
+            record["request"] = {"continuePhases": True}
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE workflow_handoffs SET body=?", (json.dumps(record),))
+            self.assertEqual(capture_acceptances(instance, evidence),
+                             {call["id"]: {**witness, "continuationGranted": True}})
             entry.update(child="thr_fixture_foreign")
             with sqlite3.connect(path) as db:
                 db.execute("UPDATE workflow_handoffs SET body=?", (json.dumps(record),))
@@ -305,7 +444,39 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn(internal, text)
 
     def test_revision_driver_stops_at_gate_without_answer_resume_or_status(self):
-        observed = valid_evidence(revision=True)
+        self.check_native_driver()
+
+    def test_revision_driver_waits_for_inflight_receipt_at_owner_gate(self):
+        self.check_native_driver(receipt="sending")
+
+    def test_revision_driver_reads_receipt_saved_during_parent_history_read(self):
+        self.check_native_driver(receipt="before-claim")
+
+    def test_brief_driver_waits_for_parent_history_to_reach_archive_receipt(self):
+        self.check_native_driver(brief=True)
+
+    def check_native_driver(self, *, receipt=None, brief=False):
+        observed = valid_evidence(revision=not brief)
+        delivery = None
+        if brief:
+            add_notice_receipts(observed)
+            delivery = Mock(timeout_limit=480, parent_turn_limit=10)
+            delivery.assignment.return_value = assignment()
+            delivery.finished_without_workflow.return_value = False
+            delivery.assess.side_effect = lambda evidence, base: base
+        elif receipt:
+            add_notice_receipts(observed)
+            pending = copy.deepcopy(observed)
+            attempt = pending["calls"][-1]["attemptEvidence"]
+            if receipt == "sending":
+                pending["runs"][-1]["notificationOutcome"] = "sending"
+                attempt["notice"] = {"state": "sending", "at": 135}
+            else:
+                pending["runs"][-1]["notificationOutcome"] = None
+                del attempt["notice"]
+        else:
+            for call in observed["calls"]:
+                call["attemptEvidence"] = {"workerId": call["childThreadId"]}
         with tempfile.TemporaryDirectory() as root:
             calls = []
             sent = False
@@ -325,32 +496,59 @@ class BoundaryTests(unittest.TestCase):
                     return [] if sent else [{"id": "fixture-assignment"}]
                 if args[:3] == ("thread", "queue", "send"):
                     sent = True
-                if args[:2] == ("workflows", "list"):
-                    return observed["runs"]
                 if args[:2] == ("thread", "list"):
                     return [{"id": thread, "status": "idle", "queuedWork": "none", "hasPendingInteraction": False}
                             for thread in observed["events"]]
-                if args[:2] in (("thread", "stop"), ("workflows", "stop"), ("plugin", "config"), ("plugin", "enable")):
+                if args[:2] in (("thread", "stop"), ("plugin", "enable")):
                     return {}
                 if args[:3] != ("thread", "queue", "send"):
                     self.fail(f"Unexpected driver command {args[:2]}")
 
-            def history(run_id, **kwargs):
-                return [dict(type="run", **next(run for run in observed["runs"] if run["id"] == run_id)),
-                        *[dict(type="call", **call) for call in observed["calls"] if call["runId"] == run_id]]
+            parent_reads = 0
+            def journal(instance, parent):
+                # A pre-claim snapshot becomes current with the gate history.
+                # An in-flight reply lands one observation later.
+                available_after = 3 if receipt == "sending" else 2
+                snapshot = pending if receipt and parent_reads < available_after else observed
+                return snapshot["runs"], snapshot["calls"]
 
-            instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project", machine={"id": "fixture-machine"},
-                bb=bb, thread_events=lambda t: observed["events"][t], history=history)
-            with patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare", return_value="fixture-source"), patch(
+            def thread_events(thread):
+                nonlocal parent_reads
+                rows = observed["events"][thread]
+                if thread == observed["parent"]:
+                    parent_reads += 1
+                    if parent_reads == 1:
+                        # Brief delivery initially looks idle after Verify, before the Archive notice.
+                        return rows[:-5] if brief else rows[:-2]
+                return rows
+
+            instance = SimpleNamespace(root=Path(root), checkout=Path(root), project_id="fixture-project",
+                machine={"id": "fixture-machine"}, bb=bb, thread_events=thread_events)
+            with patch("bb_live_revision.native_phase_rows", side_effect=journal), patch("bb_live_revision.preflight", return_value=None), patch("bb_live_revision.prepare"), patch(
                 "bb_live_revision.effective_selections", side_effect=lambda i, t, e: observed["effective"][t]), patch(
                 "bb_trial.fixture_events", return_value=observed["fault"]), patch(
                 "bb_live_revision.capture_acceptances", return_value=observed["acceptances"]), patch(
-                "bb_live_revision.time.sleep", side_effect=AssertionError("Unexpected polling past owner gate")):
+                "bb_trial_evidence.phase_observation"), patch("bb_trial.greeting_outputs"), patch(
+                "bb_live_revision.time.sleep") as waits:
                 report = {}
-                run_live_revision(instance, report, timeout=3)
-            self.assertEqual(report["status"], "blocked", report)
-            self.assertEqual(report["live"]["stopReason"], "owner-decision-required")
+                run_live_revision(instance, report, timeout=3, delivery=delivery)
+            if brief:
+                self.assertEqual(parent_reads, 2)
+                for check in ("completionNoticeAttribution", "parentConfirmedBeforeObserver",
+                              "confirmedArchive", "checkoutReleased"):
+                    self.assertTrue(report["live"]["assertions"][check], check)
+                self.assertEqual(report["live"]["interventionCount"], 0)
+            elif receipt:
+                self.assertEqual(report["status"], "blocked", report)
+                self.assertTrue(report["live"]["assertions"]["completionNoticeAttribution"])
+                self.assertEqual(report["live"]["interventionCount"], 0)
+            else:
+                waits.assert_called_once_with(.25)
+                self.assertEqual(report["status"], "inconclusive", report)
+            if not brief:
+                self.assertEqual(report["live"]["stopReason"], "owner-decision-required")
+                self.assertTrue(report["live"]["assertions"]["unansweredOwnerDecisionHeld"])
             self.assertEqual(sum(c[:3] == ("thread", "queue", "send") for c in calls), 1)
             self.assertFalse(any(c[0] == "openspec-loop" or c[:2] == ("thread", "tell") for c in calls))
-            self.assertEqual(sum(c[:2] == ("thread", "stop") for c in calls), 3)
-            self.assertEqual(sum(c[:2] == ("workflows", "stop") for c in calls), 2)
+            self.assertEqual(sum(c[:2] == ("thread", "stop") for c in calls), len(observed["events"]))
+            self.assertFalse(any(c[0] == "workflows" for c in calls))

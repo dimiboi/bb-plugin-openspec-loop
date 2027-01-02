@@ -9,13 +9,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import Database from "better-sqlite3";
-import { sameAssessment } from "../src/host-contract.ts";
+import { sameAssessment, type Evidence } from "../src/host-contract.ts";
 import { archiveDestination, checkGate, prepareIntent, reconcile, reviewPlan, assessNative } from "../src/native-closeout.ts";
 import { loop } from "../src/loop.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { stockCli } from "../src/stock.ts";
+import { currentExecution, executionPrompt, workerMetadata, type LiveDispatch } from "../src/execution-record.ts";
+import { bind, openHandoffs, reserveAttempt, type Record as Handoff, type Store } from "../src/handoffs.ts";
 import { fixturePhaseModels, lifecycleEvents } from "./fixtures/workflow-harness.ts";
-import { openHandoffs } from "../src/handoffs.ts";
 import { digest, mainSpecDigest, readTree, snapshot } from "../src/host-evidence.ts";
 import { command } from "../src/host-workspace.ts";
 import { workspaceEvidence } from "../src/evidence-reader.ts";
@@ -27,6 +27,28 @@ const requirement = (name: string) =>
   name +
   "\nThe application SHALL show the greeting on request.\n\n#### Scenario: Read greeting\n- **WHEN** requested\n- **THEN** a greeting appears\n";
 const greetingSpec = join("greeting", "spec.md");
+
+function archiveProof(records: Store, record: Handoff, before: Evidence): LiveDispatch {
+  return records.update(record, r => {
+    r.args.entry = "archive";
+    r.executions = [];
+    reserveAttempt(r, "Archive", { reason: "start" });
+    const e = currentExecution(r)!;
+    const workerId = "child";
+    const identity = { requestId: "spawn", turnId: "spawn-turn", startedAt: 2, providerSession: "child-session" };
+    e.dispatchedAt = 1;
+    e.acknowledgedWorker = workerId;
+    e.attachment = { workerId, at: 1 };
+    e.dispatch = identity;
+    bind(r, e.id);
+    r.clearance = { before, phase: "Archive", call: e.call, child: workerId };
+    return { runId: e.id, workerId, target: { kind: "live", identity, observation: { kind: "observed", facts: {
+      ...identity, requested: 1, started: 2, accepted: 3, original: true,
+      identifiedStart: true, identifiedAcceptance: true,
+    } } } };
+  });
+}
+
 async function fixture(t: TestContext, store = false, populated = true, existingGreeting = false, prepare = prepareIntent) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "loop-fixture-")));
   t.after(() => rm(root, { force: true, recursive: true }));
@@ -89,9 +111,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     skills: {},
   };
   const { record } = records.create(target, { change }, fixturePhaseModels);
-  records.update(record, (r) => {
-    r.clearance = { before: evidence, phase: "Archive", call: "call", child: "child" };
-  });
+  const proof = archiveProof(records, record, evidence);
   let count = 0;
   const launch = (
     intercept?: (args: string[], environment: NodeJS.ProcessEnv) => void,
@@ -106,7 +126,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
       intent,
       (args: string[], cwd: string, environment: NodeJS.ProcessEnv) => {
         finalGate?.();
-        records.reserve(records.get(record.id), intent, 123, 0);
+        records.reserve(records.get(record.id), proof, intent, 123, 0);
         count++;
         return run(args, cwd, environment);
       },
@@ -127,6 +147,7 @@ async function fixture(t: TestContext, store = false, populated = true, existing
     db,
     records,
     id: record.id,
+    proof,
     launch,
     count: () => count,
   };
@@ -149,20 +170,37 @@ function interruptionFixture(t: TestContext) {
 function settledLoop(
   f: Awaited<ReturnType<typeof fixture>>,
   processes: (pids: number[]) => number[],
-  stockAvailable = () => true,
+  eventsAvailable = () => true,
 ) {
-  const r = f.records.get(f.id);
-  const id = r.workflowId!;
+  const before = f.records.get(f.id);
+  const r = f.records.update(before, row => {
+    row.args.entry = "archive";
+    row.executions = [];
+    reserveAttempt(row, "Archive", { reason: "start" });
+    const e = currentExecution(row)!;
+    e.permissionMode = "accept-edits";
+    e.dispatchedAt = 1;
+    e.acknowledgedWorker = "child";
+    e.attachment = { workerId: "child", at: 1 };
+    e.dispatch = { requestId: "spawn" };
+    e.completion = { kind: "completed", requestId: "spawn", turnId: "spawn-turn", at: 4 };
+    row.boundRunId = e.id;
+    row.clearance = { ...row.clearance!, call: e.call };
+    return row;
+  });
+  const e = currentExecution(r)!;
+  const metadata = workerMetadata(r, e);
   const worker = {
     id: "child", projectId: r.projectId, environmentId: r.environmentId,
-    originPluginId: "workflows", lifecycleOwnerThreadId: r.owner,
+    originPluginId: "openspec-loop", originKind: null, visibility: "hidden", providerId: e.selection.provider,
+    lifecycleOwnerThreadId: r.owner, archivedAt: 1,
     status: "idle", runtime: { displayStatus: "idle" }, hasPendingInteraction: false,
     queuedWork: "none", queuedMessageCount: 0, activeBackgroundAgentCount: 0,
     activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeWorkflowCount: 0 },
   };
   return loop({
+    pluginId: "openspec-loop",
     storage: { database: () => f.db },
-    server: { loopbackBaseUrl: "fixture" },
     hosts: { experimental_client: () => ({
       call: (method: string, input: { intent: typeof f.intent; }) => {
         if (method === "processes") return processes(input as unknown as number[]);
@@ -173,33 +211,27 @@ function settledLoop(
     }) },
     sdk: {
       system: { version: async () => ({ currentVersion: "0.52.0" }) },
+      environments: { get: async () => ({ id: r.environmentId, projectId: r.projectId, hostId: r.hostId }) },
       terminals: { list: async () => ({ sessions: [] }) },
       threads: {
-        list: async ({ archived, offset = 0 }: { archived?: boolean; offset?: number }) => archived || offset ? [] : [worker],
-        get: async () => worker,
-        experimental_listPluginMetadata: async () => ({ threads: [{
-          threadId: worker.id, metadata: { workflowWorker: 1, originThreadId: r.owner, runId: id, callId: "call" },
-        }] }),
+        list: async ({ offset = 0 }: { offset?: number }) => offset ? [] : [worker],
+        get: async ({ threadId }: { threadId: string }) => threadId === worker.id ? worker : { id: r.owner },
+        getPluginMetadata: async () => metadata,
+        experimental_listPluginMetadata: async () => ({ threads: [{ threadId: worker.id, metadata }] }),
         queue: { list: async () => [] },
         experimental_backgroundTasks: { list: async () => ({ backgroundTasks: [] }) },
         interactions: { list: async () => [] },
         events: { list: async ({ order }: { order: string }) => {
+          if (!eventsAvailable()) throw new Error("BB worker evidence unavailable");
           const events = lifecycleEvents(worker.id);
+          Object.assign(events[0].data, { originPluginId: "openspec-loop", input: [{ type: "text", text: executionPrompt(r, e) }],
+            execution: { model: e.selection.model, reasoningLevel: e.selection.reasoningLevel, permissionMode: e.permissionMode } });
           return order === "desc" ? events.slice(-1) : events;
         } },
       },
     },
-  } as unknown as BbPluginApi, (() => ({
-    history: async () => {
-      if (!stockAvailable()) throw new Error("History unavailable");
-      return {
-        run: { id, status: "succeeded", phase: "Archive", originThreadId: r.owner, projectId: r.projectId,
-          environmentId: r.environmentId, resumedFromRunId: r.predecessor, sourceHash: r.sourceHash, args: r.args },
-        calls: [{ id: "call", source: "live", status: "succeeded", phase: "Archive",
-          childThreadId: worker.id, providerRetryAttempts: 0, repairAttempts: 0 }],
-      };
-    },
-  })) as unknown as typeof stockCli);
+  } as unknown as BbPluginApi);
+
 }
 
 test("main-spec digest preserves historical Verify bytes after RPC reorders fields", async (t) => {
@@ -398,7 +430,7 @@ test("owner status rechecks a saved formatting inspection and releases both hold
     differences: [`${path} expected content ${want.content}, observed ${digest(have)}`],
   };
   f.records.finish(f.records.get(f.id), saved);
-  f.records.update(f.records.get(f.id), (r) => { r.workflowId = "terminal-workflow"; });
+  f.records.update(f.records.get(f.id), (r) => { r.boundRunId = "terminal-workflow"; });
   f.db.close();
   const db = new Database(join(f.root, "records.db"));
   t.after(() => db.close());
@@ -798,7 +830,8 @@ test("partial multi-spec write holds the physical root across reload and peer in
     skills: {},
   };
   const peer = f.records.create(peerTarget, { change: "peer-change" }, fixturePhaseModels).record;
-  f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
+  const peerProof = archiveProof(f.records, peer, f.evidence);
+  f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0);
   // Stop after the first complete native capability write, before the next file or the move.
   const copy = join(f.root, "reference");
   await cp(f.workspace.planningRoot, copy, { recursive: true });
@@ -823,6 +856,7 @@ test("partial multi-spec write holds the physical root across reload and peer in
     () =>
       reopened.reserve(
         reopened.get(peer.id),
+        peerProof,
         { ...f.intent, id: "peer-intent", workspace: peer.workspace },
         456,
         0,
@@ -844,8 +878,8 @@ test("closed gates refuse unchecked tasks, missing checks, collision and duplica
   await writeFile(tasks, "- [x] Show greeting\n");
   await mkdir(f.intent.destination, { recursive: true });
   await assert.rejects(checkGate(f.intent), /already exists/);
-  f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
-  assert.throws(() => f.records.reserve(f.records.get(f.id), f.intent, 123, 0), /already/);
+  f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0);
+  assert.throws(() => f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0), /already/);
   assert.equal(f.count(), 0);
 });
 
@@ -951,7 +985,7 @@ test("scratch native inventory includes additions, retirement and unaffected byt
 });
 test("contradictory paths and missing verified evidence remain in place until exact owner resolution", async (t) => {
   const f = await fixture(t);
-  f.records.reserve(f.records.get(f.id), f.intent, 123, 0);
+  f.records.reserve(f.records.get(f.id), f.proof, f.intent, 123, 0);
   await mkdir(dirname(f.intent.destination));
   await cp(f.workspace.changeDir, f.intent.destination, { recursive: true });
   const initial = await readTree(f.workspace.planningRoot);
@@ -963,14 +997,14 @@ test("contradictory paths and missing verified evidence remain in place until ex
   f.records.finish(f.records.get(f.id), r);
   assert.throws(() => f.records.resolve(f.records.get(f.id), f.intent.id, "stale-observation"), /must match/);
   f.records.update(f.records.get(f.id), (record) => {
-    record.workflowId = "terminal-workflow";
+    record.boundRunId = "terminal-workflow";
   });
-  let stockAvailable = true;
-  const api = settledLoop(f, () => [], () => stockAvailable);
+  let eventsAvailable = true;
+  const api = settledLoop(f, () => [], () => eventsAvailable);
   const unresolved = await api.status("parent", f.id);
   assert.equal(unresolved?.disposition, "inspection");
   assert.equal(unresolved?.inspectionReason, r.differences[0]);
-  assert.equal(unresolved?.stockStatus, "succeeded");
+  assert.equal(unresolved?.execution?.state, "completed");
   const changed = join(f.specs, "unchanged.txt");
   await writeFile(changed, "Owner inspection in progress\n");
   await assert.rejects(api.resolve("parent", f.id, f.intent.id, r.observation), /disk changed/);
@@ -979,12 +1013,12 @@ test("contradictory paths and missing verified evidence remain in place until ex
   await writeFile(changed, "keep\n");
   const resolved = await api.resolve("parent", f.id, f.intent.id, r.observation);
   assert.equal(resolved?.disposition, "owner-resolved");
-  assert.equal(resolved?.stockStatus, "succeeded");
+  assert.equal(resolved?.execution?.state, "completed");
   assert.equal(resolved?.outcome, undefined);
   assert.deepEqual(await api.resolve("parent", f.id, f.intent.id, r.observation), resolved);
-  stockAvailable = false;
+  eventsAvailable = false;
   const unavailable = await api.status("parent", f.id);
-  assert.equal(unavailable?.stockStatus, "unavailable");
+  assert.equal(unavailable?.execution?.state, "completed");
   assert.equal(unavailable?.disposition, "owner-resolved");
   assert.deepEqual(unavailable?.inspection, r);
   assert.equal(f.records.get(f.id).closed, true);
@@ -1176,8 +1210,8 @@ test("standalone archive remains fenced across launcher interruption", {
         await realpath(staged);
         assert.ok(running(pid));
         if (boundary !== "before authorization") {
-          f.records.reserve(f.records.get(f.id), f.intent, pid, 0);
-          f.records.update(f.records.get(f.id), r => { r.workflowId = "terminal"; });
+          f.records.reserve(f.records.get(f.id), f.proof, f.intent, pid, 0);
+          f.records.update(f.records.get(f.id), r => { r.boundRunId = "terminal"; });
         }
         if (boundary === "after release") {
           await writeFile(grant, "authorized");
@@ -1208,7 +1242,7 @@ test("standalone archive remains fenced across launcher interruption", {
           await waitForProcessExit(pid);
           const observed = await api.resume("parent", f.id);
           assert.equal(observed?.disposition, "inspection");
-          assert.equal(observed?.workflowId, "terminal");
+          assert.ok(observed?.runId.startsWith("loop_"));
           assert.equal(observed?.checkoutReleased, false);
           assert.equal(f.records.get(f.id).intent?.id, f.intent.id);
         }

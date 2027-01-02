@@ -18,19 +18,20 @@ For plugin usage, start with the [README](README.md). To change Loop, review the
 | --- | --- |
 | [`server.ts`](server.ts) | Registers the CLI and the worker-only phase tool with BB, and connects server-side coordinator dependencies. |
 | [`host.ts`](host.ts) | Handles workspace-host RPC for intake, snapshots, skill and path identity, native review and closeout, permissions and process checks. |
-| [`src/loop.ts`](src/loop.ts) and [`src/handoffs.ts`](src/handoffs.ts) | Coordinate handoffs, phase clearance, evidence, settlement and durable claims. |
-| [`src/workflow.ts`](src/workflow.ts) and [`src/stock.ts`](src/stock.ts) | Define assignments and verdict routing and integrate with stock Workflows. |
+| [`src/loop.ts`](src/loop.ts), [`src/decisions.ts`](src/decisions.ts) and [`src/handoffs.ts`](src/handoffs.ts) | Coordinate handoffs, decision authority and resume, phase clearance, evidence, settlement and durable claims. |
+| [`src/transition-policy.ts`](src/transition-policy.ts) | Holds the pure row facts that let a completed phase reserve, dispatch or clear its successor, and the status projection of a delivery's grant. [`tests/transition-policy.test.ts`](tests/transition-policy.test.ts) pins each fact and the compare-and-swap ignore list. |
+| [`src/assignment.ts`](src/assignment.ts), [`src/phase-execution.ts`](src/phase-execution.ts) and [`src/execution-record.ts`](src/execution-record.ts) | Define one assignment per attempt, dispatch and attach BB workers, and retain exact execution evidence. |
 | [`src/cli.ts`](src/cli.ts) | Parse parent commands and render CLI errors. |
 | [`src/worker-settlement.ts`](src/worker-settlement.ts) and [`src/host-detached.ts`](src/host-detached.ts) | Check worker activity, retries and detached processes before releasing claims. |
 | [`app.tsx`](app.tsx) and [`src/phase-preferences.ts`](src/phase-preferences.ts) | Configure phase preferences and resolve worker selections. |
 | [`src/host-workspace.ts`](src/host-workspace.ts), [`src/host-evidence.ts`](src/host-evidence.ts) and [`src/native-closeout.ts`](src/native-closeout.ts) | Pin workspace identity, collect Git and file evidence, and assess native review and archive. |
 | [`skills/openspec-loop/SKILL.md`](skills/openspec-loop/SKILL.md) and [`archive.mjs`](skills/openspec-loop/archive.mjs) | Provide executable parent instructions and the foreground helper that obtains authorization for native OpenSpec archive. |
 
-The [canonical OpenSpec spec](openspec/specs/openspec-change-loop/spec.md) owns the requirements and scenarios. The guides explain the operator paths and link to governing requirements. When behavior changes, update the applicable guides and requirement links along with the canonical spec. Keep the [CLI reference](docs/reference/cli.md) aligned with the registered usage and argument handling, [Status JSON](docs/reference/status.md) aligned with `report` in `src/loop.ts`, and [Phases and outcomes](docs/reference/phases.md) aligned with the workflow and phase skills. The [docs drift test](tests/docs.test.ts) checks usages, report keys, relative links and spec coverage. Check field meanings, nullability and verdict rules against the source when changing them.
+The canonical OpenSpec specs for [Loop delivery](openspec/specs/openspec-change-loop/spec.md) and [BB test trials](openspec/specs/bb-test-trials/spec.md) own the requirements and scenarios. The guides explain the operator paths and link to governing requirements. When behavior changes, update the applicable guides and requirement links along with the canonical spec. Keep the [CLI reference](docs/reference/cli.md) aligned with the registered usage and argument handling, [Status JSON](docs/reference/status.md) aligned with `report` in `src/loop.ts`, and [Phases and outcomes](docs/reference/phases.md) aligned with assignments and phase skills. The [docs drift test](tests/docs.test.ts) checks usages, report keys, relative links and spec coverage. Check field meanings, nullability and verdict rules against the source when changing them.
 
 ## Test environment
 
-Select the Node version pinned in [`.node-version`](.node-version) with your version manager. Put it first on the `PATH` inherited by npm, Python and their children. The stock runner resolves `node` when Python loads the script. Use `npm ci` with the lockfile when installation is needed. From the checkout or disposable copy where checks will run, verify the runtime and smoke-test its dependencies.
+Select the Node version pinned in [`.node-version`](.node-version) with your version manager. Put it first on the `PATH` inherited by npm, Python and their children. The disposable harness resolves `node` when Python loads the script. Use `npm ci` with the lockfile when installation is needed. From the checkout or disposable copy where checks will run, verify the runtime and smoke-test its dependencies.
 
 ```sh
 test "$(node --version)" = "v$(cat .node-version)"
@@ -47,39 +48,40 @@ New BB worktrees run [`.bb-env-setup.sh`](.bb-env-setup.sh), which installs the 
 
 ### Start with a focused check
 
-For documentation, run the first command. For coordinator changes, pick the relevant test file. For packaged behavior, choose a case from the stock runner.
+For documentation, run the first command. For coordinator or executor changes, choose a relevant test file. For packaged Review or Archive recovery, run the disposable control with BB 0.52.0.
 
 ```sh
 node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/docs.test.ts
-node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/lifecycle.test.ts
-npm run test:stock -- --help
-npm run test:stock -- --case fresh
+node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/decision-cli.test.ts tests/assignments.test.ts
+node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/phase-execution.test.ts
+sh tests/pinned-node.sh python3 tests/review-integration.py --case review
+sh tests/pinned-node.sh python3 tests/review-integration.py --case matching
 ```
 
-The `fresh` case exercises packaged prompt delivery and the clean lifecycle, including the saved Loop outcome that advances the next one-phase run. Coordinator tests use the three-destination outcome contract and saved-acceptance transitions. Select a different case when it better matches the change. The stock harness uses a disposable BB server and host with separate storage and a deterministic ACP provider. It exercises the installed parent skill, CLI, worker skill reads, stock history and native closeout. On SIGTERM, for example from `timeout`, or SIGINT, the harness and the contributor trial stop their disposable server and host and remove their scratch folder. Set `BB_APP_PACKAGE` to the local bb-app package directory if the harness cannot infer it from `BB_CLI`.
-
-When the full stock matrix runs longer than an agent's foreground command limit, run each case in the foreground with `npm run test:stock -- --case <name>`. `npm run test:stock -- --help` lists the cases.
+The packaged control installs the source copy on a private BB server and host with Workflows disabled and uses a deterministic ACP provider. Review checks the accepted result and exact parent notice. The Archive controls cover a dropped helper reply with matching disk evidence, a conflicting observation or owner stop. They count native invocations and check teardown. Set `BB_APP_PACKAGE` to the local full bb-app package directory if the harness cannot infer it from `BB_CLI`. Scope both variables to the disposable test command.
 
 ### Reproduce hosted checks
 
 The [workflow](.github/workflows/verify.yml) uses clean Linux runners with the pinned Node version, BB 0.52.0 and standalone OpenSpec 2.3.0. The [job runner](.github/verify.sh) maps each check name to its commands. [`tests/pinned-node.sh`](tests/pinned-node.sh) places the pinned Node first on PATH.
 
+The [CI wrapper](.github/verify-isolated.sh) runs each hosted check as the runner user in a private Linux PID namespace with its own `/proc`. This keeps unrelated runner services out of the detached process scan. `docker-init` adopts orphaned test processes as PID 1 so Loop can still detect them. Local commands use the caller's process namespace.
+
 | Required checks | Local equivalent |
 | --- | --- |
 | `checklist` | `bash .github/verify.sh checklist` runs unit tests, typecheck, plugin type checks, archived docs, plugin build and strict OpenSpec validation. |
-| `stock-*` | `npm run test:stock` runs the full matrix locally. CI runs one job per case. |
+| `stock-*` | The existing hosted job names run the [packaged delivery matrix](docs/contributor-trials.md#packaged-delivery-matrix). Additional controls cover Review, lost replies, competing decisions, Stop, late denial and launch recovery. |
 | `harness` | `npm run test:harness` runs the Python harness tests. |
-| `trial-*` | [Deterministic contributor trials](docs/contributor-trials.md#deterministic-trials) cover the greeting, brief delivery, guidance, three revision cases and stock correction. |
+| `trial-*` | [Deterministic contributor trials](docs/contributor-trials.md#deterministic-trials) cover granted and explicit greeting deliveries, [rendered history and Workflows coexistence](docs/contributor-trials.md#rendered-deliveries), brief delivery, guidance, [revision and repair variants](docs/contributor-trials.md#plan-revision), [composer decisions](docs/contributor-trials.md#composer-decisions) and same-call validation. |
 | **Repository verification** | GitHub requires every matrix job to pass before this aggregate check passes. |
 
-The archived docs check (`npm run test:docs:archived`) runs on a scratch copy after archiving each active change there. This checks links against the resulting canonical specs without modifying the checkout. Keep the matrix in sync with `npm run test:stock -- --help` and coordinate check renames with branch protection before changing the workflow.
+The archived docs check (`npm run test:docs:archived`) runs on a scratch copy after archiving each active change there. This checks links against the resulting canonical specs without modifying the checkout. Keep the hosted job names and required aggregate check in sync with branch protection.
 
 ### Verification timing
 
 Measure both intervals from the start of the first independent Verify call. The first ends when Loop first accepts an actionable finding. The second ends when Loop accepts a clean Verify after the final candidate's agreed checks.
 
-After clean Verify acceptance or the end of the run, use the run record to report both intervals. Mark the finding milestone as absent if the record shows no accepted actionable finding. Mark final acceptance as not reached if the run ends without it. Mark a duration as unavailable if a required timestamp is missing. Report individual command durations and overlapping work separately.
+After clean Verify acceptance or the end of the run, use the run record to report both intervals. Mark the finding milestone as absent if the record shows no accepted actionable finding. Mark final acceptance as not reached if the run ends without it. Mark a duration as unavailable if a required timestamp is missing. Report individual command durations and overlapping work separately. For greeting and revision controls, inspect [`verifyTiming` in the local trial report](docs/contributor-trials.md#verification-timing).
 
 ## Disposable contributor trials
 
-Use the [trial guide](docs/contributor-trials.md) for individual commands, report interpretation and isolation details. Hosted checks need no provider credentials. Keep optional live trials separate and run them only when requested.
+Use the [trial guide](docs/contributor-trials.md) for available controls, report interpretation and isolation details. Hosted checks need no provider credentials. Keep optional live trials separate and run them only when requested.

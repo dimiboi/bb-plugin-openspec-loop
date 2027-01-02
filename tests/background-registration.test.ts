@@ -4,11 +4,12 @@ import Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import * as server from "../server.ts";
 
-test("the plugin registers no background service, schedule or settled listener", async (t) => {
+test("the plugin observes settlement and records teardown evidence before BB purge", async (t) => {
   assert.equal("registerBackground" in server, false);
   const db = new Database(":memory:");
   t.after(() => db.close());
   const backgroundTouched: string[] = [];
+  const rpcMethods: string[] = [];
   const bb = {
     pluginId: "openspec-loop",
     storage: {
@@ -20,7 +21,7 @@ test("the plugin registers no background service, schedule or settled listener",
         list: async () => [],
       },
     },
-    rpc: { register: () => {} },
+    rpc: { register: (contract: object) => rpcMethods.push(...Object.keys(contract)) },
     cli: { register: () => {} },
     agents: { registerTool: () => {}, configure: () => {} },
     hosts: { experimental_client: () => ({ call: async () => { throw new Error("unexpected host call"); } }) },
@@ -28,9 +29,11 @@ test("the plugin registers no background service, schedule or settled listener",
       service: () => backgroundTouched.push("service"),
       schedule: () => backgroundTouched.push("schedule"),
     },
-    events: { on: () => backgroundTouched.push("event") },
+    events: { on: (name: string) => backgroundTouched.push(name) },
+    experimental_hooks: { on: (name: string) => backgroundTouched.push(name) },
     sdk: {},
   } as unknown as BbPluginApi;
   server.default(bb);
-  assert.deepEqual(backgroundTouched, []);
+  assert.deepEqual(backgroundTouched, ["experimental_thread.settled", "thread.delete_finalize"]);
+  assert.deepEqual(rpcMethods.sort(), ["closeout", "loopDeliveryView", "loopStopRun", "readSettings", "savePreferences"]);
 });

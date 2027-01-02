@@ -1,15 +1,24 @@
+import type { Proposal } from "./decision-contract.ts";
+import type { Phase } from "./phases.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, normalize, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginInteractionCancelReason } from "@get-bb/plugin-sdk";
 import type { Selections } from "./phase-skills.ts";
 import { sameWorkspace, type Workspace, type Handoff, type Evidence, type ClaimKeys, type ProcessIdentity } from "./host-contract.ts";
-import type { History } from "./stock.ts";
 import type { ArchiveIntent, reconcile } from "./native-closeout.ts";
 import type { PhasePreferences } from "./phase-preferences.ts";
-import { workflowSource } from "./workflow.ts";
+import {
+  completedWithoutDispatch, currentExecution, neverDispatched, reserveExecution,
+  type LiveDispatch, type PhaseExecution,
+} from "./execution-record.ts";
+import { matchesPhaseDispatch, mayAdvance, mayClear, mayDispatch, type Forms, type Path } from "./transition-policy.ts";
+import type { PermissionMode } from "./workflow-selection.ts";
+
+export { matchesPhaseDispatch };
 
 export interface Request {
+  continuePhases?: boolean;
   change: string;
   checkout?: string;
   store?: string;
@@ -32,11 +41,11 @@ export interface Preparation {
   // Stale releases that cleared this preparation's way, carried onto the handoff it becomes.
   automatic?: AutomaticStep[];
 }
-export interface StaleRelease {
+interface StaleRelease {
   reason: string;
   by: string;
   at: number;
-  // The last recorded phase, kept for status once stock history is gone.
+  // The last accepted phase, kept for the stale release report.
   phase?: string | null;
 }
 // A stale claim that a start released before it could continue.
@@ -51,7 +60,29 @@ export class ClaimConflict extends Error {
   }
 }
 export class EvidenceConflict extends Error {}
-export type Outcome = Awaited<ReturnType<typeof reconcile>>;
+// The forms in which the reservation commit reports each refusing fact of the advance list. A fact the commit reported
+// before the lists were shared keeps that form, and every other fact gets the compare's conflict (`changed`).
+const reserveMoved = { stopped: "moved", closed: "moved", moved: "moved", quarantined: "quarantined" } as const;
+export const reserveForms = {
+  parent: { ...reserveMoved, otherwise: "changed" },
+  delegated: { ...reserveMoved, "not-requested": "delegation", revoked: "delegation", "no-grant": "delegation",
+    held: "delegation", deleted: "delegation", cancelled: "delegation", "not-completed": "delegation", otherwise: "changed" },
+} satisfies { [path in Path]: Forms<string> };
+// The forms of the dispatch commit. The delegation facts are raised only after the compare passes, and every other fact
+// returns nothing, which is the compare's form.
+export const dispatchCommitForms = {
+  quarantined: "quarantined", "not-requested": "delegation", revoked: "delegation", "predecessor-no-grant": "delegation",
+  "predecessor-held": "delegation", "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation",
+  "predecessor-not-completed": "delegation", otherwise: "skip",
+} satisfies Forms<string>;
+// The forms of the clearance commit: the delegation facts it checked before the lists were shared, and the compare's
+// conflict (`changed`) for every other fact.
+export const clearCommitForms = {
+  "not-requested": "delegation", revoked: "delegation", "predecessor-no-grant": "delegation", "predecessor-held": "delegation",
+  "predecessor-deleted": "delegation", "predecessor-cancelled": "delegation", "predecessor-not-completed": "delegation",
+  otherwise: "changed",
+} satisfies Forms<string>;
+type Outcome = Awaited<ReturnType<typeof reconcile>>;
 export interface OwnerDecision {
   id: string;
   kind?: "routine" | "scope" | "permission";
@@ -61,12 +92,57 @@ export interface OwnerDecision {
   planRevision: boolean;
   answer?: string;
 }
-export type Answer = OwnerDecision & { answer: string };
+export type Authority = "parent" | "human";
+export interface DecisionOpening {
+  opening: string;
+  openedAt: number;
+  endedAt?: number;
+  outcome?: "cancelled" | "interrupted" | "invalid" | "received";
+  reason?: PluginInteractionCancelReason;
+  response?: {
+    receipt: string;
+    receivedAt: number;
+    source: "composer";
+    option?: Proposal["options"][number];
+    text?: string;
+  };
+}
+export interface Interpretation { receipt?: string; opening?: string; clarification?: string; interpretation?: string }
+export type Answer = OwnerDecision & Interpretation & { answer: string; source: Authority; answeredAt: number };
+export type Operation = "continue" | "revise";
+export interface DecisionResume {
+  attempt: string;
+  decisions: string[];
+  operation: Operation;
+  afterStop?: boolean;
+}
+type DecisionLink = { run: string; attempt: string; call: string; at: number };
+export interface DecisionRecord extends OwnerDecision, Interpretation {
+  binding: string;
+  presentations?: (Proposal & { openings: DecisionOpening[] })[];
+  handoff: string;
+  run: string;
+  attempt: string;
+  call: string;
+  phase: Phase;
+  origin: "worker" | "parent" | "drift";
+  required: Authority;
+  openedAt: number;
+  elevatedAt?: number;
+  fingerprint?: string;
+  source?: Authority;
+  answeredAt?: number;
+  operation?: Operation;
+  reserved?: DecisionLink;
+  delivered?: DecisionLink;
+}
 export interface DecisionSource {
+  checkerRestart?: "Review" | "Verify";
   fromRequest?: string;
   fromBlocker?: string;
   fromReview?: string;
   interruptedWriter?: Pick<Interrupted, "phase" | "call">;
+  adoption?: { fingerprint: string; explanation?: string };
   firstBlock?: string;
   retryBlock?: string;
   question?: string;
@@ -74,12 +150,12 @@ export interface DecisionSource {
   finding?: Pick<OwnerDecision, "question" | "evidence" | "consequence">;
   evidence?: string;
 }
-export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: Acceptance; repairs: Acceptance[] } };
+export type Rechecks = { [stage in "Review" | "Verify"]?: { verdict: Acceptance; previous?: Acceptance[]; repairs: Acceptance[] } };
 export interface VerifyCheckpoint {
   fingerprint: string;
   historyDigest: string;
 }
-export interface EvidenceEntry {
+interface EvidenceEntry {
   attempt: string;
   call: string;
   acceptanceId?: string;
@@ -88,7 +164,7 @@ export interface EvidenceEntry {
   full: string;
 }
 export type EvidenceRecord = { [phase: string]: EvidenceEntry };
-export interface ReleaseStep {
+interface ReleaseStep {
   kind: "stale-release";
   reason: string;
   // The handoff or preparation that was released.
@@ -107,13 +183,14 @@ export interface Interrupted {
   grant?: Writer;
   trusted?: Evidence;
   before?: Evidence;
-  hold?: string;
+  hold?: OwnerDecision;
 }
 export interface Submission {
   handoff: string;
   attempt: string;
   entry: "review" | "revise" | "apply" | "verify" | "archive";
   verifyCheckpoint?: VerifyCheckpoint;
+  binding?: string;
   change: string;
   workspace: Workspace;
   skills: Selections;
@@ -125,44 +202,27 @@ export interface Submission {
   rechecks?: Rechecks;
   interrupted?: Interrupted;
   evidence?: EvidenceRecord;
-  intent?: string;
 }
 // The durable journal of one launch. Only the transaction that moves `reserved` to `dispatching` may send.
-// A rejected resume restores the retained predecessor record, which carries its own journal.
-export interface SubmissionJournal {
+type Reservation = { reason: "start" } | { reason: "advance"; delegated?: true } |
+  { reason: "resume"; resumeForm: "ordinary" | "verify-only" | "decision"; resumeFingerprint?: string };
+type SubmissionJournal = Reservation & {
   version: 1;
   state: "reserved" | "dispatching" | "acknowledged" | "bound";
-  attempt: string;
-  sourceHash: string;
-  reason: "start" | "resume" | "advance";
-  // Retained until the run is bound, so a crash cannot lose the previous binding.
-  predecessor?: Record;
-  checkpoint?: VerifyCheckpoint;
-  token: string;
   leaseUntil: number;
-  // The trusted run ID from the launch reply.
-  runId?: string;
-}
+};
 // How long the reserving invocation alone may dispatch.
-export const reservationLease = 60_000;
-export function reservation(r: Pick<Record, "args" | "sourceHash">, reason: SubmissionJournal["reason"],
-    predecessor?: Record): SubmissionJournal {
-  return {
-    version: 1, state: "reserved", attempt: r.args.attempt, sourceHash: r.sourceHash, reason,
-    ...(predecessor && { predecessor: JSON.parse(JSON.stringify(predecessor)) }),
-    ...(r.args.verifyCheckpoint && { checkpoint: r.args.verifyCheckpoint }),
-    token: randomUUID(), leaseUntil: Date.now() + reservationLease,
-  };
+const reservationLease = 60_000;
+
+export function reserveAttempt(r: Record, phase: Phase, reservation: Reservation) {
+  const attempt = reserveExecution(r, phase, reservation.reason === "advance" && reservation.delegated ? "delegated" : reservation.reason);
+  (r.executions ??= []).push(attempt);
+  r.submission = { ...reservation, version: 1, state: "reserved", leaseUntil: Date.now() + reservationLease };
 }
-// The shared bind step: a verified run, or an exact completion notice, binds the unbound reservation.
+
 export function bind(v: Record, runId: string) {
-  v.workflowId = runId;
-  delete v.submissionDiagnostic;
-  if (v.submission) {
-    v.submission.state = "bound";
-    v.submission.runId = runId;
-    delete v.submission.predecessor;
-  }
+  v.boundRunId = runId;
+  if (v.submission) v.submission.state = "bound";
 }
 export interface Writer {
   run: string;
@@ -173,24 +233,34 @@ export interface Writer {
   processes?: ProcessEntry[];
 }
 export interface Acceptance {
+  at?: number;
   run: string;
   attempt: string;
   call: string;
   // The first acceptance uses the call ID. A later submission needs its own reference.
   acceptanceId?: string;
-  // Retained as decision evidence after a later result became current for this call.
+  // A later blocked report kept as evidence without superseding the authoritative result.
   superseded?: true;
   child: string;
   phase: string;
   fingerprint: string;
   meaning?: string;
   result: unknown;
-  blocker?: { kind: "native-review" | "native-archive" | "decision" | "revision" | "permission" | "checker-progress"; evidence: string };
+  blocker?: PermissionBlocker |
+    { kind: "native-review" | "native-archive" | "decision" | "revision" | "checker-progress"; evidence: string };
   // Provenance for the worker view of a revision or Review decision blocker. A pending revision has no new source.
   revision?: { id: string; source?: "requested" | "blocker" | "review"; firstBlock?: string };
   pendingDecisionId?: string;
   requested?: Omit<OwnerDecision, "id" | "answer">;
   stop?: true;
+}
+export interface PermissionBlocker {
+  kind: "permission";
+  evidence: string;
+  denied?: boolean;
+  interactionId?: string;
+  worker?: string;
+  call?: string;
 }
 export interface Record {
   id: string;
@@ -202,14 +272,11 @@ export interface Record {
   request: Request;
   skills: Selections;
   args: Submission;
-  sourceHash: string;
   reservedAt: number;
   predecessor: string | null;
-  workflowId?: string;
-  submissionDiagnostic?: string;
-  // Absent on a record written before the journal existed. It is read as it always was.
+  boundRunId?: string;
   submission?: SubmissionJournal;
-  rejectedResume?: { attempt: string; diagnostic: string };
+  executions?: PhaseExecution[];
   // The exact error a worker's refused begin received. A diagnostic only: it carries no clearance, grant or verdict.
   beginRefusal?: { attempt: string; phase: string; call: string; worker: string; error: string; at: number };
   admitted: Handoff;
@@ -220,6 +287,9 @@ export interface Record {
   // The change files as first admitted, for comparison when a later revision changes the plan.
   approved?: { path: string; content: string }[];
   reviewed?: Evidence;
+  // Drift baseline while an authorized plan correction has invalidated Review.
+  revisionBaseline?: Evidence;
+  returns?: Partial<{ [phase in Phase]: { call: string; fingerprint: string; operation: Operation; work: string }[] }>;
   // The accepted clean Verify, which Archive needs in whatever attempt it continues.
   verified?: Evidence;
   checks?: string[];
@@ -232,15 +302,11 @@ export interface Record {
   closedAt?: number;
   staleRelease?: StaleRelease;
   ownerClosure?: {
+    kind: "closed" | "abandoned-unbound";
     reason?: string;
     phase: string | null;
     callId?: string | null;
-    callPhase?: string | null;
     child: string | null;
-    stockResult?: unknown;
-    stockError?: string | null;
-    callResult?: unknown;
-    callError?: string | null;
   };
   started?: boolean;
   applied?: Evidence;
@@ -248,25 +314,18 @@ export interface Record {
   latest?: Omit<Acceptance, "run"> & {
     at?: number;
   };
-  // Latest accepted verdicts and earlier verdicts referenced by decisions, newest last.
+  // Exact results and blocked resubmissions in acceptance order, retained with this handoff.
   acceptances?: Acceptance[];
   // Each checker's last findings round. `repaired` is set once a writer accepted a repair after those findings.
   progress?: { [stage in "Review" | "Verify"]?: { rounds: number; fingerprint: string; repaired: boolean } };
   evidence?: EvidenceRecord;
   automatic?: AutomaticStep[];
-  continuation?: {
-    version: 1;
-    // Consumed notices stay recognizable after binding a successor or reloading.
-    runs: string[];
-  };
   ownerStopped?: boolean;
+  delegationRevoked?: true;
   // A delivery whose outcome Loop cannot resolve. Written alone and never compared. It blocks every
   // automatic path and stale release until `restored` exact evidence lets an explicit owner resume reactivate delivery.
   quarantine?: { at: number; reason: "ambiguous-dispatch" | "conflicting-identity"; missing: string[];
     recheck: { command: string; instruction: string }; restored?: { at: number; evidence: string } };
-  // Stock cancellation Loop requested for a stopped handoff's run. A pending request holds a bounded claim (`leaseUntil`)
-  // while it is sent and becomes acknowledged when stock answers. `error` marks a failed request outstanding.
-  cancellation?: { runId: string; requestedAt: number; state?: "pending" | "acknowledged"; token?: string; leaseUntil?: number; error?: string };
   clearance?: {
     child: string;
     phase: string;
@@ -277,6 +336,7 @@ export interface Record {
     processes?: ProcessEntry[];
   };
   decision?: OwnerDecision;
+  decisions?: DecisionRecord[];
   decisionSources?: { [id: string]: DecisionSource };
   answers?: Answer[];
   inspection?: Outcome;
@@ -284,21 +344,17 @@ export interface Record {
 // Closed handoffs are deleted this long after they close.
 const retention = 30 * 24 * 60 * 60 * 1000;
 const abandoned = "Owner abandoned unbound submission. Submission outcome unknown.";
-const sourceHash = createHash("sha256").update(workflowSource).digest("hex");
-export function hasExecutionEvidence(r: Record) {
+export function isAbandoned(r: Record) {
+  return r.closed === true && r.ownerClosure?.kind === "abandoned-unbound" &&
+    r.ownerClosure.phase === null && r.ownerClosure.child === null;
+}
+
+function hasExecutionEvidence(r: Record) {
   return !!(r.clearance || r.latest ||
     r.started || r.revisedDecision || r.reviewedDecision || r.reviewed || r.applied || r.decision ||
     r.answers?.length || r.verified || r.checks?.length || r.assessed || r.intent || r.nativePid ||
     r.outcome || r.inspection || r.ownerClosure || r.writerEvidence.grants.length);
 }
-export const matches = (r: Record, h: History["run"]) =>
-  h.originThreadId === r.owner &&
-  h.projectId === r.projectId &&
-  h.environmentId === r.environmentId &&
-  h.sourceHash === r.sourceHash &&
-  h.resumedFromRunId === r.predecessor &&
-  isDeepStrictEqual(h.args, JSON.parse(JSON.stringify(r.args)));
-export const terminal = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
 export type Store = ReturnType<typeof openHandoffs>;
 export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>, onChange?: (owner: string) => void) {
   db.exec(`CREATE TABLE IF NOT EXISTS workflow_handoffs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -335,9 +391,11 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   };
   // Rows without closedAt never match, and a hold keeps its handoff.
   const prune = () => {
-    db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
-      AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)`)
-      .run(Date.now() - retention);
+    const removed = db.prepare(`DELETE FROM workflow_handoffs WHERE json_extract(body,'$.closed')=1
+      AND json_extract(body,'$.closedAt')<? AND id NOT IN (SELECT handoff FROM workflow_archive_holds)
+      RETURNING json_extract(body,'$.owner') AS owner`)
+      .all(Date.now() - retention) as { owner: string }[];
+    for (const owner of new Set(removed.map(row => row.owner))) onChange?.(owner);
     db.prepare(`DELETE FROM workflow_preparations WHERE
       (json_extract(body,'$.released')=1 AND json_extract(body,'$.releasedAt')<?)
       OR (json_extract(body,'$.promoted')=1 AND id NOT IN (SELECT id FROM workflow_handoffs))`)
@@ -349,10 +407,9 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       ON CONFLICT(host,root) DO UPDATE SET generation=generation+1`).run(r.hostId, r.workspace.planningRoot);
   const find = (id: string) => {
     const row = db
-      .prepare("SELECT body FROM workflow_handoffs WHERE id=? OR json_extract(body,'$.workflowId')=? OR " +
-        "(json_type(body,'$.continuation.runs')='array' AND EXISTS " +
-        "(SELECT 1 FROM json_each(body,'$.continuation.runs') WHERE value=?))")
-      .get(id, id, id) as { body: string } | undefined;
+      .prepare(`SELECT body FROM workflow_handoffs WHERE id=? OR EXISTS
+        (SELECT 1 FROM json_each(body,'$.executions') WHERE json_extract(value,'$.id')=?)`)
+      .get(id, id) as { body: string } | undefined;
     return row && parse(row);
   };
   const get = (id: string) => {
@@ -360,7 +417,13 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     if (!record) throw new Error("Unknown Loop handoff " + id);
     return record;
   };
-  const save = (record: Record) => write("workflow_handoffs", record.id, record.owner, JSON.stringify(record));
+  const save = (record: Record) =>
+    write("workflow_handoffs", record.id, record.owner, JSON.stringify(record));
+  const execution = (id: string) => {
+    const handoff = find(id);
+    const attempt = handoff?.executions?.find(e => e.id === id);
+    return handoff && attempt ? { handoff, attempt } : undefined;
+  };
   const archiveHold = (host: string, root: string) =>
     db.prepare("SELECT handoff,intent FROM workflow_archive_holds WHERE host=? AND root=?")
       .get(host, root) as { handoff: string; intent: string } | undefined;
@@ -457,7 +520,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
         ...target,
         id,
         request,
-        sourceHash,
         reservedAt: Date.now(),
         predecessor: null,
         writerEvidence: { grants: [] },
@@ -472,41 +534,58 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           entry: "review",
         },
       };
-      r.submission = reservation(r, "start");
+      reserveAttempt(r, "Review", { reason: "start" });
       save(r);
       if (pending) savePreparation({ ...pending, promoted: true });
       return { record: r, submit: true };
     },
   );
-  // Whole-row comparison that ignores the quarantine record, which status may write on its own.
-  function sameRow(row: Record, expected: Record) {
+  // Quarantine has operation-specific guards. Historical updates can merge worker deletion
+  // alongside notice and cleanup. matchesDispatchTarget checks deletion for the exact live action.
+  function sameRow(row: Record, expected: Record, options?: {
+    allowTeardownWitness?: boolean; allowStop?: boolean;
+  }) {
     const bare = (r: Record) => {
       const c = JSON.parse(JSON.stringify(r)) as Record;
       delete c.quarantine;
+      if (options?.allowStop) delete c.ownerStopped;
+      for (const attempt of c.executions ?? []) {
+        if (options?.allowTeardownWitness) delete attempt.deletionProof;
+        delete attempt.notice;
+        delete attempt.holdNotice;
+        delete attempt.cleanup;
+        delete attempt.workerDeleted;
+      }
       return c;
     };
     return isDeepStrictEqual(bare(row), bare(expected));
+  }
+
+  function evidenceChanged(expected: Record) {
+    return new EvidenceConflict("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
   }
   function current(expected: Record, r = get(expected.id)) {
-    if (!sameRow(r, expected))
-      throw new EvidenceConflict("Loop evidence changed concurrently for " + expected.id + ". Inspect the current handoff.");
+    if (!sameRow(r, expected)) throw evidenceChanged(expected);
     return r;
   }
-  // A row that differs from the expected record only in the owner-stop fields.
-  function sameBesidesStop(row: Record, expected: Record) {
-    const bare = (r: Record) => {
-      const c = JSON.parse(JSON.stringify(r)) as Record;
-      delete c.ownerStopped;
-      delete c.cancellation;
-      delete c.quarantine;
-      return c;
-    };
-    return isDeepStrictEqual(bare(row), bare(expected));
+
+  function samePhase(r: Record, expected: Record, proof: LiveDispatch) {
+    if (!matchesPhaseDispatch(expected, proof) || !matchesPhaseDispatch(r, proof)) return false;
+    const { dispatch, dispatchObservation } = currentExecution(r)!;
+    // Both observations agree with the fresh proof. Compare the remaining handoff inputs normally.
+    const executions = expected.executions?.map(e => e.id === proof.runId ? { ...e, dispatch, dispatchObservation } : e);
+    return sameRow(r, { ...expected, executions });
   }
-  function update<T>(expected: Record, fn: (r: Record) => T) {
+  function currentPhase(expected: Record, proof: LiveDispatch) {
+    const r = get(expected.id);
+    if (!samePhase(r, expected, proof)) throw evidenceChanged(expected);
+    return r;
+  }
+
+  function writeChecked<T>(read: () => Record, fn: (r: Record) => T) {
     return db
       .transaction(() => {
-        const r = current(expected);
+        const r = read();
         peer(r.hostId, r.workspace.planningRoot, r.id);
         const result = fn(r);
         save(r);
@@ -514,6 +593,38 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       })
       .immediate();
   }
+  function update<T>(expected: Record, fn: (r: Record) => T) {
+    return writeChecked(() => current(expected), fn);
+  }
+  function updatePhase<T>(expected: Record, proof: LiveDispatch, fn: (r: Record) => T) {
+    return writeChecked(() => currentPhase(expected, proof), fn);
+  }
+  // A new clearance. `currentPhase` holds the live dispatch on the read and fresh rows, then the policy decides on the
+  // fresh row, for the call's attempt and phase and the proof's worker, before `change` records the grant.
+  function grantClearance<T>(expected: Record, proof: LiveDispatch, input: { attempt: string; phase: string },
+    change: (r: Record) => T) {
+    return updatePhase(expected, proof, r => {
+      const refusal = mayClear(r, "clear", clearCommitForms, { input, worker: proof.workerId });
+      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + currentExecution(r)!.predecessor);
+      if (refusal) throw evidenceChanged(expected);
+      return change(r);
+    });
+  }
+  // The advance reservation. An advance acts only on the completed run it was authorized for: a stop or successor
+  // that landed meanwhile wins. The policy decides on the fresh row, after the compare, before `change` reserves the
+  // successor.
+  function reserveAdvance<T>(expected: Record, run: string, by: Path, acceptance: Acceptance, change: (r: Record) => T) {
+    return update(expected, r => {
+      const refusal = mayAdvance(r, run, by, "reserve", reserveForms[by], acceptance);
+      if (refusal?.form === "moved")
+        throw new Error("Cannot advance handoff " + r.id + ": it was stopped or already moved past run " + run + ".");
+      if (refusal?.form === "quarantined") throw new Error("The Loop attempt is quarantined.");
+      if (refusal?.form === "delegation") throw new EvidenceConflict("No current delegation from " + run);
+      if (refusal) throw evidenceChanged(expected);
+      return change(r);
+    });
+  }
+
   // Release and resolve advance a counter that deleting handoffs never lowers.
   // A completed peer therefore invalidates a concurrent gate even after its
   // exclusive hold is released and its row is pruned.
@@ -525,6 +636,20 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
   return {
     get,
     find,
+    execution,
+    executionForWorker(workerId: string) {
+      const rows = db.prepare(`SELECT json_extract(value,'$.id') AS id
+        FROM workflow_handoffs, json_each(body,'$.executions')
+        WHERE json_extract(value,'$.attachment.workerId')=? LIMIT 2`).all(workerId) as { id: string }[];
+      if (rows.length > 1) throw new EvidenceConflict("Conflicting Loop attachments for worker " + workerId);
+      return rows[0] && execution(rows[0].id);
+    },
+    updateExecution: db.transaction((runId: string, change: (r: Record, e: PhaseExecution) => boolean) => {
+      const row = execution(runId);
+      if (!row || !change(row.handoff, row.attempt)) return undefined;
+      save(row.handoff);
+      return row;
+    }).immediate,
     preparation,
     preparations,
     activePreparation: (owner: string) => activePreparations().find(p => p.owner === owner),
@@ -568,10 +693,10 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       }
       return p;
     }).immediate,
-    // Closes another parent's handoff after a history-free proof. No closeout happened, so the root generation stays.
+    // Closes a deleted parent's handoff after settlement. No closeout happened, so the root generation stays.
     staleRelease: db.transaction((expected: Record, by: string, reason: string) => {
       const row = find(expected.id);
-      if (!row || row.closed || row.intent || row.quarantine || !sameRow(row, expected) ||
+      if (!row || row.closed || row.intent || row.quarantine || !sameRow(row, expected, { allowTeardownWitness: true }) ||
           archiveHold(row.hostId, row.workspace.planningRoot)?.handoff === row.id) return;
       row.closed = true;
       row.closedAt = Date.now();
@@ -590,11 +715,6 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       advance(p);
       return p;
     }).immediate,
-    completed(id: string) {
-      const row = db.prepare(`SELECT body FROM workflow_handoffs
-        WHERE EXISTS (SELECT 1 FROM json_each(body,'$.continuation.runs') WHERE value=?)`).get(id) as { body: string } | undefined;
-      return row && parse(row);
-    },
     open: openRows,
     // What one owner still holds: its open handoffs and active preparations.
     held: (owner: string) => ({
@@ -605,30 +725,34 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     // `lenient` also accepts a row that only gained an owner stop since `expected` was read, so a late run still binds.
     submission: db.transaction((expected: Record, change: (r: Record) => Record | void, lenient = false) => {
       const row = get(expected.id);
-      if (row.closed || row.workflowId || row.args.attempt !== expected.args.attempt ||
-          !(lenient ? sameBesidesStop(row, expected) : sameRow(row, expected))) return row;
+      if (row.closed || row.boundRunId || row.args.attempt !== expected.args.attempt ||
+          !sameRow(row, expected, { allowStop: lenient })) return row;
       const next = change(row) ?? row;
       save(next);
       return next;
     }).immediate,
     // The one transaction that may lead to a launch. Only the exact reserved record moves to dispatching.
     // A recovering resume passes `expired` and wins only after the reserver's lease ran out.
-    dispatch: db.transaction((expected: Record, expired = false) => {
+    dispatch: db.transaction((expected: Record, expired = false, permissionMode?: PermissionMode) => {
       const row = get(expected.id);
-      if (row.quarantine) throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine.reason + "). Nothing is dispatched.");
-      if (row.closed || row.ownerStopped || row.workflowId || row.submission?.state !== "reserved" ||
-          !sameRow(row, expected) ||
-          (expired && row.submission.leaseUntil > Date.now())) return undefined;
-      row.submission.state = "dispatching";
-      save(row);
-      return row;
-    }).immediate,
-    // Saves the trusted launch reply before any history read.
-    acknowledge: db.transaction((expected: Record, runId: string) => {
-      const row = get(expected.id);
-      if (row.closed || row.workflowId || row.submission?.state !== "dispatching" || !sameBesidesStop(row, expected)) return row;
-      row.submission.state = "acknowledged";
-      row.submission.runId = runId;
+      const refusal = mayDispatch(row, "dispatch", dispatchCommitForms, { expired, now: Date.now() });
+      if (refusal?.form === "quarantined")
+        throw new Error("Handoff " + row.id + " is quarantined (" + row.quarantine!.reason + "). Nothing is dispatched.");
+      if (refusal?.form === "skip" || !sameRow(row, expected) || !permissionMode) return undefined;
+      const attempt = currentExecution(row)!;
+      if (refusal) throw new EvidenceConflict("No current delegation from " + attempt.predecessor);
+      // A peer can acquire the root between reservation and dispatch without
+      // changing this handoff. Preserve the unsent reservation for the owner.
+      try { peer(row.hostId, row.workspace.planningRoot, row.id); }
+      catch (error) {
+        if (!(error instanceof ClaimConflict)) throw error;
+        attempt.diagnostic = error.message;
+        save(row);
+        return undefined;
+      }
+      attempt.permissionMode = permissionMode;
+      attempt.dispatchedAt = Date.now();
+      row.submission!.state = "dispatching";
       save(row);
       return row;
     }).immediate,
@@ -636,17 +760,17 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     stop: db.transaction((owner: string, id: string) => {
       const row = get(id);
       if (row.owner !== owner) throw new Error("Only the owning parent may control this handoff.");
-      if (!row.ownerStopped) {
+      if (id !== row.id && id !== currentExecution(row)?.id) throw new Error("Stop requires the current Loop run.");
+      if (!row.closed && !row.ownerStopped) {
         row.ownerStopped = true;
+        if (row.request.continuePhases) row.delegationRevoked = true;
+        const attempt = currentExecution(row);
+        if (row.submission?.state === "reserved" && attempt && !attempt.completion && neverDispatched(attempt)) {
+          attempt.completion = { kind: "cancelled", at: Date.now() };
+          attempt.diagnostic = "The owner stopped this attempt before BB dispatch.";
+        }
         save(row);
       }
-      return row;
-    }).immediate,
-    // Writes only the cancellation record of a stopped handoff, whatever else changed.
-    cancel: db.transaction((id: string, change: (r: Record) => void) => {
-      const row = get(id);
-      change(row);
-      save(row);
       return row;
     }).immediate,
     // Writes only the quarantine record of an open handoff. `change` sees the fresh row and edits `row.quarantine` alone.
@@ -661,13 +785,20 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       const row = get(id);
       if (row.owner !== owner || row.id !== id || row.args.attempt !== attempt)
         throw new Error("Abandonment requires the owning parent and exact handoff and attempt.");
-      if (row.closed && row.ownerClosure?.reason === abandoned)
+      if (isAbandoned(row))
         return row;
-      if (row.closed || row.workflowId || row.predecessor || hasExecutionEvidence(row))
+      const execution = currentExecution(row);
+      if (!execution) throw new Error("Abandonment requires the exact Loop attempt.");
+      if (execution.completion?.kind === "rejected")
+        throw new Error("This Loop launch was rejected before spawn. Use ordinary close to check settlement.");
+      if (completedWithoutDispatch(execution))
+        throw new Error("This Loop launch was cancelled before spawn. Use ordinary close to check settlement.");
+      if (row.closed || row.boundRunId || row.predecessor || execution.attachment || hasExecutionEvidence(row))
         throw new Error("Only an initial unbound submission without execution evidence can be abandoned.");
       row.closed = true;
       row.closedAt = Date.now();
       row.ownerClosure = {
+        kind: "abandoned-unbound",
         reason: abandoned,
         phase: null,
         child: null,
@@ -679,7 +810,24 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     archiveHold,
     create: create.immediate,
     update,
+    reserveAdvance,
     current,
+    currentPhase,
+    updatePhase,
+    grantClearance,
+    retainDrift: db.transaction((expected: Record, applyResult: LiveDispatch | undefined, append: (row: Record) => boolean) => {
+      const row = get(expected.id);
+      const source = currentExecution(expected), latest = currentExecution(row);
+      if (row.closed || row.intent || !source || latest?.id !== source.id ||
+          latest.attempt !== source.attempt || latest.call !== source.call ||
+          !isDeepStrictEqual(row.revisionBaseline ?? row.reviewed, expected.revisionBaseline ?? expected.reviewed))
+        throw evidenceChanged(expected);
+      // Stop, a concurrent answer or a peer Archive hold can block work while the observation still stands.
+      const live = applyResult && samePhase(row, expected, applyResult) && !archiveHold(row.hostId, row.workspace.planningRoot);
+      if (!append(row)) throw evidenceChanged(expected);
+      save(row);
+      return live ? row : undefined;
+    }).immediate,
     close: db.transaction((expected: Record, owner: string, closure: NonNullable<Record["ownerClosure"]>) => {
       const row = get(expected.id);
       if (row.owner !== owner) throw new Error("Only the owning parent may close this handoff.");
@@ -688,7 +836,10 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
         return;
       }
       current(expected, row);
-      if (row.closed || !row.workflowId || row.intent)
+      const e = currentExecution(row);
+      if (row.closed || (row.quarantine && !row.quarantine.restored) ||
+          !e?.completion || (!completedWithoutDispatch(e) && !e.attachment) || row.intent ||
+          archiveHold(row.hostId, row.workspace.planningRoot))
         throw new Error("Handoff is no longer eligible for close: " + row.id);
       row.closed = true;
       row.closedAt = Date.now();
@@ -701,9 +852,9 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return r;
     },
     rootGeneration,
-    reserve(expected: Record, intent: ArchiveIntent, pid: number, generation: number, nativeProcess?: ProcessIdentity) {
-      return update(expected, (r) => {
-        if (r.closed || r.intent || r.outcome) throw new Error("Archive handoff is closed or already has an intent.");
+    reserve(expected: Record, proof: LiveDispatch, intent: ArchiveIntent, pid: number, generation: number, nativeProcess?: ProcessIdentity) {
+      return updatePhase(expected, proof, (r) => {
+        if (r.intent) throw new Error("Archive handoff already has an intent.");
         const planning = activePreparations().find(p => p.hostId === r.hostId && p.workspace.planningRoot === r.workspace.planningRoot);
         if (planning) conflict("Planning preparation at " + r.workspace.planningRoot, planning.id, planning.owner, "preparation");
         if (rootGeneration(r) !== generation)
@@ -727,7 +878,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
       return db
         .transaction(() => {
           const row = get(expected.id);
-          if (outcome.kind !== "success" && !sameRow(row, expected) && !row.closed && !row.outcome &&
+          if (outcome.kind !== "success" && !sameRow(row, expected) && !row.closed && !row.quarantine && !row.outcome &&
               row.intent?.id === outcome.intentId && sameRow(row, { ...expected, inspection: outcome })) {
             peer(row.hostId, row.workspace.planningRoot, row.id);
             return row;
@@ -735,7 +886,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
           const r = current(expected, row);
           peer(r.hostId, r.workspace.planningRoot, r.id);
           if (r.intent?.id !== outcome.intentId) throw new Error("Archive intent changed.");
-          if (r.closed || r.outcome) throw new Error("Archive disposition already recorded.");
+          if (r.closed || r.quarantine || r.outcome) throw new Error("Archive is quarantined or has a recorded disposition.");
           if (outcome.kind === "success") r.outcome = outcome;
           else r.inspection = outcome;
           save(r);
@@ -745,7 +896,7 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     },
     release(expected: Record) {
       return update(expected, (r) => {
-        if (r.closed || !r.outcome || !r.intent || r.outcome.intentId !== r.intent.id)
+        if (r.closed || r.quarantine || !r.outcome || !r.intent || r.outcome.intentId !== r.intent.id)
           throw new Error("No open confirmed archive to release.");
         db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=? AND intent=?").run(r.id, r.intent.id);
         r.closed = true;
@@ -756,7 +907,8 @@ export function openHandoffs(db: ReturnType<BbPluginApi["storage"]["database"]>,
     },
     resolve(expected: Record, intentId: string, resolution: string) {
       return update(expected, (r) => {
-        if (r.closed || r.outcome || !resolution.trim() || r.inspection?.observation !== resolution || r.intent?.id !== intentId)
+        if (r.closed || r.quarantine || r.outcome || !resolution.trim() ||
+            r.inspection?.observation !== resolution || r.intent?.id !== intentId)
           throw new Error("Resolution must match the inspected archive intent.");
         db.prepare("DELETE FROM workflow_archive_holds WHERE handoff=? AND intent=?").run(r.id, intentId);
         r.closed = true;

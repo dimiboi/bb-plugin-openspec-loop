@@ -1,8 +1,36 @@
 # Design principles
 
-**Code enforces invariants. Agents judge the work.** A parent or worker can reach different conclusions on successive runs. Use [who decides what](#who-decides-what) to locate a failure and [the contributor checklist](#before-you-add-code-check) before adding a mechanism.
+Aim for the experience of BB Workflows. A user commissions one agreed OpenSpec change, starts Loop, watches if interested and normally returns for the delivered result. Routine revisions, repairs and fresh independent checks should proceed quietly within granted authority. Human approval and merge policies still apply.
 
-The [canonical spec](../openspec/specs/openspec-change-loop/spec.md) defines required behavior. This page explains the design and [known gaps](#known-gaps). Change behavior through an OpenSpec change that updates the spec. For the operating procedure, see [Loop concepts](concepts.md).
+The [canonical spec](../openspec/specs/openspec-change-loop/spec.md) governs current behavior. The design goals below guide future OpenSpec changes. Follow [Loop concepts](concepts.md) and the [parent procedure](../skills/openspec-loop/SKILL.md) today.
+
+## Design goals
+
+### Keep one delivery history
+
+Keep one identity from admission through archive and checkout release. Preserve the order and evidence of every attempt, decision, failure and repair across worker changes and restarts. A later delivery of the same change gets its own identity. Build progress and recovery from the same saved facts.
+
+Give agents general operations to continue, iterate, revisit a phase, escalate, record a decision and resume. Code checks which operations are legal and enforces their prerequisites. A new reason for asking a question should rarely need a plugin release. Use the parent for judgement and context. Question any step that needs a model just to relay a fact or a predetermined instruction.
+
+**Preserve the outcome while revising the means.** Editing an artifact can clarify an existing commitment. For example, adding a missing test case for agreed reconnect behavior can stay within scope. Choosing between two materially different reconnect behaviors needs the user's direction.
+
+- A Review finding can lead to Revise and fresh independent Review. An implementation defect can go from Verify to Apply for repair and then to fresh independent Verify.
+- If Apply or Verify reveals a plan defect, return to Revise through an authorized transition. Require independent Review of the revised plan before resuming implementation and independent Verify of the resulting candidate before Archive. The proposer cannot certify the revision.
+- Retain earlier evidence for inspection. Invalidate only the conclusions that depend on changed inputs. Recheck those dependencies before relying on a result. Revisiting a phase never waives a gate.
+
+### Ask the human when a decision is theirs
+
+At any phase a worker can surface an unexpected circumstance to the owning parent. The parent should investigate with the broader context and resolve in-scope difficulties. Make stalled progress visible, bound repetition and change approach or stop when work stalls. Never retry automatically.
+
+When intent is missing or new authority is needed, pause dependent work. Ask one clear question in context, explain useful options and their consequences, recommend one with reasons and allow a custom answer. Silence grants no authority. Keep native permissions in BB's original interaction.
+
+Save the question, evidence, answer, source and timing against the exact delivery, attempt and decision. The agent interprets the answer and chooses an allowed continuation. Carry the answer to the appropriate phase without requiring the user to run commands or restart delivery. A stale answer cannot direct later work. Stop, settlement, independent checks and archive safeguards still apply.
+
+### Show progress once
+
+Aim for one live chat widget per delivery that remains easy to find after reload and in long conversations. Show completed phases and outcomes, current work and elapsed time, what remains, holds, decisions and final disposition. Distinguish queued from running work, waiting for an answer, confirmed archive and checkout release.
+
+Let the user answer in context and expand the history to inspect each step in order, including revisions and repairs, exact evidence and links to verified workers. Keep concurrent deliveries distinct. Users should be able to follow progress without opening worker threads or reading a new card or message for each phase. Keep open work accessible in long conversations.
 
 ## Why this matters
 
@@ -24,14 +52,13 @@ When a delivery stalls, first ask which part failed. Did the worker make a mista
 
 | Concern | Owner | Examples |
 |---|---|---|
-| Invariants | Code | Workspace ownership and claims, writer settlement, archive safety, checker round limits |
-| Facts | Code | Facts code produces itself: workspace fingerprints, digests it computes, native archive validation, exit codes of commands it runs |
-| Result structure | Code | Validating each worker result against its schema |
-| Whether a change is correct | Independent checker (Review, Verify) | Findings, verdict kind, scope classification |
-| What happens after a run ends off the designed path | Owning parent thread | Report a blocker, request an owner decision or carry out an authorized control |
-| Scope and irreversible calls | Human | Beyond-scope changes, plan decisions, actions that can't be undone |
+| Durable facts and structure | Code | Workspace identity, evidence, result schemas, execution and decision records |
+| Authority and safety | Code | Permissions, claims, independent assignments, settlement, safe transitions, cancellation, recovery and archive gates |
+| Correctness | Independent Review and Verify agents | Assess the plan and the implementation against the agreed criteria and report findings |
+| Meaning and response | Workers and owning parent | Interpret instructions, judge whether to repair implementation, revise artifacts, change approach or seek a decision |
+| Intent and authority | Human | Set scope, resolve consequential tradeoffs, grant new authority and decide irreversible actions |
 
-Code never interprets model-written text or makes a judgement call. It may match machine-defined values: exit codes, error codes, digests and enum fields. An agent never overrides an invariant.
+Loop combines deterministic checks and instructions for fallible agents. Code can compare machine-defined values such as exit codes, digests and enum fields. It never infers intent from prose. An agent's judgement cannot override an invariant.
 
 ## Enforce ownership of writes
 
@@ -43,21 +70,20 @@ Keep the current checks and holds wherever ownership remains uncertain. Diagnost
 
 ## Results
 
-- **Structured, once.** A worker records its result once, through Loop's tool, whose schema uses fixed enums where a choice is involved. Loop validates it, saves it and routes on the typed fields. The saved result is authoritative.
-- **No copies.** Workers never restate a verdict to prove it and never forward a Loop-generated receipt or Archive observation. Loop records the accepted outcome itself and advances the next one-phase stock run from that saved acceptance and the fixed transition table. A stock result is transport only; it never grants or denies a transition. Independent agents judge the work.
-- **Don't ask for facts the plugin has.** If Loop already knows a value, such as the pinned checkout, a file's digest or a previous result, it uses it instead of asking a worker to report it and then checking the report. Writable permission is BB's policy and observed host-path state, never a worker-declared root list or unrestricted flag.
+- **One authoritative result.** A worker submits a structured result through Loop's tool. Loop validates it, saves it once and routes on typed fields. The executor records BB completion separately.
+- **Use facts at their source.** Never ask a worker to reproduce a pinned checkout, digest or previous result. Use BB's permission policy and observed host paths. A worker cannot attest to its own write authority.
 
 ### When a result is invalid
 
 1. **The same worker fixes it.** Loop's tool returns its validation errors to the worker in the same call. The worker still has its context and resubmits. This covers missing fields, wrong enum values and contradictions such as a clean verdict that lists findings.
-2. **Otherwise the run ends.** If the call ends without a valid result, including a stock schema failure, the run ends with a typed reason and the parent decides.
+2. **Otherwise the run ends.** If the call ends without a valid result, the run ends with a typed reason and the parent decides.
 3. **Never in code.** No normalising values, guessing intent or falling back to defaults. Nobody but the worker edits its result: if the parent or a separate step rewrote a Review or Verify verdict, the check would no longer be independent.
 
-## Runs and the parent
+## Runs and the parent today
 
-Each stock run performs one phase. On completion the parent calls `advance` with that exact run ID. Loop uses the saved acceptance and [fixed transition table](reference/phases.md#three-destination-outcome). Archive success comes from observed disk state and settlement.
+Today the parent [emits one preview on admission](guides/follow-progress.md#read-the-launch-receipt). The composer lists open work. The delivery panel follows current work and lets you select exact attempts. The owning parent still handles decisions in chat. Each Loop run performs one phase. A parent can grant continuation at start for a full delivery. Each fresh eligible completion can launch one settled successor through Archive dispatch. With no grant, an exception or final closeout, the parent acts on the exact run ID. Inspection, restart and cleanup cannot dispatch. Loop uses the saved acceptance and [fixed transition table](reference/phases.md#three-destination-outcome). Archive success comes from observed disk state and settlement.
 
-- **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop refuses stock replacements and provider retries. The owner can direct a fresh attempt after settlement.
+- **Keep recovery explicit.** A failed call, blocked gate, escalation or missing exit requires parent attention. Loop accounts for any BB retry or additional dispatch in clearance and settlement. An answer requires explicit resume. The owner can direct a fresh attempt after settlement. Limit identical repeats to one after a failure that provides no information.
 - **Keep choices with the owner.** The parent reports evidence and uses the authorized command. Beyond-scope changes and irreversible choices go to the human. The parent's confidence cannot grant authority.
 - **Enforce safety in code.** The parent can stop early. It cannot exceed the checker limit or bypass a required Verify. Loop must refuse release when required evidence is missing or shows unsettled work.
 - **Use status for action.** The parent uses [Loop status](reference/status.md) for outcomes, rounds and frozen settings. Contributors diagnosing a failure can also inspect worker transcripts.
@@ -66,7 +92,7 @@ Each stock run performs one phase. On completion the parent calls `advance` with
 
 Choose evidence based on the failure you want to prevent.
 
-- **A defect in Loop's own code,** such as a race, a broad `catch` or a lost hold: a deterministic failing test or stock case is enough. The defect is real once the test shows it.
+- **A defect in Loop's own code,** such as a race, a broad `catch` or a lost hold: a deterministic failing test or packaged case is enough. The defect is real once the test shows it.
 - **An invariant guarding an irreversible action:** a deterministic reproduction through Loop's own code is enough. If the reproduction needs a scripted worker to misbehave, the next point applies.
 - **A mechanism aimed at agent or infrastructure behaviour,** such as a retry, a check on worker output, a limit or a required setting: it needs real agents or real infrastructure failing in a real or live run. A scripted fake doesn't count, and analysis alone is a hypothesis.
 
@@ -101,9 +127,11 @@ As models improve, coordination that once helped can become overhead. Remove one
 
 ## Safety and concurrency code
 
-- Keep `catch` blocks in claim, handoff and archive code narrow: catch the one conflict you expect and let anything else surface.
-- Serialize writers of the same record instead of reconciling their outcomes afterwards.
-- Concurrency tests need negative controls: a truly conflicting outcome and an unrelated error must still fail.
+- **Give each state transition one owner.** Route every caller through its decision point. Name the facts the decision depends on and check them against the latest durable state where the change commits. Keep error handling specific to the expected conflict. The [transition policy](../src/transition-policy.ts) holds the facts that let a completed phase start its successor, and its [test](../tests/transition-policy.test.ts) pins each one.
+- **Preserve observed facts.** Merge compatible progress and retain contradictions when an older read arrives. Observations establish facts and projections display them. Permission comes from the action's own proof and current prerequisites. Isolate notice, cleanup and other bookkeeping from decisions that do not depend on them.
+- **Keep live eligibility and historical settlement distinct.** Live action needs fresh, sufficient proof of the exact target. Settlement accounts for all work that ran, including later turns and retries. An action refusal leaves that historical proof available.
+- **Respect external boundaries.** Local transactions order local decisions. BB Stop acts on a thread, and activity can change after dispatch. Record the reply against its exact request and prove settlement independently.
+- **Test the race and the normal path.** Control the ordering of two observers and assert the resulting state and side effects. Include compatible progress, conflicting evidence and an ordinary successful action. Prefer removing duplicated checks or decisions when the same proof covers them.
 
 ## Known gaps
 
@@ -111,15 +139,15 @@ Two dependencies can still interrupt a valid delivery. Watch for these symptoms 
 
 **Upstream diagnostic envelopes.** Where the installed BB plugin SDK exposes no machine code, Loop matches documented BB envelopes for expired runs, resume rejection, deleted owners and terminal failed turns. A reworded upstream message is treated as unavailable evidence and keeps the handoff and claims held. Status names the unsupported envelope. A BB release that adds machine codes for these envelopes would remove this dependency.
 
-**Host path and permission observation.** The BB SDK and stock CLI expose no inventory of a worker's effective write roots. Loop checks that the pinned checkout and planning root exist and are accessible on the host, and relies on BB's permission policy and native permission events for actual tool permission. A worker is never asked to declare an unrestricted policy. An Archive helper's exit and diagnostics are still visible only to the worker that ran it.
+**Host path and permission observation.** The BB SDK exposes no inventory of a worker's effective write roots. Loop checks that the pinned checkout and planning root exist and are accessible on the host, and relies on BB's permission policy and native permission events for actual tool permission. A worker is never asked to declare an unrestricted policy. An Archive helper's exit and diagnostics are still visible only to the worker that ran it.
 
 ## Before you add code, check
 
 - Does it read, compare or normalise model-written text? Make it a typed field, or move the decision to the checker or the parent.
 - Does it make a worker repeat or report something Loop has? Use Loop's value.
-- Does it branch inside a run? If it chooses between different actions, end the run with a typed reason.
+- Does it require judgement? End the phase with a typed outcome and leave the choice to the authorized agent or human.
 - What shows the failure: a failing test for a defect in Loop's code, or a real or live run for agent or infrastructure behaviour? If nothing, don't add it.
-- Does it guard an irreversible action? Keep `catch` blocks narrow, serialise writers and add negative controls.
+- Does it grant authority or commit a transition? Identify its owner, current dependencies and external boundary.
 - Does it need a new required setting? Find a default.
 - Could deleting something solve the same problem?
 

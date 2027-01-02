@@ -1,13 +1,18 @@
 // Deterministic ACP fixture. It runs only in the disposable BB project created
-// by stock-integration.py and uses the same bb commands as the packaged skill.
-import { scriptedParent } from "./scripted-parent.mjs";
+// by the integration tests and uses the same bb commands as the packaged skill.
+import { decisionTool } from "./decision-tool.mjs";
+import { greetingCommand, revisit } from "./revisit.mjs";
+import { admission, scriptedParent } from "./scripted-parent.mjs";
 import { readInstalledSkill } from "./read-installed-skill.mjs";
 import { createInterface } from "node:readline";
 import { appendFileSync, cpSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout } from "node:timers/promises";
+// ACP input keeps the fixture alive while connected. Polling a fixture hold
+// must not keep the worker alive after its peer closes the connection.
+const delay = (ms) => setTimeout(ms, undefined, { ref: false });
 const root = process.env.LOOP_FIXTURE_ROOT;
 const revisionConfigPath = join(root, "revision-config.json");
 const revisionConfig = existsSync(revisionConfigPath) ? JSON.parse(readFileSync(revisionConfigPath, "utf8")) : undefined;
@@ -20,87 +25,42 @@ const trace = (entry) => appendFileSync(join(root, "events.jsonl"), JSON.stringi
 const send = (v) => {
   process.stdout.write(JSON.stringify(v) + "\n");
 };
+const permissionReplies = new Map();
 const text = (v) => ({ type: "text", text: v });
 const run = (args) =>
   execFileSync(process.env.BB_CLI || "bb", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const bb = (...args) => JSON.parse(run([...args, "--json"]));
 const id = randomUUID();
 let checkout;
-let mcpServers = [];
 let guidanceInSession = false;
 const guidanceControl = () => {
   const path = join(root, "brief-guidance-control.json");
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 };
-async function submitStockResult(value) {
-  const bridge = mcpServers.find(server => server.name === "bb-bridge");
-  if (!bridge) throw Error("Stock ACP tool bridge missing");
-  const child = spawn(bridge.command, bridge.args, {
-    env: { ...process.env, ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) },
-    stdio: ["pipe", "pipe", "ignore"],
-  });
-  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const timeout = setTimeout(() => child.kill(), 15_000);
-  let nextCallId = 1;
-  const call = async (name, args) => {
-    const requestId = nextCallId++;
-    child.stdin.write(JSON.stringify({
-      jsonrpc: "2.0", id: requestId, method: "tools/call", params: { name, arguments: args },
-    }) + "\n");
-    for (let reply = await replies.next(); !reply.done; reply = await replies.next()) {
-      const { id: replyId, result, error } = JSON.parse(reply.value);
-      if (replyId !== requestId) continue;
-      if (error || !result) throw Error("Stock MCP reply failed: " + JSON.stringify(error));
-      return result;
-    }
-    throw Error("Stock MCP bridge closed");
-  };
-  try {
-    await delay(50);
-    const valid = await call("bb_workflow_result", { value });
-    const accepted = !valid.isError && JSON.stringify(valid).includes("accepted");
-    if (!accepted) throw Error("Expected stock accepted structured result: " + JSON.stringify(valid));
-    await delay(50);
-    return value;
-  } finally {
-    clearTimeout(timeout);
-    child.stdin.end();
-    child.kill();
-  }
-}
 function log(message, extra = {}) {
   trace({ thread: process.env.BB_THREAD_ID, action: message, ...extra });
 }
-const completionFollowUp = "BB will wake this thread when this phase finishes. I’ll run advance and report the next fixed phase or the final archive and release status.";
-function launchReply(command, launch) {
-  const status = delivery || launch.workflowId ? launch : bb("openspec-loop", "status", launch.handoff);
-  const { workflowId, stockStatus, phase } = status;
-  if (!workflowId || !["queued", "running"].includes(stockStatus)) {
-    const report = delivery || command === "advance" || !workflowId ? status : bb("openspec-loop", "status", workflowId);
-    log("parent-launch-outcome", { command, handoff: report.handoff, workflowId, stockStatus: report.stockStatus });
-    return JSON.stringify(report);
-  }
-  const preview = `::workflow-preview{run="${workflowId}"}`;
-  const report = `${workflowId} is ${stockStatus} (${phase ?? "phase pending"}). ${completionFollowUp}`;
-  log("parent-receipt", { command, workflowId, stockStatus, phase, preview, report });
-  return report + "\n\n" + preview;
-}
+const composer = revisionConfig?.decision && decisionTool(revisionConfig.decision, log,
+  handoff => bb("openspec-loop", "status", handoff),
+  () => Number(readFileSync(join(root, "delivery-deadline"), "utf8")));
 const delivery = existsSync(join(root, "scripted-delivery")) && scriptedParent({
-  root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, revision: revisionConfig, log, launchReply,
+  composer, root, cli: process.env.BB_CLI || "bb", thread: process.env.BB_THREAD_ID, log,
+  revision: existsSync(join(root, "overlap-advance")) ? { notices: "review-pair" } : revisionConfig,
 });
-async function turn(prompt, update) {
+async function turn(prompt, update, sessionId) {
   const message = prompt.map((p) => p.text || p.resource?.text || "").join("\n");
+  if (message.includes("COEXIST_WORKER")) {
+    log("coexist-worker");
+    while (existsSync(join(root, "pause-ordinary"))) await delay(250);
+    return "Complete";
+  }
+  if (message.includes("COEXIST_RECEIPT")) return readFileSync(join(root, "ordinary"), "utf8");
   const guidance = guidanceControl();
-  if (guidance && (message.includes(guidance.brief) || message.includes("LOOP_GUIDANCE_CHILD_PROBE"))) {
-    // Transport observation only, before any fixture-authored planning/action.
-    log("guidance-observed", { role: message.includes(guidance.brief) ? "parent" : "workflow-child",
-      instructionsPresent: guidanceInSession || message.includes(guidance.marker),
-      receivedNaturalBrief: message.includes(guidance.brief),
-      transport: guidanceInSession ? "session" : "prompt" });
+  if (guidance && message.includes(guidance.brief)) {
+    log("guidance-observed", { role: "parent", instructionsPresent: guidanceInSession || message.includes(guidance.marker),
+      receivedNaturalBrief: true, transport: guidanceInSession ? "session" : "prompt" });
     return "Guidance transport observed by deterministic fixture.";
   }
-  if (message.includes("Structured result missing or invalid (") && /Corrective turn \d+ of \d+/.test(message))
-    log("result-correction");
   const match = /^Assignment (\{[^\n]+\})$/m.exec(message);
   if (!match) {
     if (message.includes("LOOP_FIXTURE_START")) {
@@ -109,16 +69,17 @@ async function turn(prompt, update) {
       const skill = (await invoke("skill", "show", own.id)).content;
       if (!skill.includes("bb openspec-loop start"))
         throw Error("Parent skill is missing the registered entry point.");
-      if (![completionFollowUp, "End the turn after the receipt by default", "follow it through",
+      if (!["previewDirective", "completion notice", "bb openspec-loop advance <completed-run-id> --json",
+        "End the turn after the receipt by default", "follow it through",
         "give one current progress report and end the turn", "explicitly asks for ongoing updates in chat",
         "send the first report as a user-visible assistant message before calling a wait tool",
         "When a status read shows a phase the owner asked to hear about, your next action is to send that report as a user-visible assistant message"].every(rule => skill.includes(rule)))
         throw Error("Parent skill is missing the completion follow-up instructions.");
-      if (!["checkoutReleased", "runPhase", "stockError", "callPhase", "providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
-        throw Error("Parent skill is missing the stock reporting instructions.");
+      if (!["checkoutReleased", "execution.callId", "execution.workerId", "execution.completion.error", "execution.completion.providerCause", "failedDispatch", "background-tasks list"].every(field => skill.includes(field)))
+        throw Error("Parent skill is missing the Loop reporting instructions.");
       if (!["Verify-only owner action", "--verify-only"].every(field => skill.includes(field)))
         throw Error("Parent skill is missing the Verify-only instructions.");
-      if (!["advance <completed-stock-run-id>", "three-destination"].some(rule => skill.includes(rule)))
+      if (!["advance <completed-run-id>", "three-destination"].some(rule => skill.includes(rule)))
         throw Error("Parent skill is missing Loop-owned transition instructions.");
       log("parent-opened", { source: own.filePath });
       writeFileSync(join(root, "owner"), process.env.BB_THREAD_ID);
@@ -137,8 +98,17 @@ async function turn(prompt, update) {
         writeFileSync(delta, readFileSync(delta, "utf8").replaceAll("JSON greeting", "Structured greeting output"));
         log("scripted-parent-planned");
       }
+      if (existsSync(join(root, "drop-admission-reply"))) {
+        // Discard the real CLI response before the fixture can read any part of it.
+        execFileSync(process.env.BB_CLI || "bb", ["openspec-loop", "start", "show-greeting", "--json"],
+          { stdio: "ignore", timeout: 55_000 });
+        log("admission-reply-dropped");
+        return;
+      }
       // One named and one bare start: the bare form resolves the only active change and must replay the named one.
-      const prepare = delivery ? (...name) => invoke("openspec-loop", "start", ...name) : (...name) =>
+      const grant = existsSync(join(root, "grant-continuation")) ? ["--continue-phases"] : [];
+      if (grant.length && !skill.includes(grant[0])) throw Error("Missing delegated start guidance");
+      const prepare = delivery ? (...name) => invoke("openspec-loop", "start", ...name, ...grant) : (...name) =>
         new Promise((resolve, reject) =>
           execFile(
             process.env.BB_CLI || "bb",
@@ -146,24 +116,23 @@ async function turn(prompt, update) {
             (e, stdout, stderr) => (e ? reject(Error(stderr || e.message)) : resolve(JSON.parse(stdout))),
           ),
         );
-      const starts = [prepare("show-greeting"),
-        existsSync(join(root, "brief-control.json")) ? prepare("show-greeting") : prepare()];
+      const starts = [prepare("show-greeting")];
+      if (!existsSync(join(root, "review-only")))
+        starts.push(existsSync(join(root, "brief-control.json")) ? prepare("show-greeting") : prepare());
       const submissions = delivery ? (await Promise.allSettled(starts)).map(result => {
         if (result.status === "rejected") throw result.reason;
         return result.value;
       }) : await Promise.all(starts);
-      if (submissions[0].handoff !== submissions[1].handoff || submissions.some(v => v.submit))
-        throw Error("Concurrent submissions lost exclusivity.");
-      const out = submissions.find(v => v.workflowId);
-      if (!out) throw Error("Missing acknowledged stock run: " + JSON.stringify(submissions));
-      writeFileSync(join(root, "submission.json"), JSON.stringify(out));
-      return launchReply("start", out);
+      const { launch, reply } = admission(submissions, log);
+      writeFileSync(join(root, "submission.json"), JSON.stringify(launch));
+      return reply;
     }
     if (
       !existsSync(join(root, "owner")) ||
       readFileSync(join(root, "owner"), "utf8") !== process.env.BB_THREAD_ID
     )
       return "ready";
+    if (composer && composer.accepts(message)) return delivery.submittedAnswer(message);
     if (revisionConfig && message.includes("LOOP_FIXTURE_SCOPE_REPLY")) {
       if (delivery) return delivery.owner(message);
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
@@ -175,27 +144,31 @@ async function turn(prompt, update) {
         : revisionConfig.scope === "beyond"
           ? "Draft the JSON-only proposal for independent scope review. Do not authorize implementation."
           : "Reuse the existing formatter and preserve both greeting modes.";
-      bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id, "--answer", answer);
+      bb("openspec-loop", "answer", handoff, status.attempt, status.decision.id, "--source", "human", "--answer", answer);
       const answered = bb("openspec-loop", "status", handoff);
-      if (answered.workflowId !== status.workflowId || answered.decision?.id !== status.decision.id ||
+      if (answered.runId !== status.runId || answered.decision?.id !== status.decision.id ||
           answered.decision.answer !== answer)
-        throw Error("Expected an answered decision on the same stock run before resume");
-      log("owner-decision-answered", { decision: status.decision.id, runId: status.workflowId });
-      return launchReply("resume", bb("openspec-loop", "resume", handoff));
+        throw Error("Expected an answered decision on the same Loop attempt before resume");
+      log("owner-decision-answered", { decision: status.decision.id, runId: status.runId });
+      log("resume-receipt", { handoff, receipt: bb("openspec-loop", "resume", status.runId,
+        "--attempt", status.attempt, "--decision", status.decision.id, "--operation", "revise") });
+      return;
     }
     if (message.includes("LOOP_FIXTURE_RESUME")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
-      return launchReply("resume", bb("openspec-loop", "resume", handoff));
+      const receipt = bb("openspec-loop", "resume", handoff);
+      log("resume-receipt", { handoff, receipt });
+      return;
     }
     const oneOff = message.includes("How’s it going?");
     if (oneOff || message.includes("Send ongoing updates in chat while the run is active.")) {
       const { handoff } = JSON.parse(readFileSync(join(root, "submission.json"), "utf8"));
       const progress = () => bb("openspec-loop", "status", handoff);
-      const report = ({ workflowId, stockStatus, phase }) => `Workflow ${workflowId} is ${stockStatus} (${phase ?? "phase pending"}).`;
+      const report = ({ runId, execution, phase }) => `Loop ${runId} is ${execution.state} (${phase}).`;
       let status = progress();
       if (oneOff) return report(status);
       let previous;
-      while (["queued", "running"].includes(status.stockStatus)) {
+      while (status.execution?.active) {
         const current = report(status);
         if (current !== previous) {
           update({ sessionUpdate: "agent_message_chunk", content: text(current + "\n") });
@@ -206,36 +179,25 @@ async function turn(prompt, update) {
       }
       return report(status);
     }
-    const notice = /\[BB workflow finished [^\]]*?(wfr_[\w-]+)\]/.exec(message);
-    if (!notice) return "ready";
-    if (delivery) return delivery.notice(message, notice);
-    const [, notification] = notice;
-    // Only advance resolves historical completion IDs after their successor has been bound.
-    const advance = () => new Promise((resolve, reject) => execFile(process.env.BB_CLI || "bb",
-      ["openspec-loop", "advance", notification, ...(revisionConfig?.cliMode === "text" ? [] : ["--json"])],
-      (error, stdout, stderr) => {
-        if (error) return reject(Error(stdout || stderr || error.message));
-        const receipt = JSON.parse(stdout);
-        log("advance-receipt", { notification, cliMode: revisionConfig?.cliMode ?? "json", receipt });
-        resolve(receipt);
-      }));
-    let receipts;
-    try {
-      receipts = await Promise.all(Array.from({ length: revisionConfig?.notices === "concurrent" ? 2 : 1 }, advance));
-    } catch (error) {
-      if (/Unknown Loop completion|Only the owning parent|Completed stock run does not match the current Loop reservation/.test(String(error))) {
-        log("parent-unmatched", { notification });
-        return "No matching Loop run.";
+    if (delivery && message.includes("has no verified worker.")) return delivery.hold(message);
+    const loopNotice = /OpenSpec Loop (Review|Revise|Apply|Verify|Archive) run (loop_[\w-]+) ended \(\w+\)\./.exec(message);
+    if (loopNotice) {
+      if (delivery) return delivery.notice(message, loopNotice);
+      const [, phase, runId] = loopNotice;
+      if (existsSync(join(root, "direct-delivery"))) {
+        // Force the driver to perform the explicit Archive observation in the interruption controls.
+        let receipt;
+        if (phase !== "Archive" || !existsSync(join(root, "defer-archive-inspection"))) {
+          receipt = bb("openspec-loop", "advance", runId);
+        }
+        log("loop-phase-notice", { phase, runId, successor: receipt?.runId, receipt });
+        return;
       }
-      throw error;
+      const status = bb("openspec-loop", "status", runId);
+      log("loop-review-notice", { runId, state: status.execution?.state, accepted: !!status.execution?.acceptance });
+      return;
     }
-    const status = receipts.find(value => value.disposition === "confirmed-archive" && value.checkoutReleased) ??
-      receipts.find(value => value.disposition === "confirmed-archive") ??
-      receipts.find(value => value.workflowId && value.workflowId !== notification) ?? receipts[0];
-    log("parent-report", { ...status, notification, notice: notice[0],
-      injected: message.includes("LOOP_FIXTURE_INJECTED_NOTICE") });
-    return status.workflowId && ["queued", "running"].includes(status.stockStatus)
-      ? launchReply("advance", status) : JSON.stringify(status);
+    return "ready";
   }
   const args = JSON.parse(match[1]);
   const stage = message
@@ -246,10 +208,11 @@ async function turn(prompt, update) {
       ),
     )
     .split(" ")[0];
-  const runId = /run (wfr_[^\]]+)\]/.exec(message)?.[1];
+  const runId = /run (loop_[\w-]+)/.exec(message)?.[1];
   const data = { handoff: args.handoff, attempt: args.attempt, phase: stage };
   const phase = (action, more = {}) =>
     bb("openspec-loop", "phase", JSON.stringify({ ...data, action, ...more }));
+  if (composer) await composer.worker();
   let clearance;
   let waitingOn;
   const waiting = (kind, reason) => {
@@ -280,14 +243,55 @@ async function turn(prompt, update) {
     await delay(250);
   }
   log("cleared", { stage, runId, nextAction: clearance.nextAction });
+  if (stage === "Review" && existsSync(join(root, "hold-later-review"))) {
+    while (existsSync(join(root, "hold-later-review"))) await delay(100);
+    return "Later review control ended.";
+  }
+  if (stage === "Review" && guidance) {
+    log("guidance-observed", { role: "phase-worker", runId,
+      instructionsPresent: guidanceInSession || message.includes(guidance.marker) });
+  }
+  if (stage === "Review" && existsSync(join(root, "same-call-validation"))) {
+    const corrected = { reason: "Fixture validated the plan.", checks: [], findings: [] };
+    const callId = /· call ([\w-]+)\]/.exec(message)?.[1];
+    try {
+      phase("result", { result: { ...corrected, destination: "invalid-fixture-destination" } });
+      throw Error("Invalid phase result was accepted");
+    } catch (error) {
+      if (!String(error.stderr).includes("destination")) throw error;
+      log("same-call-validation-rejected", { runId, callId });
+    }
+    const result = issuedResult(phase("result", { result: { ...corrected, destination: "next" } }));
+    log("same-call-validation-accepted", { runId, callId });
+    return { phaseResult: result, stage, runId };
+  }
   const { workspace } = clearance;
+  async function permissionProbe(marker) {
+    unlinkSync(join(root, marker));
+    const id = "fixture-permission";
+    const toolCall = { toolCallId: id, title: "Fixture permission check", kind: "execute" };
+    update({ sessionUpdate: "tool_call", ...toolCall, status: "pending" });
+    const reply = new Promise(resolve => permissionReplies.set(id, resolve));
+    send({ jsonrpc: "2.0", id, method: "session/request_permission", params: {
+      sessionId, toolCall,
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    } });
+    log("permission-response", { runId, response: await reply });
+    update({ sessionUpdate: "tool_call_update", ...toolCall, status: "failed",
+      content: [{ type: "content", content: text("Denied before execution") }] });
+  }
+  if (stage === "Review" && existsSync(join(root, "permission-probe")))
+    await permissionProbe("permission-probe");
   if (stage === "Review" && existsSync(join(root, "pause-first"))) {
     while (existsSync(join(root, "pause-first"))) await delay(250);
   }
   if (stage === "Review" && args.change === "reuse-checkout" && existsSync(join(root, "block-reuse")))
     { const reuse = phase("result", { result: {
       destination: "escalate", reason: "Reuse fixture blocked Review", checks: [], findings: [] } });
-      return { stockResult: issuedResult(reuse), stage, runId }; }
+      return { phaseResult: issuedResult(reuse), stage, runId }; }
   let evidence = stage + " complete";
   if (clearance.skill) {
     const expected = clearance.skill;
@@ -296,7 +300,7 @@ async function turn(prompt, update) {
         result: { destination: "escalate", reason: input.result.evidence, checks: [], findings: [] },
       }));
     if (read.blocked) {
-      return { stockResult: issuedResult(read.blocked), stage, runId };
+      return { phaseResult: issuedResult(read.blocked), stage, runId };
     }
     const content = read.bytes;
     log("opened", { stage, path: expected.path });
@@ -306,6 +310,9 @@ async function turn(prompt, update) {
       throw Error("Expected an instruction only in the installed skill.");
     evidence = instruction[1];
   }
+  const preparedReview = join(root, "prepared-review.json");
+  if (existsSync(preparedReview))
+    return preparedPhase(JSON.parse(readFileSync(preparedReview, "utf8")), stage, runId, clearance, phase);
   if (existsSync(join(root, "check-assignment-delivery"))) {
     const accepted = new Map(clearance.accepted.map(entry => [entry.acceptanceId ?? entry.call, entry]));
     if (accepted.size !== clearance.accepted.length)
@@ -317,7 +324,7 @@ async function turn(prompt, update) {
     const testPreparation = [
       "select and verify the repository-declared runtime",
       "required dependencies are usable in the actual test environment",
-      "focused regression, direct reproduction, or targeted stock case before starting an expensive test matrix",
+      "focused regression, direct reproduction, or targeted packaged case before starting an expensive test matrix",
     ];
     const expected = {
       Review: [
@@ -343,7 +350,25 @@ async function turn(prompt, update) {
       log("assignment-checked", { stage, runId });
     }
   }
-  if (revisionConfig && stage === "Apply" && !existsSync(join(root, "accepted-revision"))) {
+  if (stage === "Revise" && existsSync(join(root, "record-revise-answers")))
+    log("revise-answers", { stage, runId, answers: clearance.answers.map(({ id, answer, source, operation }) =>
+      ({ id, answer, source, operation })) });
+  if (revisionConfig?.variant && stage !== "Archive") {
+    if (stage === "Apply" && clearance.rechecks.Verify) {
+      log("repair-ready", { runId });
+      while (existsSync(join(root, "hold-first-repair"))) await delay(50);
+    }
+    const input = revisit(revisionConfig.variant, stage, runId, checkout, clearance, log, !!composer);
+    if (input) {
+      const result = issuedResult(phase("result", input));
+      if (stage === "Apply" && input.decision) {
+        writeFileSync(join(root, "accepted-revision"), args.attempt);
+        log("accepted-revision", { runId, destination: "escalate", planRevision: true });
+        if (revisionConfig.delivery === "lost") return lostRevisionResponse;
+      }
+      return { phaseResult: result, stage, runId };
+    }
+  } else if (revisionConfig && stage === "Apply" && !existsSync(join(root, "accepted-revision"))) {
     const beyond = revisionConfig.scope === "beyond";
     issuedResult(phase("result", {
       result: { destination: "escalate", reason: beyond ? "Propose removing plain-text compatibility." :
@@ -354,7 +379,7 @@ async function turn(prompt, update) {
     }));
     writeFileSync(join(root, "accepted-revision"), args.attempt);
     log("accepted-revision", { runId, destination: "escalate", planRevision: true });
-    // The driver can deliver an early duplicate while stock is still waiting for the worker to finish.
+    // The driver can deliver an early duplicate while Loop is still waiting for the worker to finish.
     while (existsSync(join(root, "hold-revision-response"))) await delay(50);
     return revisionConfig.delivery === "lost" ? lostRevisionResponse : "Plan revision requested.";
   }
@@ -383,84 +408,104 @@ async function turn(prompt, update) {
         result: {destination: "escalate", reason: "Authentication design pending", checks: [], findings: []},
         decision: {question: "Which authentication method?", evidence, consequence: "Select an implementation.", kind: "scope", planRevision: false},
       });
-      return { stockResult: issuedResult(blockedResponse), stage, runId };
+      return { phaseResult: issuedResult(blockedResponse), stage, runId };
     }
     const file = join(workspace.changeDir, "tasks.md");
     const driftFlag = join(root, "apply-drift");
     if (existsSync(driftFlag)) {
       unlinkSync(driftFlag);
-      const reviewed = readFileSync(file);
+      writeFileSync(join(root, "reviewed-tasks"), readFileSync(file));
       writeFileSync(file, "- [ ] Implement a different greeting\n");
-      try {
-        const response = phase("result", { result: { destination: "next", reason: evidence, checks: [], findings: [] } });
-        return { stockResult: issuedResult(response), stage, runId };
-      } finally {
-        writeFileSync(file, reviewed);
-      }
+      const response = phase("result", { result: { destination: "next", reason: evidence, checks: [], findings: [] } });
+      return { phaseResult: issuedResult(response), stage, runId };
+    }
+    const routine = join(root, "request-routine-revision");
+    if (existsSync(routine)) {
+      unlinkSync(routine);
+      const response = issuedResult(phase("result", {
+        result: { destination: "escalate", reason: "Missing regression test", checks: [], findings: [] },
+        decision: { kind: "routine", planRevision: true, question: "Add a regression test for the greeting?",
+          evidence: "The reviewed task omits a test for the agreed greeting.",
+          consequence: "Revise the test plan before implementation." },
+      }));
+      log("accepted-revision", { runId, stage });
+      if (existsSync(join(root, "late-apply-permission"))) await permissionProbe("late-apply-permission");
+      while (existsSync(join(root, "hold-revision-response"))) await delay(50);
+      return { phaseResult: response, stage, runId };
     }
     writeFileSync(file, readFileSync(file, "utf8").replaceAll("- [ ]", "- [x]"));
     writeFileSync(join(checkout, "greeting.txt"), "Hello\n");
     if (existsSync(join(root, "greeting-control"))) {
-      writeFileSync(join(checkout, "greet.mjs"), readFileSync(new URL("./greeting-applied.mjs", import.meta.url)));
+      const source = readFileSync(new URL("./greeting-applied.mjs", import.meta.url), "utf8");
+      writeFileSync(join(checkout, "greet.mjs"), existsSync(join(root, "repair-greeting"))
+        ? source.replace("{ message }", "{ greeting: message }") : source);
     }
   }
-  if (stage === "Revise" && existsSync(join(root, "revise-drift-plan")))
+  if (stage === "Revise" && existsSync(join(root, "revise-drift-plan"))) {
+    if (existsSync(join(root, "reviewed-tasks")))
+      writeFileSync(join(workspace.changeDir, "tasks.md"), readFileSync(join(root, "reviewed-tasks")));
     appendFileSync(join(workspace.changeDir, "design.md"), "\nUse the approved Hello greeting as the fixture output.\n");
+  }
   if (stage === "Archive") {
+    const action = clearance.nextAction;
+    if (action.kind === "end-call") return "";
+    if (action.kind !== "run-helper") throw Error("Unknown Archive action: " + action.kind);
+    while (existsSync(join(root, "pause-before-helper"))) await delay(100);
     if (existsSync(join(root, "close-archive"))) {
       const blockedArchive = phase("result", { result: {
         destination: "escalate", reason: "Stopped before authorization", checks: [], findings: [] } });
-      return { stockResult: issuedResult(blockedArchive), stage, runId };
+      return { phaseResult: issuedResult(blockedArchive), stage, runId };
     }
-    let action = clearance.nextAction;
-    const observe = () => phase("observe");
-    if (existsSync(join(root, "early-observe"))) {
-      const correction = observe();
-      log("early-observe", correction);
-      action = correction.nextAction;
-    }
-    if (action.kind === "run-helper") {
-      const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
-      log("helper-launch", { handoff: action.handoff, attempt: action.attempt });
+    if (existsSync(join(root, "check-retired-observe"))) {
       try {
-        execFileSync(
-          process.execPath,
-          [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env,
-            NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
-          } },
-        );
+        phase("observe");
+        throw Error("The retired Archive action was accepted.");
       } catch (error) {
-        const status = error.signal ? "Archive helper signal " + error.signal
-          : error.status == null ? "Archive helper failed to start" : "Archive helper exit code " + error.status;
-        const evidence = [status, error.stdout, error.stderr].filter(Boolean).join("\n");
-        const reason = error.stdout || error.stderr ? evidence : evidence + "\n" + error.message;
-        const response = phase("result", { result: { destination: "escalate", reason, checks: [], findings: [] } });
-        return { stockResult: issuedResult(response), stage, runId };
+        if (error.status !== 1 || !JSON.parse(JSON.parse(error.stdout).error)
+          .some(issue => issue.code === "invalid_value" && issue.path[0] === "action")) throw error;
+        log("retired-observe-rejected", { stage, runId });
       }
-      const drop = existsSync(join(root, "drop-response"));
-      log("live-archive", { stage });
-      while (existsSync(join(root, "pause-observe"))) await delay(100);
-      if (drop) {
-        // Simulate loss between the completed move and a stock waiting result.
-        return JSON.stringify({
-          kind: "blocked",
-          checks: [],
-          findings: [],
-          evidence: "Native invocation settled; confirmation response lost",
-        });
-      }
-    } else if (action.kind !== "observe") throw Error("Unknown Archive action: " + action.kind);
-    const outcome = observe();
-    log("observation", { outcome });
-    return JSON.stringify({ observed: outcome?.observed === true });
+    }
+    const own = bb("skill", "list").skills.find((s) => s.name === "openspec-loop");
+    log("helper-launch", { handoff: action.handoff, attempt: action.attempt });
+    const drop = existsSync(join(root, "drop-response"));
+    try {
+      execFileSync(
+        process.execPath,
+        [join(dirname(own.filePath), "archive.mjs"), action.handoff, action.attempt],
+        { encoding: "utf8", stdio: ["ignore", drop ? "ignore" : "pipe", "pipe"], env: { ...process.env,
+          NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("./count-native.mjs", import.meta.url).href].filter(Boolean).join(" "),
+        } },
+      );
+    } catch (error) {
+      const status = error.signal ? "Archive helper signal " + error.signal
+        : error.status == null ? "Archive helper failed to start" : "Archive helper exit code " + error.status;
+      const evidence = [status, error.stdout, error.stderr].filter(Boolean).join("\n");
+      const reason = error.stdout || error.stderr ? evidence : evidence + "\n" + error.message;
+      const response = phase("result", { result: { destination: "escalate", reason, checks: [], findings: [] } });
+      return { phaseResult: issuedResult(response), stage, runId };
+    }
+    log("live-archive", { stage });
+    while (existsSync(join(root, "pause-after-helper"))) await delay(100);
+    if (drop) log("archive-reply-dropped", { stage, runId });
+    return "";
   }
   let greetingChecks;
   if (stage === "Verify" && existsSync(join(root, "greeting-control"))) {
-    const output = (...args) => execFileSync(process.execPath, ["greet.mjs", ...args], { cwd: checkout, encoding: "utf8" });
-    if (output("Ada") !== "Hello, Ada!\n" || JSON.stringify(JSON.parse(output("--json", "Ada"))) !== JSON.stringify({message: "Hello, Ada!"}))
+    const output = (...args) => greetingCommand(checkout, runId, log, "greet.mjs", ...args);
+    const json = JSON.parse(output("--json", "Ada"));
+    if (existsSync(join(root, "repair-greeting"))) {
+      if (json.greeting !== "Hello, Ada!" || Object.hasOwn(json, "message"))
+        throw Error("The control did not reproduce the incorrect JSON key.");
+      unlinkSync(join(root, "repair-greeting"));
+      const response = phase("result", { result: { destination: "iterate", reason: "JSON output violates the plan.",
+        checks: ["node greet.mjs --json Ada"], findings: [{ location: "greet.mjs",
+          evidence: "The JSON object uses greeting.", expected: "Return the greeting under message." }] } });
+      return { phaseResult: issuedResult(response), stage, runId };
+    }
+    if (output("Ada") !== "Hello, Ada!\n" || JSON.stringify(json) !== JSON.stringify({message: "Hello, Ada!"}))
       throw Error("Greeting acceptance failed");
-    execFileSync(process.execPath, ["--test", "greet.test.mjs"], { cwd: checkout });
+    greetingCommand(checkout, runId, log, "--test", "greet.test.mjs");
     if (revisionConfig) {
       if (readFileSync(join(workspace.changeDir, "tasks.md"), "utf8").includes("- [ ]"))
         throw Error("Incomplete greeting task");
@@ -501,11 +546,56 @@ async function turn(prompt, update) {
     return "Greeting verification complete.";
   }
   const response = phase("result", { result });
-  return { stockResult: issuedResult(response), stage, runId };
+  return { phaseResult: issuedResult(response), stage, runId };
 }
-// Local test signals. The worker ends the stock turn without forwarding a verdict.
+function preparedPhase(control, stage, runId, clearance, phase) {
+  const { brief, ...evidence } = clearance;
+  const briefExact = stage !== "Apply" && brief === control.brief;
+  if (stage === "Apply" ? Object.hasOwn(clearance, "brief") : !briefExact)
+    throw Error(stage + " received an incorrect brief field.");
+  const encoded = JSON.stringify(evidence);
+  if (control.brief.trimEnd().split("\n").some(line => encoded.includes(JSON.stringify(line).slice(1, -1))))
+    throw Error("Clearance copied brief text outside its field.");
+  log("prepared-clearance", { runId, briefExact, clearance: evidence });
+
+  const outcome = (result, decision) => {
+    const response = issuedResult(phase("result", { result, decision }));
+    return { phaseResult: response, stage, runId };
+  };
+  const next = { destination: "next", reason: "The fixture plan assessment is complete.", findings: [], checks: [] };
+  const answers = evidence.answers.map(entry => entry.answer);
+  if (JSON.stringify(answers) !== JSON.stringify(control.directions.slice(0, answers.length)))
+    throw Error("The phase received incorrect ordered answers.");
+  if (stage === "Apply") {
+    if (answers.length !== 2) throw Error("Apply began before both decisions.");
+    return outcome({ ...next, destination: "escalate", reason: "Fixture ends at Apply clearance." });
+  }
+  const count = answers.length;
+  const defaultName = ["Guest", "Visitor", "Neighbor"];
+  const files = Object.entries(control.omitted).map(([path, addition]) => {
+    const file = join(clearance.workspace.changeDir, path);
+    return { file, addition, content: readFileSync(file, "utf8") };
+  });
+  if (stage === "Revise" && count > 0) {
+    const selected = /^Use (\w+) for an empty JSON name\.$/.exec(answers.at(-1))?.[1];
+    if (selected !== defaultName[count]) throw Error("Revise could not identify the latest authorized fallback.");
+    for (const { file, content, addition } of files) {
+      if (!content.includes(defaultName[count - 1]) || content.includes(addition))
+        throw Error("The fixture plan was already changed before revision.");
+      writeFileSync(file, content.replaceAll(defaultName[count - 1], selected) + (count === 2 ? addition : ""));
+    }
+    return outcome(next);
+  }
+  if (files.some(({ content, addition }) => !content.includes(defaultName[count]) ||
+      content.includes(addition) !== (count === 2)))
+    throw Error("Review found unexpected fallback or Unicode criteria in the plan.");
+  if (stage === "Review" && count === 0) return outcome(control.finding);
+  if (stage === "Revise" || count === 1) return outcome(control.escalation, control.request);
+  return outcome(next);
+}
+// Local test signals. The worker ends the worker turn without forwarding a verdict.
 function refusedResult(evidence, stage, runId) {
-  return { stockResult: { accepted: false, evidence }, stage, runId };
+  return { phaseResult: { accepted: false, evidence }, stage, runId };
 }
 function issuedResult(response) {
   if (response?.accepted !== true) throw Error("Loop did not accept the phase result: " + JSON.stringify(response));
@@ -513,18 +603,24 @@ function issuedResult(response) {
 }
 async function request(line) {
   const m = JSON.parse(line);
+  if (!m.method && permissionReplies.has(m.id)) {
+    permissionReplies.get(m.id)(m.result ?? m.error);
+    permissionReplies.delete(m.id);
+    return;
+  }
   if (m.id === undefined) return;
   let result = {};
   if (m.method === "initialize")
     result = {
       protocolVersion: 1,
+      ...(composer && { _meta: { steering: { supported: true } } }),
       agentCapabilities: { loadSession: true },
       authMethods: [],
       agentInfo: { name: "loop-fixture", version: "1" },
     };
   else if (["session/new", "session/load", "session/resume"].includes(m.method)) {
     checkout = m.params.cwd;
-    mcpServers = m.params.mcpServers ?? [];
+    if (composer) composer.session(m.params.mcpServers);
     const guidance = guidanceControl();
     guidanceInSession = !!guidance && JSON.stringify(m.params).includes(guidance.marker);
     result = {
@@ -534,28 +630,13 @@ async function request(line) {
     };
   } else if (m.method === "session/set_config_option") {
     result = { configOptions };
+  } else if (m.method === "_session/steering" && composer) {
+    const injected = composer.inject(m.params.prompt.map(p => p.text || "").join("\n"));
+    result = { outcome: injected ? "injected" : "promptRequired" };
   } else if (m.method === "session/prompt") {
     const probeText = m.params.prompt.map(part => part.text || "").join("\n");
-    const stockCorrectionProbePath = join(root, "stock-correction-started-" + process.env.BB_THREAD_ID);
-    const stockCorrectionProbeStarted = existsSync(stockCorrectionProbePath);
-    const correctionProbe = existsSync(join(root, "stock-correction-probe")) &&
-      (stockCorrectionProbeStarted || probeText.includes("LOOP_FIXTURE_STOCK_CORRECTION"));
-    if (correctionProbe) {
-      if (!stockCorrectionProbeStarted) {
-        writeFileSync(stockCorrectionProbePath, "once\n");
-        log("stock-correction-ended-without-result");
-      } else {
-        if (!probeText.includes("Structured result missing or invalid (") ||
-            !probeText.includes("Corrective turn 1 of 2."))
-          throw Error("Expected the first genuine stock corrective input");
-        await submitStockResult({ receipt: "fixture-corrected" });
-        log("stock-correction-submitted");
-      }
-      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
-      return;
-    }
     if (probeText.includes("LOOP_FIXTURE_HOLD")) {
-      // Hold a worker turn open so a stock run stays non-terminal until the flag is removed.
+      // Hold a worker turn open so a Loop execution stays non-terminal until the flag is removed.
       while (existsSync(join(root, "hold-worker"))) await delay(50);
       send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
       return;
@@ -578,14 +659,14 @@ async function request(line) {
     });
     let reply;
     try {
-      reply = await turn(m.params.prompt, update);
-      if (reply?.stockResult) {
-        log("phase-result-submitted", { runId: reply.runId, stage: reply.stage, accepted: reply.stockResult?.accepted !== false });
+      reply = await turn(m.params.prompt, update, m.params.sessionId);
+      if (reply?.phaseResult) {
+        log("phase-result-submitted", { runId: reply.runId, stage: reply.stage, accepted: reply.phaseResult?.accepted !== false });
         send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
         return;
       }
       if (reply === lostRevisionResponse) {
-        log("response-dropped-before-stock");
+        log("response-dropped-after-acceptance");
         send({ jsonrpc: "2.0", id: m.id, error: { code: -32603,
           message: "Controlled response loss after Loop acceptance" } });
         return;
@@ -607,13 +688,13 @@ async function request(line) {
         title: "Check fixture evidence", kind: "other", status: "in_progress" });
       update({ sessionUpdate: "tool_call_update", toolCallId: "retention-fixture-tool", status: "completed" });
       update({ sessionUpdate: "agent_message_chunk", content: text(reply.slice(0, 1)) });
-      // The first delta has to reach stock before the next notification can be coalesced.
+      // The first delta has to reach BB before the next notification can be coalesced.
       for (let i = 0; i < 300 && existsSync(retentionProbe) && readFileSync(retentionProbe, "utf8") === "first"; i++)
         await delay(100);
     }
-    update({ sessionUpdate: "agent_message_chunk", content: text(probe ? reply.slice(1) : reply) });
+    if (reply) update({ sessionUpdate: "agent_message_chunk", content: text(probe ? reply.slice(1) : reply) });
     if (probe) {
-      // Let the harness read the delta before the turn becomes eligible for stock pruning.
+      // Let the harness read the delta before the turn becomes eligible for BB pruning.
       for (let i = 0; i < 300 && existsSync(retentionProbe); i++) await delay(100);
       if (existsSync(retentionProbe)) throw Error("Retention fixture did not release the turn");
     }

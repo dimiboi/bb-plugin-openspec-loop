@@ -1,22 +1,23 @@
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type { History } from "./stock.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Event = Awaited<ReturnType<Sdk["threads"]["events"]["list"]>>[number];
 type Request = Extract<Event, { type: "client/turn/requested" }>;
 type Completion = Extract<Event, { type: "turn/completed" }>;
+type ProviderError = Extract<Event, { type: "provider/error" }>;
+type ItemCompletion = Extract<Event, { type: "item/completed" }>;
+type CommandEvent = (ItemCompletion | Extract<Event, { type: "item/started" }>) &
+  { data: { item: Extract<ItemCompletion["data"]["item"], { type: "commandExecution" }> } };
 type Turn = {
   session: string;
   start?: number;
   outcome?: Completion;
   accepted: number;
   runtimeFailed?: boolean;
-  errors: Map<string, number>;
-  stockErrors: Map<string, number>;
-  // Terminal provider errors with their structured metadata, in event order.
-  providerErrors: { cause: string; errorInfo?: { category?: unknown; httpStatusCode?: number | null; providerCode?: string | null } | null; createdAt: number }[];
 };
 // A started turn with no terminal outcome is still finishing, which differs from conflicting evidence.
 export class Settling extends Error {
@@ -33,17 +34,92 @@ export function settlingCause(error: unknown): Settling | undefined {
 }
 type Lifecycle = { event: Request; rejected?: number; turn?: Turn };
 
-const lifecycleTypes = [
-  "client/turn/requested", "client/turn/rejected", "turn/started", "turn/input/accepted", "turn/completed",
-  "provider/error", "system/error", "system/operation", "system/thread/interrupted",
-  "item/started", "item/completed", "item/backgroundTask/completed",
-] as const;
-const lifecycleTypeSet = new Set<Event["type"]>(lifecycleTypes);
+export function checkDeletedWorkerTerminals(serverDataDir: string, worker: {
+  id: string; projectId: string; environmentId: string; hostId: string; reservedAt: number; hasPrePurgeProof(): boolean;
+}) {
+  // BB's public thread scope rejects deleted threads. Its other public scopes
+  // omit all thread-owned sessions, so inspect the server's registry by worker ID.
+  const db = new DatabaseSync(join(serverDataDir, "bb.db"), { readOnly: true });
+  try {
+    db.exec("BEGIN");
+    const state = db.prepare(`
+      SELECT thread.id, thread.deleted_at AS deleted, thread.storage_deleted_at AS storageDeleted,
+             EXISTS(SELECT 1 FROM environments e JOIN hosts h ON h.id=e.host_id
+               WHERE e.id=thread.environment_id AND e.id=? AND h.id=? AND h.destroyed_at IS NULL) AS hostMatches,
+             thread.project_id AS project
+      FROM threads thread WHERE thread.id=?
+    `).get(worker.environmentId, worker.hostId, worker.id);
+    const pending = db.prepare(`
+      SELECT id FROM terminal_sessions WHERE thread_id=? AND (status IS NOT 'exited' OR exit_code IS NULL) LIMIT 1
+    `);
+    // Both observations use the same snapshot, including the absence of a purged row.
+    // A speculative lifecycle close never records a numeric exit code.
+    const terminal = pending.get(worker.id);
+    if (terminal) throw new Error("Unsettled terminal command " + terminal.id + " in the BB terminal registry");
+    if (!state) {
+      if (!worker.hasPrePurgeProof()) throw new Error("Missing deleted-worker teardown proof before BB purge");
+      return;
+    }
+    if (state.deleted === null || state.hostMatches !== 1 || state.project !== worker.projectId)
+      throw new Error("Cannot verify worker deletion in the BB terminal registry");
+    if (typeof state.storageDeleted !== "number" || typeof state.deleted !== "number" || state.storageDeleted < state.deleted)
+      throw new Error("BB worker storage teardown is pending");
+    // BB prunes exited rows after seven days. Older speculative closes could have disappeared.
+    if (Date.now() - worker.reservedAt >= 7 * 24 * 60 * 60_000)
+      throw new Error("BB terminal registry retention cannot cover this deleted worker");
+  } finally {
+    db.close();
+  }
+}
 
-export function lifecycleWitnesses(events: Event[], material = false) {
-  return events.filter(event => lifecycleTypeSet.has(event.type)).map(event =>
-    material ? [event.id, event.seq, event.type, event.createdAt, event.scope, event.data] :
-      [event.id, event.seq, event.type]);
+export function deniedBeforeExecution(events: Event[], end: ItemCompletion) {
+  const { item, providerThreadId } = end.data;
+  if (end.scope.kind !== "turn" || item.type !== "commandExecution" || item.status !== "interrupted" ||
+      item.approvalStatus !== "denied" || item.exitCode !== undefined) return false;
+  const { turnId } = end.scope;
+  const turn = events.filter(event => event.scope.kind === "turn" && event.scope.turnId === turnId);
+  if (turn.some(event => event.type === "item/commandExecution/outputDelta" && event.data.itemId === item.id)) return false;
+  const operations = turn.filter((event): event is CommandEvent =>
+    (event.type === "item/started" || event.type === "item/completed") &&
+    event.data.item.type === "commandExecution" && event.data.item.id === item.id);
+  const waiting = operations.filter(event => event.data.item.approvalStatus === "waiting_for_approval");
+  // BB can announce the command once before projecting its pending approval.
+  // A new start after that projection or any evidence of execution defeats the denial proof.
+  if (waiting.length !== 1 || operations.length > 3 || operations.at(-1) !== end) return false;
+  const [wait] = waiting;
+  if (operations.some(event => event.data.item.aggregatedOutput || event.data.item.durationMs !== undefined ||
+      event.data.item.exitCode !== undefined)) return false;
+  if (operations.slice(0, -1).some(event => event.type !== "item/started" || event.seq > wait.seq ||
+      event.data.providerThreadId !== providerThreadId || event.data.item.status !== "pending" ||
+      (event !== wait && event.data.item.approvalStatus !== null))) return false;
+
+  const approvals = turn.filter(event => {
+    if (event.type !== "system/interaction/lifecycle") return false;
+    const { payload } = event.data.interaction;
+    return payload.kind === "approval" && payload.subject.kind === "command" && payload.subject.itemId === item.id;
+  });
+  const opened = approvals[0], resolved = approvals.at(-1);
+  if (!opened || !resolved || opened.type !== "system/interaction/lifecycle" || resolved.type !== "system/interaction/lifecycle")
+    return false;
+  const origin = opened.data.interaction;
+  const denial = resolved.data.interaction;
+  const approval = origin.payload;
+  if (approval.kind !== "approval" || approval.subject.kind !== "command") return false;
+  const { command, cwd } = approval.subject;
+  const projected = wait.data.item;
+  if (projected.command !== command || item.command !== command || projected.cwd !== (cwd ?? "") || item.cwd !== (cwd ?? ""))
+    return false;
+  if (origin.origin.kind !== "provider" || !origin.id || origin.status !== "pending" || origin.resolution !== null ||
+      denial.status !== "resolved" || !denial.resolution || !("decision" in denial.resolution) || denial.resolution.decision !== "deny" ||
+      !(opened.seq < wait.seq && wait.seq < resolved.seq && resolved.seq < end.seq)) return false;
+  return approvals.every((event, index) => {
+    if (event.type !== "system/interaction/lifecycle") return false;
+    const { interaction } = event.data;
+    return interaction.id === origin.id && isDeepStrictEqual(interaction.origin, origin.origin) &&
+      isDeepStrictEqual(interaction.payload, origin.payload) &&
+      (index === 0 || event === resolved || (interaction.status === "resolving" &&
+        (interaction.resolution === null || isDeepStrictEqual(interaction.resolution, denial.resolution))));
+  });
 }
 
 export async function workerEvents(sdk: Sdk, threadId: string) {
@@ -51,7 +127,7 @@ export async function workerEvents(sdk: Sdk, threadId: string) {
   const last = async () => {
     const rows = await sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
     if (rows.length > 1 || rows.some(event => event.threadId !== threadId || event.seq < 1))
-      throw new Error("Conflicting stock event tail");
+      throw new Error("Conflicting BB event tail");
     return rows[0];
   };
   const tail = await last();
@@ -59,13 +135,13 @@ export async function workerEvents(sdk: Sdk, threadId: string) {
   let sparse = false;
   for (let cursor = 0;;) {
     const page = await sdk.threads.events.list({ threadId, afterSeq: String(cursor), limit: String(pageSize), order: "asc" });
-    if (page.length > pageSize) throw new Error("Conflicting stock event page after sequence " + cursor);
+    if (page.length > pageSize) throw new Error("Conflicting BB event page after sequence " + cursor);
     for (const event of page) {
       if (event.threadId !== threadId || !Number.isSafeInteger(event.seq) || event.seq <= cursor)
-        throw new Error("Conflicting stock event at sequence " + event.seq);
+        throw new Error("Conflicting BB event at sequence " + event.seq);
       if (event.seq !== cursor + 1) sparse = true;
       if (event.type === "system/operation" && event.data.operation === "edit_message")
-        throw new Error("Stock dispatch history was rewritten at sequence " + event.seq);
+        throw new Error("BB dispatch history was rewritten at sequence " + event.seq);
       cursor = event.seq;
       events.push(event);
     }
@@ -77,19 +153,27 @@ export async function workerEvents(sdk: Sdk, threadId: string) {
     let index = events.length - 1;
     for (let before = (tail?.seq ?? 0) + 1;;) {
       const page = await sdk.threads.events.list({ threadId, beforeSeq: String(before), limit: String(pageSize), order: "desc" });
-      if (page.length > pageSize) throw new Error("Conflicting stock event page before sequence " + before);
+      if (page.length > pageSize) throw new Error("Conflicting BB event page before sequence " + before);
       for (const event of page) {
         if (!isDeepStrictEqual(event, events[index--]))
-          throw new Error("Sparse stock event history differs between reads at sequence " + event.seq);
+          throw new Error("Sparse BB event history differs between reads at sequence " + event.seq);
         before = event.seq;
       }
       if (page.length < pageSize) break;
     }
-    if (index !== -1) throw new Error("Sparse stock event history ended before all events were rechecked");
+    if (index !== -1) throw new Error("Sparse BB event history ended before all events were rechecked");
   }
   if (!isDeepStrictEqual(events.at(-1), tail) || !isDeepStrictEqual(await last(), tail))
-    throw new Error("Stock dispatch history changed or stopped before its tail");
+    throw new Error("BB dispatch history changed or stopped before its tail");
   return events;
+}
+
+function providerSession(event: Event) {
+  return "providerThreadId" in event.data ? event.data.providerThreadId : undefined;
+}
+
+function providerSessionsAgree(known: string, observed: ReturnType<typeof providerSession>) {
+  return !known || !observed || known === observed;
 }
 
 export function workerLifecycle(events: Event[]) {
@@ -110,16 +194,14 @@ export function workerLifecycle(events: Event[]) {
     }
     if (event.scope.kind !== "turn") continue;
     const turnId = event.scope.turnId;
-    const session = "providerThreadId" in event.data ? event.data.providerThreadId : undefined;
+    const session = providerSession(event);
     let turn = turns.get(turnId);
     if (!turn) {
-      turn = { session: "", accepted: 0, errors: new Map(), stockErrors: new Map(), providerErrors: [] };
+      turn = { session: "", accepted: 0 };
       turns.set(turnId, turn);
     }
-    if (session) {
-      if (turn.session && turn.session !== session) throw new Error("Conflicting provider session for turn " + turnId);
-      turn.session = session;
-    }
+    if (!providerSessionsAgree(turn.session, session)) throw new Error("Conflicting provider session for turn " + turnId);
+    if (session) turn.session = session;
     if (event.type === "turn/started") {
       if (turn.start || turn.outcome) throw new Error("Conflicting start for turn " + turnId);
       turn.start = event.seq;
@@ -140,19 +222,7 @@ export function workerLifecycle(events: Event[]) {
         throw new Error("Missing start or conflicting terminal outcome for turn " + turnId);
       turn.outcome = event;
     }
-    if (event.type === "provider/error" && event.data.willRetry !== true) {
-      const cause = event.data.detail || event.data.message;
-      if (cause && !turn.errors.has(cause)) turn.errors.set(cause, event.createdAt);
-      const { errorInfo } = event.data;
-      if (cause) turn.providerErrors.push({ cause, errorInfo, createdAt: event.createdAt });
-      const facts = errorInfo && [errorInfo.category,
-        errorInfo.httpStatusCode === null ? null : "HTTP " + errorInfo.httpStatusCode, errorInfo.providerCode]
-        .filter(fact => fact !== null);
-      const stockError = facts ? cause + " (" + facts.join(", ") + ")" : cause;
-      if (cause && !turn.stockErrors.has(stockError)) turn.stockErrors.set(stockError, event.createdAt);
-    }
     if (event.type === "system/error") {
-      if (!turn.stockErrors.has(event.data.message)) turn.stockErrors.set(event.data.message, event.createdAt);
       if (event.data.code === "thread_command_failed") turn.runtimeFailed = true;
     }
   }
@@ -171,9 +241,9 @@ export function workerLifecycle(events: Event[]) {
   return requests;
 }
 
-function isSpawn(event: Request) {
+function isSpawn(event: Request, pluginId: string) {
   const data = event.data;
-  return data.originPluginId === "workflows" && data.source === "spawn" &&
+  return data.originPluginId === pluginId && data.source === "spawn" &&
     data.target.kind === "thread-start" && data.retryOfRequestId === undefined;
 }
 
@@ -182,12 +252,11 @@ const retryDecision = z.object({
   decision: z.object({ kind: z.enum(["decline", "retry"]) }),
 }).nullable();
 
-function checkRetryLineage(requests: Map<string, Lifecycle>, through = Infinity) {
+function checkRetryLineage(requests: Map<string, Lifecycle>) {
   const retried = new Set<string>();
   const tails = new Map<string, { attempt: number; request: Lifecycle }>();
   for (const [id, request] of requests) {
     const { event } = request;
-    if (event.seq > through) break;
     const { retryOfRequestId, retryAttempt } = event.data;
     if (retryOfRequestId === undefined && retryAttempt === undefined) {
       tails.set(id, { attempt: 1, request });
@@ -204,7 +273,7 @@ function checkRetryLineage(requests: Map<string, Lifecycle>, through = Infinity)
 }
 
 /** The provider-retry decision the proof relied on: the decision result has no event identity. */
-export type Decline = { worker: string; requestId: string; kind: "decline" };
+type Decline = { worker: string; requestId: string; kind: "decline" };
 
 const readRetryDecision = (sdk: Sdk, threadId: string) => sdk.plugins.callRpc({
   pluginId: "provider-retry", method: "decision.get", input: { threadId },
@@ -220,15 +289,15 @@ export async function recheckDeclines(sdk: Sdk, declines: Decline[]) {
   }
 }
 
-export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[], archived: boolean) {
+export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[], pluginId: string) {
   const requests = workerLifecycle(events);
-  const spawn = [...requests.values()].filter(request => isSpawn(request.event));
-  if (spawn.length !== 1) throw new Error("Missing or conflicting Workflows spawn dispatch for the worker");
+  const spawn = [...requests.values()].filter(request => isSpawn(request.event, pluginId));
+  if (spawn.length !== 1) throw new Error("Missing or conflicting BB spawn dispatch for the worker");
   const retried = checkRetryLineage(requests);
   for (const [id, { event }] of requests) {
     const { originPluginId, source } = event.data;
-    if (originPluginId === "workflows" && source === "tell")
-      throw new Error("Unresolved Workflows corrective send for request " + id);
+    if (originPluginId === pluginId && source === "tell")
+      throw new Error("Unresolved additional Loop send for request " + id);
   }
   const failures = [...requests].filter(([id, request]) => !retried.has(id) &&
     (request.rejected || request.turn?.runtimeFailed || request.turn?.outcome?.data.status === "failed"));
@@ -251,69 +320,19 @@ export async function checkDispatches(sdk: Sdk, threadId: string, events: Event[
   const possibleContinuation = requests.size > 1 || events.some(event =>
     event.type === "system/thread/interrupted" && event.data.reason === "host-daemon-restarted" ||
     event.type === "item/backgroundTask/completed" && (event.data.item.ownerStopped || event.data.item.taskStatus === "stopped"));
-  const outcome = spawn[0].turn?.outcome;
-  const acceptance = events.find(event => event.type === "turn/input/accepted" &&
-    event.data.clientRequestId === spawn[0].event.data.requestId);
-  const singleTurn = requests.size === 1 && acceptance && outcome?.data.status === "completed" &&
-    !possibleContinuation ? { acceptedAt: acceptance.createdAt, completedAt: outcome.createdAt } : undefined;
-  return { singleTurn, declines, restartUnproven: possibleContinuation && !archived };
+  return { declines, possibleContinuation };
 }
 
-export function checkRepairs(call: History["calls"][number]) {
-  if (call.repairAttempts !== 0)
-    throw new Error("Unresolved corrective send coverage for repair count " + call.repairAttempts);
-}
-export function failedCallTurn(events: Event[], call: History["calls"][number]) {
-  const requests = workerLifecycle(events);
-  const roots = [...requests.values()].filter(request => isSpawn(request.event));
-  if (roots.length !== 1 || call.result != null ||
-      typeof call.finishedAt !== "number" || typeof call.startedAt !== "number" ||
-      typeof call.lastActivityAt !== "number") return undefined;
-  if (!call.error ||
-      /^(Could not (request structured-output correction|handle worker result)|Structured output failed|Workflow worker was (archived|deleted)|The workflow worker's message was deleted)/.test(call.error))
-    return undefined;
-  const spawn = roots[0].event;
-  const workflowRequests = new Set([spawn.data.requestId]);
-  for (const { event } of requests.values()) {
-    if (event.data.originPluginId === "workflows" && event.data.source === "tell") return undefined;
-  }
-  checkRepairs(call);
-  const related = [...requests.values()].filter(({ event }) =>
-    workflowRequests.has(event.data.retryOfRequestId ?? event.data.requestId));
-  const activity = call.lastActivityAt;
-  // With no repairs or result writes, a later call activity timestamp on the
-  // same attached worker records the stock reopen of the failed call. Only a
-  // uniquely failed request in that terminal call window can supply the cause.
-  const reopened = call.repairAttempts === 0 && activity > call.startedAt && related.some(({ turn }) =>
-    turn?.outcome?.data.status === "failed" && turn.outcome.createdAt < activity);
-  const failures = [...requests.values()].filter(({ turn }) => turn?.outcome?.data.status === "failed" &&
-    turn.outcome.createdAt <= call.finishedAt! && (!reopened || turn.outcome.createdAt > activity));
-  if (failures.length !== 1) return undefined;
-  const candidate = failures[0];
-  if (!related.includes(candidate) || (reopened && candidate.event === spawn)) return undefined;
-  const { turn } = candidate;
-  const outcome = turn?.outcome;
-  if (!outcome || !turn || turn.accepted !== 1 || !call.error ||
-      (outcome.data.error?.message !== call.error && (turn.stockErrors.get(call.error) ?? Infinity) > call.finishedAt &&
-        !(reopened && call.error === "Workflow worker failed while its retry was handed off"))) return undefined;
-  checkRetryLineage(requests, outcome.seq);
-  return { outcome, errors: turn.errors, providerErrors: turn.providerErrors, finishedAt: call.finishedAt };
-}
-
-export function failureCause(failed: ReturnType<typeof failedCallTurn>) {
-  if (!failed) return undefined;
-  const provider = failed.providerErrors.filter(error => error.createdAt <= failed.finishedAt);
-  if (provider.length === 1) {
-    const { cause, errorInfo } = provider[0];
-    const facts = errorInfo ? [
-      errorInfo.category,
-      errorInfo.httpStatusCode === null || errorInfo.httpStatusCode === undefined
-        ? null : "HTTP " + errorInfo.httpStatusCode,
-      errorInfo.providerCode,
-    ].filter((fact, index, list) => fact !== null && fact !== undefined && list.indexOf(fact) === index) : [];
-    return cause + (facts.length ? " (" + facts.join(", ") + ")" : "");
-  }
-  const { errors, finishedAt } = failed;
-  const causes = [...errors].filter(([, createdAt]) => createdAt <= finishedAt);
-  return causes.length === 1 ? causes[0][0] : undefined;
+export function failureCause(errors: ProviderError[], finishedAt: number, session: string) {
+  const provider = errors.filter(error => error.createdAt <= finishedAt);
+  if (provider.length !== 1 || !providerSessionsAgree(session, providerSession(provider[0]))) return undefined;
+  const { detail, message, errorInfo } = provider[0].data;
+  const cause = detail || message;
+  const facts = errorInfo ? [
+    errorInfo.category,
+    errorInfo.httpStatusCode == null ? null : "HTTP " + errorInfo.httpStatusCode,
+    errorInfo.providerCode,
+  ].filter((fact, index, list) => fact != null && list.indexOf(fact) === index) : [];
+  const metadata = facts.join(", ");
+  return cause && metadata ? cause + " (" + metadata + ")" : cause || metadata || undefined;
 }

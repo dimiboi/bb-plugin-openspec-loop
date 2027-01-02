@@ -1,18 +1,18 @@
 """Contributor greeting control. Live execution is a separate, explicit opt-in."""
 import argparse
-import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import time
 
-from bb_test_instance import APP, CLI, NODE, REPO, DisposableBB, fixture_events, inventory, stop_on_signals
-from bb_scripted_delivery import ScriptedDelivery, remaining
+from bb_test_instance import APP, NODE, REPO, DisposableBB, fixture_events, inventory, stop_on_signals
+from bb_test_instance import (TrialBB, disposable_workers_stopped, packaged_boundaries, qualify_stock_guard)
+from bb_trial_evidence import interaction_counts, observed_widget, safe_verify_timing, verification_timing
+from bb_scripted_delivery import ScriptedDelivery, remaining, safe_counts, verify_delivery, DeliveryFailure
 
 FIXTURE = REPO / "tests/fixtures/greeting"
 
@@ -88,16 +88,8 @@ def configure_greeting_fixture(instance):
     bb("plugin", "config", "provider-acp", "set", "customAgents", json.dumps([agent]))
 
 
-def delivery_history(instance, submission, ctx):
-    """Include every acknowledged successor, even for an interrupted trial."""
-    ids = [submission["workflowId"]]
-    for event in fixture_events(instance.root):
-        if event["action"] != "advance-receipt" or event["notification"] not in ids:
-            continue
-        successor = event["receipt"].get("workflowId")
-        if successor and successor not in ids:
-            ids.append(successor)
-    return [instance.history(run, ctx) for run in ids]
+def delivery_attempts(instance, submission, parent):
+    return instance.loop_attempts(parent, submission["handoff"])
 
 
 def run_scripted(instance, report, timeout=180):
@@ -106,6 +98,14 @@ def run_scripted(instance, report, timeout=180):
         paidModelCalls=0, interventionCount="unknown", assertions={}, controls=["initial assignment"])
     report["milestone"] = "configuring-scripted-provider"
     configure_greeting_fixture(instance)
+    if report.get("variant") != "explicit":
+        (root / "grant-continuation").touch()
+    if report.get("variant") == "uncertain-apply":
+        (root / "drop-spawn-reply").write_text("Apply")
+        report["scripted"]["controls"].append("drop delegated Apply acknowledgement")
+    if report.get("variant") == "repair":
+        (root / "repair-greeting").touch()
+        report["scripted"]["controls"].append("incorrect JSON key in first Apply")
     delivery = ScriptedDelivery(instance, report, timeout, fixture_events)
     try:
         _deliver_greeting(instance, report, delivery)
@@ -125,38 +125,70 @@ def _deliver_greeting(instance, report, delivery):
     instance.trial_parent = parent_id
     delivery.parent = parent_id
     delivery.wait("submission", lambda _: delivery.handoff)
-    result = delivery.completion("archive-release")
+    try:
+        result = delivery.completion("archive-release")
+    except DeliveryFailure as error:
+        if report.get("variant") != "uncertain-apply" or error.category != "launch-held":
+            raise
+        from bb_scripted_delivery import verify_uncertain_apply
+        return verify_uncertain_apply(delivery)
+    require(report, "expectedArchive", report.get("variant") != "uncertain-apply")
     delivery.wait_name = "parent-idle"
     report["milestone"] = "confirmed-archive-observed"
     bb("thread", "wait", parent_id, "--status", "idle", "--timeout", "30s", context=ctx)
     delivery.wait_name = "assertions"
     submission = json.loads((root / "submission.json").read_text())
-    histories = delivery_history(instance, submission, ctx)
-    runs = [rows[0] for rows in histories]
-    calls = [r for rows in histories for r in rows if r["type"] == "call"]
-    observed = [dict(provider=r.get("resolvedProvider"), model=r.get("resolvedModel"),
-                     reasoningLevel=r.get("resolvedReasoningLevel")) for r in calls]
+    attempts = delivery_attempts(instance, submission, parent_id)
+    from bb_trial_evidence import phase_observation
+    from bb_scripted_revision import saved_acceptance
+    prompts = [phase_observation(instance, attempt)[0] for attempt in attempts]
+    observed = [a["selection"] for a in attempts]
     report["scripted"].update(parentTurns=sum(e["type"] == "turn/started" for e in instance.thread_events(parent_id)),
-        childDispatches=len(calls), observedSelections=observed, usage="unavailable", paidModelCalls=0,
-        workflowSourceSha256=runs[0]["sourceHash"], assertions={}, controls=["initial assignment"])
-    report["milestone"] = "workflow-history-read"
+        childDispatches=len(attempts), observedSelections=observed, usage="unavailable", paidModelCalls=0,
+        assertions={})
+    report["milestone"] = "attempt-evidence-read"
     assertions = report["scripted"]["assertions"]
-    assertions["phaseOrder"] = [r.get("phase") for r in calls] == ["Review", "Apply", "Verify", "Archive"]
+    repair = report.get("variant") == "repair"
+    phases = ["Review", "Apply", "Verify"] + (["Apply", "Verify"] if repair else []) + ["Archive"]
+    assertions["phaseOrder"] = [r["phase"] for r in attempts] == phases
     assertions["scriptedSelections"] = all(r["provider"] == "acp-loop-fixture" and r["model"] == "fixture" for r in observed)
     require(report, "phaseOrder", assertions["phaseOrder"])
-    require(report, "phaseRuns", len(runs) == len(calls) and runs[-1]["id"] == result["workflowId"]
-        and all(run.get("resumedFromRunId") == (runs[i - 1]["id"] if i else None)
-                and run["id"] == call["runId"] and run["args"]["handoff"] == submission["handoff"]
-                for i, (run, call) in enumerate(zip(runs, calls))))
-    with contextlib.closing(sqlite3.connect((root / "instance/plugins/openspec-loop/data.db").as_uri() + "?mode=ro", uri=True)) as db:
-        body = json.loads(db.execute("SELECT body FROM workflow_handoffs WHERE id=?", (submission["handoff"],)).fetchone()[0])
-    accepted = {(a["run"], a["attempt"], a["phase"], a["call"], a["child"]): a["result"]
-                for a in body["acceptances"] if not a.get("superseded")}
-    outcomes = [accepted.get((run["id"], run["args"]["attempt"], call["phase"], call["id"], call["childThreadId"]), {})
-                for run, call in zip(runs, calls[:-1])]
-    require(report, "savedOutcomes", all(outcome.get("destination") == "next" for outcome in outcomes))
-    verified = outcomes[-1]
-    assertions["ordinaryChecksPreserved"] = result["outcome"]["checks"] == verified["checks"]
+    require(report, "phaseRuns", attempts[0]["runId"] == submission["runId"]
+        and attempts[-1]["runId"] == result["runId"]
+        and len({a["attempt"] for a in attempts}) == len({a["callId"] for a in attempts})
+        == len({a["workerId"] for a in attempts}) == len(attempts)
+        and all(a["predecessor"] == (attempts[i - 1]["runId"] if i else None)
+                and a["state"] == "completed" for i, a in enumerate(attempts)))
+    record, = [r for r in instance.loop_records(parent_id) if r["id"] == submission["handoff"]]
+    outcomes = [saved_acceptance(record, a) for a in attempts[:-1]]
+    require(report, "savedOutcomes", all(entry and entry["result"]["destination"] ==
+        ("iterate" if repair and index == 2 else "next") for index, entry in enumerate(outcomes)))
+    report["scripted"]["phases"] = phases
+    if repair:
+        require(report, "freshVerifyAfterRepair", outcomes[2]["result"]["findings"][0]["location"] == "greet.mjs"
+                and outcomes[2]["fingerprint"] != outcomes[4]["fingerprint"])
+    assertions["ordinaryChecksPreserved"] = result["outcome"]["checks"] == outcomes[-1]["result"]["checks"]
+    from bb_scripted_delivery import notice_evidence, scripted_transitions
+    trace = fixture_events(root)
+    report["verifyTiming"] = verification_timing(attempts, outcomes, trace)
+    delegated, transitions = scripted_transitions(instance, record, attempts, outcomes, trace,
+        granted=report.get("variant") != "explicit")
+    report["deliveryCounts"] = safe_counts(transitions)
+    require(report, "claimsReleased", transitions["archiveReleases"] == 1)
+    reports = delivery.reports()
+    history = instance.thread_events(parent_id)
+    notices = [notice_evidence(history, a["runId"], next((e.get("replyDigest") for e in reports
+               if e["notification"] == a["runId"] and not e["injected"]), None)) for a in attempts if a["runId"] not in delegated]
+    assertions["genuineAcceptedNotices"] = all(e.get("accepted") == "observed" for e in notices)
+    counts = report["deliveryCounts"] = {**verify_delivery(trace, history, parent_id, submission, attempts,
+                                                            delegated=delegated), **transitions}
+    assertions["savedNoticeSequencesMatchAcceptedRequests"] = counts["acceptedNotices"] == len(attempts) - len(delegated)
+    collect_scripted(instance, report)
+    delivery.wait_name = "rendered-release"
+    counts["renderedPreviews"] = observed_widget(instance, "released", attempts)
+    delivery.wait_name = "assertions"
+    require(report, "noInterventions", counts["interventionCount"] == counts["approvals"] == 0)
+    report["scripted"]["completionNotices"] = notices
     report["scripted"]["outputs"] = verify_greeting(instance.checkout, report)
     report["milestone"] = "greeting-outputs-verified"
     native = [e for e in fixture_events(root) if e["action"] == "native-invocation"]
@@ -167,10 +199,14 @@ def _deliver_greeting(instance, report, delivery):
     canonical = (instance.checkout / "openspec/specs/greeting/spec.md").read_text()
     assertions["canonicalSpec"] = canonical_greeting_contract(canonical)
     assertions["checkoutReleased"] = result["checkoutReleased"] is True
-    # Confirm the workflow source came from the selected installed copy, not this driver's checkout.
-    source = subprocess.check_output([NODE, "--input-type=module", "-e",
-        'import {workflowSource} from "./src/workflow.ts"; process.stdout.write(workflowSource)'], cwd=instance.package)
-    assertions["selectedWorkflowSource"] = all(run["sourceHash"] == hashlib.sha256(source).hexdigest() for run in runs)
+    # Compare a stable assignment line from the selected installed source with the real BB input.
+    expected = subprocess.check_output([NODE, "--input-type=module", "-e",
+        'import {phaseAssignment} from "./src/assignment.ts"; '
+        r'process.stdout.write(phaseAssignment({change:"show-greeting"}, "Review").split("\n")[1])'],
+        cwd=instance.package, text=True, timeout=15)
+    actual = prompts[0].splitlines()[3]
+    assertions["selectedReviewAssignment"] = actual == expected
+    report["scripted"]["reviewDirectionSha256"] = hashlib.sha256(actual.encode()).hexdigest()
     for name, passed in assertions.items():
         require(report, name, passed)
     report["milestone"] = "scripted-assertions-complete"
@@ -184,36 +220,53 @@ def collect_scripted(instance, report):
         parent = instance.trial_parent
         threads = {"parent": parent}
         submission_path = instance.root / "submission.json"
+        calls = []
         if submission_path.exists():
             submission = json.loads(submission_path.read_text())
-            histories = delivery_history(instance, submission, {"BB_THREAD_ID": parent})
-            calls = [r for rows in histories for r in rows if r.get("type") == "call"]
+            calls = delivery_attempts(instance, submission, parent)
             summary["childDispatches"] = len(calls)
             for index, call in enumerate(calls, 1):
-                if call.get("childThreadId"):
-                    threads[f"child-{index}"] = call["childThreadId"]
+                if call.get("workerId"):
+                    threads[f"child-{index}"] = call["workerId"]
         events = {role: instance.thread_events(thread) for role, thread in threads.items()}
         summary["parentTurns"] = sum(e["type"] == "turn/started" for e in events["parent"])
-        summary["parentWakeUps"] = max(0, summary["parentTurns"] - 1)
+        from bb_live_probe import completion_notices, notice_request_ids, starting_notice
+        matches = completion_notices(events["parent"], parent, calls)
+        summary["parentWakeUps"] = sum(starting_notice(events["parent"], match) for match in matches if match)
         summary["bbEventCounts"] = {role: len(rows) for role, rows in events.items()}
         # Shared classifier is also used by the live completion probe.
         from bb_live_probe import classify_interventions
-        attribution = classify_interventions(events)
+        run_ids = {run_id for call in calls if (run_id := call.get("runId"))}
+        notices = notice_request_ids(matches)
+        attribution = classify_interventions(events, notice_ids=notices)
         summary["interventions"] = attribution
         summary["interventionCount"] = attribution["count"]
-        complete = (len(threads) == len(calls) + 1 and len(calls) == 4
+        expected = 6 if report.get("variant") == "repair" else 4
+        delegated = report.get("deliveryCounts", {}).get("delegatedTransitions", 0)
+        complete = (len(threads) == len(calls) + 1 and len(run_ids) == len(calls) == expected
+                    and type(delegated) is int and len(notices) == expected - delegated
                     and all(any(e.get("type") == "client/turn/requested" for e in rows)
                             and any(e.get("type") == "turn/completed" for e in rows)
                             for rows in events.values()))
         summary["interventionEvidence"] = "complete" if complete else "incomplete"
         if not complete:
             summary["interventionCount"] = "unknown"
+        elif "deliveryCounts" in report:
+            report["deliveryCounts"].update(interventionCount=summary["interventionCount"],
+                approvals=attribution["observedApprovals"],
+                **interaction_counts(attribution, complete),
+                workerTurns=sum(e["type"] == "turn/completed" for role, rows in events.items() if role != "parent"
+                                for e in rows))
     except Exception:
         summary["interventionCount"] = "unknown"
         summary["interventionEvidence"] = "unavailable"
 
 
-SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-apply-revision")
+SCRIPTED_SCENARIOS = ("scripted-greeting", "scripted-brief-delivery", "scripted-apply-revision",
+                      "scripted-same-call-validation", "unpaid-parent-guidance-transport")
+REVISIT_VARIANTS = ("combined", "verify", "twice", "unchanged", "clean", "eighth")
+DECISION_VARIANTS = ("idle", "active", "cancel", "lost")
+TRIAL_VARIANTS = (*DECISION_VARIANTS, "default", "explicit", "uncertain-apply", "within", "beyond", "delivered", "repair", *REVISIT_VARIANTS)
 TRIAL_PHASES = ("Review", "Revise", "Apply", "Verify", "Archive")
 
 
@@ -226,22 +279,30 @@ def delivery_details(evidence):
         "wait": ("submission", "apply-acceptance", "early-replay", "apply-completion",
                  "decision-replay", "owner-resume", "revise-clearance", "active-replay",
                  "scope-review", "review-completion", "archive-release", "closed-replay",
-                 "parent-idle", "assertions"),
+                 "parent-idle", "assertions", "apply-clearance", "repair-clearance", "repair-replay", "repair-inspection",
+                 "progress-stop", "restart", "stale-answer", "decision-form", "decision-idle", "rendered-decision",
+                 "rendered-release", "rendered-repair", "later-review", "later-replay"),
         "phase": TRIAL_PHASES,
         "successorPhase": TRIAL_PHASES,
         "successorClearance": ("pending", "gate-error", "cleared"),
-        "stockStatus": ("queued", "running", "succeeded", "failed", "cancelled",
-                        "submission-pending", "submission-outcome-unknown"),
+        "executionState": ("reserved", "dispatching", "running", "cancelling", "held", "completed",
+                           "failed", "interrupted", "cancelled", "archived", "deleted", "rejected"),
         "category": ("settlement", "inspection", "command", "malformed", "deadline",
                      "settlement-window", "control-deadline", "pending", "ambiguous",
                      "owner-stale", "owner-answer", "owner-resume", "fixture", "timeout",
                      "archive-held", "lineage", "assertion", "blocked", "resume-refused",
-                     "answer-refused"),
+                     "answer-refused", "launch-held"),
     }
-    choices["successorStatus"] = choices["stockStatus"]
+    choices["successorStatus"] = choices["executionState"]
     evidence_keys = ("notice", "accepted", "fixtureReport", "reply", "successor", "injected")
     choices.update(dict.fromkeys(evidence_keys, ("observed", "absent")))
     result = {key: allowed(evidence.get(key), values) for key, values in choices.items()}
+    for key, allowed_values in (("priorPhase", TRIAL_PHASES), ("priorState", choices["executionState"]),
+                                ("holdNotice", ("observed", "absent")), ("holdAccepted", ("observed", "absent")),
+                                ("cancellationSource", ("owner", "external", "abandoned")),
+                                ("cancellationState", ("requested", "acknowledged", "uncertain"))):
+        if key in evidence:
+            result[key] = allowed(evidence[key], allowed_values)
     for key in ("checkoutReleased", "answerRecorded"):
         value = evidence.get(key)
         result[key] = value if isinstance(value, bool) else "unavailable"
@@ -250,21 +311,35 @@ def delivery_details(evidence):
 
 def cleanup_details(evidence):
     return {key: evidence[key] if isinstance(evidence.get(key), bool) else "unavailable"
-            for key in ("portsClosed", "servicesStopped", "temporaryRootRemoved")}
+            for key in ("portsClosed", "servicesStopped", "temporaryRootRemoved") +
+            (("workersStopped",) if "workersStopped" in evidence else ())}
+
+
+def decision_summary(report):
+    decision = report.get("decision")
+    if not isinstance(decision, dict):
+        return {}
+    fields = ("receipts", "resolutions", "resumptions", "approvals", "cancellations", "scriptedResponses",
+              "humanResponses", "pendingPreviews", "renderedPreviews", "renderedForms")
+    return {"decision": dict(delivery=allowed(decision.get("delivery"), ("active", "idle", "unknown")),
+        **{key: n if type(n := decision.get(key)) is int and n >= 0 else "unavailable" for key in fields})}
 
 
 def failure_summary(report):
     return {
         "status": allowed(report.get("status"), ("failed", "blocked", "inconclusive")),
         "scenario": allowed(report.get("scenario"), SCRIPTED_SCENARIOS),
-        "variant": allowed(report.get("variant"), ("default", "within", "beyond", "delivered")),
+        "variant": allowed(report.get("variant"), TRIAL_VARIANTS),
         "failureStage": allowed(report.get("failure", {}).get("stage"),
                                 ("setup", "execution", "collection", "teardown")),
         "delivery": delivery_details(report.get("delivery", {})),
+        **decision_summary(report),
+        **({"verifyTiming": safe_verify_timing(report["verifyTiming"])} if "verifyTiming" in report else {}),
+        **({"deliveryCounts": safe_counts(report["deliveryCounts"])} if "deliveryCounts" in report else {}),
         "cleanup": cleanup_details(report["cleanup"]),
         "secondaryFailures": [value for value in report.get("secondaryFailures", [])
                               if allowed(value, ("scripted-history", "fixture-trace", "service-teardown",
-                                                 "temporary-root")) != "unavailable"],
+                                                 "temporary-root", "stock-access")) != "unavailable"],
     }
 
 
@@ -282,7 +357,6 @@ def record_trial_failure(report, error, stage):
             "plugin": ("config", "disable", "enable", "install", "list", "rpc"),
             "project": ("create",), "provider": ("list", "models"), "settings": ("ai-services",),
             "thread": ("list", "queue", "show", "spawn", "stop", "tell", "wait"),
-            "workflows": ("list", "run", "stop", "validate"),
         }
         if prefix == "bb" and verb in commands.get(noun, ()) and operation == f"bb {noun} {verb}":
             failure["operation"] = operation
@@ -306,6 +380,16 @@ def collect_teardown(instance, root, report):
     except Exception:
         report["cleanup"] = cleanup_details({})
         record_secondary_failure(report, "service-teardown", "teardown")
+    if isinstance(instance, DisposableBB) and not instance.enable_workflows:
+        try:
+            stopped = disposable_workers_stopped(root)
+            accesses = sum(row["action"] == "stock-attempt" for row in packaged_boundaries(root))
+            report["cleanup"]["workersStopped"] = stopped
+            report["workflows"] = {"attemptedAccesses": accesses}
+            if not stopped or accesses:
+                record_secondary_failure(report, "service-teardown" if not stopped else "stock-access", "teardown")
+        except Exception:
+            record_secondary_failure(report, "service-teardown", "teardown")
     try:
         observations = fixture_events(root)
         report["partialEvidence"] = {"fixtureEventCount": len(observations),
@@ -318,7 +402,7 @@ def collect_teardown(instance, root, report):
         record_secondary_failure(report, "fixture-trace", "collection")
 
 
-def execute(source, report_path, live=False, timeout=180, instance_factory=DisposableBB, scenario=None, seed_fixture=seed,
+def execute(source, report_path, live=False, timeout=180, instance_factory=TrialBB, scenario=None, seed_fixture=seed,
             *, scenario_name=None, variant=None):
     source, report_path = Path(source).resolve(), Path(report_path).resolve()
     started = time.monotonic()
@@ -351,6 +435,8 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Dispo
                     entered = True
                     try:
                         report["milestone"] = "services-ready"
+                        if isinstance(instance, DisposableBB) and not instance.enable_workflows:
+                            qualify_stock_guard(instance)
                         instance.install()
                         report["package"]["installedSha256"] = fingerprint(instance.package)
                         require(report, "selectedPackageIdentity", report["package"]["installedSha256"] == report["package"]["sha256"])
@@ -363,12 +449,17 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Dispo
                             run_live(instance, report, timeout=timeout)
                         else:
                             run_scripted(instance, report, timeout)
+                    except SystemExit as error:
+                        if error.code in (130, 143):
+                            report["interrupted"] = True
+                            record_trial_failure(report, error, stage)
+                        raise
                     except Exception as error:
                         body_error = error
                         record_trial_failure(report, error, stage)
                         raise
                     finally:
-                        if not live and "delivery" not in report and hasattr(instance, "trial_parent"):
+                        if not live and "delivery" not in report and "deliveryCounts" not in report and hasattr(instance, "trial_parent"):
                             try:
                                 collect_scripted(instance, report)
                             except Exception:
@@ -391,6 +482,8 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Dispo
         if not report["cleanup"]["temporaryRootRemoved"]:
             record_secondary_failure(report, "temporary-root", "teardown")
         report["usage"] = report.get("live", report.get("scripted", {})).get("usage", "unavailable")
+        if report["scenario"] in ("scripted-greeting", "scripted-brief-delivery", "scripted-apply-revision"):
+            report["deliveryCounts"] = safe_counts(report.get("deliveryCounts", {}))
         if report["scenario"] in SCRIPTED_SCENARIOS:
             if report["status"] != "passed":
                 report["delivery"] = delivery_details(report.get("delivery", {}))
@@ -400,14 +493,19 @@ def execute(source, report_path, live=False, timeout=180, instance_factory=Dispo
     return report
 
 
-def main():
+def main(*, rendered_idle=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=REPO, help="Loop package source (including local edits)")
     parser.add_argument("--report", type=Path, required=True, help="JSON destination outside disposable root")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Opt in to economical paid Codex completion probe")
-    mode.add_argument("--revision", choices=["within", "beyond", "delivered"],
-        help="Scripted real-BB accepted Apply revision regression (no paid models)")
+    mode.add_argument("--uncertain-apply", action="store_true", help="Drop the delegated Apply acknowledgement")
+    mode.add_argument("--explicit", action="store_true", help="Scripted greeting with explicit parent advances")
+    mode.add_argument("--repair", action="store_true", help="Scripted greeting with a Verify finding and repair")
+    mode.add_argument("--decision", choices=DECISION_VARIANTS,
+        help="Scripted native Verify question via the packaged ACP tool bridge")
+    mode.add_argument("--revision", choices=["within", "beyond", "delivered", *REVISIT_VARIANTS],
+        help="Scripted real-BB plan revision and repair controls (no paid models)")
     mode.add_argument("--live-revision", action="store_true", help="Opt in to native-parent accepted Apply revision probe")
     mode.add_argument("--brief-delivery", action="store_true",
         help="Scripted packaged brief preparation, replay and ownership checks (no paid models)")
@@ -415,23 +513,50 @@ def main():
         help="Opt in to one bounded native brief-to-archive trial including Apply response loss and native Verify")
     mode.add_argument("--brief-guidance-control", action="store_true",
         help="Observe fresh ordinary-parent guidance and workflow-child omission using deterministic ACP (no paid models)")
+    mode.add_argument("--same-call-validation", action="store_true",
+        help="Observe rejected and accepted results in the same worker call with zero corrective turns")
     mode.add_argument("--revision-retry-control", choices=["enabled", "disabled"],
-        help="Exercise native trial setup with deterministic workers and the selected stock retry plugin state")
+        help="Exercise native trial setup with deterministic workers and the selected provider-retry plugin state")
     parser.add_argument("--cli-mode", choices=["json", "text"], default="json",
         help="Parent advance output mode for scripted revision trials")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    if rendered_idle and any((args.live, args.live_revision, args.brief_delivery, args.live_brief_delivery,
+            args.brief_guidance_control, args.same_call_validation, args.revision_retry_control, args.explicit, args.uncertain_apply,
+            args.decision not in (None, "idle"), args.revision not in (None, "combined"))):
+        parser.error("The rendered trial supports the greeting, --repair, --decision idle or --revision combined")
     limit = 480 if args.live_brief_delivery else 300
     args.timeout = args.timeout if args.timeout is not None else (480 if args.live_brief_delivery else 180)
     parser.error(f"--timeout must be between 10 and {limit} seconds") if not 10 <= args.timeout <= limit else None
     scenario, scenario_name, variant = None, None, "default"
-    if args.revision:
+    if args.uncertain_apply:
+        scenario_name, variant = "scripted-greeting", "uncertain-apply"
+    elif args.explicit:
+        scenario_name, variant = "scripted-greeting", "explicit"
+    elif args.repair:
+        scenario_name, variant = "scripted-greeting", "repair"
+    elif args.decision:
+        from bb_scripted_revision import run_scripted_revision
+        scenario_name, variant = "scripted-apply-revision", args.decision
+        def scenario(instance, report, timeout):
+            if rendered_idle:
+                require(report, "browserObserver", isinstance(instance, rendered_idle))
+            run_scripted_revision(instance, report, timeout, variant="verify", decision=variant)
+            if rendered_idle:
+                require(report, "observedBothViews", all(report["decision"].get(key) == 1
+                        for key in ("pendingPreviews", "renderedPreviews", "renderedForms")))
+    elif args.revision:
         from bb_scripted_revision import run_scripted_revision
         scenario_name, variant = "scripted-apply-revision", args.revision
         def scenario(instance, report, timeout):
+            if variant in REVISIT_VARIANTS:
+                return run_scripted_revision(instance, report, timeout, variant=variant, cli_mode=args.cli_mode)
             return run_scripted_revision(instance, report, timeout,
                 scope="beyond" if args.revision == "beyond" else "within",
                 delivery="delivered" if args.revision == "delivered" else "lost", cli_mode=args.cli_mode)
+    elif args.same_call_validation:
+        from bb_same_call_validation import run_validation
+        scenario, scenario_name = run_validation, "scripted-same-call-validation"
     elif args.live_revision:
         from bb_live_revision import run_live_revision
         scenario = run_live_revision
@@ -446,16 +571,31 @@ def main():
             scenario_name = "scripted-brief-delivery"
     elif args.brief_guidance_control:
         from bb_brief_delivery import run_guidance_control
-        scenario = run_guidance_control
+        scenario, scenario_name = run_guidance_control, "unpaid-parent-guidance-transport"
+    if rendered_idle and not args.decision:
+        run_case = scenario or run_scripted
+        def scenario(instance, report, timeout):
+            require(report, "browserObserver", isinstance(instance, rendered_idle))
+            run_case(instance, report, timeout)
+            require(report, "observedRelease", report["deliveryCounts"]["renderedPreviews"] == 1)
+            if variant == "combined":
+                require(report, "observedRepair", report["revision"]["repairPreviews"] == 1)
     native_setup = args.live or args.live_revision or args.live_brief_delivery or args.revision_retry_control is not None
     seed_fixture = seed
     if args.brief_delivery or args.live_brief_delivery or args.brief_guidance_control:
         from bb_brief_delivery import seed_brief
         seed_fixture = seed_brief
-    report = execute(args.source, args.report, native_setup, args.timeout, scenario=scenario, seed_fixture=seed_fixture,
+    report = execute(args.source, args.report, native_setup, args.timeout, instance_factory=rendered_idle or TrialBB,
+                     scenario=scenario, seed_fixture=seed_fixture,
                      scenario_name=scenario_name, variant=variant)
-    if report["status"] != "passed" and not native_setup and not args.brief_guidance_control:
+    if report["status"] != "passed" and not native_setup:
         print(json.dumps(failure_summary(report)))
+    elif not native_setup:
+        print(json.dumps(dict(status="passed", scenario=allowed(report.get("scenario"), SCRIPTED_SCENARIOS),
+                              variant=allowed(report.get("variant"), TRIAL_VARIANTS),
+                              cleanup=cleanup_details(report["cleanup"]), **decision_summary(report),
+                              verifyTiming=safe_verify_timing(report.get("verifyTiming")),
+                              deliveryCounts=safe_counts(report.get("deliveryCounts", {})))))
     else:
         print(json.dumps({"status": report["status"], "report": str(args.report)}))
     return 0 if report["status"] == "passed" else 2 if report["status"] in ("blocked", "inconclusive") else 1

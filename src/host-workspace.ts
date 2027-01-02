@@ -224,7 +224,7 @@ export async function directoryIdentity({ changeDir }: Workspace) {
   return JSON.stringify([info.dev, info.ino, info.birthtimeMs]);
 }
 
-async function confirmWorkflows(checkout: string, provider: string, available: string[]) {
+async function confirmPhaseSkills(checkout: string, provider: string, available: string[]) {
   for (const [phase, name] of Object.entries(phaseSkills)) {
     if (name && !available.includes(name) && !await nativeSkillOrigin(checkout, provider, name)) {
       throw new Error(`The ${phase} phase requires the unavailable ${name} skill for provider ${provider}.`);
@@ -302,7 +302,7 @@ export async function resolveWorkspace(
   if (!selected || selected.source !== "package" || selected.artifacts.join(",") !== "proposal,specs,design,tasks") {
     throw new Error("The loop requires the built-in spec-driven artifact layout.");
   }
-  if (input.provider) await confirmWorkflows(checkout, input.provider, input.available ?? []);
+  if (input.provider) await confirmPhaseSkills(checkout, input.provider, input.available ?? []);
   return workspace;
 }
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scriptedParent } from "./scripted-parent.mjs";
+import { executionView } from "../../src/execution-record.ts";
 import { harness, request, runPhase } from "./workflow-harness.ts";
 
 const root = process.argv[2];
@@ -14,14 +15,25 @@ for (const state of ["idle", "finishing", "scan-error", "overlap"]) {
     const { h, thread } = await runPhase(f, start.handoff, {
       destination: "next", reason: "Accepted", checks: [], findings: [],
     });
-    h.run.finishedAt = Date.now();
+    const views = () => {
+      const row = f.store.get(start.handoff);
+      return row.executions.map(execution => executionView(row, execution));
+    };
     if (state === "finishing") f.hooks.listed = () => ({ status: "running", runtime: { displayStatus: "running" } });
     if (state === "scan-error") f.hooks.detached = () => { throw Error("scan unavailable"); };
     if (state === "overlap") {
-      let reads = 0;
-      f.hooks.page = ({ listed, offset, limit }) => {
-        if (!offset && ++reads === 2) f.workers.get(thread).archived = true;
-        return listed.slice(offset, offset + limit);
+      let tails = 0, release;
+      const bothRead = new Promise(resolve => { release = resolve; });
+      f.hooks.page = async ({ listed, offset, limit }) => {
+        const page = listed.slice(offset, offset + limit);
+        if (offset === 1 && !page.length && tails < 2) {
+          if (++tails === 2) {
+            f.workers.get(thread).archived = true;
+            release();
+          }
+          await bothRead;
+        }
+        return page;
       };
     }
     writeFileSync(join(root, "submission.json"), JSON.stringify(start));
@@ -30,23 +42,19 @@ for (const state of ["idle", "finishing", "scan-error", "overlap"]) {
     const parent = scriptedParent({
       root, thread: "parent", revision: { notices: "concurrent" },
       log: (action, data) => events.push({ action, ...data, thread: "parent" }),
-      launchReply: () => "started",
       sleep: async () => { delete f.hooks.listed; },
       run: async (_, [command, verb, id]) => {
-        if (command === "workflows") return JSON.stringify((await f.stock.history(id)).run);
+        assert.equal(command, "openspec-loop");
+        if (verb === "status") return JSON.stringify(await f.api.status("parent", id, false));
         assert.equal(verb, "advance");
         assert.equal(id, h.run.id);
         return JSON.stringify(await f.api.advance("parent", id));
       },
     });
-    const text = `[BB workflow finished · ${h.run.id}]`;
-    await parent.notice(text, [text, h.run.id]);
-    const runs = [h.run];
-    if (f.dispatches.length === 2) {
-      const child = (await f.stock.history(f.store.get(start.handoff).workflowId)).run;
-      runs.push(child);
-      events.push({ action: "accepted-revision", runId: child.id });
-    }
+    const text = `OpenSpec Loop Review run ${h.run.id} ended (completed).`;
+    await parent.notice(text, [text, "Review", h.run.id]);
+    const runs = views();
+    if (runs.length === 2) events.push({ action: "accepted-revision", runId: runs[1].runId });
     assert.equal(f.dispatches.length, runs.length);
     samples[state] = { start, events, runs };
   } finally {

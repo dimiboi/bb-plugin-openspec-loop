@@ -1,4 +1,4 @@
-"""Disposable BB lifecycle shared by stock regressions and contributor trials."""
+"""Disposable BB lifecycle shared by packaged regressions and contributor trials."""
 import contextlib
 import hashlib
 import json
@@ -7,9 +7,11 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import time
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 REPO = Path(__file__).resolve().parents[1]
 CLI = Path(os.environ.get("BB_CLI") or shutil.which("bb")).resolve()
@@ -41,6 +43,68 @@ def until(fn, timeout=45):
         time.sleep(.3)
 
 
+
+def time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WaitTimeout("Packaged delivery deadline expired")
+    return remaining
+
+
+def bounded_cli(bb, deadline, *args, **kwargs):
+    try:
+        receipt = bb(*args, timeout=min(55, time_left(deadline)), **kwargs)
+    except subprocess.TimeoutExpired as error:
+        raise WaitTimeout("Packaged delivery CLI exceeded its deadline") from error
+    time_left(deadline)
+    return receipt
+
+
+def check_attempt_receipt(receipt, expected):
+    execution = receipt["execution"]
+    for field in ("runId", "handoffId", "ownerThreadId", "attempt", "callId", "phase", "predecessor"):
+        assert execution[field] == expected[field], (field, receipt)
+    assert execution.get("workerId") == expected.get("workerId"), receipt
+    if "completion" in expected:
+        assert execution["completion"] == expected["completion"], receipt
+    assert (receipt["runId"], receipt["handoff"], receipt["attempt"], receipt["phase"]) == (
+        expected["runId"], expected["handoffId"], expected["attempt"], expected["phase"],
+    ), receipt
+
+
+def wait_for_settling(receipt, expected, deadline):
+    assert not receipt.get("settlement") and receipt.get("settling") and not receipt["checkoutReleased"], receipt
+    settling = receipt["settling"]
+    assert settling["run"] == expected["runId"] and settling["since"] == expected["completion"]["at"], receipt
+    # BB and the driver run on the same disposable host. Never recheck past the recorded reporting window.
+    window_end = (settling["since"] + 600_000) / 1000
+    window_remaining = window_end - time.time()
+    if window_remaining <= 0:
+        raise WaitTimeout("Packaged delivery settlement window expired")
+    time.sleep(min(.3, time_left(deadline), window_remaining))
+    if time.time() >= window_end:
+        raise WaitTimeout("Packaged delivery settlement window expired")
+    time_left(deadline)
+
+
+def archive_closeout(read, expected, deadline, *, first=None):
+    """Observe release or held inspection, rechecking only exact settling progress."""
+    receipt = first if first is not None else read(deadline)
+    while True:
+        time_left(deadline)
+        check_attempt_receipt(receipt, expected)
+        assert not receipt.get("settlement"), receipt
+        if not receipt.get("settling"):
+            disposition = receipt["disposition"]
+            assert (disposition == "confirmed-archive" and receipt["checkoutReleased"]) or (
+                disposition == "inspection" and not receipt["checkoutReleased"]
+            ), receipt
+            return receipt
+        expected = receipt["execution"]
+        wait_for_settling(receipt, expected, deadline)
+        receipt = read(deadline)
+
+
 def stop_on_signals():
     """Unwind normal teardown on SIGTERM, as from timeout, or SIGINT; later signals cannot cut it short."""
     def stop(number, frame):
@@ -69,6 +133,14 @@ def service(script, args, env, log, runtime=NODE):
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+
+
+def rpc(bb, root, method, value=None, context=None):
+    if value is None:
+        return bb("plugin", "rpc", "call", "openspec-loop", method, context=context)
+    path = root / "rpc-input.json"
+    path.write_text(json.dumps(value))
+    return bb("plugin", "rpc", "call", "openspec-loop", method, "--input-file", str(path), context=context)
 
 
 def fixture_events(root):
@@ -106,11 +178,86 @@ def copy_package(root, source=REPO):
     return package
 
 
+def disposable_processes(root):
+    """Report surviving scratch processes, including workers that detached from the services."""
+    ps = subprocess.run(["ps", "-eo", "pid=,stat=,args="], capture_output=True, text=True, check=True, timeout=10)
+    found = []
+    for line in ps.stdout.splitlines():
+        pid, state, args = line.strip().split(maxsplit=2)
+        if state.startswith("Z"):
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = ""
+        if str(root) in args or cwd == str(root) or cwd.startswith(str(root) + "/"):
+            found.append(int(pid))
+    return found
+
+
+def disposable_workers_stopped(root):
+    """Wait for workers to exit after the service leaders have stopped."""
+    def workers_exited():
+        return not disposable_processes(root)
+
+    try:
+        until(workers_exited, timeout=8)
+    except WaitTimeout:
+        return False
+    return True
+
+
+def packaged_observer(root):
+    observer = (REPO / "tests/fixtures/packaged-bb-observer.mjs").as_uri()
+    return {"LOOP_PACKAGED_OBSERVER": str(root), "NODE_OPTIONS": "--import=" + observer}
+
+
+def packaged_boundaries(root):
+    path = root / "boundary.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def qualify_stock_guard(instance):
+    bb = instance.bb
+    plugins = bb("plugin", "list")["plugins"]
+    if any(p["id"] == "workflows" and p["enabled"] for p in plugins):
+        bb("plugin", "disable", "workflows")
+    assert not any(p["id"] == "workflows" and p["enabled"] for p in bb("plugin", "list")["plugins"])
+    for route, payload in (("cli", {"argv": ["list", "--json"]}), ("rpc/getRun", {})):
+        url = instance.url + "/api/v1/plugins/workflows/" + route
+
+        def probe(mode):
+            return urlopen(Request(url, data=json.dumps(payload).encode(),
+                                   headers={"x-loop-fixture-guard-probe": mode, "Content-Type": "application/json"}),
+                           timeout=12)
+
+        try:
+            with probe("1"):
+                pass
+        except HTTPError as error:
+            assert error.code == 410
+        else:
+            raise AssertionError("Attempted stock access was not blocked by the guard")
+        try:
+            with probe("qualify") as response:
+                rejected = json.load(response)
+                assert route == "cli" and rejected["exitCode"] != 0
+                code = json.loads(rejected["stdout"])["error"]["code"]
+        except HTTPError as error:
+            assert error.code in (404, 503)
+            code = json.load(error)["error"]["code"]
+        assert code in ("plugin_not_found", "plugin_not_running"), code
+    assert [row["action"] for row in packaged_boundaries(instance.root)] == [
+        "stock-guard-probe", "stock-unavailable-probe",
+    ] * 2
+
+
 class DisposableBB:
-    def __init__(self, root, source=REPO, extra_env=None, separate_host_data_dir=False):
+    def __init__(self, root, source=REPO, extra_env=None, separate_host_data_dir=False, enable_workflows=True):
         # With a separate host data dir the server never records the daemon's host id, so BB
         # has no primary host, as when server and host daemon run in separate containers.
         self.separate_host_data_dir = separate_host_data_dir
+        self.enable_workflows = enable_workflows
         self.root, self.source = Path(root).resolve(), Path(source).resolve()
         self.codex_executable = shutil.which("codex")
         self.server, self.daemon = port(), port()
@@ -166,6 +313,21 @@ class DisposableBB:
                     return False
         return True
 
+    def launch_server(self, log="server.log"):
+        proc = self.server_services.enter_context(service("../server/dist/index.js", [],
+            self.server_env, self.root / log, self.server_runtime))
+        self.processes.append(proc)
+        until(self.listening)
+
+    def restart(self):
+        """Restart both services over their existing disposable data."""
+        self.daemon_services.close()
+        self.server_services.close()
+        until(self.services_closed, timeout=8)
+        self.launch_server("server-restarted.log")
+        self.launch_daemon("daemon-restarted.log")
+        assert until(self.connected_machine)["id"] == self.machine["id"]
+
     def launch_daemon(self, log="daemon.log"):
         env = self.env
         if self.separate_host_data_dir:
@@ -184,9 +346,8 @@ class DisposableBB:
     def __enter__(self):
         self.stack = contextlib.ExitStack()
         try:
-            self.processes.append(self.stack.enter_context(service("../server/dist/index.js", [],
-                self.server_env, self.root / "server.log", self.server_runtime)))
-            until(self.listening)
+            self.server_services = self.stack.enter_context(contextlib.ExitStack())
+            self.launch_server()
             self.daemon_services = self.stack.enter_context(contextlib.ExitStack())
             self.launch_daemon()
             self.machine = until(self.connected_machine)
@@ -196,7 +357,8 @@ class DisposableBB:
             self.base = {"BB_PROJECT_ID": self.project_id}
             for task in ("thread-title", "commit-message", "voice"):
                 self.bb("settings", "ai-services", "set", task, "off")
-            self.bb("plugin", "enable", "workflows")
+            if self.enable_workflows:
+                self.bb("plugin", "enable", "workflows")
             return self
         except BaseException:
             self.__exit__(*__import__("sys").exc_info())
@@ -236,15 +398,27 @@ class DisposableBB:
         self.bb("plugin", "install", str(self.package), "--yes")
         return self.package
 
-    def history(self, run_id, context=None, timeout=55):
-        output = subprocess.check_output([NODE, str(CLI), "workflows", "history", run_id, "--limit", "100"],
-            cwd=self.checkout, env={**self.env, **self.base, **(context or {})}, text=True, timeout=timeout,
-            stderr=subprocess.PIPE)
-        rows = [json.loads(line) for line in output.splitlines()]
-        # Two-call probe and greeting control must never silently truncate history.
-        page = next((r for r in rows if r.get("type") == "page"), {})
-        if page.get("nextCursor") is not None:
-            raise RuntimeError("Unexpected truncated workflow history")
+    def loop_records(self, owner):
+        """Read the selected package's journal without asking Loop to reconcile."""
+        path = self.root / "instance/plugins/openspec-loop/data.db"
+        if not path.is_file():
+            raise RuntimeError("Loop journal is unavailable")
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            records = [json.loads(body) for (body,) in db.execute("SELECT body FROM workflow_handoffs")]
+        return [r for r in records if r["owner"] == owner]
+
+    def loop_attempts(self, owner, handoff=None):
+        rows = []
+        for record in self.loop_records(owner):
+            if handoff is not None and record["id"] != handoff:
+                continue
+            for entry in record["executions"]:
+                completion = entry.get("completion", {})
+                worker = entry.get("attachment", {}).get("workerId")
+                rows.append({**entry, "runId": entry["id"], "callId": entry["call"],
+                    "handoffId": record["id"], "ownerThreadId": record["owner"], "workerId": worker,
+                    "state": completion.get("kind") or ("running" if worker else
+                        "held" if entry.get("launchHeld") else "dispatching" if entry.get("dispatchedAt") else "reserved")})
         return rows
 
     def thread_events(self, thread_id, deadline=None):
@@ -263,3 +437,10 @@ class DisposableBB:
             if newest <= after:
                 raise RuntimeError("Thread event pagination did not advance")
             after = newest
+
+
+class TrialBB(DisposableBB):
+    """Contributor trial instance with the packaged matrix's dependency guard."""
+    def __init__(self, root, source=REPO, extra_env=None):
+        super().__init__(root, source, {**(extra_env or {}), **packaged_observer(root)},
+                         enable_workflows=False)

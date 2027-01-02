@@ -24,6 +24,7 @@ jobs:
           - checklist
           - harness
           - trial-greeting
+          - trial-decisions
           - trial-brief-delivery
           - trial-brief-guidance
           - trial-revision-within
@@ -72,7 +73,7 @@ jobs:
       - name: Run verification
         env:
           CHECK: ${{ matrix.check }}
-        run: bash .github/verify.sh "$CHECK"
+        run: bash .github/verify-isolated.sh "$CHECK"
 
   required:
     name: Repository verification
