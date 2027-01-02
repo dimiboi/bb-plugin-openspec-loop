@@ -61,6 +61,20 @@ sh tests/pinned-node.sh python3 tests/restart-integration.py --case callback-los
 
 The packaged control installs the source copy on a private BB server and host with Workflows disabled and uses a deterministic ACP provider. Review checks the accepted result and exact parent notice. The Archive controls cover a dropped helper reply with matching disk evidence, a conflicting observation or owner stop. They count native invocations and check teardown. Set `BB_APP_PACKAGE` to the local full bb-app package directory if the harness cannot infer it from `BB_CLI`. Scope both variables to the disposable test command.
 
+### Hosted checks by change
+
+A [selector](.github/select-checks.ts) compares the whole pull request (its base to the merge commit) or push (the event's before and after commits), not just the last commit. Every check keeps its name and appears on each pull request; unselected checks skip before they set up a runner. Rename detection is off, so a move counts as a deletion plus an addition. An empty or unavailable comparison, and any path not listed below, selects all 25 checks. The selector never reads file contents.
+
+| Changed paths | Checks that run |
+| --- | --- |
+| Root `README.md`, `CONTRIBUTING.md`, `PLUGIN_OVERVIEW.md`, `AGENTS.md`, `CLAUDE.md`, or Markdown under `docs/`, `openspec/specs/` or `openspec/changes/` | `checklist` limited to the docs test, archived docs and strict OpenSpec validation |
+| Root `package.json` or `package-lock.json` | Full `checklist`, `stock-fresh`, `harness` and `trial-greeting` |
+| `tests/*.test.ts` | `checklist` limited to `npm test`, typecheck and archived docs |
+| `tests/test_bb_*.py` | `harness` |
+| Anything else, such as `src`, skills, fixtures, CI files or other tests | All 25 checks |
+
+Mixed changes run the union, each command once. For example, a docs edit plus `tests/docs.test.ts` runs the Node suite, typecheck, archived docs and strict validation, and a docs edit plus a `test_bb_*.py` edit runs the docs commands and `harness`. Any path outside the table makes the whole change a full run. Preview a selection with `BASE_SHA=<base> HEAD_SHA=<head> node --experimental-strip-types .github/select-checks.ts select`. To run a narrowed checklist locally, set `CHECKLIST_PARTS` to the listed parts (`unit`, `docs-test`, `typecheck`, `types-check`, `docs-archived`, `build`, `validate`), for example `CHECKLIST_PARTS="docs-test docs-archived validate" bash .github/verify.sh checklist`.
+
 ### Reproduce hosted checks
 
 The [workflow](.github/workflows/verify.yml) uses clean Linux runners with the pinned Node version, BB 0.52.0 and standalone OpenSpec 2.3.0. The [job runner](.github/verify.sh) maps each check name to its commands. [`tests/pinned-node.sh`](tests/pinned-node.sh) places the pinned Node first on PATH.
@@ -69,11 +83,11 @@ The [CI wrapper](.github/verify-isolated.sh) runs each hosted check as the runne
 
 | Required checks | Local equivalent |
 | --- | --- |
-| `checklist` | `bash .github/verify.sh checklist` runs unit tests, typecheck, plugin type checks, archived docs, plugin build and strict OpenSpec validation. |
+| `checklist` | `bash .github/verify.sh checklist` runs, for a full run, unit tests, typecheck, plugin type checks, archived docs, plugin build and strict OpenSpec validation. |
 | `stock-*` | The existing hosted job names run the [packaged delivery matrix](docs/contributor-trials.md#packaged-delivery-matrix). Additional controls cover Review, lost replies, competing decisions, Stop, late denial and launch recovery. |
 | `harness` | `npm run test:harness` runs the Python harness tests. |
 | `trial-*` | [Deterministic contributor trials](docs/contributor-trials.md#deterministic-trials) cover granted and explicit greeting deliveries, [rendered history and Workflows coexistence](docs/contributor-trials.md#rendered-deliveries), brief delivery, guidance, [revision and repair variants](docs/contributor-trials.md#plan-revision), [composer decisions](docs/contributor-trials.md#composer-decisions) and same-call validation. |
-| **Repository verification** | GitHub requires every matrix job to pass before this aggregate check passes. |
+| **Repository verification** | GitHub requires the selection and every selected check to pass, and every other check to be skipped, before this aggregate check passes. |
 
 The archived docs check (`npm run test:docs:archived`) runs on a scratch copy after archiving each active change there. This checks links against the resulting canonical specs without modifying the checkout. Keep the hosted job names and required aggregate check in sync with branch protection.
 
